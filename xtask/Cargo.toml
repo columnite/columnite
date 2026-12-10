@@ -1,0 +1,15 @@
+[package]
+name = "xtask"
+description = "Repository automation: layer checks, SPDX checks, coverage gate, CI entry point."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }

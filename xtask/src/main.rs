@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `cargo xtask <command>`: see the library docs for the command list.
+
+#![allow(clippy::disallowed_methods, clippy::print_stdout, clippy::print_stderr)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use xtask::{
+    Violation, check_layers, check_spdx, coverage_args, packages_from_metadata, rust_files,
+};
+
+const USAGE: &str = "usage: cargo xtask <check-layers|check-spdx|coverage|ci|docker-test>";
+
+fn main() -> ExitCode {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let cmd = std::env::args().nth(1).unwrap_or_default();
+    let ok = match cmd.as_str() {
+        "check-layers" => layers(&root),
+        "check-spdx" => spdx(&root),
+        "coverage" => cargo(&root, &coverage_args()),
+        "ci" => ci(&root),
+        "docker-test" => docker_test(&root),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn report(name: &str, violations: &[Violation]) -> bool {
+    if violations.is_empty() {
+        println!("{name}: ok");
+        return true;
+    }
+    for v in violations {
+        eprintln!("{name}: {v}");
+    }
+    false
+}
+
+fn layers(root: &Path) -> bool {
+    let out = Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(root)
+        .output();
+    let json = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => {
+            eprintln!(
+                "cargo metadata failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            return false;
+        }
+        Err(e) => {
+            eprintln!("cannot run cargo metadata: {e}");
+            return false;
+        }
+    };
+    match packages_from_metadata(&json) {
+        Ok(pkgs) => report("check-layers", &check_layers(&pkgs)),
+        Err(e) => {
+            eprintln!("check-layers: {e}");
+            false
+        }
+    }
+}
+
+fn spdx(root: &Path) -> bool {
+    let files = match rust_files(root, &["crates", "testing", "tools", "xtask"]) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("check-spdx: {e}");
+            return false;
+        }
+    };
+    let violations: Vec<Violation> = files
+        .iter()
+        .filter_map(|f| match std::fs::read_to_string(root.join(f)) {
+            Ok(text) => check_spdx(f, &text),
+            Err(e) => Some(Violation(format!("{}: {e}", f.display()))),
+        })
+        .collect();
+    report("check-spdx", &violations)
+}
+
+fn cargo(root: &Path, args: &[String]) -> bool {
+    println!("$ cargo {}", args.join(" "));
+    Command::new(env!("CARGO"))
+        .args(args)
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn ci(root: &Path) -> bool {
+    let steps: [&[&str]; 3] = [
+        &["fmt", "--all", "--check"],
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &["test", "--workspace", "--doc"],
+    ];
+    for s in steps {
+        let args: Vec<String> = s.iter().map(|a| (*a).to_owned()).collect();
+        if !cargo(root, &args) {
+            return false;
+        }
+    }
+    layers(root) && spdx(root) && cargo(root, &coverage_args())
+}
+
+fn docker_test(root: &Path) -> bool {
+    let status = Command::new("sh")
+        .arg(root.join("docker/test.sh"))
+        .current_dir(root)
+        .status();
+    status.is_ok_and(|s| s.success())
+}

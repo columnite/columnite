@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Repository automation for Kars.
+//!
+//! The checks are plain functions over parsed input so they can be unit
+//! tested; `main.rs` only gathers input (running `cargo metadata`, walking the
+//! tree) and reports.
+//!
+//! | Command | Rule |
+//! | --- | --- |
+//! | `check-layers` | M1: dependencies only point to the same or a lower layer; `kars-gem-api` depends on no Kars crate (license model rule 1) |
+//! | `check-spdx` | License model rule 3: every source file starts with an SPDX header |
+//! | `coverage` | Line coverage at least [`COVERAGE_MIN_LINES`] percent |
+//! | `ci` | Everything a pull request must pass |
+
+// Tooling crate: it is allowed to touch the file system and spawn processes.
+#![allow(clippy::disallowed_methods, clippy::print_stdout, clippy::print_stderr)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+/// Minimum line coverage enforced by `cargo xtask coverage`.
+pub const COVERAGE_MIN_LINES: u32 = 95;
+
+/// Workspace packages that are tooling, not part of the layered engine.
+pub const TOOLING: &[&str] = &["xtask", "karsctl", "kars-sim"];
+
+/// A rule violation found by a check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation(pub String);
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A workspace package as far as the layer check cares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Package {
+    /// Package name.
+    pub name: String,
+    /// Layer from `[package.metadata.kars] layer = "Ln"`, if declared.
+    pub layer: Option<u8>,
+    /// Names of normal (non-dev, non-build) dependencies.
+    pub deps: Vec<String>,
+}
+
+/// Extracts workspace packages from `cargo metadata --format-version 1 --no-deps`.
+///
+/// # Errors
+/// A description of the problem if the JSON does not have the expected shape
+/// or a layer label is malformed.
+pub fn packages_from_metadata(json: &str) -> Result<Vec<Package>, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("invalid metadata JSON: {e}"))?;
+    let pkgs = v
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or("metadata has no `packages` array")?;
+    let mut out = Vec::with_capacity(pkgs.len());
+    for p in pkgs {
+        let name = p
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or("package without a name")?;
+        let layer = match p.pointer("/metadata/kars/layer") {
+            None | Some(Value::Null) => None,
+            Some(l) => Some(
+                parse_layer(l.as_str().unwrap_or(""))
+                    .ok_or_else(|| format!("{name}: layer must be \"L0\"..\"L4\", found {l}"))?,
+            ),
+        };
+        let deps = p
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .map(|ds| {
+                ds.iter()
+                    .filter(|d| d.get("kind").is_none_or(Value::is_null))
+                    .filter_map(|d| d.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(Package {
+            name: name.to_owned(),
+            layer,
+            deps,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_layer(s: &str) -> Option<u8> {
+    let n: u8 = s.strip_prefix('L')?.parse().ok()?;
+    (n <= 4).then_some(n)
+}
+
+/// Checks rule M1 and the `kars-gem-api` isolation rule.
+///
+/// # Complexity
+/// O(P + D) with P packages and D dependency edges.
+pub fn check_layers(pkgs: &[Package]) -> Vec<Violation> {
+    let layers: BTreeMap<&str, Option<u8>> =
+        pkgs.iter().map(|p| (p.name.as_str(), p.layer)).collect();
+    let mut v = Vec::new();
+    for p in pkgs {
+        if TOOLING.contains(&p.name.as_str()) {
+            continue;
+        }
+        let Some(own) = p.layer else {
+            v.push(Violation(format!(
+                "{}: missing [package.metadata.kars] layer",
+                p.name
+            )));
+            continue;
+        };
+        for d in &p.deps {
+            let Some(dep_layer) = layers.get(d.as_str()) else {
+                continue;
+            };
+            if p.name == "kars-gem-api" {
+                v.push(Violation(format!(
+                    "kars-gem-api must not depend on Kars crates (found {d}); it is Apache-2.0 and self-contained"
+                )));
+                continue;
+            }
+            if TOOLING.contains(&d.as_str()) {
+                v.push(Violation(format!(
+                    "{}: engine crates must not depend on tooling crate {d}",
+                    p.name
+                )));
+            } else if let Some(dl) = dep_layer
+                && *dl > own
+            {
+                v.push(Violation(format!(
+                        "{} (L{own}) depends on {d} (L{dl}): dependencies must point to the same or a lower layer",
+                        p.name
+                    )));
+            }
+        }
+    }
+    v
+}
+
+/// SPDX identifier required for a source file at `path` (relative to the
+/// repository root).
+pub fn expected_license(path: &Path) -> &'static str {
+    if path.starts_with("crates/gem-api") {
+        "Apache-2.0"
+    } else {
+        "AGPL-3.0-only"
+    }
+}
+
+/// Checks the SPDX header of one file.
+///
+/// # Returns
+/// `None` when the first line is `// SPDX-License-Identifier: <expected>`.
+pub fn check_spdx(path: &Path, contents: &str) -> Option<Violation> {
+    let want = expected_license(path);
+    let first = contents.lines().next().unwrap_or("");
+    match first.strip_prefix("// SPDX-License-Identifier: ") {
+        Some(id) if id.trim() == want => None,
+        Some(id) => Some(Violation(format!(
+            "{}: SPDX identifier is `{}`, expected `{want}`",
+            path.display(),
+            id.trim()
+        ))),
+        None => Some(Violation(format!(
+            "{}: first line must be `// SPDX-License-Identifier: {want}`",
+            path.display()
+        ))),
+    }
+}
+
+/// Recursively lists `.rs` files below `root/dir`, skipping `target` and
+/// hidden directories. Paths are returned relative to `root`, sorted.
+///
+/// # Errors
+/// Any I/O error while reading directories.
+pub fn rust_files(root: &Path, dirs: &[&str]) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<PathBuf> = dirs
+        .iter()
+        .map(|d| root.join(d))
+        .filter(|p| p.exists())
+        .collect();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if path.is_dir() {
+                if name != "target" && !name.starts_with('.') {
+                    stack.push(path);
+                }
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Arguments for `cargo llvm-cov` enforcing the coverage gate. Binary entry
+/// points (`main.rs`) are thin wrappers and are excluded (decision D8).
+pub fn coverage_args() -> Vec<String> {
+    [
+        "llvm-cov",
+        "nextest",
+        "--workspace",
+        "--ignore-filename-regex",
+        r"(^|/)main\.rs$",
+        "--fail-under-lines",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .chain([COVERAGE_MIN_LINES.to_string()])
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(name: &str, layer: Option<u8>, deps: &[&str]) -> Package {
+        Package {
+            name: name.into(),
+            layer,
+            deps: deps.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn parses_metadata() {
+        let json = r#"{"packages":[
+            {"name":"kars-base","metadata":{"kars":{"layer":"L0"}},"dependencies":[]},
+            {"name":"kars-sys","metadata":{"kars":{"layer":"L0"}},"dependencies":[
+                {"name":"kars-base","kind":null},{"name":"proptest","kind":"dev"}]},
+            {"name":"xtask","metadata":null,"dependencies":[{"name":"serde_json"}]}
+        ]}"#;
+        let p = packages_from_metadata(json).unwrap();
+        assert_eq!(p[0], pkg("kars-base", Some(0), &[]));
+        assert_eq!(p[1], pkg("kars-sys", Some(0), &["kars-base"]));
+        assert_eq!(p[2], pkg("xtask", None, &["serde_json"]));
+    }
+
+    #[test]
+    fn metadata_errors() {
+        assert!(
+            packages_from_metadata("nope")
+                .unwrap_err()
+                .contains("invalid metadata JSON")
+        );
+        assert!(
+            packages_from_metadata("{}")
+                .unwrap_err()
+                .contains("packages")
+        );
+        assert!(
+            packages_from_metadata(r#"{"packages":[{}]}"#)
+                .unwrap_err()
+                .contains("name")
+        );
+        let bad = r#"{"packages":[{"name":"a","metadata":{"kars":{"layer":"K9"}}}]}"#;
+        assert!(
+            packages_from_metadata(bad)
+                .unwrap_err()
+                .contains("layer must be")
+        );
+        let bad = r#"{"packages":[{"name":"a","metadata":{"kars":{"layer":3}}}]}"#;
+        assert!(packages_from_metadata(bad).is_err());
+    }
+
+    #[test]
+    fn layer_rules() {
+        let ok = [
+            pkg("kars-base", Some(0), &[]),
+            pkg("kars-buffer", Some(1), &["kars-base", "libc"]),
+            pkg("kars-gem-api", Some(3), &[]),
+            pkg("xtask", None, &["serde_json"]),
+            pkg("kars-sim", None, &["kars-base"]),
+        ];
+        assert!(check_layers(&ok).is_empty());
+
+        let bad = [
+            pkg("kars-base", Some(0), &["kars-buffer"]),
+            pkg("kars-buffer", Some(1), &["kars-sim"]),
+            pkg("kars-gem-api", Some(3), &["kars-base"]),
+            pkg("kars-new", None, &[]),
+            pkg("kars-sim", None, &[]),
+        ];
+        let v: Vec<String> = check_layers(&bad)
+            .into_iter()
+            .map(|v| v.to_string())
+            .collect();
+        assert_eq!(v.len(), 4, "{v:#?}");
+        assert!(v[0].contains("kars-base (L0) depends on kars-buffer (L1)"));
+        assert!(v[1].contains("must not depend on tooling crate kars-sim"));
+        assert!(v[2].contains("kars-gem-api must not depend"));
+        assert!(v[3].contains("kars-new: missing"));
+    }
+
+    #[test]
+    fn spdx_rules() {
+        let agpl = "// SPDX-License-Identifier: AGPL-3.0-only\n";
+        let apache = "// SPDX-License-Identifier: Apache-2.0\n";
+        assert_eq!(check_spdx(Path::new("crates/base/src/lib.rs"), agpl), None);
+        assert_eq!(
+            check_spdx(Path::new("crates/gem-api/src/lib.rs"), apache),
+            None
+        );
+        let v = check_spdx(Path::new("crates/gem-api/src/lib.rs"), agpl).unwrap();
+        assert!(v.0.contains("expected `Apache-2.0`"));
+        let v = check_spdx(Path::new("x.rs"), "fn main() {}").unwrap();
+        assert!(v.0.contains("first line must be"));
+        assert!(check_spdx(Path::new("x.rs"), "").is_some());
+    }
+
+    #[test]
+    fn lists_rust_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let files = rust_files(root, &["xtask", "does-not-exist"]).unwrap();
+        assert!(files.contains(&PathBuf::from("xtask/src/lib.rs")));
+        assert!(files.iter().all(|f| f.extension().unwrap() == "rs"));
+    }
+
+    #[test]
+    fn coverage_gate_args() {
+        let a = coverage_args();
+        assert_eq!(a.last().unwrap(), "95");
+        assert!(a.contains(&"--fail-under-lines".to_owned()));
+    }
+}
