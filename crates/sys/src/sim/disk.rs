@@ -1,0 +1,815 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Simulated disk with a Linux-like crash model (decision D5).
+//!
+//! # Model
+//! * Data is tracked per 4 KiB sector. A write is *in flight* from
+//!   submission until a seeded completion time, then *pending* until an
+//!   `fsync` that was submitted after it completed makes it *durable*.
+//! * Every pending version of a sector since the last sync is kept. At a
+//!   crash each sector independently ends up as its durable content, any
+//!   pending or in-flight version, or (with probability
+//!   [`DiskFaults::torn_ppm`]) a 512-byte-granular mix of two of them.
+//! * The file length after a crash is chosen independently of the data,
+//!   between the smaller and larger of the durable and current lengths
+//!   (extended by any written data); unwritten bytes read as zero.
+//! * Namespace changes (`create_dir`, `create`, `remove`, `rename`) form a
+//!   journal; `sync_dir` commits it and a crash keeps a random prefix, as
+//!   with an ordered metadata journal (ext4, xfs).
+//! * Direct-I/O alignment is enforced: offsets and lengths must be
+//!   multiples of 4 KiB.
+//! * Two in-flight operations on overlapping ranges where at least one is a
+//!   write is an engine bug and panics.
+//!
+//! # Complexity
+//! Reads and writes cost O(sectors touched); `fsync` costs O(dirty sectors);
+//! a crash costs O(dirty sectors + metadata log).
+
+#![allow(clippy::unused_async_trait_impl)] // trait methods that complete synchronously
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use kars_base::hash::FxHashMap;
+
+use super::runtime::{Core, Sleep, Tag};
+use crate::buf::{ALIGN, AlignedBuf};
+use crate::env::{Disk, FileId};
+use crate::error::{Result, SysError};
+use crate::rng::Rng;
+
+/// Sector size of the simulated device.
+pub const SECTOR: usize = ALIGN;
+const SECTOR_U64: u64 = SECTOR as u64;
+/// Granularity of torn sectors.
+const TEAR: usize = 512;
+
+type Sector = Rc<[u8; SECTOR]>;
+
+/// Fault injection settings for the simulated disk. Probabilities are in
+/// parts per million.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiskFaults {
+    /// Crash at the N-th I/O operation (1-based): that operation and every
+    /// later one fail with [`SysError::Crashed`] until [`super::SimEnv::crash`].
+    pub crash_after_io: Option<u64>,
+    /// Probability that an `fsync` fails. Unsynced sectors then become
+    /// independently lost, persisted or torn, and the next `fsync` succeeds
+    /// (Linux errseq semantics).
+    pub fsync_error_ppm: u32,
+    /// Probability that a read or write fails with [`SysError::Io`].
+    pub io_error_ppm: u32,
+    /// Probability that a multi-sector read or write is short.
+    pub short_io_ppm: u32,
+    /// Probability that a sector with several candidate versions is torn at
+    /// crash time.
+    pub torn_ppm: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Entry {
+    Dir,
+    File(usize),
+}
+
+#[derive(Clone, Debug)]
+enum MetaOp {
+    Insert(String, Entry),
+    Remove(String),
+    Rename(String, String),
+}
+
+fn apply_meta(names: &mut BTreeMap<String, Entry>, op: &MetaOp) {
+    match op {
+        MetaOp::Insert(p, e) => {
+            names.insert(p.clone(), e.clone());
+        }
+        MetaOp::Remove(p) => {
+            names.remove(p);
+        }
+        MetaOp::Rename(from, to) => {
+            if let Some(e) = names.remove(from) {
+                names.insert(to.clone(), e);
+            }
+        }
+    }
+}
+
+struct Inflight {
+    id: u64,
+    first: u64,
+    end: u64,
+    /// Data of an in-flight write (one entry per sector); `None` for reads.
+    data: Option<Vec<Sector>>,
+}
+
+#[derive(Default)]
+struct Inode {
+    current: FxHashMap<u64, Sector>,
+    current_len: u64,
+    durable: FxHashMap<u64, Sector>,
+    durable_len: u64,
+    /// Completed but unsynced versions, oldest first, per sector.
+    pending: BTreeMap<u64, Vec<Sector>>,
+    inflight: Vec<Inflight>,
+}
+
+impl Inode {
+    fn check_overlap(&self, first: u64, end: u64, is_write: bool) {
+        for f in &self.inflight {
+            let overlaps = first < f.end && f.first < end;
+            assert!(
+                !(overlaps && (is_write || f.data.is_some())),
+                "overlapping in-flight disk operations on sectors {first}..{end} and {}..{}: \
+                 the engine must order them",
+                f.first,
+                f.end
+            );
+        }
+    }
+
+    fn dirty_end(&self) -> u64 {
+        let pend = self
+            .pending
+            .keys()
+            .next_back()
+            .map_or(0, |s| (s + 1) * SECTOR_U64);
+        let infl = self
+            .inflight
+            .iter()
+            .filter(|f| f.data.is_some())
+            .map(|f| f.end * SECTOR_U64);
+        infl.fold(pend, u64::max)
+    }
+}
+
+/// Zeroes sector contents at or beyond `len` and drops whole sectors past it.
+fn truncate_map(map: &mut FxHashMap<u64, Sector>, len: u64) {
+    let keep = len.div_ceil(SECTOR_U64);
+    map.retain(|&s, _| s < keep);
+    let partial = usize::try_from(len % SECTOR_U64).unwrap_or(0);
+    if partial != 0
+        && let Some(sec) = map.get_mut(&(len / SECTOR_U64))
+    {
+        Rc::make_mut(sec)[partial..].fill(0);
+    }
+}
+
+struct State {
+    inodes: Vec<Inode>,
+    names: BTreeMap<String, Entry>,
+    durable_names: BTreeMap<String, Entry>,
+    meta_log: Vec<MetaOp>,
+    handles: Vec<Option<usize>>,
+    io_count: u64,
+    crashed: bool,
+    next_op: u64,
+    faults: DiskFaults,
+}
+
+/// The simulated disk. Cloning shares the same device.
+#[derive(Clone)]
+pub struct SimDisk {
+    core: Rc<Core>,
+    st: Rc<RefCell<State>>,
+}
+
+/// Panics if dropped before [`MustComplete::done`], unless the simulator is
+/// tearing tasks down for a crash.
+struct MustComplete<'a> {
+    core: &'a Core,
+    what: &'static str,
+    done: bool,
+}
+
+impl MustComplete<'_> {
+    fn done(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for MustComplete<'_> {
+    fn drop(&mut self) {
+        assert!(
+            !(!self.done && !self.core.tearing_down() && !std::thread::panicking()),
+            "{} future dropped before completion; it must be awaited",
+            self.what
+        );
+    }
+}
+
+fn parent(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..i])
+}
+
+fn check_path(path: &str) -> Result<()> {
+    let ok = !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..");
+    if ok {
+        Ok(())
+    } else {
+        Err(SysError::InvalidInput(
+            "path must be relative, without empty, `.` or `..` parts",
+        ))
+    }
+}
+
+fn check_aligned(offset: u64, len: usize) -> Result<()> {
+    if !offset.is_multiple_of(SECTOR_U64) || !len.is_multiple_of(SECTOR) {
+        return Err(SysError::InvalidInput(
+            "direct I/O offset and length must be 4 KiB aligned",
+        ));
+    }
+    Ok(())
+}
+
+/// Op codes recorded in the trace.
+mod op {
+    pub const READ: u64 = 1;
+    pub const WRITE: u64 = 2;
+    pub const FSYNC: u64 = 3;
+    pub const META: u64 = 4;
+    pub const SYNC_DIR: u64 = 5;
+    pub const SET_LEN: u64 = 6;
+}
+
+impl SimDisk {
+    pub(crate) fn new(core: Rc<Core>, faults: DiskFaults) -> Self {
+        let mut names = BTreeMap::new();
+        names.insert(String::new(), Entry::Dir);
+        Self {
+            core,
+            st: Rc::new(RefCell::new(State {
+                inodes: Vec::new(),
+                durable_names: names.clone(),
+                names,
+                meta_log: Vec::new(),
+                handles: Vec::new(),
+                io_count: 0,
+                crashed: false,
+                next_op: 0,
+                faults,
+            })),
+        }
+    }
+
+    /// Replaces the fault settings (for example to arm a new crash point
+    /// after recovery).
+    pub fn set_faults(&self, faults: DiskFaults) {
+        self.st.borrow_mut().faults = faults;
+    }
+
+    /// Number of I/O operations issued so far.
+    pub fn io_count(&self) -> u64 {
+        self.st.borrow().io_count
+    }
+
+    /// `true` once a crash point has been reached and before the simulator
+    /// applies the crash.
+    pub fn has_crashed(&self) -> bool {
+        self.st.borrow().crashed
+    }
+
+    /// Counts an I/O and applies the crash point and error injection.
+    fn begin(&self, code: u64, detail: u64, inject_io_error: bool) -> Result<()> {
+        let mut st = self.st.borrow_mut();
+        st.io_count += 1;
+        self.core.trace.record(Tag::DiskSubmit, code, detail);
+        if st.crashed {
+            return Err(SysError::Crashed);
+        }
+        if st.faults.crash_after_io == Some(st.io_count) {
+            st.crashed = true;
+            self.core.trace.record(Tag::Fault, 1, st.io_count);
+            return Err(SysError::Crashed);
+        }
+        if inject_io_error && self.core.faults.chance_ppm(st.faults.io_error_ppm) {
+            self.core.trace.record(Tag::Fault, 2, st.io_count);
+            return Err(SysError::Io);
+        }
+        Ok(())
+    }
+
+    fn latency(&self) -> Sleep {
+        let max = self.core.cfg.max_io_latency_ns;
+        Sleep::new(Rc::clone(&self.core), self.core.faults.below(max.max(1)))
+    }
+
+    fn inode_of(&self, f: FileId) -> Result<usize> {
+        self.st
+            .borrow()
+            .handles
+            .get(f.0 as usize)
+            .copied()
+            .flatten()
+            .ok_or(SysError::BadHandle)
+    }
+
+    fn after_crash_check(&self) -> Result<()> {
+        if self.st.borrow().crashed {
+            Err(SysError::Crashed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn short(&self, sectors: u64) -> u64 {
+        let ppm = self.st.borrow().faults.short_io_ppm;
+        if sectors > 1 && self.core.faults.chance_ppm(ppm) {
+            self.core.trace.record(Tag::Fault, 3, sectors);
+            1 + self.core.faults.below(sectors - 1)
+        } else {
+            sectors
+        }
+    }
+
+    fn meta(&self, op: MetaOp) {
+        let mut st = self.st.borrow_mut();
+        apply_meta(&mut st.names, &op);
+        st.meta_log.push(op);
+    }
+
+    fn lookup(&self, path: &str) -> Option<Entry> {
+        self.st.borrow().names.get(path).cloned()
+    }
+
+    fn require_dir(&self, path: &str) -> Result<()> {
+        match self.lookup(path) {
+            Some(Entry::Dir) => Ok(()),
+            Some(Entry::File(_)) => Err(SysError::InvalidInput("not a directory")),
+            None => Err(SysError::NotFound),
+        }
+    }
+
+    fn open_handle(&self, ino: usize) -> FileId {
+        let mut st = self.st.borrow_mut();
+        st.handles.push(Some(ino));
+        FileId(u32::try_from(st.handles.len() - 1).unwrap_or(u32::MAX))
+    }
+
+    fn register(&self, ino: usize, first: u64, end: u64, data: Option<Vec<Sector>>) -> u64 {
+        let mut st = self.st.borrow_mut();
+        let id = st.next_op;
+        st.next_op += 1;
+        let inode = &mut st.inodes[ino];
+        inode.check_overlap(first, end, data.is_some());
+        inode.inflight.push(Inflight {
+            id,
+            first,
+            end,
+            data,
+        });
+        id
+    }
+
+    fn unregister(&self, ino: usize, id: u64) -> Option<Inflight> {
+        let mut st = self.st.borrow_mut();
+        let v = &mut st.inodes[ino].inflight;
+        let pos = v.iter().position(|f| f.id == id)?;
+        Some(v.swap_remove(pos))
+    }
+
+    /// Applies crash semantics to the device (called by the simulator after
+    /// all tasks are destroyed).
+    pub(crate) fn crash(&self) {
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        let rng = &self.core.faults;
+        let torn_ppm = st.faults.torn_ppm;
+        for inode in &mut st.inodes {
+            // Must be computed before pending and in-flight data are consumed.
+            let dirty_end = inode.dirty_end();
+            let mut candidates: BTreeMap<u64, Vec<Sector>> = std::mem::take(&mut inode.pending);
+            for f in inode.inflight.drain(..) {
+                if let Some(data) = f.data {
+                    for (i, sec) in data.into_iter().enumerate() {
+                        candidates.entry(f.first + i as u64).or_default().push(sec);
+                    }
+                }
+            }
+            let zero: Sector = Rc::new([0u8; SECTOR]);
+            for (s, versions) in candidates {
+                let mut all = Vec::with_capacity(versions.len() + 1);
+                all.push(
+                    inode
+                        .durable
+                        .get(&s)
+                        .cloned()
+                        .unwrap_or_else(|| Rc::clone(&zero)),
+                );
+                all.extend(versions);
+                #[allow(clippy::cast_possible_truncation)]
+                let pick = |n: usize| rng.below(n as u64) as usize;
+                let chosen = if all.len() >= 2 && rng.chance_ppm(torn_ppm) {
+                    let (a, b) = (pick(all.len()), pick(all.len()));
+                    let mut mixed = *all[a];
+                    for (i, chunk) in mixed.as_chunks_mut::<TEAR>().0.iter_mut().enumerate() {
+                        if rng.below(2) == 1 {
+                            chunk.copy_from_slice(&all[b][i * TEAR..(i + 1) * TEAR]);
+                        }
+                    }
+                    self.core.trace.record(Tag::Fault, 4, s);
+                    Rc::new(mixed)
+                } else {
+                    Rc::clone(&all[pick(all.len())])
+                };
+                inode.durable.insert(s, chosen);
+            }
+            let lo = inode.durable_len.min(inode.current_len);
+            let hi = inode.durable_len.max(inode.current_len).max(dirty_end);
+            // Choose among sector boundaries in [lo, hi] plus `hi` itself.
+            let steps = (hi - lo) / SECTOR_U64 + 1;
+            let k = rng.below(steps + 1);
+            let len = if k == steps {
+                hi
+            } else {
+                (lo + k * SECTOR_U64).min(hi)
+            };
+            inode.durable_len = len;
+            truncate_map(&mut inode.durable, len);
+            inode.current = inode.durable.clone();
+            inode.current_len = len;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let keep = rng.below(st.meta_log.len() as u64 + 1) as usize;
+        for op in &st.meta_log[..keep] {
+            apply_meta(&mut st.durable_names, op);
+        }
+        st.meta_log.clear();
+        st.names = st.durable_names.clone();
+        st.handles.iter_mut().for_each(|h| *h = None);
+        st.crashed = false;
+        if st.faults.crash_after_io.is_some_and(|n| n <= st.io_count) {
+            st.faults.crash_after_io = None;
+        }
+        self.core.trace.record(Tag::Crash, st.io_count, keep as u64);
+    }
+
+    /// Flips one bit of the durable and current content at `offset` of
+    /// `path` (bit rot at rest). Returns `false` if the file or sector does
+    /// not exist. Test helper for checksum verification.
+    pub fn corrupt(&self, path: &str, offset: u64, bit: u8) -> bool {
+        let Some(Entry::File(ino)) = self.lookup(path) else {
+            return false;
+        };
+        let mut st = self.st.borrow_mut();
+        let inode = &mut st.inodes[ino];
+        let s = offset / SECTOR_U64;
+        let byte = usize::try_from(offset % SECTOR_U64).unwrap_or(0);
+        let mut hit = false;
+        for map in [&mut inode.durable, &mut inode.current] {
+            if let Some(sec) = map.get_mut(&s) {
+                Rc::make_mut(sec)[byte] ^= 1 << (bit % 8);
+                hit = true;
+            }
+        }
+        hit
+    }
+}
+
+impl Disk for SimDisk {
+    async fn create_dir(&self, path: &str) -> Result<()> {
+        check_path(path)?;
+        self.begin(op::META, 1, false)?;
+        self.latency().await;
+        self.after_crash_check()?;
+        self.require_dir(parent(path))?;
+        if self.lookup(path).is_some() {
+            return Err(SysError::AlreadyExists);
+        }
+        self.meta(MetaOp::Insert(path.to_owned(), Entry::Dir));
+        Ok(())
+    }
+
+    async fn create(&self, path: &str) -> Result<FileId> {
+        check_path(path)?;
+        self.begin(op::META, 2, false)?;
+        self.latency().await;
+        self.after_crash_check()?;
+        self.require_dir(parent(path))?;
+        if self.lookup(path).is_some() {
+            return Err(SysError::AlreadyExists);
+        }
+        let ino = {
+            let mut st = self.st.borrow_mut();
+            st.inodes.push(Inode::default());
+            st.inodes.len() - 1
+        };
+        self.meta(MetaOp::Insert(path.to_owned(), Entry::File(ino)));
+        Ok(self.open_handle(ino))
+    }
+
+    async fn open(&self, path: &str) -> Result<FileId> {
+        check_path(path)?;
+        match self.lookup(path) {
+            Some(Entry::File(ino)) => Ok(self.open_handle(ino)),
+            Some(Entry::Dir) => Err(SysError::InvalidInput("is a directory")),
+            None => Err(SysError::NotFound),
+        }
+    }
+
+    async fn close(&self, file: FileId) -> Result<()> {
+        let mut st = self.st.borrow_mut();
+        match st.handles.get_mut(file.0 as usize) {
+            Some(h @ Some(_)) => {
+                *h = None;
+                Ok(())
+            }
+            _ => Err(SysError::BadHandle),
+        }
+    }
+
+    async fn read_at(
+        &self,
+        file: FileId,
+        offset: u64,
+        mut buf: AlignedBuf,
+    ) -> (Result<usize>, AlignedBuf) {
+        let ino = match self
+            .inode_of(file)
+            .and_then(|i| check_aligned(offset, buf.len()).map(|()| i))
+        {
+            Ok(i) => i,
+            Err(e) => return (Err(e), buf),
+        };
+        if let Err(e) = self.begin(op::READ, ino as u64, true) {
+            return (Err(e), buf);
+        }
+        let first = offset / SECTOR_U64;
+        let sectors = self.short(buf.len() as u64 / SECTOR_U64);
+        let id = self.register(ino, first, first + sectors, None);
+        self.latency().await;
+        self.unregister(ino, id);
+        if let Err(e) = self.after_crash_check() {
+            return (Err(e), buf);
+        }
+        let st = self.st.borrow();
+        let inode = &st.inodes[ino];
+        let avail = inode.current_len.saturating_sub(offset);
+        let n = usize::try_from(avail.min(sectors * SECTOR_U64)).unwrap_or(0);
+        for (i, chunk) in buf[..n].chunks_mut(SECTOR).enumerate() {
+            match inode.current.get(&(first + i as u64)) {
+                Some(sec) => chunk.copy_from_slice(&sec[..chunk.len()]),
+                None => chunk.fill(0),
+            }
+        }
+        self.core.trace.record(Tag::DiskDone, op::READ, n as u64);
+        (Ok(n), buf)
+    }
+
+    async fn write_at(
+        &self,
+        file: FileId,
+        offset: u64,
+        buf: AlignedBuf,
+    ) -> (Result<usize>, AlignedBuf) {
+        let ino = match self
+            .inode_of(file)
+            .and_then(|i| check_aligned(offset, buf.len()).map(|()| i))
+        {
+            Ok(i) => i,
+            Err(e) => return (Err(e), buf),
+        };
+        if let Err(e) = self.begin(op::WRITE, ino as u64, true) {
+            return (Err(e), buf);
+        }
+        let first = offset / SECTOR_U64;
+        let sectors = self.short(buf.len() as u64 / SECTOR_U64);
+        let n = usize::try_from(sectors).unwrap_or(0);
+        let (chunks, _) = buf.as_chunks::<SECTOR>();
+        let data: Vec<Sector> = chunks[..n].iter().map(|c| Rc::new(*c)).collect();
+        let id = self.register(ino, first, first + sectors, Some(data));
+        let guard = MustComplete {
+            core: &self.core,
+            what: "write_at",
+            done: false,
+        };
+        self.latency().await;
+        guard.done();
+        if let Err(e) = self.after_crash_check() {
+            // The process crashed while this write was in flight; the crash
+            // decides its fate.
+            return (Err(e), buf);
+        }
+        let Some(done) = self.unregister(ino, id) else {
+            return (Err(SysError::Crashed), buf);
+        };
+        let mut st = self.st.borrow_mut();
+        let inode = &mut st.inodes[ino];
+        for (i, sec) in done.data.unwrap_or_default().into_iter().enumerate() {
+            let s = first + i as u64;
+            inode.current.insert(s, Rc::clone(&sec));
+            inode.pending.entry(s).or_default().push(sec);
+        }
+        inode.current_len = inode.current_len.max((first + sectors) * SECTOR_U64);
+        self.core.trace.record(Tag::DiskDone, op::WRITE, sectors);
+        (Ok(n * SECTOR), buf)
+    }
+
+    async fn fsync(&self, file: FileId) -> Result<()> {
+        let ino = self.inode_of(file)?;
+        self.begin(op::FSYNC, ino as u64, false)?;
+        // Only writes completed before submission are covered.
+        let (cut, len) = {
+            let st = self.st.borrow();
+            let inode = &st.inodes[ino];
+            let cut: Vec<(u64, usize)> = inode.pending.iter().map(|(&s, v)| (s, v.len())).collect();
+            (cut, inode.current_len)
+        };
+        let guard = MustComplete {
+            core: &self.core,
+            what: "fsync",
+            done: false,
+        };
+        self.latency().await;
+        guard.done();
+        self.after_crash_check()?;
+        let mut st = self.st.borrow_mut();
+        let fail = self.core.faults.chance_ppm(st.faults.fsync_error_ppm);
+        let inode = &mut st.inodes[ino];
+        for (s, n) in cut {
+            let Some(versions) = inode.pending.get_mut(&s) else {
+                continue;
+            };
+            let n = n.min(versions.len());
+            let synced: Vec<Sector> = versions.drain(..n).collect();
+            if versions.is_empty() {
+                inode.pending.remove(&s);
+            }
+            let Some(last) = synced.last() else { continue };
+            // On failure each sector is independently lost or persisted.
+            if !fail || self.core.faults.below(2) == 1 {
+                inode.durable.insert(s, Rc::clone(last));
+            }
+        }
+        if !fail || self.core.faults.below(2) == 1 {
+            inode.durable_len = len;
+            truncate_map(&mut inode.durable, len);
+        }
+        if fail {
+            self.core.trace.record(Tag::Fault, 5, ino as u64);
+            return Err(SysError::Io);
+        }
+        self.core.trace.record(Tag::DiskDone, op::FSYNC, ino as u64);
+        Ok(())
+    }
+
+    async fn set_len(&self, file: FileId, len: u64) -> Result<()> {
+        let ino = self.inode_of(file)?;
+        self.begin(op::SET_LEN, len, false)?;
+        self.latency().await;
+        self.after_crash_check()?;
+        let mut st = self.st.borrow_mut();
+        let inode = &mut st.inodes[ino];
+        inode.current_len = len;
+        truncate_map(&mut inode.current, len);
+        Ok(())
+    }
+
+    async fn allocate(&self, file: FileId, offset: u64, len: u64) -> Result<()> {
+        let ino = self.inode_of(file)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or(SysError::InvalidInput("range overflows"))?;
+        self.begin(op::SET_LEN, end, false)?;
+        self.latency().await;
+        self.after_crash_check()?;
+        let mut st = self.st.borrow_mut();
+        let inode = &mut st.inodes[ino];
+        inode.current_len = inode.current_len.max(end);
+        Ok(())
+    }
+
+    async fn len(&self, file: FileId) -> Result<u64> {
+        let ino = self.inode_of(file)?;
+        Ok(self.st.borrow().inodes[ino].current_len)
+    }
+
+    async fn remove(&self, path: &str) -> Result<()> {
+        check_path(path)?;
+        self.begin(op::META, 3, false)?;
+        self.latency().await;
+        self.after_crash_check()?;
+        match self.lookup(path) {
+            Some(Entry::File(_)) => {
+                self.meta(MetaOp::Remove(path.to_owned()));
+                Ok(())
+            }
+            Some(Entry::Dir) => Err(SysError::InvalidInput("is a directory")),
+            None => Err(SysError::NotFound),
+        }
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        check_path(from)?;
+        check_path(to)?;
+        self.begin(op::META, 4, false)?;
+        self.latency().await;
+        self.after_crash_check()?;
+        match self.lookup(from) {
+            Some(Entry::File(_)) => {}
+            Some(Entry::Dir) => return Err(SysError::InvalidInput("is a directory")),
+            None => return Err(SysError::NotFound),
+        }
+        self.require_dir(parent(to))?;
+        if matches!(self.lookup(to), Some(Entry::Dir)) {
+            return Err(SysError::InvalidInput("is a directory"));
+        }
+        self.meta(MetaOp::Rename(from.to_owned(), to.to_owned()));
+        Ok(())
+    }
+
+    async fn list(&self, dir: &str) -> Result<Vec<String>> {
+        if !dir.is_empty() {
+            check_path(dir)?;
+        }
+        self.require_dir(dir)?;
+        let st = self.st.borrow();
+        let set: BTreeSet<String> = st
+            .names
+            .keys()
+            .filter(|p| !p.is_empty() && parent(p) == dir)
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
+            .collect();
+        Ok(set.into_iter().collect())
+    }
+
+    async fn sync_dir(&self, dir: &str) -> Result<()> {
+        if !dir.is_empty() {
+            check_path(dir)?;
+        }
+        self.require_dir(dir)?;
+        self.begin(op::SYNC_DIR, 0, false)?;
+        let committed = self.st.borrow().meta_log.len();
+        let guard = MustComplete {
+            core: &self.core,
+            what: "sync_dir",
+            done: false,
+        };
+        self.latency().await;
+        guard.done();
+        self.after_crash_check()?;
+        // Ordered journal: syncing commits every metadata change so far.
+        let mut st = self.st.borrow_mut();
+        let ops: Vec<MetaOp> = st.meta_log.drain(..committed).collect();
+        for op in &ops {
+            apply_meta(&mut st.durable_names, op);
+        }
+        self.core
+            .trace
+            .record(Tag::DiskDone, op::SYNC_DIR, committed as u64);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_rules() {
+        assert!(check_path("a/b.wal").is_ok());
+        for bad in ["", "/a", "a/", "a//b", "./a", "a/../b"] {
+            assert!(check_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parent("a/b/c"), "a/b");
+        assert_eq!(parent("a"), "");
+    }
+
+    #[test]
+    fn alignment_rules() {
+        assert!(check_aligned(0, SECTOR).is_ok());
+        assert!(check_aligned(SECTOR_U64, 0).is_ok());
+        assert!(check_aligned(1, SECTOR).is_err());
+        assert!(check_aligned(0, 100).is_err());
+    }
+
+    #[test]
+    fn truncate_zeroes_tail() {
+        let mut m: FxHashMap<u64, Sector> = FxHashMap::default();
+        m.insert(0, Rc::new([1u8; SECTOR]));
+        m.insert(1, Rc::new([2u8; SECTOR]));
+        truncate_map(&mut m, 100);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[&0][99], 1);
+        assert_eq!(m[&0][100], 0);
+        truncate_map(&mut m, 0);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn meta_replay() {
+        let mut n = BTreeMap::new();
+        apply_meta(&mut n, &MetaOp::Insert("a".into(), Entry::File(0)));
+        apply_meta(&mut n, &MetaOp::Rename("a".into(), "b".into()));
+        apply_meta(&mut n, &MetaOp::Rename("missing".into(), "c".into()));
+        assert_eq!(n.get("b"), Some(&Entry::File(0)));
+        apply_meta(&mut n, &MetaOp::Remove("b".into()));
+        assert!(n.is_empty());
+    }
+}

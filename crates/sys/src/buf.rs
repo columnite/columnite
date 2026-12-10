@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Page-aligned I/O buffers.
+//!
+//! Direct I/O (`O_DIRECT`) requires the buffer address, file offset and
+//! length to be multiples of the logical block size. [`AlignedBuf`] provides
+//! zero-initialised memory aligned to [`ALIGN`] bytes with a capacity rounded
+//! up to a multiple of [`ALIGN`].
+//!
+//! Buffers are passed *by value* into I/O calls and handed back with the
+//! result, because an `io_uring` operation may still use the memory after the
+//! future that issued it has been dropped (decision D3).
+
+use std::alloc::{self, Layout};
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::ptr::NonNull;
+
+/// Alignment and size granularity of direct I/O: 4 KiB.
+pub const ALIGN: usize = 4096;
+
+/// Heap buffer aligned to [`ALIGN`] bytes.
+///
+/// It has a fixed capacity (a multiple of [`ALIGN`]) and a length `len <= capacity`
+/// that marks the bytes an operation reads or writes.
+pub struct AlignedBuf {
+    ptr: NonNull<u8>,
+    cap: usize,
+    len: usize,
+}
+
+// SAFETY: `AlignedBuf` uniquely owns its allocation, like `Vec<u8>`, so moving
+// it to another thread or sharing `&AlignedBuf` is sound.
+unsafe impl Send for AlignedBuf {}
+// SAFETY: see above; `&AlignedBuf` only permits reads.
+unsafe impl Sync for AlignedBuf {}
+
+impl AlignedBuf {
+    /// Allocates a zeroed buffer of at least `size` bytes; `len()` is set to
+    /// the rounded-up capacity.
+    ///
+    /// # Panics
+    /// Panics if the rounded size overflows `isize`; aborts via
+    /// [`alloc::handle_alloc_error`] if the allocator fails.
+    ///
+    /// # Complexity
+    /// O(capacity) for zeroing.
+    ///
+    /// # Examples
+    /// ```
+    /// use kars_sys::buf::{AlignedBuf, ALIGN};
+    /// let b = AlignedBuf::zeroed(100);
+    /// assert_eq!(b.capacity(), ALIGN);
+    /// assert_eq!(b.as_ptr() as usize % ALIGN, 0);
+    /// assert!(b.iter().all(|&x| x == 0));
+    /// ```
+    pub fn zeroed(size: usize) -> Self {
+        let cap = size.div_ceil(ALIGN) * ALIGN;
+        if cap == 0 {
+            // A dangling but aligned pointer: never dereferenced for zero bytes.
+            let ptr = NonNull::new(ALIGN as *mut u8).unwrap_or(NonNull::dangling());
+            return Self {
+                ptr,
+                cap: 0,
+                len: 0,
+            };
+        }
+        let layout = Self::layout(cap);
+        // SAFETY: `layout` has non-zero size (cap > 0).
+        let raw = unsafe { alloc::alloc_zeroed(layout) };
+        let Some(ptr) = NonNull::new(raw) else {
+            alloc::handle_alloc_error(layout)
+        };
+        Self { ptr, cap, len: cap }
+    }
+
+    /// Copies `data` into a new buffer with `len() == data.len()`.
+    pub fn from_slice(data: &[u8]) -> Self {
+        let mut b = Self::zeroed(data.len());
+        b.set_len(data.len());
+        b.copy_from_slice(data);
+        b
+    }
+
+    fn layout(cap: usize) -> Layout {
+        let Ok(l) = Layout::from_size_align(cap, ALIGN) else {
+            panic!("aligned buffer of {cap} bytes is too large")
+        };
+        l
+    }
+
+    /// Total bytes available.
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    /// Sets the number of meaningful bytes.
+    ///
+    /// # Panics
+    /// Panics if `len > capacity()`.
+    pub fn set_len(&mut self, len: usize) {
+        assert!(
+            len <= self.cap,
+            "length {len} exceeds capacity {}",
+            self.cap
+        );
+        self.len = len;
+    }
+}
+
+impl Deref for AlignedBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `ptr` is valid for `cap >= len` initialised bytes (zeroed at
+        // allocation) or dangling-but-aligned with `len == 0`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl DerefMut for AlignedBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `deref`, and `&mut self` guarantees unique access.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        if self.cap > 0 {
+            // SAFETY: allocated in `zeroed` with exactly this layout.
+            unsafe { alloc::dealloc(self.ptr.as_ptr(), Self::layout(self.cap)) };
+        }
+    }
+}
+
+impl Clone for AlignedBuf {
+    fn clone(&self) -> Self {
+        let mut b = Self::zeroed(self.cap);
+        b.set_len(self.len);
+        b.copy_from_slice(self);
+        b
+    }
+}
+
+impl fmt::Debug for AlignedBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlignedBuf")
+            .field("len", &self.len)
+            .field("capacity", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for AlignedBuf {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for AlignedBuf {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alignment_capacity_and_len() {
+        for size in [1, ALIGN - 1, ALIGN, ALIGN + 1, 5 * ALIGN] {
+            let mut b = AlignedBuf::zeroed(size);
+            assert_eq!(b.as_ptr() as usize % ALIGN, 0);
+            assert_eq!(b.capacity() % ALIGN, 0);
+            assert!(b.capacity() >= size);
+            assert_eq!(b.len(), b.capacity());
+            b[0] = 7;
+            b.set_len(1);
+            assert_eq!(&*b, &[7]);
+        }
+    }
+
+    #[test]
+    fn empty_buffer() {
+        let b = AlignedBuf::zeroed(0);
+        assert_eq!((b.len(), b.capacity()), (0, 0));
+        assert_eq!(b.clone(), b);
+        assert!(b.is_empty());
+    }
+
+    #[test]
+    fn clone_eq_debug() {
+        let a = AlignedBuf::from_slice(b"hello");
+        assert_eq!(a.len(), 5);
+        let c = a.clone();
+        assert_eq!(a, c);
+        assert_eq!(&*c, b"hello");
+        assert_eq!(
+            format!("{a:?}"),
+            "AlignedBuf { len: 5, capacity: 4096, .. }"
+        );
+        let b = std::thread::spawn(move || c.len()).join().unwrap();
+        assert_eq!(b, 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds capacity")]
+    fn set_len_beyond_capacity() {
+        AlignedBuf::zeroed(1).set_len(ALIGN + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "too large")]
+    fn huge_layout_panics() {
+        let _ = AlignedBuf::layout(usize::MAX - ALIGN + 1);
+    }
+}
