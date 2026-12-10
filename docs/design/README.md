@@ -1,0 +1,11 @@
+# Kars: research, architecture and phase plan
+
+Export date: Dec 7, 2026
+
+| File | Content |
+| --- | --- |
+| `01-research.md` | Postgres and ClickHouse constraints, HTAP, competitors, proposed architecture, decisions |
+| `02-architecture-and-rules.md` | Crate layout, persistent formats, storage, object storage, transactions, query layer, gem interface, license model, engineering rules |
+| `03-phase-plan.md` | Work lists and exit gates of the ten phases |
+| `04-phase-0-decisions.md` | Phase 0 implementation decisions (D1–D7) and their EGM review outcome |
+| `tr/` | Turkish originals |
