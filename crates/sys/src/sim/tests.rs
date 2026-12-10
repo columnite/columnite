@@ -52,6 +52,7 @@ fn contract_suite_on_many_seeds() {
             contract::file_roundtrip(e2.clone(), "a").await;
             contract::file_errors_and_namespace(e2.clone(), "b").await;
             contract::tcp_echo(e2.clone()).await;
+            contract::stream_rules(e2.clone()).await;
             contract::timers(e2).await;
         })
         .unwrap();
@@ -786,7 +787,7 @@ fn net_edge_cases() {
         assert_eq!(l.local_addr(), "127.0.0.1:7000");
         assert!(matches!(
             n.listen("127.0.0.1:7000").await,
-            Err(SysError::AlreadyExists)
+            Err(SysError::AddressInUse)
         ));
         let c = n.connect("127.0.0.1:7000").await.unwrap();
         let s = l.accept().await.unwrap();

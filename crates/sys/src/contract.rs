@@ -172,3 +172,20 @@ pub(crate) async fn timers<E: Env>(env: E) {
     env.sleep(Duration::ZERO).await;
     assert!(env.now() >= t1);
 }
+
+/// Stream argument rules both backends enforce identically.
+pub(crate) async fn stream_rules<E: Env + Clone + 'static>(env: E) {
+    let listener = env.net().listen("127.0.0.1:0").await.unwrap();
+    let c = env.net().connect(&listener.local_addr()).await.unwrap();
+    let s = std::rc::Rc::new(listener.accept().await.unwrap());
+    let (r, _) = s.read(Vec::new()).await;
+    assert!(matches!(r, Err(SysError::InvalidInput(_))), "{r:?}");
+    let s2 = std::rc::Rc::clone(&s);
+    let first = env.spawn(async move { s2.read(vec![0; 4]).await.0 });
+    // Let the first read start and block.
+    env.sleep(Duration::from_millis(1)).await;
+    let (r, _) = s.read(vec![0; 4]).await;
+    assert!(matches!(r, Err(SysError::InvalidInput(_))), "{r:?}");
+    c.write_all(b"x").await.unwrap();
+    assert_eq!(first.await, Ok(1));
+}

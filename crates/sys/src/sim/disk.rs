@@ -37,6 +37,7 @@ use super::runtime::{Core, Sleep, Tag};
 use crate::buf::{ALIGN, AlignedBuf};
 use crate::env::{Disk, FileId};
 use crate::error::{Result, SysError};
+use crate::path::{check_aligned, check_dir, check_len, check_path, check_range, parent};
 use crate::rng::Rng;
 
 /// Sector size of the simulated device.
@@ -200,35 +201,6 @@ impl Drop for MustComplete<'_> {
             self.what
         );
     }
-}
-
-fn parent(path: &str) -> &str {
-    path.rfind('/').map_or("", |i| &path[..i])
-}
-
-fn check_path(path: &str) -> Result<()> {
-    let ok = !path.is_empty()
-        && !path.starts_with('/')
-        && !path.ends_with('/')
-        && path
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..");
-    if ok {
-        Ok(())
-    } else {
-        Err(SysError::InvalidInput(
-            "path must be relative, without empty, `.` or `..` parts",
-        ))
-    }
-}
-
-fn check_aligned(offset: u64, len: usize) -> Result<()> {
-    if !offset.is_multiple_of(SECTOR_U64) || !len.is_multiple_of(SECTOR) {
-        return Err(SysError::InvalidInput(
-            "direct I/O offset and length must be 4 KiB aligned",
-        ));
-    }
-    Ok(())
 }
 
 /// Op codes recorded in the trace.
@@ -671,6 +643,7 @@ impl Disk for SimDisk {
 
     async fn set_len(&self, file: FileId, len: u64) -> Result<()> {
         let ino = self.inode_of(file)?;
+        check_len(len)?;
         self.begin(op::SET_LEN, len, false)?;
         self.latency().await;
         self.after_crash_check()?;
@@ -683,9 +656,7 @@ impl Disk for SimDisk {
 
     async fn allocate(&self, file: FileId, offset: u64, len: u64) -> Result<()> {
         let ino = self.inode_of(file)?;
-        let end = offset
-            .checked_add(len)
-            .ok_or(SysError::InvalidInput("range overflows"))?;
+        let end = check_range(offset, len)?;
         self.begin(op::SET_LEN, end, false)?;
         self.latency().await;
         self.after_crash_check()?;
@@ -735,9 +706,7 @@ impl Disk for SimDisk {
     }
 
     async fn list(&self, dir: &str) -> Result<Vec<String>> {
-        if !dir.is_empty() {
-            check_path(dir)?;
-        }
+        check_dir(dir)?;
         self.require_dir(dir)?;
         let st = self.st.borrow();
         let set: BTreeSet<String> = st
@@ -750,9 +719,7 @@ impl Disk for SimDisk {
     }
 
     async fn sync_dir(&self, dir: &str) -> Result<()> {
-        if !dir.is_empty() {
-            check_path(dir)?;
-        }
+        check_dir(dir)?;
         self.require_dir(dir)?;
         self.begin(op::SYNC_DIR, 0, false)?;
         let committed = {

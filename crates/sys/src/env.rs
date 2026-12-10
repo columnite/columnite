@@ -162,3 +162,41 @@ pub trait Env: Rng {
         F: Future + 'static,
         F::Output: 'static;
 }
+
+/// Marks one direction of a stream as busy, so that both backends refuse
+/// concurrent reads (or writes) on one stream identically: neither the
+/// kernel nor the simulator orders two in-flight receives on one socket.
+pub(crate) struct Busy<'a>(&'a std::cell::Cell<bool>);
+
+impl<'a> Busy<'a> {
+    /// Claims `flag`.
+    ///
+    /// # Errors
+    /// [`crate::SysError::InvalidInput`] if another operation holds it.
+    pub(crate) fn claim(flag: &'a std::cell::Cell<bool>, what: &'static str) -> Result<Self> {
+        if flag.replace(true) {
+            Err(crate::SysError::InvalidInput(what))
+        } else {
+            Ok(Self(flag))
+        }
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Shared argument rule for [`Stream::read`].
+///
+/// # Errors
+/// [`crate::SysError::InvalidInput`] for an empty buffer, which could not
+/// be told apart from end of stream.
+pub(crate) fn check_read_buf(buf: &[u8]) -> Result<()> {
+    if buf.is_empty() {
+        Err(crate::SysError::InvalidInput("empty read buffer"))
+    } else {
+        Ok(())
+    }
+}

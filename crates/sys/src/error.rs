@@ -28,6 +28,8 @@ pub enum SysError {
     ConnectionReset,
     /// Nothing listens at the address.
     ConnectionRefused,
+    /// Another socket already listens at the address.
+    AddressInUse,
     /// A read failed earlier on this stream after its future was dropped, so
     /// the byte stream is no longer in sync and the stream is unusable.
     Poisoned,
@@ -36,6 +38,9 @@ pub enum SysError {
     Crashed,
     /// An operating system error code not covered above.
     Os(i32),
+    /// The runtime has nothing to run and nothing in flight, so the awaited
+    /// future can never complete.
+    Deadlock,
     /// The kernel does not provide a required facility (for example `io_uring`
     /// is disabled by sysctl or blocked by seccomp).
     Unsupported(&'static str),
@@ -52,9 +57,11 @@ impl fmt::Display for SysError {
             Self::NoSpace => f.write_str("no space left on device"),
             Self::ConnectionReset => f.write_str("connection reset by peer"),
             Self::ConnectionRefused => f.write_str("connection refused"),
+            Self::AddressInUse => f.write_str("address already in use"),
             Self::Poisoned => f.write_str("stream is out of sync after a cancelled read"),
             Self::Crashed => f.write_str("simulated crash"),
             Self::Os(code) => write!(f, "operating system error {code}"),
+            Self::Deadlock => f.write_str("deadlock: no runnable task and nothing in flight"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
         }
     }
@@ -102,9 +109,11 @@ mod tests {
             SysError::NoSpace,
             SysError::ConnectionReset,
             SysError::ConnectionRefused,
+            SysError::AddressInUse,
             SysError::Poisoned,
             SysError::Crashed,
             SysError::Os(5),
+            SysError::Deadlock,
             SysError::Unsupported("io_uring"),
         ];
         for e in &all {

@@ -9,16 +9,13 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::ThreadId;
+use std::task::{Context, Poll, Waker};
 
 use kars_base::hash::mix;
 
 use super::SimConfig;
 use crate::rng::{Rng, Xoshiro256};
-use crate::task::{JoinHandle, LocalTask, joinable};
+use crate::task::{JoinHandle, LocalTask, TaskSlab, joinable, unpack};
 
 /// Why a simulation run stopped without the main future completing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,47 +95,6 @@ impl Trace {
     }
 }
 
-/// Queue of woken task ids, shared with wakers (which must be `Send + Sync`).
-struct WakeQueue {
-    owner: ThreadId,
-    ids: Mutex<Vec<u64>>,
-}
-
-struct TaskWaker {
-    id: u64,
-    queued: AtomicBool,
-    queue: Arc<WakeQueue>,
-}
-
-impl Wake for TaskWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        // A wake from another OS thread would make the schedule depend on
-        // real timing and break determinism.
-        assert_eq!(
-            std::thread::current().id(),
-            self.queue.owner,
-            "simulated task woken from a foreign thread"
-        );
-        if !self.queued.swap(true, Ordering::Relaxed) {
-            self.queue
-                .ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(self.id);
-        }
-    }
-}
-
-struct Slot {
-    generation: u32,
-    task: Option<LocalTask>,
-    waker: Option<(Arc<TaskWaker>, Waker)>,
-}
-
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct TimerKey {
     at: u64,
@@ -174,25 +130,14 @@ pub(crate) struct Core {
     sched: Xoshiro256,
     pub(crate) faults: Xoshiro256,
     pub(crate) workload: Xoshiro256,
-    slots: RefCell<Vec<Slot>>,
-    free: RefCell<Vec<u32>>,
+    tasks: RefCell<TaskSlab>,
     ready: RefCell<Vec<u64>>,
-    wakes: Arc<WakeQueue>,
     timers: RefCell<BinaryHeap<Reverse<TimerEntry>>>,
     timer_seq: Cell<u64>,
     pub(crate) trace: Trace,
     steps: Cell<u64>,
     running: Cell<bool>,
     tearing_down: Cell<bool>,
-}
-
-const fn task_id(slot: u32, generation: u32) -> u64 {
-    ((generation as u64) << 32) | slot as u64
-}
-
-#[allow(clippy::cast_possible_truncation)] // splitting a packed u64
-const fn split_id(id: u64) -> (u32, u32) {
-    (id as u32, (id >> 32) as u32)
 }
 
 impl Core {
@@ -202,13 +147,8 @@ impl Core {
             sched: Xoshiro256::stream(seed, 1),
             faults: Xoshiro256::stream(seed, 2),
             workload: Xoshiro256::stream(seed, 3),
-            slots: RefCell::new(Vec::new()),
-            free: RefCell::new(Vec::new()),
+            tasks: RefCell::new(TaskSlab::new()),
             ready: RefCell::new(Vec::new()),
-            wakes: Arc::new(WakeQueue {
-                owner: std::thread::current().id(),
-                ids: Mutex::new(Vec::new()),
-            }),
             timers: RefCell::new(BinaryHeap::new()),
             timer_seq: Cell::new(0),
             trace: Trace::new(cfg.trace_capacity),
@@ -250,31 +190,11 @@ impl Core {
         F::Output: 'static,
     {
         let (task, handle) = joinable(fut);
-        let mut slots = self.slots.borrow_mut();
-        let idx = if let Some(i) = self.free.borrow_mut().pop() {
-            i
-        } else {
-            slots.push(Slot {
-                generation: 0,
-                task: None,
-                waker: None,
-            });
-            u32::try_from(slots.len() - 1).unwrap_or(u32::MAX)
-        };
-        let slot = &mut slots[idx as usize];
-        slot.generation = slot.generation.wrapping_add(1);
-        let id = task_id(idx, slot.generation);
-        let tw = Arc::new(TaskWaker {
-            id,
-            queued: AtomicBool::new(true),
-            queue: Arc::clone(&self.wakes),
-        });
-        let waker = Waker::from(Arc::clone(&tw));
-        slot.task = Some(task);
-        slot.waker = Some((tw, waker));
+        let id = self.tasks.borrow_mut().insert(task);
         self.ready.borrow_mut().push(id);
+        let (idx, generation) = unpack(id);
         self.trace
-            .record(Tag::Spawn, u64::from(idx), u64::from(slot.generation));
+            .record(Tag::Spawn, u64::from(idx), u64::from(generation));
         handle
     }
 
@@ -304,25 +224,8 @@ impl Core {
     }
 
     fn drain_wakes(&self) {
-        let ids = std::mem::take(
-            &mut *self
-                .wakes
-                .ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let slots = self.slots.borrow();
         let mut ready = self.ready.borrow_mut();
-        for id in ids {
-            let (idx, generation) = split_id(id);
-            // Stale wakers (finished or replaced tasks) are ignored.
-            if slots
-                .get(idx as usize)
-                .is_some_and(|s| s.generation == generation && s.task.is_some())
-            {
-                ready.push(id);
-            }
-        }
+        self.tasks.borrow_mut().drain_wakes(|id| ready.push(id));
     }
 
     /// Polls one runnable task chosen by the scheduling stream.
@@ -335,29 +238,19 @@ impl Core {
         };
         let jitter = 1 + self.sched.below(self.cfg.max_step_ns.max(1));
         self.now.set(self.now.get() + jitter);
-        let (idx, _) = split_id(id);
-        let (mut task, waker) = {
-            let mut slots = self.slots.borrow_mut();
-            let slot = &mut slots[idx as usize];
-            let Some(task) = slot.task.take() else { return };
-            let Some((tw, waker)) = slot.waker.as_ref() else {
-                return;
-            };
-            tw.queued.store(false, Ordering::Relaxed);
-            (task, waker.clone())
+        let (idx, _) = unpack(id);
+        let Some((mut task, waker)) = self.tasks.borrow_mut().take(id) else {
+            return;
         };
         self.trace.record(Tag::Poll, u64::from(idx), self.now.get());
         self.steps.set(self.steps.get() + 1);
         let mut cx = Context::from_waker(&waker);
-        let done = task.as_mut().poll(&mut cx).is_ready();
-        let mut slots = self.slots.borrow_mut();
-        let slot = &mut slots[idx as usize];
-        if done {
-            slot.waker = None;
-            drop(slots);
-            self.free.borrow_mut().push(idx);
+        if task.as_mut().poll(&mut cx).is_ready() {
+            self.tasks.borrow_mut().finish(id);
+            // Dropped outside the borrow: destructors may spawn.
+            drop(task);
         } else {
-            slot.task = Some(task);
+            self.tasks.borrow_mut().put_back(id, task);
         }
     }
 
@@ -400,25 +293,11 @@ impl Core {
             "crash() must be called outside the simulation loop"
         );
         self.tearing_down.set(true);
-        let tasks: Vec<LocalTask> = {
-            let mut slots = self.slots.borrow_mut();
-            let mut free = self.free.borrow_mut();
-            free.clear();
-            for (i, s) in slots.iter_mut().enumerate() {
-                s.waker = None;
-                free.push(u32::try_from(i).unwrap_or(u32::MAX));
-            }
-            slots.iter_mut().filter_map(|s| s.task.take()).collect()
-        };
+        let tasks: Vec<LocalTask> = self.tasks.borrow_mut().take_all();
         // Dropped outside the borrow: destructors may touch the simulator.
         drop(tasks);
         self.timers.borrow_mut().clear();
         self.ready.borrow_mut().clear();
-        self.wakes
-            .ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
         self.tearing_down.set(false);
     }
 }
@@ -460,11 +339,12 @@ impl Future for Sleep {
 mod tests {
     use super::*;
     use crate::sim::SimConfig;
+    use crate::task::pack;
 
     #[test]
     fn ids_roundtrip() {
-        assert_eq!(split_id(task_id(7, 9)), (7, 9));
-        assert_eq!(split_id(task_id(u32::MAX, u32::MAX)), (u32::MAX, u32::MAX));
+        assert_eq!(unpack(pack(7, 9)), (7, 9));
+        assert_eq!(unpack(pack(u32::MAX, u32::MAX)), (u32::MAX, u32::MAX));
     }
 
     #[test]
@@ -488,11 +368,11 @@ mod tests {
         let h = core.spawn(async { 1 });
         core.run_until(&|| h.is_finished()).unwrap();
         // The finished task's slot is free; a wake for its id is dropped.
-        core.wakes.ids.lock().unwrap().push(task_id(0, 1));
+        core.tasks.borrow().wake_queue().push(pack(0, 1));
         core.drain_wakes();
         assert!(core.ready.borrow().is_empty());
         // Unknown slot.
-        core.wakes.ids.lock().unwrap().push(task_id(99, 1));
+        core.tasks.borrow().wake_queue().push(pack(99, 1));
         core.drain_wakes();
         assert!(core.ready.borrow().is_empty());
     }
@@ -501,8 +381,14 @@ mod tests {
     #[should_panic(expected = "foreign thread")]
     fn foreign_thread_wake_panics() {
         let core = Core::new(1, SimConfig::default());
-        let _h = core.spawn(async {});
-        let waker = core.slots.borrow()[0].waker.as_ref().unwrap().1.clone();
+        let slot = Rc::new(RefCell::new(None));
+        let s2 = Rc::clone(&slot);
+        let _h = core.spawn(std::future::poll_fn(move |cx| {
+            *s2.borrow_mut() = Some(cx.waker().clone());
+            Poll::<()>::Pending
+        }));
+        let _ = core.run_until(&|| slot.borrow().is_some());
+        let waker: Waker = slot.borrow_mut().take().unwrap();
         let r = std::thread::spawn(move || waker.wake_by_ref()).join();
         if let Err(e) = r {
             std::panic::resume_unwind(e);

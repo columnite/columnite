@@ -9,14 +9,14 @@
 
 #![allow(clippy::unused_async_trait_impl)] // trait methods that complete synchronously
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
 use super::runtime::{Core, Tag};
-use crate::env::{Listener, Net, Stream};
+use crate::env::{Busy, Listener, Net, Stream, check_read_buf};
 use crate::error::{Result, SysError};
 use crate::rng::Rng;
 
@@ -35,6 +35,7 @@ pub struct SimStream {
     core: Rc<Core>,
     rx: Rc<RefCell<Pipe>>,
     tx: Rc<RefCell<Pipe>>,
+    reading: Cell<bool>,
 }
 
 impl Drop for SimStream {
@@ -53,6 +54,13 @@ impl Drop for SimStream {
 
 impl Stream for SimStream {
     async fn read(&self, mut buf: Vec<u8>) -> (Result<usize>, Vec<u8>) {
+        if let Err(e) = check_read_buf(&buf) {
+            return (Err(e), buf);
+        }
+        let _busy = match Busy::claim(&self.reading, "concurrent reads on one stream") {
+            Ok(b) => b,
+            Err(e) => return (Err(e), buf),
+        };
         let r = poll_fn(|cx| {
             let mut rx = self.rx.borrow_mut();
             if rx.buf.is_empty() {
@@ -181,7 +189,7 @@ impl Net for SimNet {
             None => addr.to_owned(),
         };
         if st.listeners.contains_key(&addr) {
-            return Err(SysError::AlreadyExists);
+            return Err(SysError::AddressInUse);
         }
         let backlog = Rc::new(RefCell::new(Backlog::default()));
         st.listeners.insert(addr.clone(), Rc::clone(&backlog));
@@ -206,11 +214,13 @@ impl Net for SimNet {
             core: Rc::clone(&self.core),
             rx: Rc::clone(&a),
             tx: Rc::clone(&b),
+            reading: Cell::new(false),
         };
         let client = SimStream {
             core: Rc::clone(&self.core),
             rx: b,
             tx: a,
+            reading: Cell::new(false),
         };
         let w = {
             let mut bl = backlog.borrow_mut();
