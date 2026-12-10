@@ -1,0 +1,18 @@
+[package]
+name = "kars-parser"
+description = "SQL parser wrapper and dialect filter."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L2"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-base = { workspace = true }

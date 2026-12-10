@@ -1,0 +1,21 @@
+[package]
+name = "kars-gem-host"
+description = "Gem registry, loader, WASM sandbox and capability checks."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L3"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-gem-api = { workspace = true }
+kars-session = { workspace = true }
+kars-types = { workspace = true }
+kars-plan = { workspace = true }

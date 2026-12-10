@@ -1,0 +1,28 @@
+[package]
+name = "kars-base"
+description = "Foundation types: identifiers, errors and SQLSTATE codes, configuration, memory budget, CRC32C and metrics. Performs no I/O."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L0"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[target.'cfg(loom)'.dependencies]
+loom = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "base"
+harness = false

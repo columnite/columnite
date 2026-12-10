@@ -1,0 +1,19 @@
+[package]
+name = "kars-http"
+description = "Management HTTP API, metrics and health endpoints."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L4"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-session = { workspace = true }
+kars-gem-host = { workspace = true }

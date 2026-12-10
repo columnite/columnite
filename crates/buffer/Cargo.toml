@@ -1,0 +1,19 @@
+[package]
+name = "kars-buffer"
+description = "Page pool, optimistic latches, eviction, read-ahead and the logical-to-physical page map."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L1"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-base = { workspace = true }
+kars-sys = { workspace = true }

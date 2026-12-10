@@ -1,0 +1,87 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.98"
+repository = "https://github.com/kars-db/kars"
+
+[workspace.dependencies]
+# Internal crates (layer order, see docs/design/02-architecture-and-rules.md).
+kars-base = { path = "crates/base" }
+kars-sys = { path = "crates/sys" }
+kars-types = { path = "crates/types" }
+kars-buffer = { path = "crates/buffer" }
+kars-wal = { path = "crates/wal" }
+kars-btree = { path = "crates/btree" }
+kars-encoding = { path = "crates/encoding" }
+kars-hot = { path = "crates/hot" }
+kars-cold = { path = "crates/cold" }
+kars-txn = { path = "crates/txn" }
+kars-storage = { path = "crates/storage" }
+kars-catalog = { path = "crates/catalog" }
+kars-parser = { path = "crates/parser" }
+kars-plan = { path = "crates/plan" }
+kars-binder = { path = "crates/binder" }
+kars-optimizer = { path = "crates/optimizer" }
+kars-functions = { path = "crates/functions" }
+kars-exec = { path = "crates/exec" }
+kars-session = { path = "crates/session" }
+kars-gem-api = { path = "crates/gem-api" }
+kars-gem-host = { path = "crates/gem-host" }
+kars-pgwire = { path = "crates/pgwire" }
+kars-http = { path = "crates/http" }
+kars-embedded = { path = "crates/embedded" }
+kars-server = { path = "crates/server" }
+kars-sim = { path = "testing/sim" }
+
+# External dependencies. Every entry needs an ADR (rule C7); see docs/adr/0013.
+io-uring = "0.7.17"
+libc = "0.2"
+serde_json = "1.0"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+criterion = { version = "0.8", default-features = false }
+loom = "0.7.3"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(coverage_nightly)'] }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+dbg_macro = "deny"
+todo = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+panic = "abort"
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+# Deterministic simulation runs catch panics per seed (decision D4), so it
+# unwinds instead of aborting while keeping release optimisations.
+[profile.sim]
+inherits = "release"
+panic = "unwind"
+lto = "thin"
+codegen-units = 16

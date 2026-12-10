@@ -1,0 +1,18 @@
+[package]
+name = "kars-sys"
+description = "The only crate allowed to touch the operating system: Disk, Net, Clock, Rng, Executor and ObjectStore interfaces with sim and uring backends."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L0"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-base = { workspace = true }

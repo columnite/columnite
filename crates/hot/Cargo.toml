@@ -1,0 +1,20 @@
+[package]
+name = "kars-hot"
+description = "PAX-layout hot row pages and overflow pages."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L1"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-buffer = { workspace = true }
+kars-wal = { workspace = true }
+kars-types = { workspace = true }

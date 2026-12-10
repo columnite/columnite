@@ -1,0 +1,19 @@
+[package]
+name = "kars-optimizer"
+description = "Rewrite rules, cost model, join ordering and statistics."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L2"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-plan = { workspace = true }
+kars-catalog = { workspace = true }

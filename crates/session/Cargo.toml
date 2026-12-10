@@ -1,0 +1,20 @@
+[package]
+name = "kars-session"
+description = "Sessions, prepared statements, plan cache, transaction control, settings and privileges."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.kars]
+layer = "L3"
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-binder = { workspace = true }
+kars-optimizer = { workspace = true }
+kars-exec = { workspace = true }
