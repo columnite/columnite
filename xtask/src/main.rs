@@ -101,7 +101,7 @@ fn cargo(root: &Path, args: &[String]) -> bool {
 }
 
 fn ci(root: &Path) -> bool {
-    let steps: [&[&str]; 3] = [
+    let steps: [&[&str]; 5] = [
         &["fmt", "--all", "--check"],
         &[
             "clippy",
@@ -112,6 +112,33 @@ fn ci(root: &Path) -> bool {
             "warnings",
         ],
         &["test", "--workspace", "--doc"],
+        // Simulation gate (rule T2): 10k seeds per scenario on every PR.
+        &[
+            "run",
+            "-q",
+            "-p",
+            "kars-sim",
+            "--profile",
+            "sim",
+            "--",
+            "crash-durability",
+            "--seeds",
+            "10000",
+        ],
+        &[
+            "run",
+            "-q",
+            "-p",
+            "kars-sim",
+            "--profile",
+            "sim",
+            "--",
+            "determinism",
+            "--seeds",
+            "10000",
+            "--cross-process",
+            "100",
+        ],
     ];
     for s in steps {
         let args: Vec<String> = s.iter().map(|a| (*a).to_owned()).collect();

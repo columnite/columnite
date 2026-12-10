@@ -851,3 +851,35 @@ fn rng_is_the_workload_stream() {
     assert!(a.below(10) < 10);
     assert_eq!(SimConfig::default().max_steps, 10_000_000);
 }
+
+#[test]
+fn concurrent_sync_dirs_commit_the_journal_once() {
+    for seed in 0..50 {
+        let e = env(seed);
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.sim_disk().clone();
+            d.create_dir("d").await.unwrap();
+            let syncs: Vec<_> = (0..4)
+                .map(|i| {
+                    let d = d.clone();
+                    e2.spawn(async move {
+                        let f = d.create(&format!("d/{i}")).await.unwrap();
+                        d.sync_dir("d").await.unwrap();
+                        f
+                    })
+                })
+                .collect();
+            for s in syncs {
+                s.await;
+            }
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let names = e
+            .block_on(async move { e2.disk().list("d").await.unwrap() })
+            .unwrap();
+        assert_eq!(names, ["0", "1", "2", "3"], "every synced name survives");
+    }
+}

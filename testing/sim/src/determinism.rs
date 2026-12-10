@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Determinism checks: the same seed must produce the same trace.
+//!
+//! [`trace`] runs a fixed mixed workload (tasks, timers, disk I/O with
+//! faults, a crash and recovery, network) and returns the trace hash.
+//! [`in_process`] compares two runs inside one process; the CLI's
+//! `determinism --cross-process` additionally compares against a child
+//! process, which catches nondeterminism from per-process state such as
+//! `RandomState` seeds or memory addresses (decision D4).
+
+use std::time::Duration;
+
+use kars_sys::buf::AlignedBuf;
+use kars_sys::rng::Rng;
+use kars_sys::sim::{DiskFaults, SECTOR, SimConfig, SimEnv};
+use kars_sys::{Disk, Env, Listener, Net, Stream};
+
+use crate::Failure;
+
+/// Runs the reference workload for `seed`.
+///
+/// # Returns
+/// `(trace hash, number of events)`.
+pub fn trace(seed: u64) -> (u64, u64) {
+    let faults = DiskFaults {
+        crash_after_io: None,
+        fsync_error_ppm: 50_000,
+        io_error_ppm: 20_000,
+        short_io_ppm: 100_000,
+        torn_ppm: 200_000,
+    };
+    let env = SimEnv::new(
+        seed,
+        SimConfig {
+            disk_faults: faults,
+            ..SimConfig::default()
+        },
+    );
+    env.sim_disk().set_faults(DiskFaults {
+        crash_after_io: Some(5 + env.below(30)),
+        ..env.sim_disk().faults()
+    });
+    let e = env.clone();
+    let _ = env.block_on(async move {
+        let d = e.disk();
+        let _ = d.create_dir("d").await;
+        let mut tasks = Vec::new();
+        for i in 0..4u64 {
+            let e2 = e.clone();
+            tasks.push(e.spawn(async move {
+                let Ok(f) = e2.disk().create(&format!("d/{i}")).await else {
+                    return;
+                };
+                for j in 0..6 {
+                    e2.sleep(Duration::from_micros(e2.below(50))).await;
+                    let _ = e2
+                        .disk()
+                        .write_at(f, j * SECTOR as u64, AlignedBuf::zeroed(SECTOR))
+                        .await;
+                    if e2.below(3) == 0 {
+                        let _ = e2.disk().fsync(f).await;
+                    }
+                }
+            }));
+        }
+        let l = e.net().listen("127.0.0.1:0").await.ok();
+        if let Some(l) = l {
+            let addr = l.local_addr();
+            e.spawn(async move {
+                if let Ok(s) = l.accept().await {
+                    let _ = s.read(vec![0; 64]).await;
+                }
+            });
+            if let Ok(c) = e.net().connect(&addr).await {
+                let _ = c.write_all(b"ping").await;
+            }
+        }
+        for t in tasks {
+            t.await;
+        }
+    });
+    env.crash();
+    let e = env.clone();
+    let _ = env.block_on(async move { e.disk().list("d").await });
+    (env.trace_hash(), env.trace_len())
+}
+
+/// Runs [`trace`] twice for `seed` and compares.
+///
+/// # Errors
+/// A [`Failure`] if the two runs differ.
+pub fn in_process(seed: u64) -> Result<(), Failure> {
+    let a = trace(seed);
+    let b = trace(seed);
+    if a == b {
+        Ok(())
+    } else {
+        Err(Failure {
+            scenario: "determinism",
+            seed,
+            ops: 0,
+            message: format!("trace differs between runs: {a:?} vs {b:?}"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_seed_same_trace() {
+        for seed in 0..50 {
+            in_process(seed).unwrap();
+        }
+    }
+
+    #[test]
+    fn different_seeds_differ() {
+        let hashes: std::collections::BTreeSet<u64> = (0..50).map(|s| trace(s).0).collect();
+        assert_eq!(hashes.len(), 50);
+    }
+
+    #[test]
+    fn golden_trace_is_stable_across_platforms() {
+        // Pinned value: a change means simulation behaviour changed, which
+        // invalidates recorded seeds. Update it together with RNG_VERSION
+        // or the regression list, never silently.
+        assert_eq!(trace(1), GOLDEN_SEED_1);
+    }
+
+    const GOLDEN_SEED_1: (u64, u64) = (3_708_611_976_079_396_788, 181);
+}

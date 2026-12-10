@@ -1,0 +1,16 @@
+[package]
+name = "kars-sim"
+description = "Deterministic simulation runner: seed loops, scenarios, checkers and the regression list."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+kars-base = { workspace = true }
+kars-sys = { workspace = true }

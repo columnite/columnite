@@ -421,6 +421,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kars-sim"
+version = "0.0.1"
+dependencies = [
+ "kars-base",
+ "kars-sys",
+]
+
+[[package]]
 name = "kars-storage"
 version = "0.0.1"
 dependencies = [

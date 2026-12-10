@@ -161,6 +161,9 @@ struct State {
     names: BTreeMap<String, Entry>,
     durable_names: BTreeMap<String, Entry>,
     meta_log: Vec<MetaOp>,
+    /// Journal entries ever removed from the front of `meta_log`; a
+    /// sequence number `n` names the `n`-th metadata change.
+    meta_retired: u64,
     handles: Vec<Option<usize>>,
     io_count: u64,
     crashed: bool,
@@ -249,6 +252,7 @@ impl SimDisk {
                 durable_names: names.clone(),
                 names,
                 meta_log: Vec::new(),
+                meta_retired: 0,
                 handles: Vec::new(),
                 io_count: 0,
                 crashed: false,
@@ -262,6 +266,11 @@ impl SimDisk {
     /// after recovery).
     pub fn set_faults(&self, faults: DiskFaults) {
         self.st.borrow_mut().faults = faults;
+    }
+
+    /// The current fault settings.
+    pub fn faults(&self) -> DiskFaults {
+        self.st.borrow().faults.clone()
     }
 
     /// Number of I/O operations issued so far.
@@ -440,6 +449,7 @@ impl SimDisk {
         for op in &st.meta_log[..keep] {
             apply_meta(&mut st.durable_names, op);
         }
+        st.meta_retired += st.meta_log.len() as u64;
         st.meta_log.clear();
         st.names = st.durable_names.clone();
         st.handles.iter_mut().for_each(|h| *h = None);
@@ -745,7 +755,10 @@ impl Disk for SimDisk {
         }
         self.require_dir(dir)?;
         self.begin(op::SYNC_DIR, 0, false)?;
-        let committed = self.st.borrow().meta_log.len();
+        let committed = {
+            let st = self.st.borrow();
+            st.meta_retired + st.meta_log.len() as u64
+        };
         let guard = MustComplete {
             core: &self.core,
             what: "sync_dir",
@@ -755,14 +768,18 @@ impl Disk for SimDisk {
         guard.done();
         self.after_crash_check()?;
         // Ordered journal: syncing commits every metadata change so far.
+        // A concurrent sync_dir may already have committed part of the range.
         let mut st = self.st.borrow_mut();
-        let ops: Vec<MetaOp> = st.meta_log.drain(..committed).collect();
+        #[allow(clippy::cast_possible_truncation)] // bounded by meta_log.len()
+        let n = committed.saturating_sub(st.meta_retired) as usize;
+        st.meta_retired += n as u64;
+        let ops: Vec<MetaOp> = st.meta_log.drain(..n).collect();
         for op in &ops {
             apply_meta(&mut st.durable_names, op);
         }
         self.core
             .trace
-            .record(Tag::DiskDone, op::SYNC_DIR, committed as u64);
+            .record(Tag::DiskDone, op::SYNC_DIR, committed);
         Ok(())
     }
 }

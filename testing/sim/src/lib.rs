@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Deterministic simulation runner.
+//!
+//! * [`durability`] — the "write, fsync, crash, read" scenario and checker.
+//! * [`determinism`] — the same seed must yield the same trace.
+//! * [`run_seeds`] — runs a scenario over a seed range on several threads
+//!   (one independent simulator per seed, rule M7), catching panics so a
+//!   failing seed is reported instead of aborting the run.
+//! * [`Failure::regression_line`] — the format of `regressions.txt` (rule T2).
+
+pub mod cli;
+pub mod determinism;
+pub mod durability;
+
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use kars_sys::rng::RNG_VERSION;
+
+/// A failing seed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// Scenario name.
+    pub scenario: &'static str,
+    /// Seed that fails.
+    pub seed: u64,
+    /// Workload size used.
+    pub ops: u32,
+    /// What went wrong.
+    pub message: String,
+}
+
+impl Failure {
+    /// The line recorded in `testing/sim/regressions.txt`.
+    pub fn regression_line(&self) -> String {
+        format!(
+            "{} seed={} ops={} rng={RNG_VERSION}",
+            self.scenario, self.seed, self.ops
+        )
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {}\n  reproduce: cargo run -p kars-sim --profile sim -- {} --from {} --seeds 1",
+            self.regression_line(),
+            self.message,
+            self.scenario,
+            self.seed
+        )
+    }
+}
+
+/// A parsed regression entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Regression {
+    /// Scenario name.
+    pub scenario: String,
+    /// Seed.
+    pub seed: u64,
+    /// Workload size.
+    pub ops: u32,
+    /// Generator version the seed was recorded with.
+    pub rng: u32,
+}
+
+/// Parses the regression list, skipping blank lines and `#` comments.
+///
+/// # Errors
+/// The 1-based line number and text of a malformed line.
+pub fn parse_regressions(text: &str) -> Result<Vec<Regression>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = || format!("line {}: malformed regression entry `{line}`", i + 1);
+        let mut parts = line.split_whitespace();
+        let scenario = parts.next().ok_or_else(bad)?.to_owned();
+        let mut field = |key: &str| -> Result<u64, String> {
+            parts
+                .next()
+                .and_then(|p| p.strip_prefix(key))
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(bad)
+        };
+        let seed = field("seed=")?;
+        let ops = u32::try_from(field("ops=")?).map_err(|_| bad())?;
+        let rng = u32::try_from(field("rng=")?).map_err(|_| bad())?;
+        out.push(Regression {
+            scenario,
+            seed,
+            ops,
+            rng,
+        });
+    }
+    Ok(out)
+}
+
+/// Runs `scenario` for every seed in `from..from+count` on `threads` threads.
+///
+/// # Returns
+/// All failures, sorted by seed. A panic inside the scenario is reported as
+/// a failure with the panic message.
+///
+/// # Complexity
+/// O(count) scenario runs; seeds are handed out through one atomic counter.
+pub fn run_seeds<F>(
+    name: &'static str,
+    from: u64,
+    count: u64,
+    threads: usize,
+    scenario: F,
+) -> Vec<Failure>
+where
+    F: Fn(u64) -> Result<(), Failure> + Sync,
+{
+    let next = AtomicU64::new(0);
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= count {
+                        break;
+                    }
+                    let seed = from.wrapping_add(i);
+                    let result =
+                        catch_unwind(AssertUnwindSafe(|| scenario(seed))).unwrap_or_else(|panic| {
+                            let msg = panic
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                                .unwrap_or_else(|| "non-string panic".to_owned());
+                            Err(Failure {
+                                scenario: name,
+                                seed,
+                                ops: 0,
+                                message: format!("panicked: {msg}"),
+                            })
+                        });
+                    if let Err(f) = result {
+                        failures
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(f);
+                    }
+                }
+            });
+        }
+    });
+    let mut v = failures
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    v.sort_by_key(|f| f.seed);
+    v
+}
+
+/// Runs one named scenario for one seed.
+///
+/// # Errors
+/// The scenario's failure, or an "unknown scenario" failure.
+pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
+    match scenario {
+        "crash-durability" => durability::run(&durability::Params::new(seed)),
+        "determinism" => determinism::in_process(seed),
+        _ => Err(Failure {
+            scenario: "unknown",
+            seed,
+            ops: 0,
+            message: format!("unknown scenario `{scenario}`"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regression_list_parses_and_replays() {
+        let text = include_str!("../regressions.txt");
+        for r in parse_regressions(text).unwrap() {
+            assert_eq!(
+                r.rng, RNG_VERSION,
+                "seed recorded with another generator version: {r:?}"
+            );
+            if let Err(f) = run_named(&r.scenario, r.seed) {
+                panic!("regression still failing: {f}");
+            }
+        }
+    }
+
+    #[test]
+    fn regression_format_roundtrips() {
+        let f = Failure {
+            scenario: "crash-durability",
+            seed: 9,
+            ops: 24,
+            message: "x".into(),
+        };
+        let parsed = parse_regressions(&format!("# c\n\n{}\n", f.regression_line())).unwrap();
+        assert_eq!(
+            parsed,
+            vec![Regression {
+                scenario: "crash-durability".into(),
+                seed: 9,
+                ops: 24,
+                rng: RNG_VERSION
+            }]
+        );
+        assert!(f.to_string().contains("--from 9"));
+        for bad in [
+            "x",
+            "x seed=1",
+            "x seed=a ops=1 rng=1",
+            "x seed=1 ops=99999999999 rng=1",
+            "x seed=1 ops=1 rng=99999999999",
+        ] {
+            assert!(parse_regressions(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn run_seeds_collects_failures_and_panics() {
+        let fails = run_seeds("t", 10, 20, 4, |seed| match seed % 7 {
+            0 => Err(Failure {
+                scenario: "t",
+                seed,
+                ops: 1,
+                message: "bad".into(),
+            }),
+            3 => panic!("boom {seed}"),
+            5 => std::panic::panic_any(5u8),
+            _ => Ok(()),
+        });
+        let seeds: Vec<u64> = fails.iter().map(|f| f.seed).collect();
+        assert_eq!(seeds, vec![10, 12, 14, 17, 19, 21, 24, 26, 28]);
+        assert!(fails.iter().any(|f| f.message == "panicked: boom 17"));
+        assert!(
+            fails
+                .iter()
+                .any(|f| f.message == "panicked: non-string panic")
+        );
+        assert!(run_seeds("t", 0, 3, 0, |_| Ok(())).is_empty());
+    }
+
+    #[test]
+    fn static_str_panics_are_reported() {
+        let fails = run_seeds("t", 0, 1, 1, |_| panic!("static"));
+        assert_eq!(fails[0].message, "panicked: static");
+    }
+
+    #[test]
+    fn run_named_dispatch() {
+        assert!(run_named("crash-durability", 1).is_ok());
+        assert!(run_named("determinism", 1).is_ok());
+        assert_eq!(run_named("nope", 1).unwrap_err().scenario, "unknown");
+    }
+}
