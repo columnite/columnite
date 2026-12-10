@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Runs the full CI suite on Linux, including the io_uring backend.
+#
+# - seccomp: Docker's default profile plus the three io_uring syscalls
+#   (docker/seccomp-kars.json); never seccomp=unconfined.
+# - The target directory and test files live on a named volume: bind mounts
+#   from macOS do not support O_DIRECT.
+#
+# Usage: sh docker/test.sh [command...]   (default: cargo xtask ci)
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+image=kars-dev:latest
+
+docker build -q -t "$image" -f "$root/docker/dev.Dockerfile" "$root" >/dev/null
+
+if [ "$#" -eq 0 ]; then
+  set -- cargo xtask ci
+fi
+
+exec docker run --rm \
+  --security-opt "seccomp=$root/docker/seccomp-kars.json" \
+  -v "$root":/work \
+  -v kars-target:/target \
+  -v kars-cargo-registry:/usr/local/cargo/registry \
+  "$image" sh -c 'mkdir -p "$KARS_TEST_DIR" && "$@"' sh "$@"

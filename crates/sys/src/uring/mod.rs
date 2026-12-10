@@ -1,3 +1,685 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! io_uring backend (Linux only).
+//! Production backend: `io_uring` with `O_DIRECT` files (Linux only).
+//!
+//! Phase 0 runs one ring on the calling thread (decision D6, amendment A2).
+//! [`UringRuntime`] owns the ring, the task executor and the timers;
+//! [`UringEnv`] handles, given to tasks, implement [`Env`].
+//!
+//! The event loop polls ready tasks in FIFO order, then hands queued
+//! submissions to the kernel and processes completions without blocking.
+//! Only when no task is ready does it block in the kernel, until a
+//! completion arrives or the earliest timer is due. Timers live in user
+//! space, like the simulator's: a sleep that is dropped costs no system
+//! call.
+//!
+//! # Security
+//!
+//! The ring is created disabled, restricted to the opcodes Kars uses
+//! (`IORING_REGISTER_RESTRICTIONS`; no SQE flags, no later `register`
+//! calls) and only then enabled. A startup probe makes one real round trip,
+//! so a kernel or seccomp policy that blocks `io_uring` fails at startup
+//! with a clear message.
+//!
+//! # Examples
+//!
+//! ```no_run
+//! use kars_sys::uring::UringRuntime;
+//! use kars_sys::{Disk, Env};
+//!
+//! let rt = UringRuntime::new("/var/lib/kars".as_ref()).expect("io_uring");
+//! let env = rt.env();
+//! rt.block_on(async move { env.disk().create_dir("wal").await }).expect("mkdir");
+//! ```
+
+mod disk;
+mod fd;
+mod net;
+mod ring;
+
+use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+use std::fmt;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use io_uring::{IoUring, register, squeue};
+use kars_base::hash::FxHashMap;
+
+pub use disk::UringDisk;
+pub use net::{UringListener, UringNet, UringStream};
+
+use self::fd::Fd;
+use self::ring::{Abandon, Owned, Ring, Submission};
+use crate::env::Env;
+use crate::error::{Result, SysError};
+use crate::rng::{Rng, Xoshiro256};
+use crate::task::{JoinHandle, LocalTask, TaskSlab, joinable};
+use crate::time::Instant;
+
+/// Submission queue entries per ring. The completion queue is 8 times
+/// larger; beyond that the kernel holds completions back (`NODROP`) and
+/// pushes back with `EBUSY`, which the ring treats as backpressure.
+const ENTRIES: u32 = 256;
+
+/// Largest single transfer: 1 GiB, keeping lengths in `u32` and aligned.
+const MAX_IO: usize = 1 << 30;
+
+/// Why the runtime could not start.
+#[derive(Debug)]
+pub struct SetupError {
+    /// The step that failed.
+    pub step: &'static str,
+    /// Whether the step concerns `io_uring` itself (rather than, say, the
+    /// data directory).
+    pub io_uring: bool,
+    /// The underlying error.
+    pub source: std::io::Error,
+}
+
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.io_uring {
+            write!(
+                f,
+                "io_uring is unavailable ({}: {}). Kars needs Linux 6.1 or newer with io_uring \
+                 enabled: check the kernel.io_uring_disabled sysctl and, in containers, use a \
+                 seccomp profile that allows io_uring_setup, io_uring_enter and \
+                 io_uring_register (docker/seccomp-kars.json)",
+                self.step, self.source
+            )
+        } else {
+            write!(f, "cannot start: {}: {}", self.step, self.source)
+        }
+    }
+}
+
+impl std::error::Error for SetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: the setup step that should fail (decision D8).
+    static FAIL_STEP: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+
+fn step<T>(
+    name: &'static str,
+    io_uring: bool,
+    r: std::io::Result<T>,
+) -> std::result::Result<T, SetupError> {
+    #[cfg(test)]
+    if FAIL_STEP.with(Cell::get) == Some(name) {
+        return Err(SetupError {
+            step: name,
+            io_uring,
+            source: std::io::Error::from_raw_os_error(libc::EPERM),
+        });
+    }
+    r.map_err(|source| SetupError {
+        step: name,
+        io_uring,
+        source,
+    })
+}
+
+fn require(ok: bool) -> std::io::Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
+}
+
+/// Creates the ring disabled, probes and restricts it, enables it, and
+/// makes one round trip through the kernel.
+///
+/// # Returns
+/// The ring and whether `ftruncate` can go through it.
+fn create_ring() -> std::result::Result<(Ring, bool), SetupError> {
+    let uring = step(
+        "io_uring_setup",
+        true,
+        IoUring::builder()
+            .setup_r_disabled()
+            .setup_cqsize(ENTRIES * 8)
+            .build(ENTRIES),
+    )?;
+    let params = uring.params();
+    step(
+        "ring features (EXT_ARG, NODROP)",
+        true,
+        require(params.is_feature_ext_arg() && params.is_feature_nodrop()),
+    )?;
+    let submitter = uring.submitter();
+    let mut probe = register::Probe::new();
+    step("probe", true, submitter.register_probe(&mut probe))?;
+    let mut restrictions = Vec::new();
+    for (code, name) in ring::OPCODES.iter().chain([&ring::CANCEL_OPCODE]) {
+        step(name, true, require(probe.is_supported(*code)))?;
+        restrictions.push(register::Restriction::sqe_op(*code));
+    }
+    let ftruncate = probe.is_supported(ring::FTRUNCATE_OPCODE);
+    if ftruncate {
+        restrictions.push(register::Restriction::sqe_op(ring::FTRUNCATE_OPCODE));
+    }
+    step(
+        "register restrictions",
+        true,
+        submitter.register_restrictions(&mut restrictions),
+    )?;
+    step("enable ring", true, submitter.register_enable_rings())?;
+    let mut ring = Ring::new(uring);
+    step("io_uring_enter", true, ring.round_trip())?;
+    Ok((ring, ftruncate))
+}
+
+/// A timer: wake `waker` at `at` unless `alive` was cleared.
+struct Timer {
+    at: u64,
+    seq: u64,
+    waker: Waker,
+    alive: Rc<Cell<bool>>,
+}
+
+impl PartialEq for Timer {
+    fn eq(&self, o: &Self) -> bool {
+        (self.at, self.seq) == (o.at, o.seq)
+    }
+}
+impl Eq for Timer {}
+impl PartialOrd for Timer {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Timer {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        (self.at, self.seq).cmp(&(o.at, o.seq))
+    }
+}
+
+/// State shared by the runtime and every [`UringEnv`].
+pub(crate) struct Runtime {
+    ring: RefCell<Option<Ring>>,
+    tasks: RefCell<TaskSlab>,
+    ready: RefCell<VecDeque<u64>>,
+    timers: RefCell<BinaryHeap<Reverse<Timer>>>,
+    timer_seq: Cell<u64>,
+    running: Cell<bool>,
+    /// Set when shutdown starts; later spawns are dropped.
+    closed: Cell<bool>,
+    rng: Xoshiro256,
+    start: std::time::Instant,
+    root: Rc<Fd>,
+    files: RefCell<FxHashMap<u32, Rc<Fd>>>,
+    next_file: Cell<u32>,
+    /// `ftruncate` goes through the ring (Linux 6.9+).
+    ring_ftruncate: Cell<bool>,
+}
+
+impl Runtime {
+    fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        let (task, handle) = joinable(fut);
+        if self.closed.get() {
+            // Nothing will ever poll it; dropping it now avoids an Rc cycle.
+            drop(task);
+        } else {
+            let id = self.tasks.borrow_mut().insert(task);
+            self.ready.borrow_mut().push_back(id);
+        }
+        handle
+    }
+
+    fn drain_wakes(&self) {
+        let mut ready = self.ready.borrow_mut();
+        self.tasks
+            .borrow_mut()
+            .drain_wakes(|id| ready.push_back(id));
+    }
+
+    /// Polls every task that is ready now, in FIFO order.
+    fn run_ready(&self) {
+        let n = self.ready.borrow().len();
+        for _ in 0..n {
+            let Some(id) = self.ready.borrow_mut().pop_front() else {
+                break;
+            };
+            let Some((mut task, waker)) = self.tasks.borrow_mut().take(id) else {
+                continue;
+            };
+            if task
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_ready()
+            {
+                self.tasks.borrow_mut().finish(id);
+                drop(task);
+            } else {
+                self.tasks.borrow_mut().put_back(id, task);
+            }
+        }
+    }
+
+    fn now_nanos(&self) -> u64 {
+        crate::time::duration_nanos(self.start.elapsed())
+    }
+
+    fn add_timer(&self, at: u64, waker: Waker, alive: Rc<Cell<bool>>) {
+        let seq = self.timer_seq.get();
+        self.timer_seq.set(seq + 1);
+        self.timers.borrow_mut().push(Reverse(Timer {
+            at,
+            seq,
+            waker,
+            alive,
+        }));
+    }
+
+    /// Wakes due timers and drops cancelled ones from the top of the heap.
+    ///
+    /// # Returns
+    /// The deadline of the earliest live timer left.
+    ///
+    /// # Complexity
+    /// O(k log n) for k fired or cancelled timers.
+    fn fire_timers(&self) -> Option<u64> {
+        let now = self.now_nanos();
+        let mut timers = self.timers.borrow_mut();
+        while let Some(Reverse(t)) = timers.peek() {
+            if !t.alive.get() {
+                timers.pop();
+            } else if t.at <= now {
+                if let Some(Reverse(t)) = timers.pop() {
+                    t.waker.wake();
+                }
+            } else {
+                return Some(t.at);
+            }
+        }
+        None
+    }
+
+    /// Submits an operation and returns its future.
+    ///
+    /// # Errors
+    /// The runtime was shut down or the kernel rejected the submission; the
+    /// owned memory is returned with the error.
+    ///
+    /// # Safety
+    /// As [`Ring::submit`]: every pointer in `sub.entry` points into
+    /// `sub.owned` or `'static` memory, and `sub.fds` holds every fd the
+    /// entry names.
+    unsafe fn submit(
+        self: &Rc<Self>,
+        sub: Submission,
+        cancel_on_drop: bool,
+    ) -> std::result::Result<Op, (SysError, Owned)> {
+        let mut ring = self.ring.borrow_mut();
+        let Some(ring) = ring.as_mut() else {
+            return Err((SysError::Unsupported("runtime shut down"), sub.owned));
+        };
+        // SAFETY: forwarded from the caller's contract.
+        let key = unsafe { ring.submit(sub) }?;
+        Ok(Op {
+            rt: Rc::clone(self),
+            key,
+            cancel_on_drop,
+            done: false,
+        })
+    }
+
+    /// Submits an operation and waits for its result.
+    ///
+    /// # Safety
+    /// As [`Runtime::submit`].
+    async unsafe fn run(
+        self: &Rc<Self>,
+        entry: squeue::Entry,
+        owned: Owned,
+        fds: [Option<Rc<Fd>>; 2],
+        on_abandon: Abandon,
+        cancel_on_drop: bool,
+    ) -> (Result<u32>, Owned) {
+        let sub = Submission {
+            entry,
+            owned,
+            fds,
+            on_abandon,
+        };
+        // SAFETY: forwarded from the caller's contract.
+        match unsafe { self.submit(sub, cancel_on_drop) } {
+            Ok(op) => {
+                let (res, owned) = op.await;
+                (check(res), owned)
+            }
+            Err((e, owned)) => (Err(e), owned),
+        }
+    }
+}
+
+/// Future of one ring operation. Resolves to the raw result (negative errno
+/// on failure) and the memory the operation owned.
+pub(crate) struct Op {
+    rt: Rc<Runtime>,
+    key: u64,
+    cancel_on_drop: bool,
+    done: bool,
+}
+
+impl Future for Op {
+    type Output = (i32, Owned);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<(i32, Owned)> {
+        let polled = {
+            let mut ring = self.rt.ring.borrow_mut();
+            match ring.as_mut() {
+                Some(ring) => ring.poll_op(self.key, cx.waker()),
+                None => Poll::Ready((-libc::ECANCELED, Owned::None)),
+            }
+        };
+        if polled.is_ready() {
+            self.done = true;
+        }
+        polled
+    }
+}
+
+impl Drop for Op {
+    fn drop(&mut self) {
+        if !self.done
+            && let Some(ring) = self.rt.ring.borrow_mut().as_mut()
+        {
+            ring.abandon(self.key, self.cancel_on_drop);
+        }
+    }
+}
+
+/// Maps an errno value to the portable error.
+pub(crate) fn errno(code: i32) -> SysError {
+    match code {
+        libc::ENOENT => SysError::NotFound,
+        libc::EEXIST => SysError::AlreadyExists,
+        libc::EINVAL => SysError::InvalidInput("rejected by the kernel"),
+        libc::EISDIR | libc::ENOTDIR => {
+            SysError::InvalidInput("not a regular file or not a directory")
+        }
+        libc::EBADF => SysError::BadHandle,
+        libc::EIO => SysError::Io,
+        libc::ENOSPC | libc::EDQUOT => SysError::NoSpace,
+        libc::ECONNRESET | libc::EPIPE => SysError::ConnectionReset,
+        libc::ECONNREFUSED => SysError::ConnectionRefused,
+        libc::EADDRINUSE => SysError::AddressInUse,
+        libc::ECANCELED => SysError::Unsupported("runtime shut down"),
+        other => SysError::Os(other),
+    }
+}
+
+/// Maps an I/O error from the standard library.
+pub(crate) fn io_error(e: &std::io::Error) -> SysError {
+    e.raw_os_error().map_or(SysError::Io, errno)
+}
+
+/// Converts a raw completion result to `Result<u32>`.
+pub(crate) fn check(res: i32) -> Result<u32> {
+    u32::try_from(res).map_err(|_| errno(-res))
+}
+
+/// The runtime owner: drives the ring, the tasks and the timers.
+///
+/// Dropping it destroys every task, cancels and drains in-flight
+/// operations, then closes the ring.
+pub struct UringRuntime {
+    rt: Rc<Runtime>,
+}
+
+impl UringRuntime {
+    /// Opens `data_dir` (which must exist) and starts a ring.
+    ///
+    /// # Errors
+    /// A [`SetupError`] explaining why `io_uring` or the directory is
+    /// unavailable.
+    pub fn new(data_dir: &Path) -> std::result::Result<Self, SetupError> {
+        let dir = step(
+            "open data directory",
+            false,
+            std::fs::File::open(data_dir).and_then(|f| {
+                if f.metadata()?.is_dir() {
+                    Ok(f)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
+                }
+            }),
+        )?;
+        let root = Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(dir)));
+        let mut seed = [0u8; 8];
+        // SAFETY: the buffer is valid for 8 writable bytes.
+        let got = unsafe { libc::getrandom(seed.as_mut_ptr().cast(), seed.len(), 0) };
+        step(
+            "getrandom",
+            false,
+            if got == 8 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            },
+        )?;
+        let (ring, ring_ftruncate) = create_ring()?;
+        Ok(Self {
+            rt: Rc::new(Runtime {
+                ring: RefCell::new(Some(ring)),
+                tasks: RefCell::new(TaskSlab::new()),
+                ready: RefCell::new(VecDeque::new()),
+                timers: RefCell::new(BinaryHeap::new()),
+                timer_seq: Cell::new(0),
+                running: Cell::new(false),
+                closed: Cell::new(false),
+                rng: Xoshiro256::seed(u64::from_le_bytes(seed)),
+                start: std::time::Instant::now(),
+                root,
+                files: RefCell::new(FxHashMap::default()),
+                next_file: Cell::new(0),
+                ring_ftruncate: Cell::new(ring_ftruncate),
+            }),
+        })
+    }
+
+    /// A handle for tasks.
+    pub fn env(&self) -> UringEnv {
+        UringEnv {
+            disk: UringDisk::new(Rc::clone(&self.rt)),
+            net: UringNet::new(Rc::clone(&self.rt)),
+            rt: Rc::clone(&self.rt),
+        }
+    }
+
+    /// Runs `fut` as a task until it completes; other tasks keep running
+    /// meanwhile and stay alive afterwards.
+    ///
+    /// # Errors
+    /// [`SysError::Deadlock`] if no task is ready, nothing is in flight and
+    /// no timer is set; or the kernel's error if waiting on the ring fails.
+    ///
+    /// # Panics
+    /// Panics if called from inside a task.
+    pub fn block_on<F>(&self, fut: F) -> Result<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        assert!(
+            !self.rt.running.replace(true),
+            "block_on called from inside a task"
+        );
+        let mut handle = self.rt.spawn(fut);
+        let result = self.run_until(&handle);
+        self.rt.running.set(false);
+        result?;
+        match Pin::new(&mut handle).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => Ok(v),
+            Poll::Pending => Err(SysError::Deadlock),
+        }
+    }
+
+    fn run_until<T>(&self, handle: &JoinHandle<T>) -> Result<()> {
+        loop {
+            let next_timer = self.rt.fire_timers();
+            self.rt.drain_wakes();
+            if handle.is_finished() {
+                return Ok(());
+            }
+            if !self.rt.ready.borrow().is_empty() {
+                // Busy: run the batch, then make I/O progress without
+                // blocking, so runnable tasks never starve the kernel.
+                self.rt.run_ready();
+                if let Some(ring) = self.rt.ring.borrow_mut().as_mut() {
+                    ring.poll()?;
+                }
+                continue;
+            }
+            let timeout =
+                next_timer.map(|at| Duration::from_nanos(at.saturating_sub(self.rt.now_nanos())));
+            let mut ring = self.rt.ring.borrow_mut();
+            let ring = ring
+                .as_mut()
+                .ok_or(SysError::Unsupported("runtime shut down"))?;
+            if ring.in_flight() == 0 && timeout.is_none() {
+                return Err(SysError::Deadlock);
+            }
+            ring.enter(1, timeout)?;
+        }
+    }
+}
+
+impl Drop for UringRuntime {
+    fn drop(&mut self) {
+        self.rt.closed.set(true);
+        // Destroy tasks outside any borrow: their destructors abandon ops.
+        let tasks: Vec<LocalTask> = self.rt.tasks.borrow_mut().take_all();
+        drop(tasks);
+        self.rt.timers.borrow_mut().clear();
+        let ring = self.rt.ring.borrow_mut().take();
+        // `Ring::drop` cancels and drains in-flight operations.
+        drop(ring);
+    }
+}
+
+impl fmt::Debug for UringRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UringRuntime").finish_non_exhaustive()
+    }
+}
+
+/// Handle to a [`UringRuntime`], implementing [`Env`].
+#[derive(Clone)]
+pub struct UringEnv {
+    rt: Rc<Runtime>,
+    disk: UringDisk,
+    net: UringNet,
+}
+
+impl fmt::Debug for UringEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UringEnv").finish_non_exhaustive()
+    }
+}
+
+impl Rng for UringEnv {
+    /// Seeded from `getrandom` at startup.
+    fn next_u64(&self) -> u64 {
+        self.rt.rng.next_u64()
+    }
+}
+
+/// Future returned by [`UringEnv::sleep`]. The deadline is fixed when the
+/// sleep is created, as in the simulator.
+struct Sleep {
+    rt: Rc<Runtime>,
+    at: u64,
+    alive: Rc<Cell<bool>>,
+    registered: Option<Waker>,
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.rt.closed.get() || self.rt.now_nanos() >= self.at {
+            return Poll::Ready(());
+        }
+        if !self
+            .registered
+            .as_ref()
+            .is_some_and(|w| w.will_wake(cx.waker()))
+        {
+            // A new waker: retire the old entry, register a new one.
+            self.alive.set(false);
+            self.alive = Rc::new(Cell::new(true));
+            self.registered = Some(cx.waker().clone());
+            self.rt
+                .add_timer(self.at, cx.waker().clone(), Rc::clone(&self.alive));
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        self.alive.set(false);
+    }
+}
+
+impl Env for UringEnv {
+    type Disk = UringDisk;
+    type Net = UringNet;
+
+    fn disk(&self) -> &UringDisk {
+        &self.disk
+    }
+
+    fn net(&self) -> &UringNet {
+        &self.net
+    }
+
+    /// Monotonic time since the runtime started.
+    fn now(&self) -> Instant {
+        Instant::from_nanos(self.rt.now_nanos())
+    }
+
+    /// Returns after at least `d`, measured from this call. After the
+    /// runtime shut down it returns at once.
+    fn sleep(&self, d: Duration) -> impl Future<Output = ()> + 'static {
+        Sleep {
+            at: self
+                .rt
+                .now_nanos()
+                .saturating_add(crate::time::duration_nanos(d)),
+            rt: Rc::clone(&self.rt),
+            alive: Rc::new(Cell::new(false)),
+            registered: None,
+        }
+    }
+
+    fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        self.rt.spawn(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests;

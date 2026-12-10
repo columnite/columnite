@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The ring and its in-flight operations (decision D6).
+//!
+//! Every submitted operation lives in a slot keyed by `user_data`
+//! (`generation << 32 | index`). The slot owns everything the kernel may
+//! touch — buffers, paths, `statx` and `sockaddr` storage — and a reference
+//! to every file descriptor the entry names, so neither memory nor an fd
+//! number can be reused while the kernel may still use it.
+//!
+//! Dropping an operation's future never frees its slot: the slot is marked
+//! abandoned and freed by its completion. Socket operations also get an
+//! `ASYNC_CANCEL`. Dropping the ring cancels and drains every in-flight
+//! operation first.
+//!
+//! Every slot expects exactly one completion. Multishot operations and
+//! zero-copy sends (which post a second, notification completion) need a
+//! different slot kind and are not used.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::CString;
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+use std::time::Duration;
+
+use io_uring::{IoUring, opcode, squeue, types};
+
+use super::fd::Fd;
+use super::io_error;
+use crate::buf::AlignedBuf;
+use crate::error::SysError;
+use crate::task::{pack, unpack};
+
+/// `user_data` of cancel requests; their completions are ignored.
+const CANCEL: u64 = u64::MAX;
+
+/// Opcodes Kars needs. The ring is restricted to exactly these plus the
+/// optional ones that the kernel supports (`IORING_REGISTER_RESTRICTIONS`).
+/// Everything here exists since Linux 5.15, below the 6.1 floor of K2.
+pub(crate) const OPCODES: [(u8, &str); 13] = [
+    (opcode::Read::CODE, "read"),
+    (opcode::Write::CODE, "write"),
+    (opcode::Fsync::CODE, "fsync"),
+    (opcode::Fallocate::CODE, "fallocate"),
+    (opcode::OpenAt::CODE, "openat"),
+    (opcode::Statx::CODE, "statx"),
+    (opcode::UnlinkAt::CODE, "unlinkat"),
+    (opcode::RenameAt::CODE, "renameat"),
+    (opcode::MkDirAt::CODE, "mkdirat"),
+    (opcode::Accept::CODE, "accept"),
+    (opcode::Connect::CODE, "connect"),
+    (opcode::Send::CODE, "send"),
+    (opcode::Recv::CODE, "recv"),
+];
+
+/// Used only internally, to cancel abandoned socket operations.
+pub(crate) const CANCEL_OPCODE: (u8, &str) = (opcode::AsyncCancel::CODE, "async_cancel");
+
+/// `ftruncate` through the ring needs Linux 6.9; older kernels use the
+/// system call.
+pub(crate) const FTRUNCATE_OPCODE: u8 = opcode::Ftruncate::CODE;
+
+/// Memory the kernel may read or write while an operation is in flight.
+///
+/// Every variant keeps its data on the heap (or is `'static`), so moving
+/// the value into the slot does not move the bytes the kernel points to.
+#[allow(dead_code)] // most payloads are only held, never read: they keep memory alive
+pub(crate) enum Owned {
+    /// Nothing besides the fds.
+    None,
+    /// A direct I/O buffer.
+    Buf(AlignedBuf),
+    /// A socket buffer.
+    Bytes(Vec<u8>),
+    /// One path.
+    Path(CString),
+    /// Two paths (rename).
+    Paths(CString, CString),
+    /// `statx` output, with the path it describes.
+    Statx(Box<libc::statx>, CString),
+    /// Socket address for `connect`.
+    Addr(Box<super::net::SockAddr>),
+}
+
+impl Owned {
+    /// The direct I/O buffer. Every transfer gets its buffer back, except
+    /// after the runtime shut down mid-operation.
+    pub(crate) fn into_buf(self) -> AlignedBuf {
+        match self {
+            Self::Buf(b) => b,
+            _ => AlignedBuf::zeroed(0),
+        }
+    }
+
+    /// The socket buffer; see [`Owned::into_buf`].
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(b) => b,
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Per-stream state shared with the stream's in-flight operations.
+#[derive(Default)]
+pub(crate) struct StreamState {
+    /// A send was abandoned: how much of it reached the peer is unknown,
+    /// so the byte stream can no longer be trusted.
+    pub(crate) poisoned: Cell<bool>,
+    /// A receive was abandoned and has not completed yet. The next read
+    /// waits for it, so bytes are never reordered.
+    pub(crate) abandoned_read: Cell<bool>,
+    /// What an abandoned receive got: bytes the next read returns first,
+    /// or an error it reports. Keeps dropped reads cancel-safe, like the
+    /// simulator's.
+    pub(crate) salvage: RefCell<Option<Result<Vec<u8>, i32>>>,
+    /// The read waiting for `abandoned_read` to clear.
+    pub(crate) waiter: Cell<Option<Waker>>,
+    /// A read is in progress (one reader at a time).
+    pub(crate) reading: Cell<bool>,
+    /// A write is in progress (one writer at a time).
+    pub(crate) writing: Cell<bool>,
+}
+
+/// What to do when an operation's future is dropped before completion.
+pub(crate) enum Abandon {
+    /// Nothing; resources are freed at completion.
+    Free,
+    /// The result is a new fd (open, accept): close it.
+    CloseResult,
+    /// A receive: keep what it returns for the next read.
+    Read(Rc<StreamState>),
+    /// A send: poison the stream at once.
+    Write(Rc<StreamState>),
+}
+
+impl Abandon {
+    /// Applied when the future is dropped.
+    fn on_drop(&self) {
+        match self {
+            Self::Read(s) => s.abandoned_read.set(true),
+            Self::Write(s) => s.poisoned.set(true),
+            Self::Free | Self::CloseResult => {}
+        }
+    }
+
+    /// Applied when the abandoned operation completes with `res`.
+    fn on_complete(self, res: i32, owned: Owned) {
+        match self {
+            Self::CloseResult if res >= 0 => drop(Fd::new(res)),
+            Self::Read(s) => {
+                s.abandoned_read.set(false);
+                let salvage = match res {
+                    n if n > 0 => {
+                        let mut bytes = owned.into_bytes();
+                        bytes.truncate(n.unsigned_abs() as usize);
+                        Some(Ok(bytes))
+                    }
+                    // Cancelled before receiving anything, or end of stream
+                    // (which the next receive reports again).
+                    0 => None,
+                    e if e == -libc::ECANCELED => None,
+                    e => Some(Err(-e)),
+                };
+                *s.salvage.borrow_mut() = salvage;
+                if let Some(w) = s.waiter.take() {
+                    w.wake();
+                }
+            }
+            Self::Free | Self::CloseResult | Self::Write(_) => {}
+        }
+    }
+}
+
+enum State {
+    Free,
+    Pending(Option<Waker>),
+    Done(i32),
+    Abandoned,
+}
+
+struct Slot {
+    generation: u32,
+    state: State,
+    owned: Owned,
+    fds: [Option<Rc<Fd>>; 2],
+    on_abandon: Abandon,
+}
+
+/// An operation to submit: the entry plus what it borrows.
+pub(crate) struct Submission {
+    /// The SQE; its pointers must point into `owned` or `'static` memory.
+    pub(crate) entry: squeue::Entry,
+    /// Memory referenced by `entry`.
+    pub(crate) owned: Owned,
+    /// Every fd referenced by `entry` (at most two), kept open until the
+    /// completion arrives.
+    pub(crate) fds: [Option<Rc<Fd>>; 2],
+    /// Behaviour when the future is dropped early.
+    pub(crate) on_abandon: Abandon,
+}
+
+/// The ring plus its operation slots.
+pub(crate) struct Ring {
+    uring: IoUring,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    in_flight: usize,
+}
+
+fn is_busy(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+}
+
+impl Ring {
+    /// Wraps an enabled ring.
+    pub(crate) fn new(uring: IoUring) -> Self {
+        Self {
+            uring,
+            slots: Vec::new(),
+            free: Vec::new(),
+            in_flight: 0,
+        }
+    }
+
+    /// Number of operations submitted and not yet completed.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight
+    }
+
+    /// Queues an SQE. If the submission queue is full, hands it to the
+    /// kernel first, reaping completions while the kernel pushes back.
+    ///
+    /// # Safety
+    /// Every pointer in `entry` must stay valid until its completion is
+    /// processed.
+    unsafe fn push(&mut self, entry: &squeue::Entry) -> Result<(), SysError> {
+        loop {
+            // SAFETY: forwarded from the caller's contract.
+            if unsafe { self.uring.submission().push(entry) }.is_ok() {
+                return Ok(());
+            }
+            self.enter(0, None)?;
+        }
+    }
+
+    /// Submits queued SQEs, optionally waits for `want` completions (at
+    /// most `timeout` long), then processes every available completion.
+    ///
+    /// `EBUSY`/`EAGAIN` (completion queue overflow, temporary kernel
+    /// shortage) are backpressure, not errors: the completions are
+    /// processed and the caller's loop retries.
+    ///
+    /// # Errors
+    /// Any other `io_uring_enter` failure.
+    pub(crate) fn enter(&mut self, want: usize, timeout: Option<Duration>) -> Result<(), SysError> {
+        let submitted = match timeout {
+            Some(d) => {
+                let ts = types::Timespec::new()
+                    .sec(d.as_secs())
+                    .nsec(d.subsec_nanos());
+                let args = types::SubmitArgs::new().timespec(&ts);
+                self.uring.submitter().submit_with_args(want, &args)
+            }
+            None => self.uring.submit_and_wait(want),
+        };
+        match submitted {
+            Ok(_) => {}
+            Err(e)
+                if matches!(e.raw_os_error(), Some(libc::ETIME | libc::EINTR)) || is_busy(&e) => {}
+            Err(e) => return Err(io_error(&e)),
+        }
+        self.process_completions();
+        Ok(())
+    }
+
+    /// Hands queued SQEs to the kernel and processes completions that are
+    /// already there, without waiting.
+    ///
+    /// # Errors
+    /// See [`Ring::enter`].
+    pub(crate) fn poll(&mut self) -> Result<(), SysError> {
+        if self.uring.submission().is_empty() {
+            self.process_completions();
+            Ok(())
+        } else {
+            self.enter(0, None)
+        }
+    }
+
+    /// Processes every completion in the queue. Reads shared memory only;
+    /// allocates nothing.
+    fn process_completions(&mut self) {
+        let Self {
+            uring,
+            slots,
+            free,
+            in_flight,
+        } = self;
+        for cqe in uring.completion() {
+            let key = cqe.user_data();
+            if key == CANCEL {
+                continue;
+            }
+            let (index, generation) = unpack(key);
+            let Some(slot) = slots
+                .get_mut(index as usize)
+                .filter(|s| s.generation == generation)
+            else {
+                debug_assert!(false, "completion for an unknown operation {key:#x}");
+                continue;
+            };
+            match &mut slot.state {
+                State::Pending(waker) => {
+                    let waker = waker.take();
+                    slot.state = State::Done(cqe.result());
+                    *in_flight -= 1;
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                }
+                State::Abandoned => {
+                    *in_flight -= 1;
+                    release(slot, free, index, cqe.result());
+                }
+                State::Free | State::Done(_) => {
+                    debug_assert!(false, "second completion for operation {key:#x}");
+                }
+            }
+        }
+    }
+
+    /// Submits an operation.
+    ///
+    /// # Returns
+    /// The key identifying the operation for [`Ring::poll_op`].
+    ///
+    /// # Errors
+    /// The submission could not be handed to the kernel; the owned memory
+    /// is returned with the error.
+    ///
+    /// # Safety
+    /// Every pointer in `sub.entry` must point into heap memory owned by
+    /// `sub.owned` or into `'static` memory, and `sub.fds` must hold every
+    /// descriptor the entry names.
+    ///
+    /// # Complexity
+    /// O(1) amortised; no allocation once the slab has grown.
+    pub(crate) unsafe fn submit(&mut self, sub: Submission) -> Result<u64, (SysError, Owned)> {
+        let index = if let Some(i) = self.free.pop() {
+            i
+        } else {
+            self.slots.push(Slot {
+                generation: 0,
+                state: State::Free,
+                owned: Owned::None,
+                fds: [None, None],
+                on_abandon: Abandon::Free,
+            });
+            u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+        };
+        let generation = self.slots[index as usize].generation.wrapping_add(1);
+        let key = pack(index, generation);
+        let entry = sub.entry.user_data(key);
+        // SAFETY: the caller guarantees the entry only points into
+        // `sub.owned` (heap data, which stays put when the value moves into
+        // the slot below) or into 'static memory. The slot releases that
+        // memory only after the completion has been processed, so it
+        // outlives the kernel's use of it.
+        if let Err(e) = unsafe { self.push(&entry) } {
+            self.free.push(index);
+            return Err((e, sub.owned));
+        }
+        let slot = &mut self.slots[index as usize];
+        slot.generation = generation;
+        slot.state = State::Pending(None);
+        slot.owned = sub.owned;
+        slot.fds = sub.fds;
+        slot.on_abandon = sub.on_abandon;
+        self.in_flight += 1;
+        Ok(key)
+    }
+
+    /// Checks an operation for completion, registering `waker` otherwise.
+    ///
+    /// # Returns
+    /// The raw result (negative errno on failure) and the owned memory.
+    pub(crate) fn poll_op(&mut self, key: u64, waker: &Waker) -> Poll<(i32, Owned)> {
+        let (index, generation) = unpack(key);
+        let Some(slot) = self
+            .slots
+            .get_mut(index as usize)
+            .filter(|s| s.generation == generation)
+        else {
+            return Poll::Ready((-libc::ECANCELED, Owned::None));
+        };
+        match &mut slot.state {
+            State::Done(res) => {
+                let res = *res;
+                let owned = std::mem::replace(&mut slot.owned, Owned::None);
+                slot.fds = [None, None];
+                slot.on_abandon = Abandon::Free;
+                slot.state = State::Free;
+                self.free.push(index);
+                Poll::Ready((res, owned))
+            }
+            State::Pending(w) => {
+                if !w.as_ref().is_some_and(|w| w.will_wake(waker)) {
+                    *w = Some(waker.clone());
+                }
+                Poll::Pending
+            }
+            State::Free | State::Abandoned => Poll::Ready((-libc::ECANCELED, Owned::None)),
+        }
+    }
+
+    /// Marks an operation whose future was dropped. The slot is freed when
+    /// the completion arrives; `cancel` also asks the kernel to stop it.
+    pub(crate) fn abandon(&mut self, key: u64, cancel: bool) {
+        let (index, generation) = unpack(key);
+        let Some(slot) = self
+            .slots
+            .get_mut(index as usize)
+            .filter(|s| s.generation == generation)
+        else {
+            return;
+        };
+        match slot.state {
+            State::Pending(_) => {
+                slot.on_abandon.on_drop();
+                slot.state = State::Abandoned;
+                if cancel {
+                    self.cancel(key);
+                }
+            }
+            State::Done(res) => {
+                // Completed but never observed: apply the abandon rule now.
+                slot.on_abandon.on_drop();
+                release(slot, &mut self.free, index, res);
+            }
+            State::Free | State::Abandoned => {}
+        }
+    }
+
+    /// Queues an `ASYNC_CANCEL` for `key`.
+    fn cancel(&mut self, key: u64) {
+        let entry = opcode::AsyncCancel::new(key).build().user_data(CANCEL);
+        // SAFETY: a cancel entry holds no pointers. `push` only fails when
+        // the ring itself is broken; then the operation completes or the
+        // runtime fails, and its slot keeps the memory alive either way.
+        let _ = unsafe { self.push(&entry) };
+    }
+
+    /// Startup check: cancels a nonexistent operation and waits for the
+    /// answer, proving `io_uring_enter` works under the current policy.
+    ///
+    /// # Errors
+    /// The `io_uring_enter` failure (for example `EPERM` from seccomp).
+    pub(crate) fn round_trip(&mut self) -> std::io::Result<()> {
+        let entry = opcode::AsyncCancel::new(CANCEL - 1)
+            .build()
+            .user_data(CANCEL);
+        // SAFETY: a cancel entry holds no pointers.
+        unsafe { self.uring.submission().push(&entry) }
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EBUSY))?;
+        self.uring.submit_and_wait(1)?;
+        self.process_completions();
+        Ok(())
+    }
+
+    /// Cancels every in-flight operation and waits until none remain.
+    /// Used when the runtime shuts down, after every task was dropped.
+    pub(crate) fn drain(&mut self) {
+        let keys: Vec<u64> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.state, State::Pending(_) | State::Abandoned))
+            .map(|(i, s)| pack(u32::try_from(i).unwrap_or(u32::MAX), s.generation))
+            .collect();
+        for key in keys {
+            self.cancel(key);
+        }
+        while self.in_flight > 0 {
+            if self.enter(1, None).is_err() {
+                // The ring is unusable; keep the memory alive forever rather
+                // than free buffers the kernel might still write.
+                std::mem::forget(std::mem::take(&mut self.slots));
+                return;
+            }
+        }
+        // Completed but never observed: run their abandon rules (closing
+        // late accepts and opens).
+        for i in 0..self.slots.len() {
+            if let State::Done(res) = self.slots[i].state {
+                let slot = &mut self.slots[i];
+                slot.on_abandon.on_drop();
+                release(
+                    slot,
+                    &mut self.free,
+                    u32::try_from(i).unwrap_or(u32::MAX),
+                    res,
+                );
+            }
+        }
+    }
+}
+
+/// Frees an abandoned slot after its completion, applying its abandon rule.
+fn release(slot: &mut Slot, free: &mut Vec<u32>, index: u32, res: i32) {
+    let owned = std::mem::replace(&mut slot.owned, Owned::None);
+    std::mem::replace(&mut slot.on_abandon, Abandon::Free).on_complete(res, owned);
+    slot.fds = [None, None];
+    slot.state = State::Free;
+    free.push(index);
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}

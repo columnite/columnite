@@ -1,0 +1,717 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tests run on Linux only. They fail, never skip, when `io_uring` is
+//! unavailable (decision D6). `KARS_TEST_DIR` selects a directory on a file
+//! system with `O_DIRECT` support (inside Docker: a named volume).
+
+#![allow(clippy::many_single_char_names)]
+
+use std::future::Future;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::pin::pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+use super::*;
+use crate::buf::{ALIGN, AlignedBuf};
+use crate::contract;
+use crate::{Disk, Listener, Net, Stream};
+
+/// A fresh directory for one test, removed on drop.
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::var_os("KARS_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!(
+            "kars-uring-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn runtime() -> (UringRuntime, TestDir) {
+    let dir = TestDir::new();
+    let rt = UringRuntime::new(&dir.0).unwrap_or_else(|e| panic!("{e}"));
+    (rt, dir)
+}
+
+/// Yields once to the executor.
+async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Polls `fut` once with a no-op waker.
+fn poll_once<F: Future>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+    fut.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Open descriptors of this process.
+fn open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd").unwrap().count()
+}
+
+// ---- shared contract ---------------------------------------------------------
+
+#[test]
+fn contract_file_roundtrip() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(contract::file_roundtrip(env, "a")).unwrap();
+}
+
+#[test]
+fn contract_errors_and_namespace() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(contract::file_errors_and_namespace(env, "b"))
+        .unwrap();
+}
+
+#[test]
+fn contract_tcp_echo() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(contract::tcp_echo(env)).unwrap();
+}
+
+#[test]
+fn contract_timers() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(contract::timers(env)).unwrap();
+}
+
+#[test]
+fn contract_stream_rules() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(contract::stream_rules(env)).unwrap();
+}
+
+// ---- setup -------------------------------------------------------------------
+
+#[test]
+fn setup_errors_are_explained() {
+    let missing = std::env::temp_dir().join("kars-definitely-missing-dir");
+    let e = UringRuntime::new(&missing).unwrap_err();
+    assert_eq!(e.step, "open data directory");
+    assert!(!e.io_uring);
+    assert!(
+        e.to_string()
+            .starts_with("cannot start: open data directory"),
+        "{e}"
+    );
+    assert!(std::error::Error::source(&e).is_some());
+
+    let d = TestDir::new();
+    let file = d.0.join("f");
+    std::fs::write(&file, b"x").unwrap();
+    assert_eq!(
+        UringRuntime::new(&file).unwrap_err().step,
+        "open data directory"
+    );
+    assert!(format!("{:?}", UringRuntime::new(&d.0).unwrap()).contains("UringRuntime"));
+}
+
+#[test]
+fn every_setup_step_reports_its_failure() {
+    let d = TestDir::new();
+    let ring_steps = [
+        "io_uring_setup",
+        "ring features (EXT_ARG, NODROP)",
+        "probe",
+        "read",
+        "recv",
+        "async_cancel",
+        "register restrictions",
+        "enable ring",
+        "io_uring_enter",
+    ];
+    for name in ring_steps {
+        FAIL_STEP.with(|f| f.set(Some(name)));
+        let e = UringRuntime::new(&d.0).unwrap_err();
+        FAIL_STEP.with(|f| f.set(None));
+        assert_eq!(e.step, name);
+        assert!(e.io_uring);
+        let text = e.to_string();
+        assert!(
+            text.contains("io_uring_disabled") && text.contains("seccomp"),
+            "{text}"
+        );
+    }
+    FAIL_STEP.with(|f| f.set(Some("getrandom")));
+    let e = UringRuntime::new(&d.0).unwrap_err();
+    FAIL_STEP.with(|f| f.set(None));
+    assert!(!e.io_uring);
+    assert!(require(false).is_err());
+}
+
+#[test]
+fn opcodes_outside_the_restriction_set_are_refused() {
+    let (rt, _d) = runtime();
+    let inner = Rc::clone(&rt.rt);
+    let res = rt
+        .block_on(async move {
+            let sub = Submission {
+                entry: io_uring::opcode::Nop::new().build(),
+                owned: Owned::None,
+                fds: [None, None],
+                on_abandon: Abandon::Free,
+            };
+            // SAFETY: a NOP holds no pointers.
+            let op = unsafe { inner.submit(sub, false) }
+                .map_err(|(e, _)| e)
+                .unwrap();
+            op.await.0
+        })
+        .unwrap();
+    assert_eq!(res, -libc::EACCES, "NOP is not in the restriction set");
+}
+
+// ---- executor and timers ---------------------------------------------------------
+
+#[test]
+fn deadlock_is_reported() {
+    let (rt, _d) = runtime();
+    assert_eq!(
+        rt.block_on(std::future::pending::<()>()),
+        Err(SysError::Deadlock)
+    );
+}
+
+#[test]
+fn a_dropped_timer_does_not_keep_the_runtime_waiting() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    let t0 = std::time::Instant::now();
+    let r = rt.block_on(async move {
+        {
+            let mut s = pin!(env.sleep(Duration::from_secs(3600)));
+            let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+            assert!(
+                s.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        std::future::pending::<()>().await;
+    });
+    assert_eq!(r, Err(SysError::Deadlock));
+    assert!(t0.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn sleep_measures_from_creation() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let s = env.sleep(Duration::from_millis(20));
+        env.sleep(Duration::from_millis(30)).await;
+        let t = env.now();
+        s.await; // already due
+        assert!(env.now() - t < Duration::from_millis(15));
+    })
+    .unwrap();
+}
+
+#[test]
+fn busy_tasks_do_not_starve_io() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let done = Rc::new(Cell::new(false));
+        let d2 = Rc::clone(&done);
+        let e2 = env.clone();
+        env.spawn(async move {
+            let f = e2.disk().create("f").await.unwrap();
+            e2.disk().fsync(f).await.unwrap();
+            e2.sleep(Duration::from_millis(2)).await;
+            d2.set(true);
+        });
+        // Yields forever until the I/O and the timer of the other task
+        // have completed.
+        while !done.get() {
+            yield_now().await;
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "inside a task")]
+fn nested_block_on_panics() {
+    let (rt, _d) = runtime();
+    let rt = Rc::new(rt);
+    let inner = Rc::clone(&rt);
+    let _ = rt.block_on(async move {
+        let _ = inner.block_on(async {});
+    });
+}
+
+#[test]
+fn spawned_tasks_and_rng() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    let sum = rt
+        .block_on(async move {
+            let hs: Vec<_> = (0..10u64)
+                .map(|i| {
+                    let e = env.clone();
+                    env.spawn(async move {
+                        e.sleep(Duration::from_micros(i * 10)).await;
+                        i
+                    })
+                })
+                .collect();
+            let mut sum = 0;
+            for h in hs {
+                sum += h.await;
+            }
+            assert_ne!(env.next_u64(), env.next_u64());
+            sum
+        })
+        .unwrap();
+    assert_eq!(sum, 45);
+    assert!(format!("{:?}", rt.env()).contains("UringEnv"));
+}
+
+#[test]
+fn many_operations_in_flight_apply_backpressure() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let f = env.disk().create("f").await.unwrap();
+        let (r, _) = env.disk().write_at(f, 0, AlignedBuf::zeroed(ALIGN)).await;
+        r.unwrap();
+        // Far more operations than submission (256) or completion (2048)
+        // queue entries.
+        let hs: Vec<_> = (0..3000)
+            .map(|_| {
+                let e = env.clone();
+                env.spawn(async move { e.disk().read_at(f, 0, AlignedBuf::zeroed(ALIGN)).await.0 })
+            })
+            .collect();
+        for h in hs {
+            assert_eq!(h.await, Ok(ALIGN));
+        }
+    })
+    .unwrap();
+}
+
+// ---- shutdown -------------------------------------------------------------------
+
+#[test]
+fn dropping_the_runtime_cancels_pending_operations() {
+    let before = open_fds();
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let e2 = env.clone();
+    // The peer stays open until after the drop, so the read cannot finish.
+    let peer = rt
+        .block_on(async move {
+            let idle = e2.net().listen("127.0.0.1:0").await.unwrap();
+            // Nobody connects to `idle`: its accept stays pending.
+            e2.spawn(async move {
+                let _ = idle.accept().await;
+            });
+            let (s, peer) = pair(&e2).await;
+            e2.spawn(async move {
+                let _ = s.read(vec![0; 16]).await;
+            });
+            let e3 = e2.clone();
+            e2.spawn(async move { e3.sleep(Duration::from_secs(3600)).await });
+            e2.sleep(Duration::from_millis(5)).await;
+            peer
+        })
+        .unwrap();
+    assert!(rt.rt.ring.borrow().as_ref().unwrap().in_flight() >= 2);
+    let t0 = std::time::Instant::now();
+    drop(rt);
+    assert!(t0.elapsed() < Duration::from_secs(5), "drop must not wait");
+    // Spawning after shutdown drops the task instead of leaking it.
+    let h = env.spawn(async { 1 });
+    assert!(!h.is_finished());
+    drop((env, peer, d));
+    assert_eq!(open_fds(), before, "every descriptor is closed");
+}
+
+#[test]
+fn completed_but_unobserved_opens_are_closed() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    let before = open_fds();
+    {
+        // Submitted outside any task, completed while the runtime runs
+        // something else, then dropped without being polled again.
+        let mut open = pin!(env.disk().create("a"));
+        assert!(poll_once(open.as_mut()).is_pending());
+        let e2 = env.clone();
+        rt.block_on(async move { e2.sleep(Duration::from_millis(10)).await })
+            .unwrap();
+    }
+    assert_eq!(open_fds(), before, "dropping a finished open closes it");
+
+    let d = env.disk();
+    let mut open = Box::pin(d.create("b"));
+    assert!(poll_once(open.as_mut()).is_pending());
+    let e2 = env.clone();
+    rt.block_on(async move { e2.sleep(Duration::from_millis(10)).await })
+        .unwrap();
+    // The runtime shuts down while the finished open is still unobserved.
+    drop(rt);
+    // The ring descriptor is gone too; `env` keeps the data directory open.
+    assert_eq!(open_fds(), before - 1, "shutdown closes it");
+    assert!(matches!(poll_once(open.as_mut()), Poll::Ready(Err(_))));
+}
+
+#[test]
+fn operations_after_shutdown_fail_cleanly() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    let e2 = env.clone();
+    let f = rt
+        .block_on(async move { e2.disk().create("f").await.unwrap() })
+        .unwrap();
+    drop(rt);
+    let mut fut = pin!(env.disk().write_at(f, 0, AlignedBuf::zeroed(ALIGN)));
+    match poll_once(fut.as_mut()) {
+        Poll::Ready((r, _)) => assert_eq!(r, Err(SysError::Unsupported("runtime shut down"))),
+        Poll::Pending => panic!("must fail immediately"),
+    }
+    let mut sleep = pin!(env.sleep(Duration::from_secs(1)));
+    assert!(poll_once(sleep.as_mut()).is_ready());
+    let mut len = pin!(env.disk().len(f));
+    assert!(matches!(poll_once(len.as_mut()), Poll::Ready(Err(_))));
+}
+
+// ---- streams --------------------------------------------------------------------
+
+/// A connected pair: a ring stream and a plain blocking std socket.
+async fn pair(env: &UringEnv) -> (UringStream, std::net::TcpStream) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let s = env.net().connect(&addr).await.unwrap();
+    let (peer, _) = l.accept().unwrap();
+    (s, peer)
+}
+
+#[test]
+fn a_dropped_read_keeps_the_bytes_it_received() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let (s, mut peer) = pair(&env).await;
+        {
+            // The receive is queued, the peer's data arrives, then the read
+            // is dropped: the receive and its cancel reach the kernel
+            // together and the receive wins.
+            let mut read = pin!(s.read(vec![0; 8]));
+            assert!(poll_once(read.as_mut()).is_pending());
+            peer.write_all(b"hello").unwrap();
+        }
+        // The next read waits for the cancelled one and gets its bytes, in
+        // two parts because its buffer is smaller.
+        let (r, b) = s.read(vec![0; 3]).await;
+        assert_eq!(&b[..r.unwrap()], b"hel");
+        let (r, b) = s.read(vec![0; 8]).await;
+        assert_eq!(&b[..r.unwrap()], b"lo");
+        assert!(format!("{s:?}").contains("poisoned: false"));
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_dropped_idle_read_is_cancelled_cleanly() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let (s, mut peer) = pair(&env).await;
+        {
+            let mut read = pin!(s.read(vec![0; 8]));
+            assert!(poll_once(read.as_mut()).is_pending());
+        }
+        env.sleep(Duration::from_millis(5)).await;
+        peer.write_all(b"abc").unwrap();
+        let (r, b) = s.read(vec![0; 8]).await;
+        assert_eq!(&b[..r.unwrap()], b"abc");
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_dropped_read_reports_a_reset() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let (s, peer) = pair(&env).await;
+        {
+            let mut read = pin!(s.read(vec![0; 8]));
+            assert!(poll_once(read.as_mut()).is_pending());
+            // Linger 0: closing sends a reset.
+            socket_linger_zero(&peer);
+            drop(peer);
+        }
+        let (r, _) = s.read(vec![0; 8]).await;
+        assert!(matches!(r, Err(SysError::ConnectionReset) | Ok(0)), "{r:?}");
+    })
+    .unwrap();
+}
+
+fn socket_linger_zero(s: &std::net::TcpStream) {
+    let l = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: valid socket, valid option struct and length.
+    unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(s),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const l).cast(),
+            u32::try_from(size_of::<libc::linger>()).unwrap(),
+        )
+    };
+}
+
+#[test]
+fn a_dropped_write_poisons_the_stream() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let (c, _peer) = pair(&env).await;
+        {
+            let mut w = pin!(c.write(vec![1; 64]));
+            let _ = poll_once(w.as_mut());
+        }
+        assert_eq!(c.write(vec![1]).await.0, Err(SysError::Poisoned));
+        assert!(format!("{c:?}").contains("poisoned: true"));
+    })
+    .unwrap();
+}
+
+#[test]
+fn concurrent_reads_are_refused() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let (s, _peer) = pair(&env).await;
+        let mut first = pin!(s.read(vec![0; 4]));
+        assert!(poll_once(first.as_mut()).is_pending());
+        assert!(matches!(
+            s.read(vec![0; 4]).await.0,
+            Err(SysError::InvalidInput(_))
+        ));
+        let mut w1 = pin!(s.write(vec![0; 4]));
+        let _ = poll_once(w1.as_mut());
+    })
+    .unwrap();
+}
+
+#[test]
+fn dropped_accept_and_open_do_not_leak() {
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let before = open_fds();
+    rt.block_on(async move {
+        let l = env.net().listen("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr();
+        for _ in 0..5 {
+            let mut a = pin!(l.accept());
+            assert!(poll_once(a.as_mut()).is_pending());
+            // Connect with a blocking socket while the accept is queued:
+            // it completes in the same submission as its cancel.
+            let _c = std::net::TcpStream::connect(&addr).unwrap();
+        }
+        for i in 0..5 {
+            let name = format!("f{i}");
+            let mut o = pin!(env.disk().create(&name));
+            let _ = poll_once(o.as_mut());
+        }
+        env.sleep(Duration::from_millis(20)).await;
+    })
+    .unwrap();
+    assert_eq!(open_fds(), before, "late accepts and opens are closed");
+    drop(rt);
+    drop(d);
+}
+
+#[test]
+fn close_with_an_operation_in_flight() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let d = env.disk();
+        let f = d.create("f").await.unwrap();
+        let mut w = pin!(d.write_at(f, 0, AlignedBuf::zeroed(ALIGN)));
+        assert!(poll_once(w.as_mut()).is_pending());
+        // Closing does not wait; the write keeps its own reference.
+        d.close(f).await.unwrap();
+        assert_eq!(w.await.0, Ok(ALIGN));
+        assert_eq!(d.len(f).await, Err(SysError::BadHandle));
+    })
+    .unwrap();
+}
+
+// ---- errors and arguments -----------------------------------------------------------
+
+#[test]
+fn errors_map_to_portable_kinds() {
+    assert_eq!(errno(libc::ENOENT), SysError::NotFound);
+    assert_eq!(errno(libc::EEXIST), SysError::AlreadyExists);
+    assert!(matches!(errno(libc::EINVAL), SysError::InvalidInput(_)));
+    assert!(matches!(errno(libc::EISDIR), SysError::InvalidInput(_)));
+    assert!(matches!(errno(libc::ENOTDIR), SysError::InvalidInput(_)));
+    assert_eq!(errno(libc::EBADF), SysError::BadHandle);
+    assert_eq!(errno(libc::EIO), SysError::Io);
+    assert_eq!(errno(libc::ENOSPC), SysError::NoSpace);
+    assert_eq!(errno(libc::EDQUOT), SysError::NoSpace);
+    assert_eq!(errno(libc::EPIPE), SysError::ConnectionReset);
+    assert_eq!(errno(libc::ECONNREFUSED), SysError::ConnectionRefused);
+    assert_eq!(errno(libc::EADDRINUSE), SysError::AddressInUse);
+    assert_eq!(
+        errno(libc::ECANCELED),
+        SysError::Unsupported("runtime shut down")
+    );
+    assert_eq!(errno(libc::EPERM), SysError::Os(libc::EPERM));
+    assert_eq!(io_error(&std::io::Error::other("x")), SysError::Io);
+    assert_eq!(check(3), Ok(3));
+    assert_eq!(check(-libc::ENOENT), Err(SysError::NotFound));
+}
+
+#[test]
+fn net_argument_errors() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let n = env.net();
+        assert!(matches!(
+            n.listen("nonsense").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            n.connect("nonsense").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        let l = n.listen("[::1]:0").await.unwrap();
+        let c = n.connect(&l.local_addr()).await.unwrap();
+        let s = l.accept().await.unwrap();
+        c.write_all(b"v6").await.unwrap();
+        let (r, b) = s.read(vec![0; 2]).await;
+        assert_eq!(&b[..r.unwrap()], b"v6");
+        assert!(matches!(
+            n.listen(&l.local_addr()).await,
+            Err(SysError::AddressInUse)
+        ));
+        // A send after the peer is gone is a reset, never SIGPIPE.
+        drop(s);
+        let mut reset = false;
+        for _ in 0..100 {
+            if c.write(vec![0; 1024]).await.0 == Err(SysError::ConnectionReset) {
+                reset = true;
+                break;
+            }
+            env.sleep(Duration::from_millis(1)).await;
+        }
+        assert!(reset);
+    })
+    .unwrap();
+}
+
+#[test]
+fn disk_argument_errors() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let d = env.disk();
+        assert!(matches!(
+            d.create("a\0b").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            d.list("/abs").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            d.sync_dir("..").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        d.create_dir("dir").await.unwrap();
+        assert!(matches!(
+            d.open("dir").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            d.remove("dir").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            d.rename("dir", "dir2").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert_eq!(d.rename("nope", "x").await, Err(SysError::NotFound));
+        let f = d.create("dir/f").await.unwrap();
+        assert!(matches!(
+            d.list("dir/f").await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            d.allocate(f, u64::MAX, 2).await,
+            Err(SysError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            d.set_len(f, u64::MAX).await,
+            Err(SysError::InvalidInput(_))
+        ));
+        d.allocate(f, 0, 0).await.unwrap();
+        assert_eq!(d.list("").await.unwrap(), vec!["dir".to_owned()]);
+        d.sync_dir("").await.unwrap();
+        d.sync_dir("dir").await.unwrap();
+        d.close(f).await.unwrap();
+        assert_eq!(d.fsync(f).await, Err(SysError::BadHandle));
+        assert_eq!(d.set_len(f, 0).await, Err(SysError::BadHandle));
+        assert_eq!(
+            d.read_at(f, 0, AlignedBuf::zeroed(ALIGN)).await.0,
+            Err(SysError::BadHandle)
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn ftruncate_without_the_ring_opcode() {
+    let (rt, _d) = runtime();
+    // Exercise the pre-6.9 path on a kernel that has the opcode.
+    rt.rt.ring_ftruncate.set(false);
+    let env = rt.env();
+    rt.block_on(async move {
+        let d = env.disk();
+        let f = d.create("f").await.unwrap();
+        d.set_len(f, 3 * ALIGN as u64).await.unwrap();
+        assert_eq!(d.len(f).await.unwrap(), 3 * ALIGN as u64);
+    })
+    .unwrap();
+}

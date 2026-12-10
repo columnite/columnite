@@ -146,30 +146,92 @@ catches violations.
 
 - **Phase 0 scope** (zoom-out #3; amendment A2): one ring on the calling thread. O\_DIRECT file
   operations (all `Disk` calls), TCP listen, accept, connect, read and write, and timers. A
-  shared `Env` contract test suite runs on both `sim` and `uring`.
+  shared `Env` contract test suite runs on both `sim` and `uring`. The two executors share one
+  task slab (`kars_sys::task::TaskSlab`); only the scheduling policy differs (seeded choice in
+  `sim`, FIFO in `uring`).
+- **Kernel floor: Linux 6.1** (ADR 0002). Startup requires the `EXT_ARG` and `NODROP` ring
+  features and probes every opcode it restricts to. `ftruncate` goes through the ring where the
+  kernel has the opcode (6.9 and later), otherwise it is a direct system call.
+- **Event loop.** Ready tasks run in FIFO batches. After each batch the loop hands queued
+  submissions to the kernel and reaps completions *without blocking*, so a busy task set cannot
+  starve I/O. Only when no task is ready does it block in `io_uring_enter`, until a completion or
+  the earliest timer. `EBUSY`/`EAGAIN` from a full completion queue is backpressure, not an error.
+  Completions are reaped in place, with no allocation per call.
+- **Timers are in user space**, as in `sim`: a min-heap of deadlines, fixed when `sleep` is
+  called, with liveness flags so a dropped sleep costs no system call and is pruned lazily. The
+  ring wait carries the next deadline as its timeout. **Deadlock** is reported when no task is
+  ready, no operation is in flight and no live timer exists.
+- **Synchronous calls, by decision:** `close(2)` when the last reference to a descriptor drops;
+  `socket`, `bind`, `listen` and `setsockopt` (once per connection; the ring opcodes need 6.11);
+  directory listing (`getdents` has no opcode; the directory itself is opened through the ring
+  relative to the data directory); `ftruncate` before 6.9.
 - **Deferred:** multiple pinned workers with a worker count of `min(affinity mask,
   ceil(cpu.max quota / period))` and optional pinning (design #17), cross-thread wake-ups, and
   registered buffers. Multiple workers come with the Phase 1 runtime measurements; registered
   buffers are chosen by the Phase 1 item 12 measurement.
 - **Safety invariants (design #2, #3, #15):**
-  - Each in-flight operation owns its buffer and fd reference in a slab slot keyed by
-    `user_data` with a generation tag. Dropping the future never frees the slot; the completion
-    does.
-  - **Dropping the ring** submits `ASYNC_CANCEL` for every in-flight operation and waits until
-    none remain before freeing slots. A test drops a ring with operations pending.
-  - **Dropped `accept`, `read` and timer futures** submit a cancel. An accept that completes
-    anyway has its fd closed. A read that completes anyway with data marks the stream poisoned,
-    so later reads fail instead of silently desynchronizing the protocol. (A cancel-safe buffered
-    reader arrives with the protocol layer in Phase 2.)
-  - **Closing** a file or socket goes through the ring, only after every operation on that
-    handle has completed (reference counted), so a reused fd number never receives a stale SQE.
+  - Each in-flight operation owns its memory (buffer, path, `statx` box, socket address) and a
+    reference to every descriptor its SQE names (the file *and* the data directory for `*at`
+    calls) in a slab slot keyed by `user_data` with a generation tag. Dropping the future never
+    frees the slot; the completion does. A descriptor closes only when its last reference drops,
+    so a reused fd number never receives a stale SQE.
+  - **Dropping the runtime** destroys every task first (their operations become abandoned),
+    submits `ASYNC_CANCEL` for every operation still in flight, waits until none remain, then
+    applies the abandon rule of operations that completed unobserved. If the ring fails during
+    this drain, the slots are leaked rather than freed under the kernel. Tasks spawned after
+    shutdown are dropped at once.
+  - **Dropped futures.** Network operations submit a cancel; disk operations run to completion
+    (D3). An `accept` or `open` that completes anyway has its descriptor closed. A `read` that
+    completes anyway keeps its bytes (or its error) in the stream, and the next read returns them
+    first: dropping a read never loses data. A dropped `write` poisons the stream, because how
+    much was sent is unknown.
+  - **One reader and one writer per stream**, on both backends: a second concurrent read or write
+    fails with `InvalidInput`, as does an empty read buffer (indistinguishable from end of
+    stream). These rules are in the shared contract suite.
+- **Argument rules shared with `sim`** (`kars_sys::path`): path syntax, O\_DIRECT alignment,
+  `offset + len` and file lengths within `i64::MAX`, empty `allocate` accepted, renaming a
+  directory refused.
 - **Security (design #18):** the ring is created with `IORING_SETUP_R_DISABLED`, restricted with
-  `IORING_REGISTER_RESTRICTIONS` to the opcodes Kars uses, then enabled. At startup a probe
-  checks that io_uring works and fails with a clear error otherwise (including when the
-  `io_uring_disabled` sysctl or seccomp blocks it). Tests fail rather than skip when io_uring is
-  unavailable. Docker tests use `docker/seccomp-kars.json`, Docker's default profile plus the
-  three io\_uring syscalls, never `seccomp=unconfined`, and run on a named volume (ext4 inside
-  the Docker VM) because bind mounts from macOS do not support O\_DIRECT.
+  `IORING_REGISTER_RESTRICTIONS` to the opcodes Kars uses (no SQE flags, no later `register`
+  calls), then enabled. A test checks that an opcode outside the set (`NOP`) is refused. At
+  startup one cancel round trip proves `io_uring_enter` works; failures name the step and, for
+  ring steps only, explain the `io_uring_disabled` sysctl and seccomp. Tests fail rather than skip
+  when io_uring is unavailable. Docker tests use `docker/seccomp-kars.json`, Docker's default
+  profile (moby/profiles at a recorded commit) plus the three io\_uring syscalls, never
+  `seccomp=unconfined`, and run on a named volume (ext4 inside the Docker VM) because bind mounts
+  from macOS do not support O\_DIRECT. The test image and tools are pinned by digest and SHA-256.
+- **C2 substitute.** Miri cannot execute system calls, so the `unsafe` in `uring` (SQE pointers
+  into owned memory, `Box` contents handed to the kernel) is covered by the contract suite on both
+  backends, the drop and cancellation tests above, and descriptor-leak checks through
+  `/proc/self/fd`. Moving a `Box` (or a `CString`) into a slot does not move its heap contents,
+  so the address in the SQE stays valid. Under Stacked Borrows, though, that move retags the box
+  and formally invalidates the pointer taken just before it; only the kernel uses the pointer, so
+  no Rust access is affected, but no tool checks this. **Phase 1 item:** keep memory shared with
+  the kernel behind raw allocations (`Box::into_raw`, as `AlignedBuf` already does) so the model
+  question disappears. Rule S4's two human reviews of this code are still outstanding.
+- **C10 status.** No `dyn` and no allocation per operation on the I/O path, except one `Box` per
+  `statx` and per `connect` address (cold paths) and the waker clone when a task first waits.
+
+### Second EGM review (uring backend)
+
+All five reviewers (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`,
+`egm-implementation-readiness`, `egm-codebase-details`) read the first implementation. None
+found a memory-safety defect. The findings folded in: I/O starvation under busy tasks (reap after
+every batch); a duplicated executor (shared task slab); kernel-side timeouts replaced by user-space
+timers; poisoning on dropped reads replaced by salvage; the single reader/writer rule and the
+empty-buffer rule on both backends; FileId reuse after wrap-around; the 6.1 floor with the
+`ftruncate` fallback; the data-directory descriptor held by `*at` operations; `list` opened through
+the ring instead of a stored path; the setup hint limited to ring steps; shared range checks;
+directory renames refused as in `sim`; spawn after shutdown; and failure injection for every setup
+step (D8). Tests added for each.
+
+**Phase 1 items from this review:** a restriction policy for SQE flags and registered buffers
+(register them while the ring is still disabled); `MSG_RING` or an eventfd for cross-thread wakes,
+which changes the deadlock rule; a FileId namespace per runtime once there are several; a buffer
+trait so registered buffers fit the owned-buffer API; slot kinds for multishot and `SEND_ZC`;
+`SINGLE_ISSUER`/`DEFER_TASKRUN`; `openat2` with `RESOLVE_BENEATH` (until then a symbolic link
+placed inside the data directory is followed, so the directory must be trusted); and a
+`TCP_NODELAY` policy (always on for now).
 
 ## D7. Dependencies (ADR 0013)
 
@@ -191,8 +253,10 @@ Coverage is measured with `cargo llvm-cov`.
 - On Linux (Docker locally, CI on x86-64 and aarch64) for everything, including `uring`.
 
 The ≥95% line gate applies to each run. Excluded: only the `main` functions of binaries, which
-are thin wrappers over tested library functions. Error paths in `uring` are covered by injecting
-failures through the probe and cancel paths.
+are thin wrappers over tested library functions. Every setup step of `uring` has a test-only
+failure hook, so each error message is tested. The remaining uncovered lines are defensive
+branches for kernel misbehaviour (a completion for an unknown operation, a ring failure during
+shutdown).
 
 ## Phase 0 amendments (gate rule 2: scope changes are explicit)
 
