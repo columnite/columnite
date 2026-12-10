@@ -1,0 +1,38 @@
+# cargo-deny policy (rules C7 and M9). Run: cargo deny check
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+# Licenses compatible with distributing Kars under AGPL-3.0.
+allow = [
+    "AGPL-3.0-only",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    # M9: the core has its own runtime (K5).
+    { name = "tokio", reason = "rule M9: no async runtimes in Kars" },
+    { name = "async-std", reason = "rule M9: no async runtimes in Kars" },
+    { name = "smol", reason = "rule M9: no async runtimes in Kars" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
