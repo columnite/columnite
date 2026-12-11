@@ -66,9 +66,11 @@ Each system runs in two profiles, and both are published:
   `testing/bench/systems/<system>/default.conf`. Examples: the connection limit, and
   `--shm-size` for PostgreSQL parallel query.
 - **`tuned`:** a fixed tuning written by someone else, so the project does not tune its
-  opponents by hand. For PostgreSQL that is ClickBench's `postgresql-tuned` settings for
-  ClickBench, and `pgtune` output (pinned version, declared machine profile) for TPC-C.
-  ClickHouse sizes itself to the machine and has only `default`.
+  opponents by hand. For PostgreSQL that is ClickBench's own PostgreSQL settings, sized from
+  the machine's memory and threads (`systems/postgresql/tuned.sh`, taken from the pinned
+  ClickBench commit), used for both benchmarks.
+- **ClickHouse:** sizes itself to the machine and has only `default`. Its one change is
+  ClickBench's eager loading, which moves start-up work out of the cold-run timer.
 
 Columnite is measured only in `default`, since its claim is that it needs no tuning. A
 headline compares Columnite with the **better** of the competitor's two profiles.
@@ -76,8 +78,9 @@ headline compares Columnite with the **better** of the competitor's two profiles
 ### 4. Method
 
 - **Comparison group.** All systems and profiles of one benchmark on one machine role,
-  measured on **one VM**. Systems are interleaved (A, B, B, A), so slow drift affects both
-  sides equally. If the VM is lost, the whole group runs again. Every result records the
+  measured on **one VM**. TPC-C runs of the two profiles are interleaved (A, B, B, A, A, B),
+  so slow drift affects both sides equally. ClickBench systems run one after the other, and
+  the A/A step measures the drift. If the VM is lost, the whole group runs again. Every result records the
   VM's instance ID. The summary refuses to compare results from different instances.
 - **Fresh state for every run.** The database is restored from a copy made after loading
   and quiescing before each TPC-C run:
@@ -99,8 +102,8 @@ headline compares Columnite with the **better** of the competitor's two profiles
     the round's noise floor.
   - **Measured differences:** a difference smaller than twice the noise floor is reported as
     "no measurable difference".
-- **Driver placement.** The TPC-C driver runs on a separate VM in the same zone, under a compact
-  placement policy, so it never takes the database's CPU. The round trip between the VMs is
+- **Driver placement.** The TPC-C driver runs on a separate VM in the same zone, one driver per
+  database VM, so it never takes the database's CPU. The round trip between the VMs is
   measured and recorded. The ClickBench client (`clickhouse-client`, `psql`) is light and runs
   next to the server.
 - **Failures are results.** Out-of-memory kills, query timeouts (a fixed per-query limit) and
@@ -117,7 +120,7 @@ headline compares Columnite with the **better** of the competitor's two profiles
 | Role | Machine | Notes |
 | --- | --- | --- |
 | Large | `n4a-highcpu-16`: 16 vCPU (Google Axion, Arm), 32 GB | the size of ClickBench's `c6a.4xlarge`; Hyperdisk Balanced data disk sized for ClickBench (500 GB) |
-| Small | 2 vCPU, 2 GB: a custom N4A shape if offered, else `n4a-highcpu-2` with the systems under a combined `memory.max` of 2 GB | 2 GB follows the phase plan; the 1 GB category in the research document belongs to the Phase 5 mixed workload |
+| Small | `n4a-highcpu-2` (2 vCPU, 4 GB), each system container capped at 2 GB (`memory.max`, which also bounds its file cache) | 2 GB follows the phase plan; the 1 GB category in the research document belongs to the Phase 5 mixed workload |
 | Driver | `n4a-highcpu-4` | TPC-C driver only |
 
 - **On-demand VMs.** A round is about 8 hours. Its estimated cost is **under $10**: about
@@ -142,11 +145,14 @@ headline compares Columnite with the **better** of the competitor's two profiles
 
 ### 6. How a round runs
 
-The rig is a set of shell scripts in `testing/bench/`:
+The rig lives in `testing/bench/`:
 
-- **On each VM:** a startup script that runs the comparison groups.
-- **On the maintainer's machine:** a launcher that creates the VMs, waits, and downloads the
-  results.
+- **`bench.py`:** runs the comparison groups on a VM and writes the summary. Python with the
+  standard library only, so a fresh VM needs nothing else; its parsers and summary have unit
+  tests (`test_bench.py`).
+- **`gcp/startup.sh`:** runs on each VM at boot.
+- **`gcp/launch.sh`:** runs on the maintainer's machine. It sets up the project once, creates
+  the VMs of a round, and downloads the results.
 
 The VMs run on their own. Results go to a Cloud Storage bucket in the same region, and a
 generated summary is committed to `testing/bench/results/<round>/`.
@@ -173,8 +179,8 @@ unattended nightly runs make it worth building.
 ## Options considered
 
 - **HammerDB for TPC-C:** rejected; needs PL/pgSQL (section 2).
-- **A Rust orchestrator now:** deferred to Phase 2; shell scripts suffice for a few rounds a
-  year.
+- **A Rust orchestrator now:** deferred to Phase 2. A standard-library Python script is enough
+  for a few rounds a year, and unlike shell it can be unit tested.
 - **Spot by default:** rejected for now; saves a few dollars a round and loses groups.
 - **Local SSD instead of network disk:** network disk is what ClickBench's reference machine
   uses. For TPC-C it makes commit latency the disk's. Revisited with Columnite's first TPC-C
@@ -214,7 +220,7 @@ spot, a Rust tool, three benchmarks). Folded in:
   - the ADR 0014 amendment.
 - **zoom-out:**
   - the purpose of the Phase 0 round;
-  - shell scripts instead of a Rust tool;
+  - a small script instead of a Rust tool (Python rather than shell, for its tests);
   - YCSB deferred;
   - on-demand by default;
   - a stated cost per round and budget amount.

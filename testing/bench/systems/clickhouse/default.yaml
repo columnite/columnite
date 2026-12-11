@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# ClickHouse `default` profile. ClickHouse sizes itself to the machine; the
+# only change is ClickBench's own eager loading, which moves start-up work
+# out of the cold-run timer (clickhouse/install at the pinned ClickBench
+# commit). It changes when work happens, not how much.
+async_load_databases: false
+merge_tree:
+  primary_key_lazy_load: 0
+  columns_and_secondary_indices_sizes_lazy_calculation: 0

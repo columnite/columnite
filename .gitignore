@@ -5,3 +5,6 @@
 /coverage
 .DS_Store
 .claude/
+
+# Python bytecode of the measurement rig
+__pycache__/

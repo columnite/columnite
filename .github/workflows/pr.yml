@@ -98,6 +98,13 @@ jobs:
         with:
           manifest-path: testing/fuzz/Cargo.toml
           command: check bans licenses sources
+      # The measurement rig (ADR 0018) is Python and shell, outside cargo;
+      # its checks are quick, so they ride along with this job.
+      - name: Measurement rig tests
+        working-directory: testing/bench
+        run: |
+          python3 -m unittest -v test_bench
+          shellcheck gcp/*.sh systems/postgresql/tuned.sh
 
   # The single check the branch ruleset requires, so renaming a matrix
   # entry cannot silently drop a requirement.
