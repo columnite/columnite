@@ -90,7 +90,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 
   | Offset | Field | Size | Meaning |
   | --- | --- | --- | --- |
-  | 0 | `checksum` | 4 | CRC32C of bytes 4..page_size |
+  | 0 | `checksum` | 4 | CRC32C of cluster ID, slot number and bytes 4..page_size (P1-A13) |
   | 4 | `type` | 1 | 1 mapping, 3 B+tree inner, 4 B+tree leaf, 5 hot row, 7 system root; 0 invalid; 2 and 6 reserved (free-space, overflow) |
   | 5 | `flags` | 1 | type-specific |
   | 6 | `format` | 2 | format version of this page type |
@@ -104,8 +104,9 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   an LSN is a byte position in the log; a record occupies [start, end); `page_lsn` is the end
   of the last record applied. A record applies to a page if `record.start >= page.page_lsn`.
   A page may be written only when `durable_lsn >= page.page_lsn`.
-- **Read verification:** checksum, non-zero `type`, `page_id` equal to the ID requested
-  (catches misdirected writes). Failure is `XX001`. During redo, pages that analysis found to
+- **Read verification:** checksum for this database and slot (catches pages of another
+  database and misdirected writes, P1-A13), a valid `type`, `page_id` equal to the ID requested
+  (catches a mapping that points at the wrong page). Failure is `XX001`. During redo, pages that analysis found to
   be re-initialised or imaged in the redo range are not read or verified (D M11).
 
 ## P1-D3. Page mapping layer
@@ -416,6 +417,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 | P1-A10 | 5 prefix truncation, merge, bulk load | Deferred | Phase 3 |
 | P1-A11 | 7 overflow pages | Values over 2 KiB are an error | Phase 2 |
 | P1-A12 | 1 read-ahead; Phase 0 `uring` hand-offs (wake queue, `statx` alignment, restriction policy, `MSG_RING`, `openat2`, `TCP_NODELAY`) | Deferred | Phase 3 (workers, scans) |
+| P1-A13 | (new, S4 review of the page format) a sealed page of another database, or of another slot holding the same logical page (copy-on-write branches), passed verification | The page checksum is seeded with the cluster ID and the slot (`docs/format/page.md`, Checksum). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`) chose this over a header tag (no bytes free) and over an opener check alone (misses a single foreign page). Recorded for later steps: the opener requires the cluster IDs of the manifest, the WAL segments and slot 0 to agree, and refuses a never-written slot 0 when a manifest exists (step 4); full page images are resealed at write-back, never copied verbatim (steps 3, 6); WAL record CRCs seeded with cluster ID and timeline is an open question (step 3); "restore as an independent database" mints a new ID and verifies, then reseals, every page (Phase 4); `check` diagnoses a failed checksum by its seed fingerprint (step 11) | Step 2 (done); the rest as listed |
 
 ## Order of work
 
