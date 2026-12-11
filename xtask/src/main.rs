@@ -101,11 +101,26 @@ fn unsafe_violations(root: &Path) -> Result<Vec<Violation>, String> {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(e) => Err(format!("{}: {e}", p.display())),
     };
+    let files = files(root, &["."]).map_err(|e| e.to_string())?;
+    let files: Vec<&Path> = files
+        .iter()
+        .map(|f| f.strip_prefix(".").unwrap_or(f))
+        .collect();
     let mut v = Vec::new();
-    // With dependencies and all features, so that path dependencies outside
-    // the workspaces and optional ones are seen.
-    for manifest in ["Cargo.toml", "testing/fuzz/Cargo.toml"] {
-        let args = ["--locked", "--all-features", "--manifest-path", manifest];
+    // Every manifest in the repository, so that a workspace of its own (like
+    // the fuzz package) cannot be forgotten. The root comes first and covers
+    // most of them. With dependencies and all features, so that path
+    // dependencies outside the workspaces and optional ones are seen.
+    let mut seen = std::collections::BTreeSet::new();
+    let root_manifest = Path::new("Cargo.toml");
+    let manifests = files.iter().filter(|f| f.ends_with("Cargo.toml"));
+    for manifest in std::iter::once(&root_manifest).chain(manifests) {
+        if seen.contains(*manifest) {
+            continue;
+        }
+        seen.insert(manifest.to_path_buf());
+        let path = manifest.display().to_string();
+        let args = ["--locked", "--all-features", "--manifest-path", &path];
         for mut t in targets_from_metadata(&metadata(root, &args)?)? {
             for p in [&mut t.root, &mut t.manifest] {
                 if let Ok(relative) = p.strip_prefix(root) {
@@ -113,10 +128,10 @@ fn unsafe_violations(root: &Path) -> Result<Vec<Violation>, String> {
                 }
             }
             v.extend(check_unsafe(&t, &read(&t.root)?));
+            seen.insert(t.manifest);
         }
     }
-    for f in files(root, &["."]).map_err(|e| e.to_string())? {
-        let f = f.strip_prefix(".").unwrap_or(&f);
+    for f in files {
         // Documents may name the attribute.
         if !(f.starts_with("docs") && f.extension().is_some_and(|e| e == "md")) {
             v.extend(check_no_exported_macro(f, &read(f)?));

@@ -333,11 +333,13 @@ pub fn files(root: &Path, dirs: &[&str]) -> std::io::Result<Vec<PathBuf>> {
             let entry = entry?;
             let path = entry.path();
             let name = entry.file_name();
+            // By name first: `target` may be a symbolic link to another disk.
+            if name == ".git" || (name == "target" && dir.join("Cargo.toml").exists()) {
+                continue;
+            }
             // Symbolic links are not followed: they could form a cycle.
             if entry.file_type()?.is_dir() {
-                if name != ".git" && (name != "target" || !dir.join("Cargo.toml").exists()) {
-                    stack.push(path);
-                }
+                stack.push(path);
             } else {
                 out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
             }
