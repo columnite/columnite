@@ -163,7 +163,8 @@ pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
         return out;
     }
     let checksum = verify_checksum(bytes);
-    match PageHeader::read_from(bytes) {
+    let header = PageHeader::read_from(bytes);
+    match &header {
         Ok(h) => {
             let _ = write!(
                 out,
@@ -185,9 +186,11 @@ pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
         }
         Err(_) => {}
     }
-    let status = match checksum {
-        Ok(()) => "ok".to_owned(),
-        Err(e) => e.to_string(),
+    // `ok` only for what the engine would accept, apart from the page ID,
+    // which only the mapping knows.
+    let status = match (checksum, header) {
+        (Ok(()), Ok(_)) => "ok".to_owned(),
+        (Err(e), _) | (Ok(()), Err(e)) => e.to_string(),
     };
     let _ = writeln!(out, "status: {status}");
     out
@@ -501,7 +504,7 @@ mod dump_tests {
         seal(&mut f[PAGE_SIZE..]);
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f);
         assert!(
-            out.contains("header: invalid page type 2\nstatus: ok"),
+            out.contains("header: invalid page type 2\nstatus: invalid page type 2"),
             "{out}"
         );
         // Damaged file header.

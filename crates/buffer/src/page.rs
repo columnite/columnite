@@ -140,7 +140,8 @@ impl Owner {
     }
 
     /// Decodes the raw header value. The value `INDEX_BIT` alone (index 0)
-    /// is reported as index 0, which no index has.
+    /// is reported as index 0, which no index has; [`PageHeader::read_from`]
+    /// rejects it.
     pub const fn kind(self) -> OwnerKind {
         if self.0 == 0 {
             OwnerKind::System
@@ -221,8 +222,8 @@ impl PageHeader {
     /// Reads the header of `page` without verifying its checksum or ID.
     ///
     /// # Errors
-    /// [`PageError::WrongSize`], [`PageError::BadType`] or
-    /// [`PageError::UnknownFormat`].
+    /// [`PageError::WrongSize`], [`PageError::BadType`],
+    /// [`PageError::UnknownFormat`] or [`PageError::BadOwner`].
     pub fn read_from(page: &[u8]) -> Result<Self, PageError> {
         if page.len() != PAGE_SIZE {
             return Err(PageError::WrongSize(page.len()));
@@ -232,13 +233,17 @@ impl PageHeader {
         if format != PAGE_FORMAT {
             return Err(PageError::UnknownFormat { page_type, format });
         }
+        let owner = u32_at(page, 24);
+        if owner == INDEX_BIT {
+            return Err(PageError::BadOwner(owner));
+        }
         Ok(Self {
             page_type,
             flags: page[5],
             format,
             page_lsn: Lsn::new(u64_at(page, 8)),
             page_id: PageId::new(u64_at(page, 16)),
-            owner: Owner(u32_at(page, 24)),
+            owner: Owner(owner),
             count: u16_at(page, 28),
             free: u16_at(page, 30),
         })
@@ -354,7 +359,8 @@ impl FileHeader {
     /// # Errors
     /// [`PageError::WrongSize`], [`PageError::NeverWritten`],
     /// [`PageError::BadMagic`], [`PageError::Checksum`],
-    /// [`PageError::UnknownFileFormat`] or [`PageError::PageSize`].
+    /// [`PageError::UnknownFileFormat`], [`PageError::PageSize`] or
+    /// [`PageError::FileHeaderPadding`].
     pub fn decode(slot: &[u8]) -> Result<Self, PageError> {
         if slot.len() != PAGE_SIZE {
             return Err(PageError::WrongSize(slot.len()));
@@ -377,6 +383,9 @@ impl FileHeader {
         let size = u32_at(slot, 12);
         if size as usize != PAGE_SIZE {
             return Err(PageError::PageSize(size));
+        }
+        if slot[FILE_HEADER_LEN..].iter().any(|&b| b != 0) {
+            return Err(PageError::FileHeaderPadding);
         }
         let mut cluster_id = [0u8; 16];
         cluster_id.copy_from_slice(&slot[16..32]);
@@ -401,6 +410,10 @@ pub enum PageError {
     },
     /// The type byte is 0, reserved or unknown.
     BadType(u8),
+    /// The owner field holds index ID 0, which no index has.
+    BadOwner(u32),
+    /// Bytes 36.. of slot 0 are not zero.
+    FileHeaderPadding,
     /// The page type's format version is not one this release reads.
     UnknownFormat {
         /// The page's type.
@@ -433,6 +446,8 @@ impl fmt::Display for PageError {
                 "checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
             ),
             Self::BadType(t) => write!(f, "invalid page type {t}"),
+            Self::BadOwner(o) => write!(f, "invalid owner {o:#010x}"),
+            Self::FileHeaderPadding => f.write_str("file header padding is not zero"),
             Self::UnknownFormat { page_type, format } => {
                 write!(f, "unknown {} page format {format}", page_type.name())
             }
@@ -581,6 +596,13 @@ mod tests {
         assert_eq!(Owner::index(IndexId::new(0)), None);
         assert_eq!(Owner::index(IndexId::new(u32::MAX)), None);
         assert_eq!(Owner(INDEX_BIT).kind(), OwnerKind::Index(IndexId::new(0)));
+        let mut p = sealed(&sample());
+        p[24..28].copy_from_slice(&INDEX_BIT.to_le_bytes());
+        seal(&mut p);
+        assert_eq!(
+            verify(&p, sample().page_id),
+            Err(PageError::BadOwner(INDEX_BIT))
+        );
     }
 
     #[test]
@@ -627,6 +649,9 @@ mod tests {
             FileHeader::decode(&reseal(bad)),
             Err(PageError::UnknownFileFormat(2))
         );
+        let mut bad = slot.clone();
+        bad[PAGE_SIZE - 1] = 1;
+        assert_eq!(FileHeader::decode(&bad), Err(PageError::FileHeaderPadding));
         let mut bad = slot;
         bad[12..16].copy_from_slice(&8192u32.to_le_bytes());
         assert_eq!(
@@ -654,6 +679,8 @@ mod tests {
                 found: PageId::new(2),
             },
             PageError::BadMagic,
+            PageError::BadOwner(INDEX_BIT),
+            PageError::FileHeaderPadding,
             PageError::UnknownFileFormat(2),
             PageError::PageSize(1),
         ];
