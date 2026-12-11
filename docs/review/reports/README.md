@@ -54,6 +54,14 @@ recorded. The conditions of ADR 0015 are met for the `unsafe` code in `columnite
 
 Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundness issue).
 
+## CRC32C hardware path in `columnite-base` (ADR 0019)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-11 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `7f2b375` | `7f2b375` | yes | yes | 0 | `reject` | [lens A](2026-12-11-claude-opus-5.5-crc32c-lens-a.md) | F1 fixed in `a60be79`: `cargo xtask check-unsafe` (in `ci`) confines lifting `unsafe_code` to `crc32c.rs`, once, with at most two blocks; ADR 0019 §3 corrected. F2 fixed: the differential test fails when the hardware path is not taken (mutation `crc` → `sve2` now fails it). F3: nightly Miri runs the crc32c tests with isolation off; the Miri claims are corrected. The edge-register test is kept |
+
+**S4 status:** not met. Lens B (another model family) and a lens A follow-up of the fixes are pending.
+
 ## Maintainer checklist, per report
 
 - [ ] Independence is recorded: fresh session, own checkout, the prompt passed verbatim, and the
