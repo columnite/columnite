@@ -31,14 +31,14 @@ The repository is a single Cargo workspace. Crates are split into five layers, a
 
 ```mermaid
 ---
-title: "Dependencies only flow down: five layers, 25 crates"
+title: "Dependencies only flow down: five layers, 26 crates"
 ---
 flowchart TB
     L4["<b>L4 · Endpoints</b> — client-facing surfaces<br/>pgwire · http · embedded · server"]
     L3["<b>L3 · Session and gems</b> — session state, plan cache, gem registry<br/>session · gem-api · gem-host"]
     L2["<b>L2 · Query</b> — from SQL text to result<br/>parser · plan · binder · optimizer · functions · exec"]
     L1["<b>L1 · Storage</b> — persistent data and transactions<br/>buffer · wal · btree · encoding · hot · cold · txn · storage · catalog"]
-    L0["<b>L0 · Foundation</b> — system calls, clocks and randomness only inside sys<br/>base · sys · types"]
+    L0["<b>L0 · Foundation</b> — system calls, clocks and randomness only inside sys<br/>crc32c · base · sys · types"]
     L4 --> L3 --> L2 --> L1 --> L0
     style L0 fill:#e3eefb,stroke:#2a74d5
 ```
@@ -50,7 +50,7 @@ The highlighted bottom layer carries the project's testability: everything that 
 ├─ Cargo.toml              # workspace, shared lints and build profiles
 ├─ rust-toolchain.toml     # pinned compiler version
 ├─ deny.toml               # license and security policy (cargo-deny)
-├─ crates/                 # 25 core crates (table below)
+├─ crates/                 # 26 core crates (table below)
 ├─ gems/                   # analytics, agent, vector, realtime, search
 ├─ testing/
 │  ├─ sim/                 # deterministic simulation runner and checkers
@@ -67,7 +67,8 @@ The highlighted bottom layer carries the project's testability: everything that 
 
 | Crate | Layer | Responsibility | May depend on |
 | --- | --- | --- | --- |
-| `columnite-base` | L0 | Identifier types (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), error skeleton, configuration, memory budget, CRC32C, metric counters. Does no I/O. | none |
+| `columnite-crc32c` | L0 | CRC32C checksums with the CPU's instructions and a software fallback. Separate because it needs `unsafe` ([ADR 0019](../adr/0019-hardware-crc32c.md)). | none |
+| `columnite-base` | L0 | Identifier types (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), error skeleton, configuration, memory budget, metric counters; re-exports crc32c. Does no I/O. | crc32c |
 | `columnite-sys` | L0 | `Clock`, `Rng`, `Disk`, `Net`, `Executor` interfaces; `uring` and `sim` backends. The only crate allowed to make system calls. The object storage interface and the S3-compatible client also live here. | base |
 | `columnite-types` | L0 | SQL types, `Datum`, `Vector`, schema, sortable key encoding | base |
 | `columnite-buffer` | L1 | Page pool, optimistic latch, eviction, read-ahead, logical-to-physical page mapping | base, sys |
@@ -599,7 +600,7 @@ The GUI and the pay-as-you-go service are deferred to after 1.0, but the four co
 
 | Component | License | Location |
 | --- | --- | --- |
-| Server core (24 crates other than `columnite-gem-api`) and official gems | AGPL-3.0 | `crates/`, `gems/` |
+| Server core (25 crates other than `columnite-gem-api`) and official gems | AGPL-3.0 | `crates/`, `gems/` |
 | Gem interface and gem SDK | Apache-2.0 | `crates/gem-api/`, `sdk/gem/` |
 | Drivers and client SDKs (including realtime clients) | Apache-2.0 | Separate repositories |
 | Protocol, format and SQL documents | Apache-2.0 | `docs/` |
@@ -639,7 +640,7 @@ Most rules are enforced by tooling; a rule that cannot be enforced by tooling is
 
 | No | Rule |
 | --- | --- |
-| C1 | `unsafe` is allowed only in `columnite-sys`, `columnite-buffer`, the `columnite-encoding` and `columnite-exec` kernels, and `columnite-gem-host`; in `columnite-base`, only the call into the CPU's CRC32C instructions ([ADR 0019](../adr/0019-hardware-crc32c.md)). Other crates carry `#![forbid(unsafe_code)]`. |
+| C1 | `unsafe` is allowed only in `columnite-sys`, `columnite-crc32c` ([ADR 0019](../adr/0019-hardware-crc32c.md)), `columnite-buffer`, the `columnite-encoding` and `columnite-exec` kernels, and `columnite-gem-host`. Every target (library, binary, test, benchmark) of every crate that contains none carries `#![forbid(unsafe_code)]`; `cargo xtask check-unsafe` requires it. |
 | C2 | Above every `unsafe` block there is a `// SAFETY:` comment explaining why it is safe, and a test that runs it under Miri. |
 | C3 | Every error arising from user input or the environment is returned via `Result`. `unwrap` and `expect` are forbidden in production code. |
 | C4 | A violation of an internal invariant stops the process with `assert!` (`panic = abort`). Continuing with corrupted state is worse than data loss; recovery is the most tested path. Expensive checks become `debug_assert!`. |

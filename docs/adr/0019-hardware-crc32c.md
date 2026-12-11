@@ -1,7 +1,7 @@
-# ADR 0019: Hardware CRC32C in `columnite-base` (amends rule C1)
+# ADR 0019: Hardware CRC32C in its own crate (amends rule C1)
 
 - **Status:** Accepted
-- **Date:** 2026-12-11
+- **Date:** 2026-12-11; decision 3 revised 2026-12-12 after the S4 reviews
 - **Source:** [ADR 0012](0012-crc32c-software-first.md), which planned this step for Phase 1;
   Phase 1 decision P1-D1 in [Phase 1 decisions](../design/05-phase-1-decisions.md)
 
@@ -23,18 +23,26 @@ base -- crc32c`, criterion, release profile):
 
 ## Decision
 
-1. `columnite-base/src/crc32c.rs` uses the CPU instructions when the CPU reports them at run
+1. The crate `columnite-crc32c` uses the CPU instructions when the CPU reports them at run
    time (`is_x86_feature_detected!("sse4.2")`, `is_aarch64_feature_detected!("crc")`), and the
    software path otherwise and under Miri.
 2. The instructions run inside `#[target_feature]` functions, where Rust 1.98 makes them safe
    to call. The only `unsafe` is entering those functions: one call per architecture, directly
    after the feature check, each with a `// SAFETY:` comment.
-3. **Rule C1 is amended:** `columnite-base` may contain `unsafe` in the private `crc32c::hw`
-   module only. The crate changes from `#![forbid(unsafe_code)]` to `#![deny(unsafe_code)]`
-   with `#[allow(unsafe_code)]` on that module. Because `deny` (unlike `forbid`) can be lifted
-   again by any `allow`, `cargo xtask check-unsafe` (part of `ci`) enforces the boundary: only
-   `crc32c.rs` may lift the lint, exactly once, with at most two `unsafe` blocks. (Found by
-   the S4 review: the attribute alone did not make `unsafe` elsewhere a compile error.)
+3. **Rule C1 is amended: CRC32C is a crate of its own**, `columnite-crc32c` (L0, no
+   dependencies), which `columnite-base` re-exports as `columnite_base::crc32c`. The new crate
+   is the only addition to the crates that may contain `unsafe`; inside it, `deny(unsafe_code)`
+   is lifted for the private module `hw` only. `columnite-base` keeps
+   `#![forbid(unsafe_code)]`, which no `allow` further in can lift.
+   - `cargo xtask check-unsafe` (part of `ci`) requires `#![forbid(unsafe_code)]` as the first
+     line after the comments in the root file of every target (library, binary, test,
+     benchmark, build script) of every local package, except `columnite-sys` and
+     `columnite-crc32c`. The compiler does the rest.
+   - The lint does not report `unsafe` in the expansion of another crate's macro (verified on
+     1.98.1). The check therefore refuses exported macros in the two crates with `unsafe`, and
+     procedural macro crates.
+   - Not covered: macros of external dependencies, which rule C7 keeps few and reviewed, and
+     doctests, which are not product code.
 4. **C2 substitute**, as ADR 0012 prescribed. The hardware path is compiled out under Miri, so
    Miri (nightly) checks the software path only. A
    test compares the hardware and software paths for every length from 0 to 3×4096+64 at every
@@ -54,14 +62,28 @@ base -- crc32c`, criterion, release profile):
 - **Compile-time feature only** (`-C target-feature`): safe with no `unsafe`, but would drop
   CPUs without SSE4.2 or require separate builds. Rejected; detection is a cached atomic load.
 
+- **The module inside `columnite-base`**, with `deny(unsafe_code)`, one `allow`, and a scan of
+  the sources for other uses. This was the first version. Each S4 review found ways past the
+  scan with a green CI: a second `allow`, then a comment inside `unsafe /* */ {`, an attribute
+  over several lines, a directory named `target`. A text scan has to know every spelling;
+  `forbid` does not.
+- **The function in `columnite-sys`**, which already contains `unsafe`. Rejected: `sys` holds
+  dozens of system-call sites, and a pure function there would lose its small unit of review.
+- **`unsafe_code = "forbid"` in the workspace lints.** It reaches every target, but a crate
+  cannot override one inherited lint, so each crate with `unsafe` would copy the whole table.
+
 ## Consequences
 
-Page and WAL checksums cost about 1.4 µs per 16 KiB page. `columnite-base` is no longer
-`forbid(unsafe_code)`; the amendment is confined to one private module, and its S4 reviews
-(ADR 0015) cover the two `unsafe` calls.
+Page and WAL checksums cost about 1.4 µs per 16 KiB page. The server has 26 crates. The S4
+reviews (ADR 0015) cover the two `unsafe` calls and the check; a new `unsafe` call in
+`columnite-crc32c` is a change to reviewed code and needs a new review.
 
 ## EGM review
 
 The design was reviewed with ADR 0012 (`egm-design`, `egm-inventive-catalyst`,
 `egm-zoom-out`), which fixed the shape implemented here, including the differential test as
 the C2 substitute. The implementation is reviewed with the Phase 1 decisions (P1-D1).
+
+Decision 3 was revised after EGM review (`egm-design`, `egm-zoom-out`,
+`egm-codebase-details`). They asked for the macro gap to be closed, for path dependencies
+outside the workspace and the fuzz package to be checked, and for a check that needs no parser.

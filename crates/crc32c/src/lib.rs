@@ -14,13 +14,17 @@
 //!
 //! # Examples
 //! ```
-//! use columnite_base::crc32c::{crc32c, crc32c_append};
+//! use columnite_crc32c::{crc32c, crc32c_append};
 //! // RFC 3720 test vector: 32 bytes of zeros.
 //! assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
 //! // Incremental computation equals one-shot computation.
 //! let whole = crc32c(b"hello world");
 //! assert_eq!(crc32c_append(crc32c(b"hello "), b"world"), whole);
 //! ```
+
+// Only `hw` lifts this. Every other crate is kept free of `unsafe` by
+// `#![forbid(unsafe_code)]`, which `cargo xtask check-unsafe` requires.
+#![deny(unsafe_code)]
 
 /// Reflected Castagnoli polynomial.
 const POLY: u32 = 0x82F6_3B78;
@@ -174,7 +178,7 @@ mod hw {
 ///
 /// # Examples
 /// ```
-/// use columnite_base::crc32c::{crc32c, Crc32c};
+/// use columnite_crc32c::{crc32c, Crc32c};
 /// let mut h = Crc32c::new();
 /// h.update(b"page ");
 /// h.update(b"body");
@@ -320,7 +324,7 @@ mod tests {
         let regs = [0u32, 1, u32::MAX, u32::MAX - 1, 0x8000_0000, 0x7FFF_FFFF];
         // Miri interprets every step, so it samples the short lengths only.
         let (lens, starts, pieces): (Vec<usize>, usize, usize) = if cfg!(miri) {
-            ((0..=41).step_by(8).collect(), 7, 4)
+            ((0..=41).step_by(9).collect(), 7, 4)
         } else {
             ((0..=41).chain(4087..=4105).collect(), 1, 1)
         };
@@ -434,7 +438,7 @@ mod tests {
         // the 64-byte boundary with every tail.
         let lengths: Vec<usize> = (0..=33).chain(55..=73).collect();
         // Miri interprets every step, so it samples the starts and lengths.
-        let (start_step, len_step) = if cfg!(miri) { (5, 7) } else { (1, 1) };
+        let (start_step, len_step) = if cfg!(miri) { (5, 3) } else { (1, 1) };
         for start in (0..16).step_by(start_step) {
             for &len in lengths.iter().step_by(len_step) {
                 let slice = &buf[start..start + len];
@@ -494,13 +498,43 @@ mod tests {
         }
     }
 
+    /// Review (lens A follow-up): the register update is linear over GF(2) in (register, data),
+    /// so agreement on every single-bit basis vector, plus zero, is agreement
+    /// on all 2^(32 + 8·len) inputs of that length. Every tail length is
+    /// covered after zero to four 8-byte chunks, through `hw::update` only.
+    #[test]
+    #[cfg(not(miri))]
+    fn hardware_agrees_on_the_whole_linear_basis() {
+        let mut compared = 0u32;
+        for len in 0..40usize {
+            let mut data = vec![0u8; len];
+            let mut check = |reg: u32, data: &[u8]| {
+                let got = hw::update(reg, data).expect("hardware path not taken");
+                assert_eq!(got, reference_update(reg, data), "reg {reg:#x} {data:?}");
+                compared += 1;
+            };
+            check(0, &data);
+            for bit in 0..32 {
+                check(1 << bit, &data);
+            }
+            for bit in 0..8 * len {
+                data[bit / 8] = 1 << (bit % 8);
+                check(0, &data);
+                data[bit / 8] = 0;
+            }
+        }
+        assert_eq!(compared, 40 * 33 + 8 * (39 * 40 / 2));
+    }
+
     proptest! {
         // No failure file: under Miri, reading the working directory needs
         // isolation off. Fewer cases under Miri, which is slow.
         #![proptest_config(ProptestConfig {
-            failure_persistence: None,
-            cases: if cfg!(miri) { 16 } else { 256 },
-            ..ProptestConfig::default()
+            ..if cfg!(miri) {
+                ProptestConfig { failure_persistence: None, cases: 16, ..ProptestConfig::default() }
+            } else {
+                ProptestConfig::default()
+            }
         })]
 
         #[test]

@@ -9,6 +9,8 @@
 //!   failing seed is reported instead of aborting the run.
 //! * [`Failure::regression_line`] — the format of `regressions.txt` (rule T2).
 
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod determinism;
 pub mod durability;

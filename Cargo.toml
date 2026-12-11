@@ -16,6 +16,7 @@ repository = "https://github.com/columnite/columnite"
 
 [workspace.dependencies]
 # Internal crates (layer order, see docs/design/02-architecture-and-rules.md).
+columnite-crc32c = { path = "crates/crc32c" }
 columnite-base = { path = "crates/base" }
 columnite-sys = { path = "crates/sys" }
 columnite-types = { path = "crates/types" }

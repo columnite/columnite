@@ -2,14 +2,16 @@
 
 //! `cargo xtask <command>`: see the library docs for the command list.
 
+#![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::print_stdout, clippy::print_stderr)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use xtask::{
-    Violation, check_layers, check_spdx, check_unsafe, coverage_args, packages_from_metadata,
-    portable_coverage_args, rust_files,
+    UNSAFE_CRATES, Violation, check_layers, check_spdx, check_unsafe, check_unsafe_crate,
+    coverage_args, packages_from_metadata, portable_coverage_args, rust_files,
+    targets_from_metadata,
 };
 
 const USAGE: &str =
@@ -21,7 +23,7 @@ fn main() -> ExitCode {
     let ok = match cmd.as_str() {
         "check-layers" => layers(&root),
         "check-spdx" => spdx(&root),
-        "check-unsafe" => unsafe_exceptions(&root),
+        "check-unsafe" => unsafe_code(&root),
         "coverage" => cargo(&root, &coverage_args()),
         "ci" => ci(&root),
         "docker-test" => docker_test(&root),
@@ -48,26 +50,25 @@ fn report(name: &str, violations: &[Violation]) -> bool {
     false
 }
 
-fn layers(root: &Path) -> bool {
+fn metadata(root: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new(env!("CARGO"))
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .args(["metadata", "--format-version", "1"])
+        .args(args)
         .current_dir(root)
-        .output();
-    let json = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Ok(o) => {
-            eprintln!(
-                "cargo metadata failed: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-            return false;
-        }
-        Err(e) => {
-            eprintln!("cannot run cargo metadata: {e}");
-            return false;
-        }
-    };
-    match packages_from_metadata(&json) {
+        .output()
+        .map_err(|e| format!("cannot run cargo metadata: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+fn layers(root: &Path) -> bool {
+    match metadata(root, &["--no-deps"]).and_then(|json| packages_from_metadata(&json)) {
         Ok(pkgs) => report("check-layers", &check_layers(&pkgs)),
         Err(e) => {
             eprintln!("check-layers: {e}");
@@ -94,22 +95,36 @@ fn spdx(root: &Path) -> bool {
     report("check-spdx", &violations)
 }
 
-fn unsafe_exceptions(root: &Path) -> bool {
-    let files = match rust_files(root, &["crates", "testing", "tools", "xtask"]) {
-        Ok(f) => f,
+/// Gathers the input of [`check_unsafe`] and [`check_unsafe_crate`].
+fn unsafe_violations(root: &Path) -> Result<Vec<Violation>, String> {
+    // With dependencies, so that a path dependency outside the workspace is
+    // seen. The fuzz workspace is separate and has only its own package.
+    let mut targets = targets_from_metadata(&metadata(root, &["--locked"])?)?;
+    let fuzz = ["--no-deps", "--manifest-path", "testing/fuzz/Cargo.toml"];
+    targets.extend(targets_from_metadata(&metadata(root, &fuzz)?)?);
+    let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let mut v = Vec::new();
+    for t in &targets {
+        v.extend(check_unsafe(t, &read(&t.root)?));
+        if UNSAFE_CRATES.contains(&t.package.as_str())
+            && let Some(dir) = t.root.parent()
+        {
+            for f in rust_files(dir, &["."]).map_err(|e| e.to_string())? {
+                v.extend(check_unsafe_crate(&dir.join(&f), &read(&dir.join(&f))?));
+            }
+        }
+    }
+    Ok(v)
+}
+
+fn unsafe_code(root: &Path) -> bool {
+    match unsafe_violations(root) {
+        Ok(v) => report("check-unsafe", &v),
         Err(e) => {
             eprintln!("check-unsafe: {e}");
-            return false;
+            false
         }
-    };
-    let violations: Vec<Violation> = files
-        .iter()
-        .flat_map(|f| match std::fs::read_to_string(root.join(f)) {
-            Ok(text) => check_unsafe(f, &text),
-            Err(e) => vec![Violation(format!("{}: {e}", f.display()))],
-        })
-        .collect();
-    report("check-unsafe", &violations)
+    }
 }
 
 fn cargo(root: &Path, args: &[String]) -> bool {
@@ -179,7 +194,7 @@ fn ci(root: &Path) -> bool {
     }
     layers(root)
         && spdx(root)
-        && unsafe_exceptions(root)
+        && unsafe_code(root)
         && cargo(root, &coverage_args())
         && cargo(root, &portable_coverage_args())
 }

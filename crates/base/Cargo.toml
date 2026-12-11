@@ -15,6 +15,7 @@ layer = "L0"
 workspace = true
 
 [dependencies]
+columnite-crc32c = { workspace = true }
 
 [target.'cfg(loom)'.dependencies]
 loom = { workspace = true }

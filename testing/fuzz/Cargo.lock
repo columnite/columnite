@@ -36,6 +36,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "columnite-base"
+version = "0.0.1"
+dependencies = [
+ "columnite-crc32c",
+ "loom",
+]
+
+[[package]]
+name = "columnite-crc32c"
+version = "0.0.1"
+
+[[package]]
+name = "columnite-fuzz"
+version = "0.0.0"
+dependencies = [
+ "columnite-base",
+ "libfuzzer-sys",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -72,21 +92,6 @@ checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
  "getrandom",
  "libc",
-]
-
-[[package]]
-name = "columnite-base"
-version = "0.0.1"
-dependencies = [
- "loom",
-]
-
-[[package]]
-name = "columnite-fuzz"
-version = "0.0.0"
-dependencies = [
- "columnite-base",
- "libfuzzer-sys",
 ]
 
 [[package]]

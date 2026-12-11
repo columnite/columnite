@@ -1,4 +1,4 @@
-# Review brief: the CRC32C instructions in `columnite-base`
+# Review brief: the CRC32C instructions (`columnite-crc32c`)
 
 The brief for the S4 reviews of the only `unsafe` code outside `columnite-sys` and
 `columnite-buffer` ([ADR 0019](../adr/0019-hardware-crc32c.md)). Reviewers get the
@@ -6,11 +6,11 @@ The brief for the S4 reviews of the only `unsafe` code outside `columnite-sys` a
 
 ## Scope
 
-- `crates/base/src/crc32c.rs`: the `hw` module (two `unsafe` calls, one per architecture, into
+- `crates/crc32c/src/lib.rs`: the `hw` module (two `unsafe` calls, one per architecture, into
   `#[target_feature]` functions), `update`, `update_soft`, and the tests.
-- `crates/base/src/lib.rs`: `#![deny(unsafe_code)]` and how the exception is scoped.
-- `xtask/src/lib.rs`: `check_unsafe` and `UNSAFE_EXCEPTIONS`, which `cargo xtask ci` runs to
-  keep the exception to `crc32c.rs`.
+- `xtask/src/lib.rs`: `check_unsafe`, `check_unsafe_crate`, `targets_from_metadata` and
+  `rust_files`; `xtask/src/main.rs`: `unsafe_violations`. They keep `unsafe` out of every other
+  crate (ADR 0019, decision 3).
 - Documents you may read: ADR 0019 and ADR 0012 (the author's claims).
 
 Every CRC32C in Columnite's persistent formats goes through this code; a wrong value is
@@ -20,8 +20,8 @@ silent data loss (a valid page rejected) or a missed corruption.
 
 1. Is each `unsafe` call reached only when the CPU supports every feature its callee is
    compiled with (`crc` on AArch64, `sse4.2` on x86-64)?
-2. Can any build (other target, `miri`, a missing feature detection macro) compile the hardware
-   path without the run-time check, or fail to compile?
+2. Does every build that compiles the hardware path keep the run-time check, and does every
+   supported target (decision K2; also macOS, and any target under `miri`) compile?
 3. Does the hardware path compute exactly the reflected Castagnoli register update of
    `update_soft` for every length, alignment and starting value, including the x86-64 truncation
    from the 64-bit instruction result?
@@ -29,9 +29,9 @@ silent data loss (a valid page rejected) or a missed corruption.
    `append(crc(a), b) == crc(a ++ b)`) on both paths?
 5. Is the differential test able to fail? On which runners does it run, and would it silently
    pass on a CPU without the instructions?
-6. Is `unsafe` impossible elsewhere in `columnite-base` without failing `cargo xtask ci`
-   (`deny`, the one `allow`, and `cargo xtask check-unsafe`), as ADR 0019 claims? Can the check
-   be evaded by a form it does not recognise?
+6. Does `cargo xtask ci` fail for every way of putting `unsafe` code into a local package other
+   than `columnite-sys` and `columnite-crc32c`, apart from the gaps ADR 0019 names (macros of
+   external dependencies, doctests)?
 7. Is the run-time detection cheap enough for the hot path, and free of global mutable state of
    Columnite's own (rule M7)?
 
@@ -39,10 +39,10 @@ silent data loss (a valid page rejected) or a missed corruption.
 
 ## How to try to break it
 
-- Tests go in the `tests` module of `crates/base/src/crc32c.rs`.
-- Commands: `cargo test -p columnite-base crc32c` (the development machine is AArch64);
-  x86-64 and AArch64 Linux: `sh docker/test.sh cargo nextest run -p columnite-base`;
-  Miri: `cargo +nightly miri test -p columnite-base crc32c`; the unsafe check:
+- Tests go in the `tests` module of `crates/crc32c/src/lib.rs` and of `xtask/src/lib.rs`.
+- Commands: `cargo test -p columnite-crc32c` (the development machine is AArch64);
+  x86-64 and AArch64 Linux: `sh docker/test.sh cargo nextest run -p columnite-crc32c`;
+  Miri: `cargo +nightly miri test -p columnite-crc32c --lib`; the unsafe check:
   `cargo xtask check-unsafe`.
 - Ideas: lengths around multiples of 8, unaligned starts, a non-zero starting register across
   many `append` splits, `u32::MAX` registers, comparing against the bit-at-a-time `reference`.

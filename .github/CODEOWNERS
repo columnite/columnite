@@ -12,4 +12,5 @@
 /rust-toolchain.toml @hasan-muzak
 /testing/sim/regressions.txt @hasan-muzak
 /crates/base/ @hasan-muzak
+/crates/crc32c/ @hasan-muzak
 /crates/sys/ @hasan-muzak
