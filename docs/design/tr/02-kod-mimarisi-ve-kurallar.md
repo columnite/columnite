@@ -637,7 +637,7 @@ Kuralların çoğu araçla zorlanır; araçla zorlanamayan kural incelemede aran
 
 | No | Kural |
 | --- | --- |
-| C1 | `unsafe` yalnızca `columnite-sys`, `columnite-buffer`, `columnite-encoding`, `columnite-exec` çekirdekleri ve `columnite-gem-host` içinde serbesttir. Diğer crate'ler `#![forbid(unsafe_code)]` taşır. |
+| C1 | `unsafe` yalnızca `columnite-sys`, `columnite-buffer`, `columnite-encoding`, `columnite-exec` çekirdekleri ve `columnite-gem-host` içinde serbesttir; `columnite-base` içinde yalnızca CPU'nun CRC32C komutlarına giriş çağrısı ([ADR 0019](../../adr/0019-hardware-crc32c.md)). Diğer crate'ler `#![forbid(unsafe_code)]` taşır. |
 | C2 | Her `unsafe` bloğunun üstünde neden güvenli olduğunu anlatan `// SAFETY:` yorumu ve onu Miri altında çalıştıran bir test bulunur. |
 | C3 | Kullanıcı girdisinden veya ortamdan doğan her hata `Result` ile döner. Üretim kodunda `unwrap` ve `expect` yasaktır. |
 | C4 | İç değişmezin ihlali `assert!` ile süreci durdurur (`panic = abort`). Bozuk durumla devam etmek veri kaybından kötüdür; kurtarma en çok sınanan yoldur. Pahalı denetimler `debug_assert!` olur. |

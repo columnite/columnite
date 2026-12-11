@@ -3,15 +3,14 @@
 //! CRC32C (Castagnoli) checksums.
 //!
 //! Every persistent format (pages, WAL records, cold blocks, manifest) carries
-//! a CRC32C (rule M5). This module is the portable, safe implementation:
-//! slicing-by-8 with lookup tables built at compile time (8 KiB of static
-//! data, no runtime initialisation).
+//! a CRC32C (rule M5). Two implementations compute the same function:
 //!
-//! A hardware-accelerated path (SSE4.2 / `ARMv8` CRC instructions) is
-//! deliberately deferred to Phase 1, where the WAL and buffer pool are its
-//! first users and the choice is made by measurement; see
-//! `docs/design/04-phase-0-decisions.md`, D1. This implementation stays as the
-//! reference oracle for it.
+//! - the CPU's CRC32C instructions (SSE4.2 on x86-64, the CRC extension on
+//!   `AArch64`), used when the CPU has them; the only `unsafe` in this crate is
+//!   the one call that enters them after the feature check (ADR 0012, ADR 0019);
+//! - a portable slicing-by-8 with lookup tables built at compile time (8 KiB of
+//!   static data), used on other CPUs and under Miri, and kept as the oracle the
+//!   hardware path is tested against.
 //!
 //! # Examples
 //! ```
@@ -82,9 +81,18 @@ pub fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
     !update(!crc, data)
 }
 
-/// Updates the raw (pre-inverted) CRC register.
+/// Updates the raw (pre-inverted) CRC register, with the CPU's instructions
+/// when it has them.
 #[inline]
-fn update(mut reg: u32, data: &[u8]) -> u32 {
+fn update(reg: u32, data: &[u8]) -> u32 {
+    match hw::update(reg, data) {
+        Some(reg) => reg,
+        None => update_soft(reg, data),
+    }
+}
+
+/// The portable implementation of [`update`].
+fn update_soft(mut reg: u32, data: &[u8]) -> u32 {
     let (chunks, rest) = data.as_chunks::<8>();
     for c in chunks {
         let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ reg;
@@ -102,6 +110,63 @@ fn update(mut reg: u32, data: &[u8]) -> u32 {
         reg = (reg >> 8) ^ TABLES[0][((reg ^ u32::from(b)) & 0xFF) as usize];
     }
     reg
+}
+
+/// The hardware path. Each function processes 8 bytes per instruction and the
+/// tail byte by byte; the instructions compute exactly the reflected Castagnoli
+/// CRC register update that [`update_soft`] computes with tables.
+#[allow(unsafe_code)] // ADR 0019: one call per architecture, after the CPU check
+mod hw {
+    /// Updates `reg` with the CPU's CRC32C instructions, or returns `None` if
+    /// the CPU lacks them (or under Miri, which cannot run them).
+    #[inline]
+    pub(super) fn update(reg: u32, data: &[u8]) -> Option<u32> {
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: `update_aarch64` only requires the `crc` target feature,
+            // which the CPU was just reported to support.
+            return Some(unsafe { update_aarch64(reg, data) });
+        }
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            // SAFETY: `update_x86_64` only requires the `sse4.2` target
+            // feature, which the CPU was just reported to support.
+            return Some(unsafe { update_x86_64(reg, data) });
+        }
+        let _ = (reg, data);
+        None
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    #[target_feature(enable = "crc")]
+    fn update_aarch64(mut reg: u32, data: &[u8]) -> u32 {
+        use std::arch::aarch64::{__crc32cb, __crc32cd};
+        let (chunks, rest) = data.as_chunks::<8>();
+        for c in chunks {
+            reg = __crc32cd(reg, u64::from_le_bytes(*c));
+        }
+        for &b in rest {
+            reg = __crc32cb(reg, b);
+        }
+        reg
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "sse4.2")]
+    fn update_x86_64(reg: u32, data: &[u8]) -> u32 {
+        use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+        let (chunks, rest) = data.as_chunks::<8>();
+        let mut wide = u64::from(reg);
+        for c in chunks {
+            wide = _mm_crc32_u64(wide, u64::from_le_bytes(*c));
+        }
+        #[allow(clippy::cast_possible_truncation)] // the instruction yields 32 bits
+        let mut reg = wide as u32;
+        for &b in rest {
+            reg = _mm_crc32_u8(reg, b);
+        }
+        reg
+    }
 }
 
 /// Streaming CRC32C hasher for data that arrives in pieces.
@@ -185,6 +250,42 @@ mod tests {
         h.update(b"6789");
         assert_eq!(h.finish(), 0xE306_9283);
         assert_eq!(Crc32c::default().finish(), 0);
+    }
+
+    /// ADR 0012's substitute for Miri: the hardware path equals the software
+    /// path for every length up to 3×4096+64 at every start alignment up to 64,
+    /// with a non-trivial starting register.
+    #[test]
+    #[cfg_attr(miri, ignore)] // Miri cannot run the instructions
+    fn hardware_equals_software_for_every_length_and_alignment() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let data: Vec<u8> = (0..3 * 4096 + 64 + 64)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()[0]
+            })
+            .collect();
+        let Some(_) = hw::update(0, &[]) else {
+            return; // this CPU has no CRC32C instructions
+        };
+        for start in 0..64 {
+            for len in 0..=3 * 4096 + 64 {
+                let s = &data[start..start + len];
+                let reg = 0xDEAD_BEEF ^ u32::try_from(len).unwrap();
+                assert_eq!(
+                    hw::update(reg, s),
+                    Some(update_soft(reg, s)),
+                    "start {start} len {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn software_path_matches_vectors() {
+        assert_eq!(!update_soft(!0, b"123456789"), 0xE306_9283);
     }
 
     proptest! {

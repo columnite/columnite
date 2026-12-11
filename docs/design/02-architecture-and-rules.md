@@ -639,7 +639,7 @@ Most rules are enforced by tooling; a rule that cannot be enforced by tooling is
 
 | No | Rule |
 | --- | --- |
-| C1 | `unsafe` is allowed only in `columnite-sys`, `columnite-buffer`, the `columnite-encoding` and `columnite-exec` kernels, and `columnite-gem-host`. Other crates carry `#![forbid(unsafe_code)]`. |
+| C1 | `unsafe` is allowed only in `columnite-sys`, `columnite-buffer`, the `columnite-encoding` and `columnite-exec` kernels, and `columnite-gem-host`; in `columnite-base`, only the call into the CPU's CRC32C instructions ([ADR 0019](../adr/0019-hardware-crc32c.md)). Other crates carry `#![forbid(unsafe_code)]`. |
 | C2 | Above every `unsafe` block there is a `// SAFETY:` comment explaining why it is safe, and a test that runs it under Miri. |
 | C3 | Every error arising from user input or the environment is returned via `Result`. `unwrap` and `expect` are forbidden in production code. |
 | C4 | A violation of an internal invariant stops the process with `assert!` (`panic = abort`). Continuing with corrupted state is worse than data loss; recovery is the most tested path. Expensive checks become `debug_assert!`. |

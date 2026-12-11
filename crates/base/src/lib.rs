@@ -11,13 +11,14 @@
 //! | [`error`] | SQLSTATE codes and the [`error::SqlError`] trait shared by crate errors |
 //! | [`config`] | Dependency-free configuration parser and the typed [`config::Config`] |
 //! | [`memory`] | Hierarchical [`memory::MemoryBudget`] and RAII [`memory::MemoryReservation`] |
-//! | [`crc32c`] | CRC32C checksums (portable slicing-by-8) |
+//! | [`crc32c`] | CRC32C checksums (CPU instructions, portable slicing-by-8 fallback) |
 //! | [`metrics`] | Lock-free counters, gauges and log-linear histograms |
 //! | [`hash`] | Fast deterministic hashing for internal hash tables |
 //!
-//! The crate contains no `unsafe` code (rule C1).
+//! The only `unsafe` code is the call into the CPU's CRC32C instructions in
+//! [`crc32c`] (rule C1 as amended by ADR 0019); every other module denies it.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("Columnite supports 64-bit targets only (decision K2)");
