@@ -31,6 +31,8 @@ in this file). Nothing outside the mapping refers to slots.
 A reader rejects, in this order: all-zero bytes 0..36 (never written), a wrong magic, a
 checksum mismatch, an unknown format, a page size other than 16384, non-zero bytes 36..16384.
 The file header's checksum is not seeded: it carries the cluster ID that seeds every other slot.
+A never-written slot 0 means a new file only when no manifest exists; with a manifest it is
+corruption, and the opener refuses rather than initialising the file.
 
 ## Page header (every other slot)
 

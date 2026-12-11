@@ -54,6 +54,14 @@ recorded. The conditions of ADR 0015 are met for the `unsafe` code in `columnite
 
 Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundness issue).
 
+## Persistent formats: page file (`docs/format/page.md`)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-11 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `03c1b20` | `03c1b20` | yes | yes | 2 (Q6, Q8) | `reject` | [lens A](2026-12-11-claude-opus-5.5-formats-lens-a.md) | F1 fixed in `503c8c8` after EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`): the checksum is seeded with the cluster ID and the slot, which also covers copy-on-write branches (one page ID in several slots). F2 documented in `page.md` (lost writes need the mapping's expected LSN, P1-A7). F3 and F5 fixed in `bf5ab85`, with Q2's owner value `0x8000_0000` and the bit range. F4 recorded in `page.md` for the opener (step 4). Q6 needs the writer (step 5); Q8: the decision note was on another branch (PR #8). Tests kept in `b9aa84c` |
+
+**S4 status:** not met. Lens B (another model family) and a lens A follow-up of the fixes are pending.
+
 ## Maintainer checklist, per report
 
 - [ ] Independence is recorded: fresh session, own checkout, the prompt passed verbatim, and the
