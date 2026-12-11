@@ -6,6 +6,8 @@
 * @hasan-muzak
 
 /.github/ @hasan-muzak
+/.cargo/ @hasan-muzak
+/Cargo.toml @hasan-muzak
 /xtask/ @hasan-muzak
 /deny.toml @hasan-muzak
 /clippy.toml @hasan-muzak

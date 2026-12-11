@@ -8,8 +8,9 @@ The brief for the S4 reviews of the only `unsafe` code outside `columnite-sys` a
 
 - `crates/crc32c/src/lib.rs`: the `hw` module (two `unsafe` calls, one per architecture, into
   `#[target_feature]` functions), `update`, `update_soft`, and the tests.
-- `xtask/src/lib.rs`: `check_unsafe`, `check_unsafe_crate`, `targets_from_metadata` and
-  `rust_files`; `xtask/src/main.rs`: `unsafe_violations`. They keep `unsafe` out of every other
+- `xtask/src/lib.rs`: `check_unsafe`, `check_no_exported_macro`,
+  `targets_from_metadata` and `files`; `xtask/src/main.rs`: `unsafe_violations` and
+  `lint_is_enforced`. They keep `unsafe` out of every other
   crate (ADR 0019, decision 3).
 - Documents you may read: ADR 0019 and ADR 0012 (the author's claims).
 
@@ -29,9 +30,11 @@ silent data loss (a valid page rejected) or a missed corruption.
    `append(crc(a), b) == crc(a ++ b)`) on both paths?
 5. Is the differential test able to fail? On which runners does it run, and would it silently
    pass on a CPU without the instructions?
-6. Does `cargo xtask ci` fail for every way of putting `unsafe` code into a local package other
-   than `columnite-sys` and `columnite-crc32c`, apart from the gaps ADR 0019 names (macros of
-   external dependencies, doctests)?
+6. Does `cargo xtask ci` fail when `unsafe` code is added, by mistake or without being declared,
+   to a local package other than `columnite-sys` and `columnite-crc32c`? Judge it against what
+   ADR 0019 (decision 3) says the check is for and the gaps it names; say if that statement is
+   not honest or leaves out a gap. Attack the check as it is in this change; a later edit to the
+   gates themselves is the accepted risk named there.
 7. Is the run-time detection cheap enough for the hot path, and free of global mutable state of
    Columnite's own (rule M7)?
 

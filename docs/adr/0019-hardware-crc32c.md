@@ -36,13 +36,22 @@ base -- crc32c`, criterion, release profile):
    `#![forbid(unsafe_code)]`, which no `allow` further in can lift.
    - `cargo xtask check-unsafe` (part of `ci`) requires `#![forbid(unsafe_code)]` as the first
      line after the comments in the root file of every target (library, binary, test,
-     benchmark, build script) of every local package, except `columnite-sys` and
-     `columnite-crc32c`. The compiler does the rest.
-   - The lint does not report `unsafe` in the expansion of another crate's macro (verified on
-     1.98.1). The check therefore refuses exported macros in the two crates with `unsafe`, and
-     procedural macro crates.
-   - Not covered: macros of external dependencies, which rule C7 keeps few and reviewed, and
-     doctests, which are not product code.
+     benchmark, build script) of every local package, the fuzz package and path dependencies
+     included, except the packages in `crates/sys` and `crates/crc32c`. The compiler does the
+     rest, and the check proves that it does: a function with `unsafe` in a crate that forbids
+     it must fail to compile.
+   - Neither the crate that defines a macro nor the one that expands it reports `unsafe` in the
+     macro's body, even if both forbid it (verified on 1.98.1). The check therefore refuses
+     exported macros in every file of the repository, and procedural macro crates. A crate that
+     needs one changes this rule by an ADR.
+   - **What the check is for:** `unsafe` code that is added by mistake or without being
+     declared. Deliberate concealment, and any change to the gates themselves (`xtask`, the
+     Cargo manifests, `.cargo`, `.github`, `clippy.toml`, `deny.toml`,
+     `rust-toolchain.toml`), are left to the maintainer's review before a pull request is
+     queued; nothing enforces that automatically. This is an accepted risk: a check cannot
+     defend against edits to itself.
+   - Also not covered: macros of external dependencies, which rule C7 keeps few and reviewed,
+     and doctests, which are not product code.
 4. **C2 substitute**, as ADR 0012 prescribed. The hardware path is compiled out under Miri, so
    Miri (nightly) checks the software path only. A
    test compares the hardware and software paths for every length from 0 to 3×4096+64 at every
@@ -86,4 +95,8 @@ the C2 substitute. The implementation is reviewed with the Phase 1 decisions (P1
 
 Decision 3 was revised after EGM review (`egm-design`, `egm-zoom-out`,
 `egm-codebase-details`). They asked for the macro gap to be closed, for path dependencies
-outside the workspace and the fuzz package to be checked, and for a check that needs no parser.
+outside the workspace and the fuzz package to be checked, and for a check that needs no parser. A second
+round (`egm-design`, `egm-zoom-out`) judged what the check is for, after the S4 reviewers had
+passed it with an exported macro, hidden path dependencies, a reused package name and
+`--cap-lints` in the Cargo configuration. All of these are closed. It asked that the limit be
+recorded as an accepted risk and not be presented as enforced.

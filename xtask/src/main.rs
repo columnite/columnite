@@ -9,9 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use xtask::{
-    UNSAFE_CRATES, Violation, check_layers, check_spdx, check_unsafe, check_unsafe_crate,
-    coverage_args, packages_from_metadata, portable_coverage_args, rust_files,
-    targets_from_metadata,
+    Violation, check_layers, check_no_exported_macro, check_spdx, check_unsafe, coverage_args,
+    files, packages_from_metadata, portable_coverage_args, rust_files, targets_from_metadata,
 };
 
 const USAGE: &str =
@@ -95,26 +94,61 @@ fn spdx(root: &Path) -> bool {
     report("check-spdx", &violations)
 }
 
-/// Gathers the input of [`check_unsafe`] and [`check_unsafe_crate`].
+/// Gathers the input of [`check_unsafe`] and [`check_no_exported_macro`].
 fn unsafe_violations(root: &Path) -> Result<Vec<Violation>, String> {
-    // With dependencies, so that a path dependency outside the workspace is
-    // seen. The fuzz workspace is separate and has only its own package.
-    let mut targets = targets_from_metadata(&metadata(root, &["--locked"])?)?;
-    let fuzz = ["--no-deps", "--manifest-path", "testing/fuzz/Cargo.toml"];
-    targets.extend(targets_from_metadata(&metadata(root, &fuzz)?)?);
-    let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
+    let root = &root.canonicalize().map_err(|e| e.to_string())?;
+    let read = |p: &Path| match std::fs::read(root.join(p)) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    };
     let mut v = Vec::new();
-    for t in &targets {
-        v.extend(check_unsafe(t, &read(&t.root)?));
-        if UNSAFE_CRATES.contains(&t.package.as_str())
-            && let Some(dir) = t.root.parent()
-        {
-            for f in rust_files(dir, &["."]).map_err(|e| e.to_string())? {
-                v.extend(check_unsafe_crate(&dir.join(&f), &read(&dir.join(&f))?));
+    // With dependencies and all features, so that path dependencies outside
+    // the workspaces and optional ones are seen.
+    for manifest in ["Cargo.toml", "testing/fuzz/Cargo.toml"] {
+        let args = ["--locked", "--all-features", "--manifest-path", manifest];
+        for mut t in targets_from_metadata(&metadata(root, &args)?)? {
+            for p in [&mut t.root, &mut t.manifest] {
+                if let Ok(relative) = p.strip_prefix(root) {
+                    *p = relative.to_path_buf();
+                }
             }
+            v.extend(check_unsafe(&t, &read(&t.root)?));
         }
     }
+    for f in files(root, &["."]).map_err(|e| e.to_string())? {
+        let f = f.strip_prefix(".").unwrap_or(&f);
+        // Documents may name the attribute.
+        if !(f.starts_with("docs") && f.extension().is_some_and(|e| e == "md")) {
+            v.extend(check_no_exported_macro(f, &read(f)?));
+        }
+    }
+    if !lint_is_enforced(root)? {
+        v.push(Violation(
+            "the compiler accepts unsafe code under forbid(unsafe_code): the lint is switched off"
+                .to_owned(),
+        ));
+    }
     Ok(v)
+}
+
+/// Compiles `xtask::unsafe_canary`, which must fail because of the lint.
+fn lint_is_enforced(root: &Path) -> Result<bool, String> {
+    let out = Command::new(env!("CARGO"))
+        .args(["rustc", "--quiet", "--package", "xtask", "--lib"])
+        .args(["--", "--cfg", "unsafe_canary"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run cargo rustc: {e}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        Ok(false)
+    } else if stderr.contains("usage of an `unsafe` block") {
+        Ok(true)
+    } else {
+        Err(format!(
+            "the unsafe canary failed for another reason: {stderr}"
+        ))
+    }
 }
 
 fn unsafe_code(root: &Path) -> bool {

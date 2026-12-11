@@ -56,7 +56,7 @@ loom = "0.7.3"
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(coverage_nightly)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(coverage_nightly)', 'cfg(unsafe_canary)'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
