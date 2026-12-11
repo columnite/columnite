@@ -113,9 +113,13 @@ jobs:
           path: testing/fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
+      # cargo-fuzz is installed as a static musl binary and would default to
+      # its own target, for which the sanitizers and std are unavailable.
       - name: config_parser, 10 minutes
         working-directory: testing/fuzz
-        run: cargo "+$NIGHTLY" fuzz run --fuzz-dir . config_parser -- -max_total_time=600
+        run: >-
+          cargo "+$NIGHTLY" fuzz run --fuzz-dir . --target x86_64-unknown-linux-gnu
+          config_parser -- -max_total_time=600
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
