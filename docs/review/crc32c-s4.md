@@ -42,8 +42,8 @@ silent data loss (a valid page rejected) or a missed corruption.
 - Tests go in the `tests` module of `crates/base/src/crc32c.rs`.
 - Commands: `cargo test -p columnite-base crc32c` (the development machine is AArch64);
   x86-64 and AArch64 Linux: `sh docker/test.sh cargo nextest run -p columnite-base`;
-  Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p columnite-base crc32c`
-  (proptest needs the working directory); the unsafe check: `cargo xtask check-unsafe`.
+  Miri: `cargo +nightly miri test -p columnite-base crc32c`; the unsafe check:
+  `cargo xtask check-unsafe`.
 - Ideas: lengths around multiples of 8, unaligned starts, a non-zero starting register across
   many `append` splits, `u32::MAX` registers, comparing against the bit-at-a-time `reference`.
 

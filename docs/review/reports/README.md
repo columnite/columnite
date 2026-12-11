@@ -59,8 +59,9 @@ Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundn
 | Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-11 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `7f2b375` | `7f2b375` | yes | yes | 0 | `reject` | [lens A](2026-12-11-claude-opus-5.5-crc32c-lens-a.md) | F1 fixed in `a60be79`: `cargo xtask check-unsafe` (in `ci`) confines lifting `unsafe_code` to `crc32c.rs`, once, with at most two blocks; ADR 0019 §3 corrected. F2 fixed: the differential test fails when the hardware path is not taken (mutation `crc` → `sve2` now fails it). F3: nightly Miri runs the crc32c tests with isolation off; the Miri claims are corrected. The edge-register test is kept |
+| 2026-12-11 | Gemini (version not recorded), run by the maintainer | Claude Opus 5.5 | B | `7f2b375` | `7f2b375` | yes | yes | 0 | `approve with findings` | [Gemini lens B](2026-12-11-gemini-crc32c-lens-b.md) | All handled in the commit that adds this row: F1 proptest keeps no failure file and runs 16 cases under Miri, so Miri runs with isolation on (nightly flag dropped); F2 already fixed by lens A F2, plus Gemini's boundary-register tests kept; F3 `forbid(unsafe_code)` on every sibling module and on the benchmark, and `check-unsafe` now also refuses `unsafe` code in any unlisted file (benchmarks and integration tests are separate crates). All three tests kept. Q2 and Q6 differ from lens A: cross-examination |
 
-**S4 status:** not met. Lens B (another model family) and a lens A follow-up of the fixes are pending.
+**S4 status:** not met. Pending: the cross-examination of Q2 and Q6, and a follow-up review by each lens of the fixes since `7f2b375`.
 
 ## Maintainer checklist, per report
 

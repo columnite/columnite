@@ -36,7 +36,7 @@ base -- crc32c`, criterion, release profile):
    `crc32c.rs` may lift the lint, exactly once, with at most two `unsafe` blocks. (Found by
    the S4 review: the attribute alone did not make `unsafe` elsewhere a compile error.)
 4. **C2 substitute**, as ADR 0012 prescribed. The hardware path is compiled out under Miri, so
-   Miri (nightly, `-Zmiri-disable-isolation` for proptest) checks the software path only. A
+   Miri (nightly) checks the software path only. A
    test compares the hardware and software paths for every length from 0 to 3×4096+64 at every
    start offset from 0 to 63, with a non-zero starting register. It runs on the x86-64 and
    AArch64 CI runners and on the development machine, and fails there if the hardware path is

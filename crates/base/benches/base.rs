@@ -4,6 +4,7 @@
 //! reservation cost and histogram recording.
 
 #![allow(missing_docs)]
+#![forbid(unsafe_code)]
 
 use std::hint::black_box;
 

@@ -16,19 +16,28 @@
 //! | [`hash`] | Fast deterministic hashing for internal hash tables |
 //!
 //! The only `unsafe` code is the call into the CPU's CRC32C instructions in
-//! [`crc32c`] (rule C1 as amended by ADR 0019); every other module denies it.
+//! [`crc32c`] (rule C1 as amended by ADR 0019); every other module forbids
+//! it, so only `crc32c` can lift the crate-wide `deny` (and `cargo xtask
+//! check-unsafe` confines that to its `hw` module).
 
 #![deny(unsafe_code)]
 
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("Columnite supports 64-bit targets only (decision K2)");
 
+#[forbid(unsafe_code)]
 pub mod config;
 pub mod crc32c;
+#[forbid(unsafe_code)]
 pub mod error;
+#[forbid(unsafe_code)]
 pub mod hash;
+#[forbid(unsafe_code)]
 pub mod id;
+#[forbid(unsafe_code)]
 pub mod memory;
+#[forbid(unsafe_code)]
 pub mod metrics;
 
+#[forbid(unsafe_code)]
 mod sync;

@@ -72,11 +72,10 @@ jobs:
           cargo "+$NIGHTLY" miri test --locked -p columnite-sys --lib -- buf:: task:: 2>&1 | tee miri.log
           grep -Eq "test result: ok\. [1-9][0-9]* passed" miri.log
       # CRC32C (ADR 0019): the hardware path is compiled out under Miri, so
-      # this covers the software path and the dispatch; proptest needs the
-      # working directory, hence no isolation.
+      # this covers the software path and the dispatch.
       - name: Miri (crc32c)
         env:
-          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-disable-isolation
+          MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           cargo "+$NIGHTLY" miri test --locked -p columnite-base --lib -- crc32c 2>&1 | tee miri-crc.log
           grep -Eq "test result: ok\. [1-9][0-9]* passed" miri-crc.log

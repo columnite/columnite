@@ -178,8 +178,11 @@ pub fn check_spdx(path: &Path, contents: &str) -> Option<Violation> {
 
 /// Files allowed to lift the `unsafe_code` lint (C1, ADRs 0012 and 0019),
 /// with the number of `unsafe` blocks each may contain. `columnite-sys` is
-/// not linted for `unsafe_code` and is not listed. Every other file may
-/// contain no attribute that allows or expects `unsafe_code`.
+/// not linted for `unsafe_code` and is not listed, nor is `xtask` (this
+/// check names the patterns it looks for). Every other file may contain no
+/// attribute that allows or expects `unsafe_code` and no `unsafe` block,
+/// function, impl or extern block: integration tests and benchmarks are
+/// separate crates that the library's lint does not reach.
 pub const UNSAFE_EXCEPTIONS: &[(&str, usize)] = &[("crates/base/src/crc32c.rs", 2)];
 
 /// Checks one file against [`UNSAFE_EXCEPTIONS`].
@@ -197,14 +200,14 @@ pub const UNSAFE_EXCEPTIONS: &[(&str, usize)] = &[("crates/base/src/crc32c.rs", 
 /// O(file length).
 pub fn check_unsafe(path: &Path, contents: &str) -> Vec<Violation> {
     let rel = path.to_string_lossy().replace('\\', "/");
-    if rel.starts_with("crates/sys/") {
+    if rel.starts_with("crates/sys/") || rel.starts_with("xtask/") {
         return Vec::new();
     }
     let allowed = UNSAFE_EXCEPTIONS
         .iter()
         .find(|(p, _)| *p == rel)
         .map(|e| e.1);
-    let (mut exceptions, mut blocks) = (0, 0);
+    let (mut exceptions, mut blocks, mut other) = (0, 0, 0);
     for line in contents.lines().map(str::trim) {
         if line.starts_with("//") {
             continue;
@@ -217,11 +220,18 @@ pub fn check_unsafe(path: &Path, contents: &str) -> Vec<Violation> {
             exceptions += 1;
         }
         blocks += line.matches("unsafe {").count();
+        other += ["unsafe fn", "unsafe impl", "unsafe extern"]
+            .iter()
+            .map(|p| line.matches(p).count())
+            .sum::<usize>();
     }
     let mut v = Vec::new();
     match allowed {
         None if exceptions > 0 => v.push(Violation(format!(
             "{rel}: lifts the unsafe_code lint, which only the files in UNSAFE_EXCEPTIONS may do"
+        ))),
+        None if blocks + other > 0 => v.push(Violation(format!(
+            "{rel}: contains unsafe code, which only the files in UNSAFE_EXCEPTIONS may"
         ))),
         Some(_) if exceptions != 1 => v.push(Violation(format!(
             "{rel}: must lift the unsafe_code lint exactly once, found {exceptions}"
@@ -426,6 +436,24 @@ mod tests {
         assert!(
             check_unsafe(Path::new("crates/sys/src/buf.rs"), "#[allow(unsafe_code)]").is_empty()
         );
+        assert!(check_unsafe(Path::new("xtask/src/lib.rs"), "\"unsafe {\"").is_empty());
+        // Unsafe code without any attribute, in a crate the library's lint
+        // does not reach (a benchmark, an integration test).
+        let bench = Path::new("crates/base/benches/base.rs");
+        for text in [
+            "fn f() { unsafe { g() } }",
+            "unsafe fn g() {}",
+            "unsafe impl Send for X {}",
+            "unsafe extern \"C\" {}",
+        ] {
+            assert!(
+                check_unsafe(bench, text)[0]
+                    .0
+                    .contains("contains unsafe code"),
+                "{text}"
+            );
+        }
+        assert!(check_unsafe(bench, "// unsafe { in a comment }").is_empty());
     }
 
     #[test]

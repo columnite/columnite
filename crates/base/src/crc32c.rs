@@ -318,9 +318,14 @@ mod tests {
             })
             .collect();
         let regs = [0u32, 1, u32::MAX, u32::MAX - 1, 0x8000_0000, 0x7FFF_FFFF];
-        let lens = (0..=41).chain(4087..=4105);
+        // Miri interprets every step, so it samples the short lengths only.
+        let (lens, starts, pieces): (Vec<usize>, usize, usize) = if cfg!(miri) {
+            ((0..=41).step_by(8).collect(), 7, 4)
+        } else {
+            ((0..=41).chain(4087..=4105).collect(), 1, 1)
+        };
         for len in lens {
-            for start in 0..17 {
+            for start in (0..17).step_by(starts) {
                 let s = &data[start..start + len];
                 for &crc in &regs {
                     let want = reference_append(crc, s);
@@ -333,7 +338,7 @@ mod tests {
                         assert_eq!(!reg, want, "hw crc {crc:#x} start {start} len {len}");
                     }
                     // Split into pieces of every size 1..=9 and append.
-                    for piece in 1..=9 {
+                    for piece in (1..=9).step_by(pieces) {
                         let mut acc = crc;
                         let mut h = Crc32c { crc };
                         for p in s.chunks(piece) {
@@ -353,7 +358,151 @@ mod tests {
         assert_eq!(!update_soft(!0, b"123456789"), 0xE306_9283);
     }
 
+    // ---- From the S4 lens B review (Gemini) ----
+
+    /// Raw reflected Castagnoli register update (bit-at-a-time, no pre/post
+    /// inversion), an independent oracle for `hw::update` and `update_soft`
+    /// with arbitrary starting registers.
+    fn reference_update(mut reg: u32, data: &[u8]) -> u32 {
+        for &b in data {
+            reg ^= u32::from(b);
+            for _ in 0..8 {
+                reg = if reg & 1 == 1 {
+                    (reg >> 1) ^ POLY
+                } else {
+                    reg >> 1
+                };
+            }
+        }
+        reg
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn hw_dispatches_whenever_cpu_reports_feature() {
+        let cpu_has_crc32c = {
+            #[cfg(target_arch = "aarch64")]
+            {
+                std::arch::is_aarch64_feature_detected!("crc")
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                std::arch::is_x86_feature_detected!("sse4.2")
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                false
+            }
+        };
+        if cpu_has_crc32c {
+            for reg in [0, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+                assert_eq!(hw::update(reg, &[]), Some(reg), "empty slice reg {reg:#x}");
+                assert_eq!(
+                    hw::update(reg, &[0xA5]),
+                    Some(reference_update(reg, &[0xA5])),
+                    "1-byte slice reg {reg:#x}"
+                );
+            }
+        } else {
+            assert_eq!(hw::update(0, &[]), None);
+        }
+    }
+
+    #[test]
+    fn hw_and_soft_match_bit_oracle_at_extremes() {
+        // Non-repeating, non-palindromic bytes, so byte-order reversals, half
+        // swaps, wrong polynomials and dropped tail bytes diverge.
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let buf: Vec<u8> = (0..128)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1 + i);
+                (state >> 32).to_le_bytes()[0]
+            })
+            .collect();
+        let regs = [
+            0u32,
+            1,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            u32::MAX,
+            0x0102_0304,
+            0x8040_2010,
+        ];
+        // 0..=33: up to four chunks with every tail length; 55..=73: across
+        // the 64-byte boundary with every tail.
+        let lengths: Vec<usize> = (0..=33).chain(55..=73).collect();
+        // Miri interprets every step, so it samples the starts and lengths.
+        let (start_step, len_step) = if cfg!(miri) { (5, 7) } else { (1, 1) };
+        for start in (0..16).step_by(start_step) {
+            for &len in lengths.iter().step_by(len_step) {
+                let slice = &buf[start..start + len];
+                for reg in regs {
+                    let want = reference_update(reg, slice);
+                    assert_eq!(
+                        update_soft(reg, slice),
+                        want,
+                        "soft mismatch: start={start} len={len} reg={reg:#010x}"
+                    );
+                    #[cfg(not(miri))]
+                    if let Some(got_hw) = hw::update(reg, slice) {
+                        assert_eq!(
+                            got_hw, want,
+                            "hw mismatch: start={start} len={len} reg={reg:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn append_and_streaming_across_every_split_and_max_register() {
+        // Four 0xFF bytes drive the register to 0, so crc32c(&[0xFF; 4]) is
+        // u32::MAX; appending past it exercises `!crc == 0`.
+        let prefix = [0xFFu8; 4];
+        assert_eq!(crc32c(&prefix), u32::MAX);
+        let mut full = Vec::from(prefix);
+        for i in 0u8..71 {
+            full.push(i.wrapping_mul(37).wrapping_add(0x5D));
+        }
+        // Miri interprets every step, so it samples the splits.
+        let (two, outer, inner) = if cfg!(miri) { (7, 19, 23) } else { (1, 3, 5) };
+        for msg in [full.as_slice(), &full[3..74]] {
+            let want = reference(msg);
+            assert_eq!(crc32c(msg), want);
+            for i in (0..=msg.len()).step_by(two) {
+                assert_eq!(
+                    crc32c_append(crc32c(&msg[..i]), &msg[i..]),
+                    want,
+                    "2-way split at {i} of {}",
+                    msg.len()
+                );
+            }
+            for i in (0..=msg.len()).step_by(outer) {
+                for j in (i..=msg.len()).step_by(inner) {
+                    let mut h = Crc32c::new();
+                    h.update(&msg[..i]);
+                    assert_eq!(h.finish(), reference(&msg[..i]));
+                    h.update(&msg[i..j]);
+                    assert_eq!(h.finish(), reference(&msg[..j]));
+                    h.update(&msg[j..]);
+                    assert_eq!(h.finish(), want, "3-way split ({i}, {j})");
+                }
+            }
+        }
+    }
+
     proptest! {
+        // No failure file: under Miri, reading the working directory needs
+        // isolation off. Fewer cases under Miri, which is slow.
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            cases: if cfg!(miri) { 16 } else { 256 },
+            ..ProptestConfig::default()
+        })]
+
         #[test]
         fn matches_reference(data in proptest::collection::vec(any::<u8>(), 0..300)) {
             prop_assert_eq!(crc32c(&data), reference(&data));
