@@ -18,6 +18,7 @@
 use std::process::ExitCode;
 
 use columnite_base::config::Config;
+use columnite_base::id::Slot;
 use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageHeader, slot_offset};
 
 /// Text printed by `help`.
@@ -59,8 +60,8 @@ pub enum Command {
     DumpPage {
         /// Path of the page file.
         path: String,
-        /// Slot number.
-        slot: u64,
+        /// Page slot, or `None` for slot 0, the file header.
+        slot: Option<Slot>,
         /// Cluster ID to check with instead of the file header's.
         cluster_id: Option<[u8; 16]>,
     },
@@ -145,9 +146,19 @@ where
             let [path, slot] = rest.as_slice() else {
                 return Err("dump-page needs FILE and SLOT".to_owned());
             };
-            let slot = slot
+            let raw: u64 = slot
                 .parse()
                 .map_err(|_| format!("dump-page: `{slot}` is not a slot number"))?;
+            let slot = match (raw, Slot::new(raw)) {
+                (0, _) => None,
+                (_, Some(s)) => Some(s),
+                _ => {
+                    return Err(format!(
+                        "dump-page: slot {raw} is beyond the last slot, {}",
+                        Slot::MAX
+                    ));
+                }
+            };
             Ok(Command::DumpPage {
                 path: path.clone(),
                 slot,
@@ -161,7 +172,7 @@ where
 /// Renders one slot of a page file.
 ///
 /// # Arguments
-/// * `slot` - the slot number.
+/// * `slot` - the page slot, or `None` for slot 0, the file header.
 /// * `bytes` - the slot's bytes; shorter than a page if the file ends inside
 ///   it.
 /// * `codec` - the codec of the page's database (unused for slot 0), or why
@@ -174,12 +185,13 @@ where
 ///
 /// # Examples
 /// ```
-/// let out = columnitectl::dump_page(3, &[], &Err("unused".into()));
+/// let slot = columnite_base::id::Slot::new(3);
+/// let out = columnitectl::dump_page(slot, &[], &Err("unused".into()));
 /// assert_eq!(out, "slot: 3\nstatus: past the end of the file\n");
 /// ```
-pub fn dump_page(slot: u64, bytes: &[u8], codec: &Result<PageCodec, String>) -> String {
+pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, String>) -> String {
     use std::fmt::Write as _;
-    let mut out = format!("slot: {slot}\n");
+    let mut out = format!("slot: {}\n", slot.map_or(0, Slot::get));
     if bytes.len() != PAGE_SIZE {
         let status = if bytes.is_empty() {
             "past the end of the file".to_owned()
@@ -189,7 +201,7 @@ pub fn dump_page(slot: u64, bytes: &[u8], codec: &Result<PageCodec, String>) -> 
         let _ = writeln!(out, "status: {status}");
         return out;
     }
-    if slot == 0 {
+    let Some(slot) = slot else {
         match FileHeader::decode(bytes) {
             Ok(h) => {
                 let id = hex(&h.cluster_id);
@@ -200,7 +212,7 @@ pub fn dump_page(slot: u64, bytes: &[u8], codec: &Result<PageCodec, String>) -> 
             }
         }
         return out;
-    }
+    };
     let checksum = match codec {
         Ok(c) => {
             let _ = writeln!(out, "cluster_id: {}", hex(&c.cluster_id()));
@@ -328,15 +340,11 @@ where
             slot,
             cluster_id,
         }) => {
-            let bytes = slot_offset(slot)
-                .ok_or_else(|| format!("slot {slot} is beyond any file"))
-                .and_then(|off| {
-                    read(&path, Some((off, PAGE_SIZE)))
-                        .map_err(|e| format!("cannot read {path}: {e}"))
-                });
+            let bytes = read(&path, Some((slot.map_or(0, slot_offset), PAGE_SIZE)))
+                .map_err(|e| format!("cannot read {path}: {e}"));
             let codec = || match cluster_id {
                 Some(id) => Ok(PageCodec::new(id)),
-                None if slot == 0 => Err("slot 0".to_owned()),
+                None if slot.is_none() => Err("slot 0".to_owned()),
                 None => read(&path, Some((0, PAGE_SIZE)))
                     .map_err(|e| e.to_string())
                     .and_then(|b| FileHeader::decode(&b).map_err(|e| e.to_string()))
@@ -491,7 +499,7 @@ mod dump_tests {
     const ID: [u8; 16] = [0xAB; 16];
 
     fn seal(page: &mut [u8]) {
-        PageCodec::new(ID).seal(1, page);
+        PageCodec::new(ID).seal(Slot::MIN, page);
     }
 
     fn exec_bytes(args: &[&str], file: &[u8]) -> (String, String, ExitCode) {
@@ -626,15 +634,19 @@ mod dump_tests {
         assert!(out.ends_with("status: past the end of the file\n"), "{out}");
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f[..PAGE_SIZE + 10]);
         assert!(out.contains("truncated: 10 of 16384 bytes"), "{out}");
-        let (_, err, code) = exec_bytes(&["dump-page", "main.db", &u64::MAX.to_string()], &f);
-        assert!(err.contains("beyond any file"), "{err}");
-        assert_eq!(code, ExitCode::from(1));
+        // The last slot is valid; the next one is not a slot.
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "4294967295"], &f);
+        assert!(out.ends_with("status: past the end of the file\n"), "{out}");
         for (args, msg) in [
             (
                 &["dump-page", "main.db"][..],
                 "dump-page needs FILE and SLOT",
             ),
             (&["dump-page", "main.db", "x"], "`x` is not a slot number"),
+            (
+                &["dump-page", "main.db", "4294967296"],
+                "slot 4294967296 is beyond the last slot, 4294967295",
+            ),
             (
                 &["dump-page", "main.db", "1", "--cluster-id"],
                 "--cluster-id needs a value",
@@ -684,5 +696,97 @@ mod dump_tests {
         assert_eq!(run(["dump-page", p, "1"]), ExitCode::SUCCESS);
         assert!(read_file(&dir.join("missing").to_string_lossy(), Some((0, 1))).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // From the S4 lens B review (Gemini).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "tests of a tool use real files")]
+    fn dump_page_io_isolation_readonly_and_damage_status() {
+        use std::cell::RefCell;
+
+        // Build a 4-slot file (slot 0 header + slots 1..=3).
+        let mut f = FileHeader { cluster_id: ID }.encode();
+        for slot in 1u64..=3 {
+            let mut p = vec![0u8; PAGE_SIZE];
+            PageHeader::new(PageType::HotRow, PageId::new(slot * 10), Owner::SYSTEM)
+                .write_to(&mut p);
+            PageCodec::new(ID).seal(Slot::new(slot).unwrap(), &mut p);
+            f.extend_from_slice(&p);
+        }
+
+        // Spy on every read range requested by `dump-page`.
+        let run_spy = |args: &[&str]| -> (String, Vec<Option<(u64, usize)>>) {
+            let calls = RefCell::new(Vec::new());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let read = |_: &str, range: Option<(u64, usize)>| {
+                calls.borrow_mut().push(range);
+                let (off, len) = range.unwrap_or((0, f.len()));
+                let start = usize::try_from(off).unwrap().min(f.len());
+                Ok(f[start..(start + len).min(f.len())].to_vec())
+            };
+            let code = run_with(args.iter().copied(), &read, &mut out, &mut err);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.is_empty());
+            (String::from_utf8(out).unwrap(), calls.into_inner())
+        };
+
+        // Slot 0: reads ONLY slot 0 once; never reads whole file (`None`) or other slots.
+        let (out0, calls0) = run_spy(&["dump-page", "main.db", "0"]);
+        assert!(out0.ends_with("status: ok\n"), "{out0}");
+        assert_eq!(calls0, vec![Some((0, PAGE_SIZE))]);
+
+        // Slot 2 without --cluster-id: reads ONLY slot 2 and slot 0.
+        let (out2, calls2) = run_spy(&["dump-page", "main.db", "2"]);
+        assert!(out2.ends_with("status: ok\n"), "{out2}");
+        assert_eq!(
+            calls2,
+            vec![
+                Some((2 * PAGE_SIZE as u64, PAGE_SIZE)),
+                Some((0, PAGE_SIZE))
+            ]
+        );
+
+        // Slot 3 with --cluster-id: reads ONLY slot 3 (does not even touch slot 0).
+        let hex_id = "ab".repeat(16);
+        let (out3, calls3) = run_spy(&["dump-page", "main.db", "3", "--cluster-id", &hex_id]);
+        assert!(out3.ends_with("status: ok\n"), "{out3}");
+        assert_eq!(calls3, vec![Some((3 * PAGE_SIZE as u64, PAGE_SIZE))]);
+
+        // Never writes: succeeds against a read-only (0o444) file on disk, bytes unchanged.
+        let dir = std::env::temp_dir().join(format!("columnitectl-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("readonly.db");
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, &f).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms.clone()).unwrap();
+        let code = run(["dump-page", path.to_str().unwrap(), "2"]);
+        let after = std::fs::read(&path).unwrap();
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            perms.set_readonly(false);
+        }
+        let _ = std::fs::set_permissions(&path, perms);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(after, f);
+
+        // Never reports `status: ok` on future versions, reserved types or bad owners.
+        let codec = Ok(PageCodec::new(ID));
+        for bad_mutate in [
+            |p: &mut [u8]| p[4] = 6, // reserved overflow type
+            |p: &mut [u8]| p[6..8].copy_from_slice(&2u16.to_le_bytes()), // future format 2
+            |p: &mut [u8]| p[24..28].copy_from_slice(&0x8000_0000u32.to_le_bytes()), // bad owner
+        ] {
+            let mut p = f[PAGE_SIZE..2 * PAGE_SIZE].to_vec();
+            bad_mutate(&mut p);
+            PageCodec::new(ID).seal(Slot::MIN, &mut p);
+            let rendered = dump_page(Some(Slot::MIN), &p, &codec);
+            assert!(
+                !rendered.ends_with("status: ok\n"),
+                "damaged page reported as ok:\n{rendered}"
+            );
+        }
     }
 }

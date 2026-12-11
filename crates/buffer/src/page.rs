@@ -10,7 +10,7 @@
 //!
 //! # Examples
 //! ```
-//! use columnite_base::id::{Lsn, PageId};
+//! use columnite_base::id::{PageId, Slot};
 //! use columnite_buffer::page::{
 //!     Owner, PAGE_SIZE, PageCodec, PageHeader, PageType,
 //! };
@@ -19,19 +19,20 @@
 //! let mut page = vec![0u8; PAGE_SIZE];
 //! let h = PageHeader::new(PageType::BtreeLeaf, PageId::new(7), Owner::SYSTEM);
 //! h.write_to(&mut page);
-//! codec.seal(3, &mut page); // logical page 7 lives in slot 3
-//! assert_eq!(codec.verify(3, &page, PageId::new(7)).unwrap(), h);
-//! assert!(codec.verify(4, &page, PageId::new(7)).is_err()); // another slot
-//! assert!(PageCodec::new([0; 16]).verify(3, &page, PageId::new(7)).is_err());
+//! let slot = Slot::new(3).unwrap();
+//! codec.seal(slot, &mut page); // logical page 7 lives in slot 3
+//! assert_eq!(codec.verify(slot, &page, PageId::new(7)).unwrap(), h);
+//! assert!(codec.verify(Slot::MAX, &page, PageId::new(7)).is_err());
+//! assert!(PageCodec::new([0; 16]).verify(slot, &page, PageId::new(7)).is_err());
 //! page[100] ^= 1; // a flipped bit
-//! assert!(codec.verify(3, &page, PageId::new(7)).is_err());
+//! assert!(codec.verify(slot, &page, PageId::new(7)).is_err());
 //! ```
 
 use std::fmt;
 
 use columnite_base::crc32c::{crc32c, crc32c_append};
-use columnite_base::error::{SqlError, SqlState};
-use columnite_base::id::{IndexId, Lsn, PageId, TableId};
+use columnite_base::error::SqlState;
+use columnite_base::id::{IndexId, Lsn, PageId, Slot, TableId};
 
 /// Size of a page and of a slot in the page file.
 pub const PAGE_SIZE: usize = 16 * 1024;
@@ -40,12 +41,11 @@ pub const HEADER_SIZE: usize = 32;
 /// The page format version every page type has in this release.
 pub const PAGE_FORMAT: u16 = 1;
 
-/// Byte offset of slot `slot` in the page file.
-///
-/// # Returns
-/// `None` if the offset does not fit in 64 bits.
-pub const fn slot_offset(slot: u64) -> Option<u64> {
-    slot.checked_mul(PAGE_SIZE as u64)
+/// Byte offset of a page slot in the page file. Cannot overflow: the last
+/// slot starts just below 2^46.
+#[must_use]
+pub const fn slot_offset(slot: Slot) -> u64 {
+    slot.get() * PAGE_SIZE as u64
 }
 
 /// Page types (header byte 4). Values 2 (free-space) and 6 (overflow) are
@@ -160,7 +160,7 @@ impl Owner {
 ///
 /// | Offset | Field | Size |
 /// | --- | --- | --- |
-/// | 0 | checksum: CRC32C of bytes 4..16384 | 4 |
+/// | 0 | checksum: CRC32C of the cluster ID, the slot and bytes 4..16384 ([`PageCodec`]) | 4 |
 /// | 4 | type | 1 |
 /// | 5 | flags | 1 |
 /// | 6 | format | 2 |
@@ -271,10 +271,10 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 ///
 /// A page's checksum is the CRC32C of the database's 16-byte cluster ID, the
 /// slot number (`u64`, little-endian) and bytes `4..PAGE_SIZE` of the page,
-/// in that order. A correctly sealed page therefore fails verification in
-/// another database (probability of a miss 2^-32 per pair of databases) and
-/// in any other slot of the same file (always caught: two slot numbers below
-/// 2^32 differ in a burst of at most 32 bits, which CRC32C always detects).
+/// in that order. An intact page therefore fails verification in any other
+/// slot of the same file (always: two [`Slot`]s differ in a burst of at most
+/// 32 bits, which CRC32C always detects) and in another database (a miss has
+/// probability 2^-32; `docs/format/page.md` gives the exact condition).
 ///
 /// Build one per open database and pass the slot the page is read from or
 /// written to; a page moved to another slot must be sealed again.
@@ -305,8 +305,11 @@ impl PageCodec {
     }
 
     /// The checksum of `page` in `slot`.
-    fn checksum(&self, slot: u64, page: &[u8]) -> u32 {
-        crc32c_append(crc32c_append(self.seed, &slot.to_le_bytes()), &page[4..])
+    fn checksum(&self, slot: Slot, page: &[u8]) -> u32 {
+        crc32c_append(
+            crc32c_append(self.seed, &slot.get().to_le_bytes()),
+            &page[4..],
+        )
     }
 
     /// Writes the checksum of a page whose other bytes are final.
@@ -320,7 +323,7 @@ impl PageCodec {
     ///
     /// # Complexity
     /// O(page size): one CRC32C pass (about 1.4 µs for 16 KiB, ADR 0019).
-    pub fn seal(&self, slot: u64, page: &mut [u8]) {
+    pub fn seal(&self, slot: Slot, page: &mut [u8]) {
         let crc = self.checksum(slot, page);
         page[..4].copy_from_slice(&crc.to_le_bytes());
     }
@@ -331,19 +334,23 @@ impl PageCodec {
     /// [`PageError::WrongSize`], [`PageError::NeverWritten`] (all zero) or
     /// [`PageError::Checksum`] (damaged, or sealed by another database or for
     /// another slot).
-    pub fn verify_checksum(&self, slot: u64, page: &[u8]) -> Result<(), PageError> {
+    pub fn verify_checksum(&self, slot: Slot, page: &[u8]) -> Result<(), PageError> {
         if page.len() != PAGE_SIZE {
             return Err(PageError::WrongSize(page.len()));
         }
         let stored = u32_at(page, 0);
-        let computed = self.checksum(slot, page);
-        if stored == computed {
-            return Ok(());
-        }
-        if page.iter().all(|&b| b == 0) {
+        // Before the comparison: for one 32-bit slot value per cluster ID,
+        // the checksum of an all-zero page is 0 and would match. The scan
+        // stops at the first non-zero byte (byte 4, the type, in a valid
+        // page).
+        if stored == 0 && page[4..].iter().all(|&b| b == 0) {
             return Err(PageError::NeverWritten);
         }
-        Err(PageError::Checksum { stored, computed })
+        let computed = self.checksum(slot, page);
+        if stored != computed {
+            return Err(PageError::Checksum { stored, computed });
+        }
+        Ok(())
     }
 
     /// Verifies a page read from `slot` for logical page `expected` (P1-D2):
@@ -351,13 +358,14 @@ impl PageCodec {
     /// mapping that points at the wrong page).
     ///
     /// # Errors
-    /// The first check that fails, as a [`PageError`] (SQLSTATE `XX001`).
+    /// The first check that fails. The caller adds the file, the slot and the
+    /// page ID to the message (see [`PageError`]).
     ///
     /// # Complexity
     /// O(page size).
     pub fn verify(
         &self,
-        slot: u64,
+        slot: Slot,
         page: &[u8],
         expected: PageId,
     ) -> Result<PageHeader, PageError> {
@@ -421,7 +429,7 @@ impl FileHeader {
         if slot.len() != PAGE_SIZE {
             return Err(PageError::WrongSize(slot.len()));
         }
-        if slot[..FILE_HEADER_LEN].iter().all(|&b| b == 0) {
+        if slot.iter().all(|&b| b == 0) {
             return Err(PageError::NeverWritten);
         }
         if slot[..8] != FILE_MAGIC {
@@ -449,8 +457,12 @@ impl FileHeader {
     }
 }
 
-/// Why a page or the file header is rejected. Every variant is a corruption
-/// (SQLSTATE `XX001`) when it occurs in a database.
+/// Which check a page or the file header failed.
+///
+/// Deliberately not an [`SqlError`](columnite_base::error::SqlError): an
+/// error shown to a client must name the file, the slot and the page (P1-D1),
+/// which only the reader knows. The reader wraps this in its own error, with
+/// the state and the hint given here; forgetting to does not compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageError {
     /// The buffer is not one page long.
@@ -519,13 +531,37 @@ impl fmt::Display for PageError {
 
 impl std::error::Error for PageError {}
 
-impl SqlError for PageError {
-    fn sqlstate(&self) -> SqlState {
-        SqlState::DATA_CORRUPTED
+impl PageError {
+    /// Whether the data is intact but written in a form this release does not
+    /// read, as opposed to damaged. [`PageCodec::verify`] and
+    /// [`FileHeader::decode`] report this only after the checksum held.
+    #[must_use]
+    pub const fn is_unsupported(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownFormat { .. } | Self::UnknownFileFormat(_) | Self::PageSize(_)
+        )
     }
 
-    fn hint(&self) -> Option<&str> {
-        Some("restore from a backup; `columnitectl check` lists every damaged page")
+    /// The SQLSTATE for the reader's error: `0A000` for an unsupported
+    /// format, otherwise `XX001`.
+    #[must_use]
+    pub const fn sqlstate(&self) -> SqlState {
+        if self.is_unsupported() {
+            SqlState::FEATURE_NOT_SUPPORTED
+        } else {
+            SqlState::DATA_CORRUPTED
+        }
+    }
+
+    /// The hint for the reader's error.
+    #[must_use]
+    pub const fn hint(&self) -> &'static str {
+        if self.is_unsupported() {
+            "open the database with a Columnite release that supports this format"
+        } else {
+            "restore from a backup; `columnitectl check` lists every damaged page"
+        }
     }
 }
 
@@ -535,7 +571,11 @@ mod tests {
     use proptest::prelude::*;
 
     const CLUSTER: [u8; 16] = *b"columnite-test-1";
-    const SLOT: u64 = 9;
+    const SLOT: Slot = Slot::new(9).unwrap();
+
+    fn slot(raw: u64) -> Slot {
+        Slot::new(raw).unwrap()
+    }
 
     fn codec() -> PageCodec {
         PageCodec::new(CLUSTER)
@@ -583,7 +623,7 @@ mod tests {
         assert_eq!(&p[30..32], &16_000u16.to_le_bytes());
         // The checksum covers the cluster ID, the slot and bytes 4.. in order.
         let mut msg = CLUSTER.to_vec();
-        msg.extend_from_slice(&SLOT.to_le_bytes());
+        msg.extend_from_slice(&SLOT.get().to_le_bytes());
         msg.extend_from_slice(&p[4..]);
         assert_eq!(u32_at(&p, 0), crc32c(&msg));
     }
@@ -677,9 +717,9 @@ mod tests {
 
     #[test]
     fn slot_offsets() {
-        assert_eq!(slot_offset(0), Some(0));
-        assert_eq!(slot_offset(3), Some(3 * PAGE_SIZE as u64));
-        assert_eq!(slot_offset(u64::MAX), None);
+        assert_eq!(slot_offset(Slot::MIN), PAGE_SIZE as u64);
+        assert_eq!(slot_offset(slot(3)), 3 * PAGE_SIZE as u64);
+        assert_eq!(slot_offset(Slot::MAX), (1 << 46) - PAGE_SIZE as u64);
     }
 
     #[test]
@@ -691,16 +731,17 @@ mod tests {
             other.verify(SLOT, &p, sample().page_id),
             Err(PageError::Checksum { .. })
         ));
-        // Every other slot below 2^32 is refused (burst of at most 32 bits);
-        // a sample is checked here, the burst argument covers the rest.
-        for slot in (0..4096).chain([SLOT ^ 1 << 31, u64::from(u32::MAX)]) {
-            if slot != SLOT {
-                assert!(codec().verify_checksum(slot, &p).is_err(), "slot {slot}");
+        // Every other slot is refused (burst of at most 32 bits); a sample
+        // is checked here, the burst argument covers the rest.
+        for s in (1..4096).chain([SLOT.get() ^ 1 << 31, u64::from(u32::MAX)]) {
+            let s = slot(s);
+            if s != SLOT {
+                assert!(codec().verify_checksum(s, &p).is_err(), "slot {s}");
             }
         }
         // A never-written slot is still told apart from a damaged one.
         assert_eq!(
-            other.verify_checksum(1, &vec![0u8; PAGE_SIZE]),
+            other.verify_checksum(Slot::MIN, &vec![0u8; PAGE_SIZE]),
             Err(PageError::NeverWritten)
         );
     }
@@ -710,7 +751,7 @@ mod tests {
         // Pinned in docs/format/page.md: changing it changes the format.
         let mut p = vec![0u8; PAGE_SIZE];
         PageHeader::new(PageType::BtreeLeaf, PageId::new(7), Owner::SYSTEM).write_to(&mut p);
-        PageCodec::new([0x5A; 16]).seal(3, &mut p);
+        PageCodec::new([0x5A; 16]).seal(slot(3), &mut p);
         assert_eq!(u32_at(&p, 0), TEST_VECTOR);
     }
 
@@ -787,8 +828,15 @@ mod tests {
             PageError::PageSize(1),
         ];
         for e in all {
-            assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
-            assert!(e.hint().is_some());
+            // Damage sends the user to a backup, a newer format does not.
+            let (state, hint) = match e {
+                PageError::UnknownFormat { .. }
+                | PageError::UnknownFileFormat(_)
+                | PageError::PageSize(_) => (SqlState::FEATURE_NOT_SUPPORTED, "release"),
+                _ => (SqlState::DATA_CORRUPTED, "backup"),
+            };
+            assert_eq!(e.sqlstate(), state);
+            assert!(e.hint().contains(hint), "{e}");
             assert!(!e.to_string().is_empty());
         }
     }
@@ -937,8 +985,12 @@ mod tests {
         }
 
         #[test]
-        fn pages_of_other_slots_are_refused(s in 0..u64::from(u32::MAX), t in 0..u64::from(u32::MAX)) {
+        fn pages_of_other_slots_are_refused(
+            s in 1..=u64::from(u32::MAX),
+            t in 1..=u64::from(u32::MAX),
+        ) {
             prop_assume!(s != t);
+            let (s, t) = (slot(s), slot(t));
             let mut p = vec![0u8; PAGE_SIZE];
             sample().write_to(&mut p);
             codec().seal(s, &mut p);
@@ -997,6 +1049,7 @@ mod tests {
             t in prop::sample::select(vec![1u8, 3, 4, 5, 7]),
             flags: u8, lsn: u64, id: u64, owner: u32, count: u16, free: u16,
         ) {
+            prop_assume!(owner != INDEX_BIT);
             let h = PageHeader {
                 page_type: PageType::from_u8(t).unwrap(),
                 flags,
@@ -1009,5 +1062,230 @@ mod tests {
             };
             prop_assert_eq!(codec().verify(SLOT, &sealed(&h), PageId::new(id)), Ok(h));
         }
+    }
+
+    // ---- From the S4 lens B review (Gemini) ----
+
+    /// Bit-at-a-time RFC 3720 CRC32C oracle derived solely from
+    /// `docs/format/page.md` and `docs/format/README.md` (no engine helpers).
+    fn spec_crc32c(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0x82F6_3B78
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// Clean-room test vector reproduction, all 256 page types and owner bit-31
+    /// boundary values.
+    #[test]
+    fn independent_spec_oracle_and_type_owner_edges() {
+        // 1. Reproduce the `page.md` test vector strictly from the spec bytes.
+        let mut tv = vec![0u8; 16_384];
+        tv[4] = 4;
+        tv[6..8].copy_from_slice(&1u16.to_le_bytes());
+        tv[16..24].copy_from_slice(&7u64.to_le_bytes());
+        let mut msg = vec![0x5Au8; 16];
+        msg.extend_from_slice(&3u64.to_le_bytes());
+        msg.extend_from_slice(&tv[4..]);
+        let crc = spec_crc32c(&msg);
+        assert_eq!(crc, 0x2C4C_B751);
+        tv[0..4].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(&tv[0..4], &[0x51, 0xB7, 0x4C, 0x2C]);
+        let tv_hdr = PageCodec::new([0x5A; 16])
+            .verify(slot(3), &tv, PageId::new(7))
+            .unwrap();
+        assert_eq!(tv_hdr.page_type, PageType::BtreeLeaf);
+        assert_eq!(tv_hdr.owner, Owner::SYSTEM);
+
+        // 2. Every possible type byte 0..=255: only 1, 3, 4, 5, 7 accepted;
+        //    0, reserved 2 and 6, and 8..=255 refused with BadType.
+        for t in 0u8..=255 {
+            let mut p = sealed(&sample());
+            p[4] = t;
+            codec().seal(SLOT, &mut p);
+            let res = codec().verify(SLOT, &p, sample().page_id);
+            if matches!(t, 1 | 3 | 4 | 5 | 7) {
+                assert!(res.is_ok(), "valid type {t} rejected: {res:?}");
+            } else {
+                assert_eq!(res, Err(PageError::BadType(t)), "type {t}");
+            }
+        }
+
+        // 3. Owner bit-31 boundaries: 0 (System), 1..=0x7FFF_FFFF (Table),
+        //    0x8000_0000 (invalid index 0), 0x8000_0001..=u32::MAX (Index).
+        for (raw, expected_kind) in [
+            (0u32, Some(OwnerKind::System)),
+            (1, Some(OwnerKind::Table(TableId::new(1)))),
+            (
+                0x7FFF_FFFF,
+                Some(OwnerKind::Table(TableId::new(0x7FFF_FFFF))),
+            ),
+            (0x8000_0000, None),
+            (0x8000_0001, Some(OwnerKind::Index(IndexId::new(1)))),
+            (u32::MAX, Some(OwnerKind::Index(IndexId::new(0x7FFF_FFFF)))),
+        ] {
+            let mut p = sealed(&sample());
+            p[24..28].copy_from_slice(&raw.to_le_bytes());
+            codec().seal(SLOT, &mut p);
+            let res = codec().verify(SLOT, &p, sample().page_id);
+            match expected_kind {
+                Some(k) => assert_eq!(res.unwrap().owner.kind(), k),
+                None => assert_eq!(res, Err(PageError::BadOwner(raw))),
+            }
+        }
+    }
+
+    /// Multi-fault verification rejection order, forward-version refusal and
+    /// panic-freedom on wrong-size slices.
+    #[test]
+    fn verification_precedence_and_future_version_refusal() {
+        // 1. Multi-fault rejection precedence on pages (`page.md` Verification 1..5):
+        //    Checksum -> BadType -> UnknownFormat -> BadOwner -> WrongPage.
+        let mut multi = vec![0u8; PAGE_SIZE];
+        multi[4] = 2;
+        multi[6..8].copy_from_slice(&9u16.to_le_bytes());
+        multi[16..24].copy_from_slice(&999u64.to_le_bytes());
+        multi[24..28].copy_from_slice(&INDEX_BIT.to_le_bytes());
+        multi[0] = 0xEE;
+        assert!(matches!(
+            codec().verify(SLOT, &multi, PageId::new(1)),
+            Err(PageError::Checksum { .. })
+        ));
+        codec().seal(SLOT, &mut multi);
+        assert_eq!(
+            codec().verify(SLOT, &multi, PageId::new(1)),
+            Err(PageError::BadType(2))
+        );
+        multi[4] = PageType::HotRow as u8;
+        codec().seal(SLOT, &mut multi);
+        assert_eq!(
+            codec().verify(SLOT, &multi, PageId::new(1)),
+            Err(PageError::UnknownFormat {
+                page_type: PageType::HotRow,
+                format: 9
+            })
+        );
+        multi[6..8].copy_from_slice(&1u16.to_le_bytes());
+        codec().seal(SLOT, &mut multi);
+        assert_eq!(
+            codec().verify(SLOT, &multi, PageId::new(1)),
+            Err(PageError::BadOwner(INDEX_BIT))
+        );
+        multi[24..28].copy_from_slice(&0u32.to_le_bytes());
+        codec().seal(SLOT, &mut multi);
+        assert_eq!(
+            codec().verify(SLOT, &multi, PageId::new(1)),
+            Err(PageError::WrongPage {
+                expected: PageId::new(1),
+                found: PageId::new(999)
+            })
+        );
+
+        // 5. Future page formats and future file formats (v2 header with 64 KiB
+        //    page size and extension bytes in 36..16384, keeping 0..36 frozen).
+        for fmt in [0u16, 2, 0x0100, u16::MAX] {
+            let mut p = sealed(&sample());
+            p[6..8].copy_from_slice(&fmt.to_le_bytes());
+            codec().seal(SLOT, &mut p);
+            assert_eq!(
+                codec().verify(SLOT, &p, sample().page_id),
+                Err(PageError::UnknownFormat {
+                    page_type: PageType::HotRow,
+                    format: fmt
+                })
+            );
+        }
+        let mut fh_v2 = FileHeader {
+            cluster_id: CLUSTER,
+        }
+        .encode();
+        fh_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        fh_v2[12..16].copy_from_slice(&65_536u32.to_le_bytes());
+        fh_v2[36..52].copy_from_slice(b"v2-extra-header!");
+        let fh_crc = spec_crc32c(&fh_v2[..32]);
+        fh_v2[32..36].copy_from_slice(&fh_crc.to_le_bytes());
+        assert_eq!(
+            FileHeader::decode(&fh_v2),
+            Err(PageError::UnknownFileFormat(2))
+        );
+
+        // 6. Arbitrary wrong-size buffers never panic.
+        for len in [
+            0usize,
+            1,
+            3,
+            4,
+            31,
+            32,
+            35,
+            36,
+            PAGE_SIZE - 1,
+            PAGE_SIZE + 1,
+        ] {
+            let buf = vec![0xA5u8; len];
+            assert_eq!(
+                codec().verify(SLOT, &buf, PageId::new(1)),
+                Err(PageError::WrongSize(len))
+            );
+            assert_eq!(FileHeader::decode(&buf), Err(PageError::WrongSize(len)));
+        }
+    }
+
+    /// When `CRC32C(cluster_id || slot || [0; 16380]) == 0`, an all-zero
+    /// slot has `stored == 0 == computed`; it is still never written, not a
+    /// page of type 0.
+    #[test]
+    fn all_zero_slot_with_zero_crc_must_be_never_written() {
+        let zero = vec![0u8; PAGE_SIZE];
+        for (cluster_id, raw) in [
+            (*b"columnite-db\x36\x41\x01\x9b", 1u64),
+            (CLUSTER, 0xAA7E_96D5u64),
+        ] {
+            let c = PageCodec::new(cluster_id);
+            let slot = slot(raw);
+            assert_eq!(c.checksum(slot, &zero), 0, "the case this test is about");
+            assert_eq!(
+                c.verify_checksum(slot, &zero),
+                Err(PageError::NeverWritten),
+                "all-zero slot {slot} accepted by verify_checksum"
+            );
+            assert_eq!(
+                c.verify(slot, &zero, PageId::new(1)),
+                Err(PageError::NeverWritten),
+                "all-zero slot {slot} not reported as NeverWritten in step 1"
+            );
+        }
+    }
+
+    /// The slot bound is what makes the wrong-slot guarantee true, and it is
+    /// tight: XOR with the reflected Castagnoli polynomial,
+    /// `(0x82F6_3B78 << 1) | 1`, keeps the checksum of every page, and takes
+    /// every valid slot out of the valid range.
+    #[test]
+    fn slots_that_collide_are_out_of_range() {
+        const DELTA: u64 = 0x1_05EC_76F1;
+        for s in [1, 3, 0x05EC_76F1, u64::from(u32::MAX)] {
+            assert!(Slot::new(s).is_some());
+            assert_eq!(Slot::new(s ^ DELTA), None);
+            let (a, b) = (s.to_le_bytes(), (s ^ DELTA).to_le_bytes());
+            assert_eq!(crc32c(&a), crc32c(&b), "{s:#x}");
+        }
+    }
+
+    /// A zeroed header followed by other data is damage, not a slot that was
+    /// never written (which may mean a new file).
+    #[test]
+    fn file_header_nonzero_tail_with_zero_prefix_is_not_never_written() {
+        let mut slot0 = vec![0u8; PAGE_SIZE];
+        slot0[FILE_HEADER_LEN..].fill(0xFF);
+        assert_eq!(FileHeader::decode(&slot0), Err(PageError::BadMagic));
     }
 }

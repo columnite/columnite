@@ -9,13 +9,22 @@ little-endian; checksums are CRC32C (Castagnoli, see the [README](README.md)).
 `pages/main.db` is an array of 16,384-byte slots. Slot *n* starts at byte *n* × 16384. The file
 grows in 64 MiB steps; slots past the last written one read as zero.
 
+Page slots are 1 to 2^32 − 1, so a file is at most 64 TiB, shared by everything in it
+(including, from Phase 6, the pages of every branch). A slot number outside that range, in any
+structure that refers to a slot, is corruption. Running out of slots is not: it is handled like
+a full disk (SQLSTATE `53100`, writes refused, reads continue). The file's high-water mark is an
+exclusive end, so it ranges up to 2^32 and is not itself a slot number. The bound is what makes
+the wrong-slot guarantee [below](#checksum) hold; raising it needs a new file format and a new
+argument or a wider checksum.
+
 ```mermaid
 flowchart LR
     S0["slot 0<br/>file header"] --> S1["slot 1<br/>page"] --> S2["slot 2<br/>page"] --> SN["…"]
 ```
 
 Logical page IDs are mapped to slots by the mapping tree (P1-D3; its pages are pages of type 1
-in this file). Nothing outside the mapping refers to slots.
+in this file). Outside the mapping, only the manifest and the checkpoint record hold a slot
+number: the one of the mapping's root.
 
 ## File header (slot 0)
 
@@ -28,9 +37,18 @@ in this file). Nothing outside the mapping refers to slots.
 | 32 | 4 | checksum | CRC32C of bytes 0..32 |
 | 36 | 16348 | — | zero |
 
-A reader rejects, in this order: all-zero bytes 0..36 (never written), a wrong magic, a
-checksum mismatch, an unknown format, a page size other than 16384, non-zero bytes 36..16384.
-The file header's checksum is not seeded: it carries the cluster ID that seeds every other slot.
+A reader rejects, in this order: an all-zero slot (bytes 0..16384; never written), a wrong
+magic, a checksum mismatch, an unknown format, a page size other than 16384, non-zero bytes
+36..16384. A zeroed header followed by other data is therefore damage (wrong magic), not a file
+that was never written. The file header's checksum is not seeded: it carries the cluster ID that
+seeds every other slot.
+
+**Frozen across all file formats:** the magic at 0..8, the format at 8..12, and at 32..36 the
+CRC32C of bytes 0..32. These let any release tell a newer file ("unknown format") from a damaged
+one. The meaning of bytes 12..32 and 36..16384 belongs to the format version, so a reader
+interprets them only after it has accepted the format, and a later format that uses bytes
+36..16384 gives them their own checksum.
+
 A never-written slot 0 means a new file only when no manifest exists; with a manifest it is
 corruption, and the opener refuses rather than initialising the file.
 
@@ -62,6 +80,10 @@ Bytes 32..16384 belong to the page type.
 | 7 | system root (logical page 1) |
 | 8–255 | invalid |
 
+A release that writes a new page type (a reserved or invalid value above) also raises the file
+format. An older release then refuses the file when it opens it, instead of reporting intact
+pages as corrupt. A new layout of an existing type raises that type's format.
+
 The layouts of types 1, 3, 4, 5 and 7 are specified with the steps that implement them.
 
 ## Checksum
@@ -69,18 +91,28 @@ The layouts of types 1, 3, 4, 5 and 7 are specified with the steps that implemen
 A page's checksum is the CRC32C of the concatenation of:
 
 1. the 16-byte cluster ID (from the file header);
-2. the slot number, 8 bytes, little-endian;
+2. the slot number, 8 bytes, little-endian (the upper four bytes are zero);
 3. bytes 4..16384 of the page.
 
-A page is therefore bound to its database and its slot:
+An intact page is therefore bound to its database and its slot (a page that is also damaged or
+torn escapes with probability 2^-32, as with any 32-bit checksum):
 
-- **Another database.** A correctly sealed page of another database fails the check. CRC32C is
-  affine, so for two given cluster IDs the check fails for every page or for none; the
-  probability that a pair of random IDs is such a pair is 2^-32.
-- **Another slot.** A page written to the wrong slot of this file always fails: two slot numbers
-  below 2^32 differ only in a burst of at most 32 bits, which CRC32C always detects. With
+- **Another database.** A page of another database fails the check unless the slots happen to
+  cancel the difference between the cluster IDs. CRC32C is affine, so each pair of cluster IDs
+  has exactly one 32-bit value *x* such that every page sealed for slot *s* of one database
+  passes in slot *s* XOR *x* of the other, and in no other slot. For random IDs *x* is random:
+  a page that lands in a given slot passes with probability 2^-32, and *x* is 0 (the same slot
+  in both files) for one pair in 2^32.
+- **Another slot.** A page written to the wrong slot of this file always fails: two valid slot
+  numbers are below 2^32, so they differ only in a burst of at most 32 bits, which CRC32C
+  always detects. The bound is tight: slots *s* and *s* XOR `0x105EC76F1` (the CRC polynomial)
+  would give every page the same checksum. With
   copy-on-write branches (Phase 6) one logical page ID lives in several slots, so the `page_id`
   check alone could not catch this.
+- **Slot 0.** A page written over the file header fails the magic check: byte 4 of the magic is
+  `0x50`, which is no page type.
+- **One page file per cluster ID.** The guarantee is per file. A second page file would have to
+  add a file identifier to the checksum.
 - **A page that moves** to another slot (relocation, copy-on-write) is sealed again. Every write
   seals the page anyway, because it changes `page_lsn`. Byte copies of the whole file (backups,
   physical replicas) keep their slots and their cluster ID: the cluster ID names a lineage, not
@@ -97,15 +129,19 @@ set), sealed for slot 3 with the cluster ID of 16 bytes `0x5A`, has checksum `0x
 
 A page read for logical page *p* is accepted only if, in this order:
 
-1. its checksum matches for this database and the slot it was read from (an all-zero slot is
-   reported as "never written"; a mismatch means damage, or a page of another database or
+1. it is not all zero ("never written"; tested first, because for one slot value per cluster ID
+   the checksum of an all-zero page is 0), and its checksum matches for this database and the
+   slot it was read from (a mismatch means damage, or a page of another database or
    another slot);
 2. its type is one of 1, 3, 4, 5, 7;
 3. its format is one this release reads (1);
 4. its owner is not the invalid value `0x8000_0000`;
 5. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
-Any failure is a corruption error, SQLSTATE `XX001`, naming the page and the check. During
+A failure of check 3 means the page is intact but written by a newer release: SQLSTATE `0A000`,
+with the advice to use a release that supports the format. The same holds for an unknown file
+format or page size in slot 0. Any other failure is corruption, SQLSTATE `XX001`. The decoder
+names the check; the reader that called it adds the file, the slot and the page ID. During
 recovery, pages that redo re-initialises or restores from a full image are not read first.
 
 ## LSN convention
@@ -117,7 +153,7 @@ the page may be written to this file only when the WAL is durable up to `page_ls
 
 ## Inspecting a file
 
-`columnitectl dump-page pages/main.db <slot> [--cluster-id HEX]` prints a slot's header fields
+`columnitectl dump-page pages/main.db <slot> [--cluster-id HEX]` (slot 0 to 2^32 − 1) prints a slot's header fields
 and verification status without modifying the file. It checks the checksum with the cluster ID
 from the file's own header, or the one given; when slot 0 is unusable and none is given, it
 prints the fields and reports the checksum as not checked.
@@ -126,4 +162,4 @@ prints the fields and reports the checksum as not checked.
 
 | Version | Change |
 | --- | --- |
-| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot (S4 review, EGM-reviewed); no data in the earlier unseeded form exists. |
+| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. |

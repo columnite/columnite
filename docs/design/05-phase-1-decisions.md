@@ -84,7 +84,8 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 ## P1-D2. Page file and page header
 
 - **`pages/main.db`, 16 KiB slots.** Slot *n* is at byte *n* × 16384. Slot 0 is the file
-  header: magic, format version, cluster ID, page size, CRC32C.
+  header: magic, format version, cluster ID, page size, CRC32C. Page slots are 1 to 2^32 − 1
+  (64 TiB, P1-A14).
 - **Pages are updated in place**, protected against torn writes by full page images (P1-D6).
 - **Page header, 32 bytes:**
 
@@ -113,10 +114,13 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 
 - **Logical page IDs** are 64-bit and allocated from a counter; never reused (the counter
   cannot run out). ID 1 is the **system root page** (P1-D11). Physical slots are allocated
-  from the file's high-water mark; the file grows in 64 MiB steps with `allocate`.
+  from the file's high-water mark; the file grows in 64 MiB steps with `allocate`. The mark is
+  an exclusive end (at most 2^32, so a plain integer, not a `Slot`); running out of slots is
+  handled like a full disk (P1-D4), and a slot in an unallocated entry is 0.
 - **Mapping: a three-level radix tree of mapping pages**, 1,020 entries of 16 bytes per page:
-  physical slot (48 bits), flags (16 bits: allocated; bit 15 reserved as "shared, copy
-  before write" for Phase 6 branches), and 8 bytes reserved for the expected `page_lsn`
+  physical slot (32 bits, P1-A14), 16 reserved bits (zero; a non-zero value is corruption),
+  flags (16 bits: allocated; bit 15 reserved as "shared, copy before write" for Phase 6
+  branches), and 8 bytes reserved for the expected `page_lsn`
   (zero in Phase 1). Three levels address about 10⁹ pages (16 TiB). Mapping pages are ordinary
   pages: their `page_id`s come from a reserved range (top bit set), and their changes are
   WAL-logged and imaged like any page.
@@ -418,6 +422,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 | P1-A11 | 7 overflow pages | Values over 2 KiB are an error | Phase 2 |
 | P1-A12 | 1 read-ahead; Phase 0 `uring` hand-offs (wake queue, `statx` alignment, restriction policy, `MSG_RING`, `openat2`, `TCP_NODELAY`) | Deferred | Phase 3 (workers, scans) |
 | P1-A13 | (new, S4 review of the page format) a sealed page of another database, or of another slot holding the same logical page (copy-on-write branches), passed verification | The page checksum is seeded with the cluster ID and the slot (`docs/format/page.md`, Checksum). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`) chose this over a header tag (no bytes free) and over an opener check alone (misses a single foreign page). Recorded for later steps: the opener requires the cluster IDs of the manifest, the WAL segments and slot 0 to agree, and refuses a never-written slot 0 when a manifest exists (step 4); full page images are resealed at write-back, never copied verbatim (steps 3, 6); WAL record CRCs seeded with cluster ID and timeline is an open question (step 3); "restore as an independent database" mints a new ID and verifies, then reseals, every page (Phase 4); `check` diagnoses a failed checksum by its seed fingerprint (step 11) | Step 2 (done); the rest as listed |
+| P1-A14 | (new, S4 lens B review of the page format) the wrong-slot guarantee of P1-A13 was false above 2^32: slots *s* and *s* XOR `0x105EC76F1` give every page the same checksum, and slots were 48 to 64 bits wide | Page slots are 1 to 2^32 − 1, as the type `columnite_base::id::Slot` (64 TiB per file, four times what the mapping addresses). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`) chose this over a guarantee with an exception that every caller must know: no 32-bit checksum can tell more than 2^32 slots apart. Also from that review: only the magic, the format and the header CRC of slot 0 are frozen across formats; a new page type raises the file format; `PageError` is not an `SqlError`, so the reader must add file, slot and page ID. For later steps: the mapping root slot in the manifest and the checkpoint record decodes through `Slot` (steps 4, 6); the reader's error type, with a test of its message (step 5); slot exhaustion as `53100` (step 7) | Step 2 (done); the rest as listed |
 
 ## Order of work
 
