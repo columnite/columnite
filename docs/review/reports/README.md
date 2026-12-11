@@ -72,7 +72,7 @@ Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundn
 
 **S4 status:** the conditions of ADR 0015 are met for `fa0fe97`: both lenses approve, lens B
 was first reviewed by another model family (Gemini), and every finding is handled. Nothing but
-review records has changed since. Awaiting the maintainer's sign-off, which includes the risk
+review records has changed since. The maintainer signed off on 2026-12-12, including the risk
 accepted in ADR 0019, decision 3.
 
 ## Maintainer checklist, per report
