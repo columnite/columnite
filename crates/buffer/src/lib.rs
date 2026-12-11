@@ -8,4 +8,6 @@
 //! | --- | --- |
 //! | [`page`] | The page file format: page header, verification, file header (P1-D2) |
 
+#![forbid(unsafe_code)]
+
 pub mod page;

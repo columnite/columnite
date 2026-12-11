@@ -172,6 +172,8 @@ pub fn run(p: &Params) -> Result<(), Failure> {
         io_error_ppm: 0,
         short_io_ppm: 0,
         torn_ppm: 100_000,
+        // Phase 0 checker: the Phase 1 faults need the classified oracle.
+        ..DiskFaults::default()
     };
     let env = SimEnv::new(
         p.seed,

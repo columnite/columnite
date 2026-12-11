@@ -3,6 +3,7 @@
 //! Micro-benchmarks for `columnite-base`: CRC32C throughput, memory budget
 //! reservation cost and histogram recording.
 
+#![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
 use std::hint::black_box;
