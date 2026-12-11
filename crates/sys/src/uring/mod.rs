@@ -42,6 +42,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -449,10 +450,10 @@ pub(crate) fn check(res: i32) -> Result<u32> {
 
 /// The runtime owner: drives the ring, the tasks and the timers.
 ///
-/// Dropping it destroys every task, cancels and drains in-flight
-/// operations, then closes the ring. A waker or destructor that panics
-/// during the drain does not stop it; the panic propagates once the drain
-/// is done. If the ring fails, the memory and descriptors of the remaining
+/// Dropping it cancels and drains in-flight operations, closes the ring,
+/// then destroys every task. A waker or destructor that panics during the
+/// drain does not stop it; the panic propagates once the tasks are gone
+/// (unless the thread is already unwinding). If the ring fails, the memory and descriptors of the remaining
 /// operations are leaked rather than freed under the kernel.
 ///
 /// A future of an operation passed to `mem::forget` keeps its buffer and
@@ -541,9 +542,10 @@ impl UringRuntime {
             !self.rt.running.replace(true),
             "block_on called from inside a task"
         );
+        let running = Running(&self.rt.running);
         let mut handle = self.rt.spawn(fut);
         let result = self.run_until(&handle);
-        self.rt.running.set(false);
+        drop(running);
         result?;
         match Pin::new(&mut handle).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(v) => Ok(v),
@@ -581,16 +583,33 @@ impl UringRuntime {
     }
 }
 
+/// Clears `Runtime::running` when `block_on` returns, also when a task or
+/// waker panics out of the loop.
+struct Running<'a>(&'a Cell<bool>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl Drop for UringRuntime {
+    /// Drains and closes the ring first, then destroys the tasks. With the
+    /// ring gone, dropping a task pushes no cancel and runs no waker, so no
+    /// panic there can skip the drain; the drain itself treats operations
+    /// of live tasks as abandoned. A panic from the drain is re-raised
+    /// after the tasks are destroyed.
     fn drop(&mut self) {
         self.rt.closed.set(true);
-        // Destroy tasks outside any borrow: their destructors abandon ops.
+        let ring = self.rt.ring.borrow_mut().take();
+        // `Ring::drop` cancels and drains in-flight operations.
+        let drained = std::panic::catch_unwind(AssertUnwindSafe(|| drop(ring)));
         let tasks: Vec<LocalTask> = self.rt.tasks.borrow_mut().take_all();
         drop(tasks);
         self.rt.timers.borrow_mut().clear();
-        let ring = self.rt.ring.borrow_mut().take();
-        // `Ring::drop` cancels and drains in-flight operations.
-        drop(ring);
+        if let Err(panic) = drained {
+            ring::resume_unless_panicking(panic);
+        }
     }
 }
 

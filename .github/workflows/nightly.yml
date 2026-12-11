@@ -71,6 +71,15 @@ jobs:
         run: |
           cargo "+$NIGHTLY" miri test --locked -p kars-sys --lib -- buf:: task:: 2>&1 | tee miri.log
           grep -Eq "test result: ok\. [1-9][0-9]* passed" miri.log
+      # The one uring test without system calls: pointers handed to the
+      # kernel survive moves into the slab, under both aliasing models.
+      - name: Miri (uring kernel pointers)
+        run: |
+          for model in "" -Zmiri-tree-borrows; do
+            MIRIFLAGS="-Zmiri-strict-provenance $model" cargo "+$NIGHTLY" miri test --locked \
+              -p kars-sys --lib -- uring::tests::kernel_pointers 2>&1 | tee miri-uring.log
+            grep -Eq "test result: ok\. 1 passed" miri-uring.log
+          done
 
   loom:
     runs-on: ubuntu-24.04

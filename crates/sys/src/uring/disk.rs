@@ -41,8 +41,12 @@ impl std::fmt::Debug for UringDisk {
     }
 }
 
-fn cpath(path: &str) -> Result<CString> {
-    CString::new(path).map_err(|_| SysError::InvalidInput("path contains a NUL byte"))
+/// `path` as NUL-terminated bytes in a `Vec`, which the slot can hold
+/// without retagging (see [`Owned`]).
+pub(super) fn cpath(path: &str) -> Result<Vec<u8>> {
+    CString::new(path)
+        .map(CString::into_bytes_with_nul)
+        .map_err(|_| SysError::InvalidInput("path contains a NUL byte"))
 }
 
 impl UringDisk {
@@ -101,7 +105,7 @@ impl UringDisk {
     /// Opens `path` relative to the data directory.
     async fn open_at(&self, path: &str, flags: i32, mode: u32) -> Result<Fd> {
         let p = cpath(path)?;
-        let entry = opcode::OpenAt::new(self.root(), p.as_ptr())
+        let entry = opcode::OpenAt::new(self.root(), p.as_ptr().cast())
             .flags(flags | libc::O_CLOEXEC)
             .mode(mode)
             .build();
@@ -123,22 +127,20 @@ impl UringDisk {
     async fn statx(&self, fd: &Rc<Fd>, path: &str, flags: i32) -> Result<libc::statx> {
         let p = cpath(path)?;
         // SAFETY: `statx` is plain integers; all-zero is a valid value.
-        let mut stat: Box<libc::statx> = Box::new(unsafe { std::mem::zeroed() });
+        let mut stat: Vec<libc::statx> = vec![unsafe { std::mem::zeroed() }];
         let entry = opcode::Statx::new(
             types::Fd(fd.raw()),
-            p.as_ptr(),
-            (&raw mut *stat).cast::<types::statx>(),
+            p.as_ptr().cast(),
+            stat.as_mut_ptr().cast::<types::statx>(),
         )
         .flags(flags)
         .mask(libc::STATX_SIZE | libc::STATX_TYPE)
         .build();
-        // SAFETY: the entry points into the boxed statx buffer and the path,
-        // both owned by the slot, which also holds the descriptor. Moving
-        // the `Box` keeps its heap address. Under Stacked Borrows the move
-        // retags the box and formally invalidates the raw pointer; only the
-        // kernel uses that pointer and the result is read through the box
-        // after the completion, so no Rust access is affected (D6; Phase 1
-        // moves kernel-shared memory to raw allocations).
+        // SAFETY: the entry points into the statx buffer and the path, both
+        // `Vec`s owned by the slot, which also holds the descriptor. Moving
+        // a `Vec` keeps its heap address and does not retag it, and
+        // `as_mut_ptr` creates no reference; the result is read only after
+        // the completion.
         let (res, owned) = unsafe {
             self.run(
                 entry,
@@ -150,7 +152,8 @@ impl UringDisk {
         .await;
         res?;
         match owned {
-            Owned::Statx(stat, _) => Ok(*stat),
+            // Built above with exactly one element.
+            Owned::Statx(stat, _) => Ok(stat[0]),
             _ => Err(SysError::Unsupported("runtime shut down")),
         }
     }
@@ -212,7 +215,7 @@ impl Disk for UringDisk {
     async fn create_dir(&self, path: &str) -> Result<()> {
         check_path(path)?;
         let p = cpath(path)?;
-        let entry = opcode::MkDirAt::new(self.root(), p.as_ptr())
+        let entry = opcode::MkDirAt::new(self.root(), p.as_ptr().cast())
             .mode(0o755)
             .build();
         self.path_op(entry, Owned::Path(p)).await
@@ -311,7 +314,7 @@ impl Disk for UringDisk {
     async fn remove(&self, path: &str) -> Result<()> {
         check_path(path)?;
         let p = cpath(path)?;
-        let entry = opcode::UnlinkAt::new(self.root(), p.as_ptr()).build();
+        let entry = opcode::UnlinkAt::new(self.root(), p.as_ptr().cast()).build();
         self.path_op(entry, Owned::Path(p)).await
     }
 
@@ -325,7 +328,13 @@ impl Disk for UringDisk {
             return Err(SysError::InvalidInput("cannot rename a directory"));
         }
         let (a, b) = (cpath(from)?, cpath(to)?);
-        let entry = opcode::RenameAt::new(self.root(), a.as_ptr(), self.root(), b.as_ptr()).build();
+        let entry = opcode::RenameAt::new(
+            self.root(),
+            a.as_ptr().cast(),
+            self.root(),
+            b.as_ptr().cast(),
+        )
+        .build();
         self.path_op(entry, Owned::Paths(a, b)).await
     }
 

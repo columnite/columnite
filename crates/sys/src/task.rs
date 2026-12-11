@@ -174,6 +174,9 @@ impl TaskSlab {
 
     /// Stores `task` and returns its id; the caller queues it as ready.
     ///
+    /// # Panics
+    /// Panics when `u32::MAX` tasks are alive at once.
+    ///
     /// # Complexity
     /// O(1) amortised; one waker `Arc` per task.
     pub(crate) fn insert(&mut self, task: LocalTask) -> u64 {
@@ -185,7 +188,10 @@ impl TaskSlab {
                 task: None,
                 waker: None,
             });
-            u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+            // Saturating would alias a live slot: refuse instead.
+            let i = u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX);
+            assert!(i < u32::MAX, "task slab full");
+            i
         };
         let slot = &mut self.slots[index as usize];
         slot.generation = slot.generation.wrapping_add(1);

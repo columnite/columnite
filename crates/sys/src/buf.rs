@@ -303,4 +303,29 @@ mod tests {
             assert_eq!(&mut *b, &mut [] as &mut [u8]);
         }
     }
+
+    /// Exercises `Drop` layout fidelity after `set_len(0)` / unaligned `set_len`,
+    /// and concurrent `Sync` reads + cross-thread `Send` deallocation under Miri.
+    #[test]
+    fn shrunk_len_dealloc_layout_and_send_sync_under_miri() {
+        let mut b = AlignedBuf::zeroed(2 * ALIGN);
+        b.fill(0x5A);
+        b.set_len(3);
+        let shared = &b;
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| assert_eq!(&**shared, &[0x5A, 0x5A, 0x5A]));
+            let h2 = s.spawn(|| assert_eq!(shared.capacity(), 2 * ALIGN));
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        // Deallocate on another thread while `len == 0` and `cap == 2 * ALIGN`:
+        // `dealloc` must use `cap`, never `len`.
+        b.set_len(0);
+        std::thread::spawn(move || {
+            assert_eq!((b.len(), b.capacity()), (0, 2 * ALIGN));
+            drop(b);
+        })
+        .join()
+        .unwrap();
+    }
 }

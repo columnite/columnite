@@ -30,8 +30,9 @@ pub enum SysError {
     ConnectionRefused,
     /// Another socket already listens at the address.
     AddressInUse,
-    /// A read failed earlier on this stream after its future was dropped, so
-    /// the byte stream is no longer in sync and the stream is unusable.
+    /// A write on this stream was dropped before it completed, so an unknown
+    /// prefix of its bytes may have been sent; later writes would corrupt
+    /// the byte stream, so the stream refuses them.
     Poisoned,
     /// The simulated process crashed at this I/O; every later operation fails
     /// until the simulator restarts it.
@@ -58,7 +59,7 @@ impl fmt::Display for SysError {
             Self::ConnectionReset => f.write_str("connection reset by peer"),
             Self::ConnectionRefused => f.write_str("connection refused"),
             Self::AddressInUse => f.write_str("address already in use"),
-            Self::Poisoned => f.write_str("stream is out of sync after a cancelled read"),
+            Self::Poisoned => f.write_str("stream is out of sync after a dropped write"),
             Self::Crashed => f.write_str("simulated crash"),
             Self::Os(code) => write!(f, "operating system error {code}"),
             Self::Deadlock => f.write_str("deadlock: no runnable task and nothing in flight"),

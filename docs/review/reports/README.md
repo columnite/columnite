@@ -16,15 +16,21 @@ discarded runs (ADR 0015, item 6).
 | 2026-12-11 | Claude Opus 5.5, agent (cross-examination) | Claude Opus 5.5 | A/B | `2cc9685` | `2cc9685` | yes | yes | 0 | Q7 and Q12 settled: both reports agree (opposite readings of the question), safe | [cross-examination](2026-12-11-claude-opus-5.5-cross-examination.md) | stale-key test kept; N3 (`Op` polled again) fixed in `d7a7138` |
 | 2026-12-11 | Claude Opus 5.5, agent (follow-up) | Claude Opus 5.5 | B | `c685a9a..2cc9685` | `2cc9685` | yes | yes | 0 | `approve with findings` | [lens B follow-up](2026-12-11-claude-opus-5.5-lens-b-follow-up.md) | F-B1 fixed in `d7a7138` (checked rounding); F-B2 test kept; F-B3 doc fixed; F-B4 Phase 1 (D6) |
 | 2026-12-11 | Claude Opus 5.5, agent (follow-up) | Claude Opus 5.5 | A | `c685a9a..2cc9685` | `2cc9685` | yes | yes | 0 | `approve with findings` | [lens A follow-up](2026-12-11-claude-opus-5.5-lens-a-follow-up.md) | F-A1 = F-B1; F-A2 Phase 1 (same as lens B F3/F-B4, D6); F-A3 and F-A4 fixed (const pointer; a completion that matches no operation aborts); tests kept; F-A5 known gap |
+| 2026-12-11 | Gemini (version not recorded), run by the maintainer | Claude Opus 5.5 | B | `d7a7138` | `2cc9685` | yes | yes | 0 | `reject` | [Gemini lens B](2026-12-11-gemini-lens-b.md) | All fixed in the commit that adds this row: F1 slab capped below `u32::MAX`; F2 kernel-shared memory moved from `Box`/`CString` to `Vec`, confirmed as UB by a new Miri test (fails with `Box`); F3 poll enters the kernel on CQ overflow; F4 runtime drains the ring before destroying tasks; F5 range check in `check_aligned`; F6 text. All four tests kept |
 
 The first two reviews were `reject` for `c685a9a`. Both lenses approved the fixes in follow-ups, and the
-cross-examination settled the only disagreement. All reviews so far are by the author's model
-family. **Open for the S4 sign-off:**
-- either a Gemini review of `d7a7138` (or later), which also covers the small fixes that
-  came from the follow-ups;
-- or a recorded maintainer decision to accept same-family reviews. Neither reviewer could
-read `docs/review/audits/` after its findings, because the agent permission system blocked the
-read. The audit's fixes are covered by the follow-ups instead.
+cross-examination settled the only disagreement. Neither Claude reviewer could read
+`docs/review/audits/` after its findings, because the agent permission system blocked the read;
+the audit's fixes are covered by the follow-ups instead.
+
+The Gemini review (another model family, ADR 0015 item 4) was `reject` for `d7a7138`: one
+soundness defect that Miri now confirms (F2), one unreachable one (F1), two robustness defects
+with failing tests (F3, F4). The fixes went through EGM review (`egm-design`, `egm-zoom-out`,
+`egm-inventive-catalyst`, `egm-codebase-details`), which changed the F4 fix from per-task
+`catch_unwind` to draining the ring before destroying tasks, and added the dropped-completion
+abort, the task slab cap, the descriptor limit in the overflow test and the Miri test.
+**Open for the S4 sign-off:** a follow-up review of these fixes (ADR 0015 item 8), preferably
+by Gemini with the follow-up paragraph of `docs/review/unsafe-review-prompt.md`.
 
 Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundness issue).
 

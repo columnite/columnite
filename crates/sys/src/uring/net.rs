@@ -21,7 +21,8 @@ use super::{MAX_IO, Runtime, errno, io_error};
 use crate::env::{Busy, Listener, Net, Stream, check_read_buf};
 use crate::error::{Result, SysError};
 
-/// A socket address in kernel layout, boxed while `connect` is in flight.
+/// A socket address in kernel layout, held in a one-element `Vec` while
+/// `connect` is in flight.
 pub(crate) enum SockAddr {
     V4(libc::sockaddr_in),
     V6(libc::sockaddr_in6),
@@ -29,7 +30,7 @@ pub(crate) enum SockAddr {
 
 impl SockAddr {
     #[allow(clippy::cast_possible_truncation)] // AF_INET and AF_INET6 fit sa_family_t
-    fn new(addr: SocketAddr) -> Self {
+    pub(super) fn new(addr: SocketAddr) -> Self {
         match addr {
             SocketAddr::V4(a) => Self::V4(libc::sockaddr_in {
                 sin_family: libc::AF_INET as libc::sa_family_t,
@@ -58,7 +59,7 @@ impl SockAddr {
         }
     }
 
-    fn as_ptr(&self) -> *const libc::sockaddr {
+    pub(super) fn as_ptr(&self) -> *const libc::sockaddr {
         match self {
             Self::V4(a) => (&raw const *a).cast(),
             Self::V6(a) => (&raw const *a).cast(),
@@ -158,19 +159,21 @@ impl Net for UringNet {
     }
 
     async fn connect(&self, addr: &str) -> Result<UringStream> {
-        let addr = Box::new(SockAddr::new(parse(addr)?));
+        let addr = vec![SockAddr::new(parse(addr)?)];
         // SAFETY: socket(2) with a valid domain and constant type and
         // protocol; the result is checked below.
-        let raw = unsafe { libc::socket(addr.domain(), libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        let raw =
+            unsafe { libc::socket(addr[0].domain(), libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if raw < 0 {
             return Err(io_error(&std::io::Error::last_os_error()));
         }
         let fd = Rc::new(Fd::new(raw));
-        let entry = opcode::Connect::new(types::Fd(raw), addr.as_ptr(), addr.len()).build();
-        // SAFETY: the entry points into the boxed address it owns; the slot
-        // holds the socket. Moving the `Box` keeps its heap address; the
-        // Stacked Borrows retag this causes is discussed at `statx` in
-        // `disk.rs` (only the kernel reads the pointer).
+        let entry = opcode::Connect::new(types::Fd(raw), addr[0].as_ptr(), addr[0].len()).build();
+        // SAFETY: the entry points into the address `Vec` it owns (through a
+        // shared reference into the `Vec`'s heap; the kernel only reads it,
+        // and nothing writes it before it is freed); the slot holds the
+        // socket. Moving a `Vec` keeps its heap address and does not retag
+        // it (see `Owned`).
         let (res, _) = unsafe {
             run(
                 &self.rt,

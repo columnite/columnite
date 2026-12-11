@@ -110,6 +110,14 @@ pub(crate) async fn file_errors_and_namespace<E: Env>(env: E, dir: &str) {
     assert!(matches!(r, Err(SysError::InvalidInput(_))), "{r:?}");
     let (r, _) = d.read_at(f, 7, AlignedBuf::zeroed(ALIGN)).await;
     assert!(matches!(r, Err(SysError::InvalidInput(_))), "{r:?}");
+    // Aligned ranges past `off_t` (or past `u64`) fail the same way on both
+    // backends instead of overflowing.
+    for offset in [0x7FFF_FFFF_FFFF_F000, 0xFFFF_FFFF_FFFF_F000] {
+        let (r, _) = d.write_at(f, offset, AlignedBuf::zeroed(ALIGN)).await;
+        assert!(matches!(r, Err(SysError::InvalidInput(_))), "{r:?}");
+        let (r, _) = d.read_at(f, offset, AlignedBuf::zeroed(ALIGN)).await;
+        assert!(matches!(r, Err(SysError::InvalidInput(_))), "{r:?}");
+    }
 
     d.rename(&a, &b).await.unwrap();
     assert_eq!(d.list(dir).await.unwrap(), vec!["b".to_owned()]);

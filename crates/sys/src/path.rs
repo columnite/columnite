@@ -45,7 +45,7 @@ pub(crate) fn check_dir(dir: &str) -> Result<()> {
 }
 
 /// Direct I/O needs 4 KiB aligned offsets and lengths (buffers are aligned
-/// by [`crate::buf::AlignedBuf`]).
+/// by [`crate::buf::AlignedBuf`]), and the range must fit `off_t`.
 ///
 /// # Errors
 /// [`SysError::InvalidInput`] otherwise.
@@ -55,7 +55,7 @@ pub(crate) fn check_aligned(offset: u64, len: usize) -> Result<()> {
             "direct I/O offset and length must be 4 KiB aligned",
         ));
     }
-    Ok(())
+    check_range(offset, len as u64).map(drop)
 }
 
 /// Largest file size: what `off_t` can address.
@@ -108,6 +108,10 @@ mod tests {
         assert!(check_aligned(4096, 8192).is_ok());
         assert!(check_aligned(1, 4096).is_err());
         assert!(check_aligned(0, 100).is_err());
+        // Aligned, but past what `off_t` can address (or past u64).
+        assert!(check_aligned(0x7FFF_FFFF_FFFF_F000, 4096).is_err());
+        assert!(check_aligned(0xFFFF_FFFF_FFFF_F000, 4096).is_err());
+        assert!(check_aligned(0x7FFF_FFFF_FFFF_E000, 4096).is_ok());
         assert!(check_len(MAX_FILE_LEN).is_ok());
         assert!(check_len(MAX_FILE_LEN + 1).is_err());
         assert_eq!(check_range(4, 6), Ok(10));

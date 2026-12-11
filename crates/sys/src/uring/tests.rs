@@ -1239,3 +1239,374 @@ fn an_op_outliving_the_runtime_is_inert() {
     drop((a_peer, d));
     assert_eq!(open_fds(), before, "the drained slot closed its descriptor");
 }
+
+// ---- adversarial review (Gemini, lens B: kernel & io_uring) -------------------------
+
+/// Overflows the 2048-entry completion queue (`ENTRIES * 8`) while the
+/// submission queue is empty, then keeps a runnable task yielding. Under
+/// `IORING_FEAT_NODROP`, the kernel holds the excess completions on its
+/// internal overflow list (`IORING_SQ_CQ_OVERFLOW`) and only flushes them
+/// into the shared CQ ring when user space calls `io_uring_enter` with
+/// `IORING_ENTER_GETEVENTS`. `Ring::poll` must still flush those overflowed
+/// completions when `submission().is_empty()` is true, so a busy task cannot
+/// starve already-completed I/O.
+#[test]
+fn cq_overflow_with_empty_sq_does_not_starve_behind_busy_task() {
+    // About 4,300 descriptors: two sockets per stream, plus the rest.
+    raise_fd_limit(8192);
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    rt.block_on(async move {
+        let cq_cap = (ENTRIES * 8) as usize;
+        let total = cq_cap + 64;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let mut streams = Vec::with_capacity(total);
+        let mut peers = Vec::with_capacity(total);
+        for _ in 0..total {
+            let s = env.net().connect(&addr).await.unwrap();
+            let (peer, _) = l.accept().unwrap();
+            streams.push(s);
+            peers.push(peer);
+        }
+        let handles: Vec<_> = streams
+            .into_iter()
+            .map(|s| env.spawn(async move { s.read(vec![0; 8]).await.0 }))
+            .collect();
+        // Let every task poll once and let `Ring::poll` submit all 2112 Recv
+        // SQEs to the kernel, leaving the submission queue empty.
+        yield_now().await;
+        yield_now().await;
+        assert_eq!(env.rt.ring.borrow().as_ref().unwrap().in_flight(), total);
+        // Close all 2112 peers synchronously (plain `close(2)`, no SQEs
+        // pushed). Every `Recv` completes with EOF: 2048 fill the CQ ring and
+        // 64 spill into the kernel's `NODROP` overflow list.
+        drop(peers);
+        std::thread::sleep(Duration::from_millis(30));
+        // A busy task keeps yielding without submitting new SQEs. `run_until`
+        // takes the `ready` branch and calls `Ring::poll` on each turn.
+        for _ in 0..64 {
+            yield_now().await;
+        }
+        let finished = handles.iter().filter(|h| h.is_finished()).count();
+        assert_eq!(
+            finished, total,
+            "only {finished}/{total} reads completed; {} overflowed CQEs were starved while SQ was empty",
+            total - finished
+        );
+        for h in handles {
+            assert_eq!(h.await, Ok(0));
+        }
+    })
+    .unwrap();
+}
+
+/// Regression (Gemini S4 F4): `UringRuntime::drop` used to destroy tasks
+/// before taking the ring. With more than `ENTRIES` (256) tasks abandoning
+/// socket operations, the 257th `AsyncCancel` found the SQ full and reaped
+/// completions outside `catch_unwind`; a panicking waker there skipped the
+/// drain. The ring must be drained and closed before the panic propagates.
+#[test]
+fn waker_panic_during_full_sq_task_teardown_still_drains_the_ring() {
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let e2 = env.clone();
+    let (streams, mut peers, idle_listener) = rt
+        .block_on(async move {
+            let idle = Rc::new(e2.net().listen("127.0.0.1:0").await.unwrap());
+            for _ in 0..=(ENTRIES as usize) {
+                let l = Rc::clone(&idle);
+                e2.spawn(async move {
+                    let _ = l.accept().await;
+                });
+            }
+            let a = pair(&e2).await;
+            let b = pair(&e2).await;
+            e2.sleep(Duration::from_millis(5)).await;
+            (vec![a.0, b.0], vec![a.1, b.1], idle)
+        })
+        .unwrap();
+    let wake = std::sync::Arc::new(PanicWake(AtomicU32::new(0)));
+    let waker = Waker::from(std::sync::Arc::clone(&wake));
+    let mut reads: Vec<_> = streams
+        .iter()
+        .map(|s| Box::pin(s.read(vec![0; 8])))
+        .collect();
+    for read in &mut reads {
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+    // Flush the two `Recv` SQEs into the kernel, then make the first one
+    // ready so the first `io_uring_enter` during `drop(tasks)` reaps it and
+    // triggers `PanicWake`.
+    rt.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+    peers[0].write_all(b"x").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rt)));
+    assert!(dropped.is_err(), "waker panic must propagate");
+    assert!(
+        env.rt.ring.borrow().is_none(),
+        "UringRuntime::drop unwound before taking and draining the ring (in_flight = {})",
+        env.rt
+            .ring
+            .borrow()
+            .as_ref()
+            .map_or(0, super::ring::Ring::in_flight)
+    );
+    assert_eq!(
+        wake.0.load(Ordering::Relaxed),
+        2,
+        "shutdown drain stopped early before cancelling and reaping the second read"
+    );
+    drop(reads);
+    drop((streams, peers, idle_listener, env, waker, d));
+}
+
+type TestFuture = Pin<Box<dyn Future<Output = ()>>>;
+
+thread_local! {
+    static REENTRANT_SLOT: RefCell<Option<(UringEnv, TestFuture)>> =
+        const { RefCell::new(None) };
+}
+
+/// A waker that re-entrantly touches the runtime while `process_completions`
+/// holds `rt.ring.borrow_mut()` (attempting both a new submission and an `Op`
+/// drop). The `RefCell` borrow check must reject the re-entrant access without
+/// corrupting `in_flight` or leaking descriptors past shutdown.
+struct ReentrantWake {
+    ran: AtomicU32,
+}
+
+impl std::task::Wake for ReentrantWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        let slot = REENTRANT_SLOT.with(|s| s.borrow_mut().take());
+        if let Some((env, other_op)) = slot {
+            // 1. Try to submit a new operation while `rt.ring` is borrowed.
+            let mut create = pin!(env.disk().create("reentrant"));
+            let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = poll_once(create.as_mut());
+            }));
+            assert!(
+                r1.is_err(),
+                "re-entrant submit must panic on RefCell borrow"
+            );
+            // 2. Drop an in-flight `Op` while `rt.ring` is borrowed; `Op::drop`
+            //    panics at `rt.ring.borrow_mut()`, and that panic unwinds out
+            //    of `wake_by_ref` into `process_completions`.
+            drop(other_op);
+        }
+    }
+}
+
+#[test]
+fn reentrant_waker_and_peer_write_to_forgotten_read_preserve_invariants() {
+    let before = open_fds();
+    let (rt, d) = runtime();
+    let env = rt.env();
+
+    // Part 1: forgotten socket read receives 4 KiB from the peer while heap
+    // allocations churn, plus half-dropped file-open burst across a full SQ.
+    let e2 = env.clone();
+    let (s_forget, mut peer_forget, s_a, mut peer_a, s_b, peer_b) = rt
+        .block_on(async move {
+            let (s1, p1) = pair(&e2).await;
+            let (s2, p2) = pair(&e2).await;
+            let (s3, p3) = pair(&e2).await;
+            (s1, p1, s2, p2, s3, p3)
+        })
+        .unwrap();
+
+    let mut forgotten = Box::pin(s_forget.read(vec![0x11; ALIGN]));
+    assert!(poll_once(forgotten.as_mut()).is_pending());
+    rt.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+    std::mem::forget(forgotten);
+    // Peer writes 4 KiB into the forgotten future's buffer while it is owned
+    // solely by the ring slot; stream read claim stays locked.
+    peer_forget.write_all(&[0xAB; ALIGN]).unwrap();
+    let churn: Vec<Vec<u8>> = (0..64)
+        .map(|i| vec![u8::try_from(i).unwrap(); ALIGN])
+        .collect();
+    assert!(matches!(
+        poll_once(pin!(s_forget.read(vec![0; 8]))),
+        Poll::Ready((Err(SysError::InvalidInput(_)), _))
+    ));
+    drop(churn);
+
+    // Flood 300 file creates (> ENTRIES = 256) and drop half mid-flight.
+    let mut opens: Vec<_> = (0..300)
+        .map(|i| {
+            let disk = env.disk().clone();
+            Box::pin(async move { disk.create(&format!("flood-{i}")).await })
+        })
+        .collect();
+    for o in &mut opens {
+        let _ = poll_once(o.as_mut());
+    }
+    let kept = opens.split_off(150);
+    drop(opens);
+    let e3 = env.clone();
+    rt.block_on(async move {
+        for k in kept {
+            let id = k.await.unwrap();
+            e3.disk().close(id).await.unwrap();
+        }
+    })
+    .unwrap();
+
+    // Part 2: re-entrant waker called while `rt.ring` is mutably borrowed in
+    // `process_completions`.
+    let e_wake = env.clone();
+    let mut other_read: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
+        let _ = s_b.read(vec![0; 8]).await;
+    });
+    assert!(
+        other_read
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    REENTRANT_SLOT.with(|s| *s.borrow_mut() = Some((e_wake, other_read)));
+
+    let reentrant = std::sync::Arc::new(ReentrantWake {
+        ran: AtomicU32::new(0),
+    });
+    let waker = Waker::from(std::sync::Arc::clone(&reentrant));
+    let mut read_a = Box::pin(s_a.read(vec![0; 8]));
+    assert!(
+        read_a
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    rt.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+    peer_a.write_all(b"hi").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    let poll_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+    }));
+    assert!(poll_res.is_err(), "re-entrant Op::drop must panic");
+    assert_eq!(reentrant.ran.load(Ordering::SeqCst), 1);
+
+    // Even after the re-entrant waker panic, `read_a` transitioned cleanly to
+    // `Done` and `drop(rt)` drains `other_read` + `forgotten` and closes every fd.
+    let (res_a, buf_a) = match poll_once(read_a.as_mut()) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("read_a completion was lost when its waker panicked"),
+    };
+    assert_eq!(&buf_a[..res_a.unwrap()], b"hi");
+
+    drop(read_a);
+    drop(rt);
+    drop((
+        s_forget,
+        peer_forget,
+        s_a,
+        peer_a,
+        peer_b,
+        env,
+        waker,
+        reentrant,
+        d,
+    ));
+    assert_eq!(open_fds(), before, "descriptors leaked after shutdown");
+}
+
+/// A waker that panics inside `block_on`'s loop must not leave the runtime
+/// marked as running; the next `block_on` works. (A panicking task takes the
+/// same path out of the loop.)
+#[test]
+fn block_on_works_again_after_a_waker_panics_in_the_loop() {
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    let e2 = env.clone();
+    let (s, mut peer) = rt.block_on(async move { pair(&e2).await }).unwrap();
+    let wake = std::sync::Arc::new(PanicWake(AtomicU32::new(0)));
+    let waker = Waker::from(std::sync::Arc::clone(&wake));
+    let mut read = Box::pin(s.read(vec![0; 8]));
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    peer.write_all(b"x").unwrap();
+    let e3 = env.clone();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(async move { e3.sleep(Duration::from_millis(50)).await })
+    }));
+    assert!(r.is_err(), "the waker panic propagates out of block_on");
+    assert_eq!(rt.block_on(async { 7 }), Ok(7));
+    drop(read);
+    drop((s, peer, env, waker));
+}
+
+/// Raises the soft descriptor limit to at least `want` (within the hard
+/// limit), so tests with thousands of sockets do not depend on the host's
+/// default of 1024.
+fn raise_fd_limit(want: libc::rlim_t) {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid, writable `rlimit`.
+    let got = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) };
+    assert_eq!(got, 0);
+    if lim.rlim_cur >= want {
+        return;
+    }
+    assert!(
+        lim.rlim_max >= want,
+        "hard descriptor limit {} is below {want}",
+        lim.rlim_max
+    );
+    lim.rlim_cur = want;
+    // SAFETY: `lim` is a valid `rlimit` within the hard limit.
+    let set = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) };
+    assert_eq!(set, 0);
+}
+
+/// The pointers the SQE builders hand to the kernel come from `Vec`s that
+/// then move into a slot, and the slab reallocates while they are in
+/// flight. Under Miri (Stacked and Tree Borrows), writing through the
+/// statx pointer and reading the path and address pointers afterwards
+/// must stay valid; a `Box` or `CString` here would fail under Stacked
+/// Borrows. Run: `cargo +nightly miri test --target <linux triple> -p
+/// kars-sys uring::tests::kernel_pointers`.
+#[test]
+fn kernel_pointers_survive_moves_into_the_slab() {
+    let path = disk::cpath("a/b").unwrap();
+    let path_ptr = path.as_ptr();
+    // SAFETY: `statx` is plain integers; all-zero is a valid value.
+    let mut stat: Vec<libc::statx> = vec![unsafe { std::mem::zeroed() }];
+    let stat_ptr = stat.as_mut_ptr();
+    let addr = vec![net::SockAddr::new("127.0.0.1:80".parse().unwrap())];
+    let addr_ptr = addr[0].as_ptr();
+    let mut slab: Vec<ring::Owned> = Vec::new();
+    slab.push(ring::Owned::Statx(stat, path));
+    slab.push(ring::Owned::Addr(addr));
+    for _ in 0..64 {
+        slab.push(ring::Owned::None); // reallocates the slab
+    }
+    // Stand-in for the kernel: each pointer targets live heap memory owned
+    // by a slab entry.
+    // SAFETY: as above; the statx buffer is writable.
+    unsafe { (*stat_ptr).stx_size = 42 };
+    // SAFETY: as above; the path has 4 bytes ("a/b" and NUL).
+    let path_bytes = unsafe { std::slice::from_raw_parts(path_ptr, 4) };
+    assert_eq!(path_bytes, b"a/b\0");
+    // SAFETY: as above.
+    let family = unsafe { (*addr_ptr).sa_family };
+    assert_eq!(i32::from(family), libc::AF_INET);
+    match slab.swap_remove(0) {
+        ring::Owned::Statx(stat, _) => assert_eq!(stat[0].stx_size, 42),
+        _ => unreachable!(),
+    }
+}

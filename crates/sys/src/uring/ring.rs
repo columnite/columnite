@@ -25,7 +25,6 @@
 //! different slot kind and are not used.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::CString;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -69,8 +68,11 @@ pub(crate) const FTRUNCATE_OPCODE: u8 = opcode::Ftruncate::CODE;
 
 /// Memory the kernel may read or write while an operation is in flight.
 ///
-/// Every variant keeps its data on the heap (or is `'static`), so moving
-/// the value into the slot does not move the bytes the kernel points to.
+/// Every variant keeps its data on the heap, so moving the value into the
+/// slot does not move the bytes the kernel points to. The data sits only
+/// in [`AlignedBuf`] or `Vec`, which hold raw pointers: unlike a `Box` (or
+/// a `CString`, which wraps one), moving them does not retag the memory
+/// under Stacked Borrows, so the pointer given to the kernel stays valid.
 #[allow(dead_code)] // most payloads are only held, never read: they keep memory alive
 pub(crate) enum Owned {
     /// Nothing besides the fds.
@@ -79,14 +81,14 @@ pub(crate) enum Owned {
     Buf(AlignedBuf),
     /// A socket buffer.
     Bytes(Vec<u8>),
-    /// One path.
-    Path(CString),
-    /// Two paths (rename).
-    Paths(CString, CString),
-    /// `statx` output, with the path it describes.
-    Statx(Box<libc::statx>, CString),
-    /// Socket address for `connect`.
-    Addr(Box<super::net::SockAddr>),
+    /// One NUL-terminated path.
+    Path(Vec<u8>),
+    /// Two NUL-terminated paths (rename).
+    Paths(Vec<u8>, Vec<u8>),
+    /// `statx` output (one element), with the path it describes.
+    Statx(Vec<libc::statx>, Vec<u8>),
+    /// Socket address for `connect` (one element).
+    Addr(Vec<super::net::SockAddr>),
 }
 
 impl Owned {
@@ -284,10 +286,23 @@ impl Ring {
     /// Hands queued SQEs to the kernel and processes completions that are
     /// already there, without waiting.
     ///
+    /// Skips the system call only when nothing is queued and the kernel
+    /// holds no completions back: under `IORING_FEAT_NODROP`, completions
+    /// that did not fit the completion queue wait on a kernel list
+    /// (`IORING_SQ_CQ_OVERFLOW`) until an `io_uring_enter` with
+    /// `IORING_ENTER_GETEVENTS`, which `submit_and_wait` adds when that flag
+    /// is set. (`IORING_SQ_TASKRUN` needs `IORING_SETUP_TASKRUN_FLAG`, which
+    /// the ring does not use; adding it, or `DEFER_TASKRUN`, must also pass
+    /// `GETEVENTS` here.)
+    ///
     /// # Errors
     /// See [`Ring::enter`].
     pub(crate) fn poll(&mut self) -> Result<(), SysError> {
-        if self.uring.submission().is_empty() {
+        let idle = {
+            let sq = self.uring.submission();
+            sq.is_empty() && !sq.cq_overflow()
+        };
+        if idle {
             self.process_completions();
             Ok(())
         } else {
@@ -304,7 +319,14 @@ impl Ring {
             free,
             in_flight,
         } = self;
-        for cqe in uring.completion() {
+        let cq = uring.completion();
+        if cq.overflow() != 0 {
+            // `NODROP` failed to allocate an overflow entry and the kernel
+            // dropped a completion: its slot would wait forever, and so
+            // would the shutdown drain.
+            completions_dropped(cq.overflow())
+        }
+        for cqe in cq {
             let key = cqe.user_data();
             if key == CANCEL {
                 continue;
@@ -359,6 +381,12 @@ impl Ring {
         // waker that panics while `push` reaps completions then loses
         // nothing.
         if self.free.is_empty() {
+            // Index `u32::MAX` stays unused: a larger slab would truncate
+            // indices into a live slot, and `pack(u32::MAX, u32::MAX)` is
+            // `CANCEL`.
+            if self.slots.len() >= u32::MAX as usize {
+                return Err((SysError::Os(libc::ENOMEM), sub.owned));
+            }
             self.slots.push(Slot {
                 generation: 0,
                 state: State::Free,
@@ -366,8 +394,7 @@ impl Ring {
                 fds: [None, None],
                 on_abandon: Abandon::Free,
             });
-            self.free
-                .push(u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX));
+            self.free.push(slot_index(self.slots.len() - 1));
         }
         let index = self.free.last().copied().unwrap_or_default();
         let generation = self.slots[index as usize].generation.wrapping_add(1);
@@ -473,6 +500,9 @@ impl Ring {
     /// # Errors
     /// The `io_uring_enter` failure (for example `EPERM` from seccomp).
     pub(crate) fn round_trip(&mut self) -> std::io::Result<()> {
+        // No operation is in flight at startup, so no live key equals
+        // `CANCEL - 1` (it could later: index `u32::MAX - 1`, generation
+        // `u32::MAX`). Use this only here.
         let entry = opcode::AsyncCancel::new(CANCEL - 1)
             .build()
             .user_data(CANCEL);
@@ -485,14 +515,15 @@ impl Ring {
     }
 
     /// Cancels every in-flight operation and waits until none remain.
-    /// Used when the runtime shuts down, after every task was dropped.
+    /// Used when the runtime shuts down, before its tasks are dropped: an
+    /// operation whose future is still alive is treated as abandoned.
     pub(crate) fn drain(&mut self) {
         let keys: Vec<u64> = self
             .slots
             .iter()
             .enumerate()
             .filter(|(_, s)| matches!(s.state, State::Pending(_) | State::Abandoned))
-            .map(|(i, s)| pack(u32::try_from(i).unwrap_or(u32::MAX), s.generation))
+            .map(|(i, s)| pack(slot_index(i), s.generation))
             .collect();
         for key in keys {
             self.cancel(key);
@@ -511,12 +542,7 @@ impl Ring {
             if let State::Done(res) = self.slots[i].state {
                 let slot = &mut self.slots[i];
                 slot.on_abandon.on_drop();
-                release(
-                    slot,
-                    &mut self.free,
-                    u32::try_from(i).unwrap_or(u32::MAX),
-                    res,
-                );
+                release(slot, &mut self.free, slot_index(i), res);
             }
         }
     }
@@ -533,6 +559,26 @@ impl Ring {
 )]
 fn completion_mismatch(key: u64) -> ! {
     eprintln!("kars: io_uring completion {key:#x} matches no in-flight operation; aborting");
+    std::process::abort()
+}
+
+/// The `u32` index of slot `i`. `submit` keeps the slab below `u32::MAX`
+/// slots, so the cast never truncates.
+#[allow(clippy::cast_possible_truncation)]
+fn slot_index(i: usize) -> u32 {
+    debug_assert!(i < u32::MAX as usize);
+    i as u32
+}
+
+/// Aborts: the kernel dropped `count` completions, so slot bookkeeping no
+/// longer matches it (same reasoning as [`completion_mismatch`]).
+#[cold]
+#[expect(
+    clippy::print_stderr,
+    reason = "the process aborts; there is no other channel"
+)]
+fn completions_dropped(count: u32) -> ! {
+    eprintln!("kars: the kernel dropped {count} io_uring completions; aborting");
     std::process::abort()
 }
 
@@ -575,7 +621,18 @@ impl Drop for Ring {
             }
         }
         if let Some(panic) = first_panic {
-            std::panic::resume_unwind(panic);
+            resume_unless_panicking(panic);
         }
+    }
+}
+
+/// Re-raises a panic caught in a destructor, unless the thread is already
+/// unwinding: a second panic escaping a destructor then would abort. The
+/// payload is leaked in that case (dropping it runs user code).
+pub(crate) fn resume_unless_panicking(panic: Box<dyn std::any::Any + Send>) {
+    if std::thread::panicking() {
+        std::mem::forget(panic);
+    } else {
+        std::panic::resume_unwind(panic);
     }
 }

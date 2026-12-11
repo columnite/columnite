@@ -170,20 +170,33 @@ catches violations.
   registered buffers. Multiple workers come with the Phase 1 runtime measurements; registered
   buffers are chosen by the Phase 1 item 12 measurement.
 - **Safety invariants (design #2, #3, #15):**
-  - Each in-flight operation owns its memory (buffer, path, `statx` box, socket address) and a
+  - Each in-flight operation owns its memory (buffer, path, `statx` buffer, socket address) and a
     reference to every descriptor its SQE names (the file *and* the data directory for `*at`
     calls) in a slab slot keyed by `user_data` with a generation tag. Dropping the future never
     frees the slot; the completion does. A descriptor closes only when its last reference drops,
     so a reused fd number never receives a stale SQE.
-  - **Dropping the runtime** destroys every task first (their operations become abandoned),
-    submits `ASYNC_CANCEL` for every operation still in flight, waits until none remain, then
-    applies the abandon rule of operations that completed unobserved. If the ring fails during
+  - **Dropping the runtime** takes the ring out first, submits `ASYNC_CANCEL` for every
+    operation still in flight (an operation whose task is still alive counts as abandoned),
+    waits until none remain, applies the abandon rule of operations that completed unobserved,
+    closes the ring, and only then destroys the tasks. If the ring fails during
     this drain, the slots are leaked rather than freed under the kernel. The drain runs user
     code (stored wakers, destructors of abandoned values); if that code panics, the drain is
     resumed until it finishes and the first panic is re-raised afterwards (later panic payloads are
     leaked, since dropping one runs user code that may panic again), because unwinding
     out of it would close the ring and free the slots while the kernel may still write into
-    them. Tasks spawned after shutdown are dropped at once.
+    them. Destroying the tasks after the drain means their destructors push no cancels and run
+    no wakers, so a panic there cannot skip the drain (S4 Gemini F4: tasks used to go first,
+    and a full submission queue then ran wakers outside the drain's `catch_unwind`). A panic
+    is not re-raised from a destructor that runs while the thread is already unwinding; it is
+    leaked, as a second panic there would abort. Release builds abort on panic (C4), so all of
+    this matters for dev, test and simulation builds. Tasks spawned after shutdown are dropped
+    at once.
+  - **Completion overflow.** Under `IORING_FEAT_NODROP`, completions that do not fit the
+    completion queue wait on a kernel list until the next `io_uring_enter`. The non-blocking
+    poll between task batches therefore enters the kernel whenever `IORING_SQ_CQ_OVERFLOW` is
+    set, not only when submissions are queued (`submit_and_wait` adds `GETEVENTS` then). If the
+    kernel ever drops a completion (`NODROP` failed to allocate), the slot bookkeeping no longer
+    matches the kernel, so the process aborts as for an unknown completion.
   - **Forgotten futures.** An operation whose future is passed to `mem::forget` keeps its slot,
     buffer and descriptor until the runtime drops; for a stream it also keeps the read or write
     claim. This is a leak, never a free under the kernel. The future holds the runtime only
@@ -214,17 +227,22 @@ catches violations.
   `seccomp=unconfined`, and run on a named volume (ext4 inside the Docker VM) because bind mounts
   from macOS do not support O\_DIRECT. The test image and tools are pinned by digest and SHA-256.
 - **C2 substitute.** Miri cannot execute system calls, so the `unsafe` in `uring` (SQE pointers
-  into owned memory, `Box` contents handed to the kernel) is covered by the contract suite on both
-  backends, the drop and cancellation tests above, and descriptor-leak checks through
-  `/proc/self/fd`. Moving a `Box` (or a `CString`, which is a `Box<[u8]>` inside; every `*at` path passes one) into a slot does not move its heap contents,
-  so the address in the SQE stays valid. Under Stacked Borrows, though, that move retags the box
-  and formally invalidates the pointer taken just before it; only the kernel uses the pointer, so
-  no Rust access is affected, but no tool checks this. **Phase 1 item:** keep memory shared with
-  the kernel behind raw allocations (`Box::into_raw`, as `AlignedBuf` already does) so the model
-  question disappears. Rule S4's two independent reviews of this code (ADR 0015) are still
-  outstanding; the brief and prompt are in `docs/review/`.
-- **C10 status.** No `dyn` and no allocation per operation on the I/O path, except one `Box` per
-  `statx` and per `connect` address (cold paths) and the waker clone when a task first waits.
+  into owned memory) is covered by the contract suite on both backends, the drop and cancellation
+  tests above, and descriptor-leak checks through `/proc/self/fd`. Memory shared with the kernel
+  lives only in `AlignedBuf` or `Vec`, which hold raw pointers: moving them into a slot neither
+  moves the heap contents nor retags them under Stacked Borrows, so the address in the SQE stays
+  valid in the aliasing model too. Paths are NUL-terminated `Vec<u8>` and the `statx` buffer and
+  `connect` address are one-element `Vec`s; a `Box` or `CString` would be retagged by the move,
+  which invalidates the pointer (S4 Gemini review, F2). The test
+  `uring::tests::kernel_pointers_survive_moves_into_the_slab` makes no system calls, so Miri
+  runs it nightly under Stacked and Tree Borrows; with a `Box` it reports undefined behaviour. The S4 reviews (ADR 0015) are
+  recorded in `docs/review/reports/`.
+- **Slab limits.** The slot slab stops at `u32::MAX` slots (`ENOMEM` beyond): a larger slab would
+  truncate an index into a live slot, and `pack(u32::MAX, u32::MAX)` equals the cancel key. The
+  task slab panics at the same size for the same reason.
+- **C10 status.** No `dyn` and no allocation per operation on the I/O path, except one `Vec` per
+  path, per `statx` buffer and per `connect` address (cold paths) and the waker clone when a task
+  first waits.
 
 ### Second EGM review (uring backend)
 
@@ -262,8 +280,13 @@ borrowed panics before `abandon`, so a stream read is not marked abandoned. Also
 reviews:
 - read the device's O_DIRECT alignment from `statx` (`stx_dio_mem_align`,
   `stx_dio_offset_align`) instead of assuming 4 KiB;
-- bound the shutdown drain in time. It waits for every completion, so a hung device or a CQE
-  lost under `NODROP` allocation failure blocks `Drop` (safe, but not live).
+- bound the shutdown drain in time. It waits for every completion, so a hung device blocks
+  `Drop` (safe, but not live). A completion the kernel drops now aborts instead;
+- run wakers and drop them after the ring borrow is released (the wake queue above). Every
+  place the ring wakes or drops a `Waker` must move it out: `process_completions`, `poll_op`
+  (the replaced waker), `abandon` (the overwritten waker), `Abandon::Read`, and `release`
+  (dropping the stream state). Then the drain runs no user code and `Ring::drop` needs no
+  `catch_unwind` loop.
 
 The S4 reviews and their handling are in `docs/review/reports/`.
 
