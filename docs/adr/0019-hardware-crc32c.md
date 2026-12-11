@@ -31,12 +31,16 @@ base -- crc32c`, criterion, release profile):
    after the feature check, each with a `// SAFETY:` comment.
 3. **Rule C1 is amended:** `columnite-base` may contain `unsafe` in the private `crc32c::hw`
    module only. The crate changes from `#![forbid(unsafe_code)]` to `#![deny(unsafe_code)]`
-   with `#[allow(unsafe_code)]` on that module, so `unsafe` anywhere else in the crate is still
-   a compile error.
-4. **C2 substitute** (Miri cannot execute the instructions), as ADR 0012 prescribed: a test
-   compares the hardware and software paths for every length from 0 to 3×4096+64 at every
+   with `#[allow(unsafe_code)]` on that module. Because `deny` (unlike `forbid`) can be lifted
+   again by any `allow`, `cargo xtask check-unsafe` (part of `ci`) enforces the boundary: only
+   `crc32c.rs` may lift the lint, exactly once, with at most two `unsafe` blocks. (Found by
+   the S4 review: the attribute alone did not make `unsafe` elsewhere a compile error.)
+4. **C2 substitute**, as ADR 0012 prescribed. The hardware path is compiled out under Miri, so
+   Miri (nightly, `-Zmiri-disable-isolation` for proptest) checks the software path only. A
+   test compares the hardware and software paths for every length from 0 to 3×4096+64 at every
    start offset from 0 to 63, with a non-zero starting register. It runs on the x86-64 and
-   AArch64 CI runners, and on the development machine.
+   AArch64 CI runners and on the development machine, and fails there if the hardware path is
+   not taken, so a broken feature check cannot make it pass vacuously.
 5. The function's value never changes; only its speed. No persistent format is affected.
 
 ## Options considered

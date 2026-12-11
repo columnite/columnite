@@ -118,7 +118,8 @@ fn update_soft(mut reg: u32, data: &[u8]) -> u32 {
 #[allow(unsafe_code)] // ADR 0019: one call per architecture, after the CPU check
 mod hw {
     /// Updates `reg` with the CPU's CRC32C instructions, or returns `None` if
-    /// the CPU lacks them (or under Miri, which cannot run them).
+    /// the CPU lacks them. Under Miri the path is compiled out, so Miri
+    /// checks the software path; see the differential test for this one.
     #[inline]
     pub(super) fn update(reg: u32, data: &[u8]) -> Option<u32> {
         #[cfg(all(target_arch = "aarch64", not(miri)))]
@@ -256,7 +257,7 @@ mod tests {
     /// path for every length up to 3×4096+64 at every start alignment up to 64,
     /// with a non-trivial starting register.
     #[test]
-    #[cfg_attr(miri, ignore)] // Miri cannot run the instructions
+    #[cfg_attr(miri, ignore)] // the hardware path is compiled out under Miri
     fn hardware_equals_software_for_every_length_and_alignment() {
         let mut x = 0x9E37_79B9_7F4A_7C15u64;
         let data: Vec<u8> = (0..3 * 4096 + 64 + 64)
@@ -267,8 +268,13 @@ mod tests {
                 x.to_le_bytes()[0]
             })
             .collect();
+        // Every CPU CI runs on (AArch64 with CRC, x86-64 with SSE4.2) has
+        // the instructions: fail rather than pass vacuously if detection
+        // breaks.
+        let hw_expected = cfg!(any(target_arch = "aarch64", target_arch = "x86_64"));
         let Some(_) = hw::update(0, &[]) else {
-            return; // this CPU has no CRC32C instructions
+            assert!(!hw_expected, "the hardware path was not taken");
+            return; // another architecture: nothing to compare
         };
         for start in 0..64 {
             for len in 0..=3 * 4096 + 64 {
@@ -279,6 +285,65 @@ mod tests {
                     Some(update_soft(reg, s)),
                     "start {start} len {len}"
                 );
+            }
+        }
+    }
+
+    /// Bit-at-a-time `crc32c_append`, for any starting CRC.
+    fn reference_append(crc: u32, data: &[u8]) -> u32 {
+        let mut reg = !crc;
+        for &b in data {
+            reg ^= u32::from(b);
+            for _ in 0..8 {
+                reg = if reg & 1 == 1 {
+                    (reg >> 1) ^ POLY
+                } else {
+                    reg >> 1
+                };
+            }
+        }
+        !reg
+    }
+
+    /// Review (lens A): edge registers, lengths around multiples of 8,
+    /// unaligned starts and many `append` splits, against the bit-at-a-time
+    /// definition, through the public API (whichever path `update` picks)
+    /// and directly through `hw::update`.
+    #[test]
+    fn edge_registers_lengths_and_splits() {
+        let data: Vec<u8> = (0u32..4200)
+            .map(|i| {
+                let b = i.wrapping_mul(0x9E37_79B9).rotate_left(7).to_le_bytes();
+                b[0] ^ b[3]
+            })
+            .collect();
+        let regs = [0u32, 1, u32::MAX, u32::MAX - 1, 0x8000_0000, 0x7FFF_FFFF];
+        let lens = (0..=41).chain(4087..=4105);
+        for len in lens {
+            for start in 0..17 {
+                let s = &data[start..start + len];
+                for &crc in &regs {
+                    let want = reference_append(crc, s);
+                    assert_eq!(
+                        crc32c_append(crc, s),
+                        want,
+                        "crc {crc:#x} start {start} len {len}"
+                    );
+                    if let Some(reg) = hw::update(!crc, s) {
+                        assert_eq!(!reg, want, "hw crc {crc:#x} start {start} len {len}");
+                    }
+                    // Split into pieces of every size 1..=9 and append.
+                    for piece in 1..=9 {
+                        let mut acc = crc;
+                        let mut h = Crc32c { crc };
+                        for p in s.chunks(piece) {
+                            acc = crc32c_append(acc, p);
+                            h.update(p);
+                        }
+                        assert_eq!(acc, want, "split {piece} crc {crc:#x} len {len}");
+                        assert_eq!(h.finish(), want, "hasher split {piece} len {len}");
+                    }
+                }
             }
         }
     }

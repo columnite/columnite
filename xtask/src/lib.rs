@@ -10,6 +10,7 @@
 //! | --- | --- |
 //! | `check-layers` | M1: dependencies only point to the same or a lower layer; `columnite-gem-api` depends on no Columnite crate (license model rule 1) |
 //! | `check-spdx` | License model rule 3: every source file starts with an SPDX header |
+//! | `check-unsafe` | C1: `unsafe_code` is allowed only where [`UNSAFE_EXCEPTIONS`] says, with at most the listed number of `unsafe` blocks |
 //! | `coverage` | Line coverage at least [`COVERAGE_MIN_LINES`] percent |
 //! | `ci` | Everything a pull request must pass |
 
@@ -175,6 +176,64 @@ pub fn check_spdx(path: &Path, contents: &str) -> Option<Violation> {
     }
 }
 
+/// Files allowed to lift the `unsafe_code` lint (C1, ADRs 0012 and 0019),
+/// with the number of `unsafe` blocks each may contain. `columnite-sys` is
+/// not linted for `unsafe_code` and is not listed. Every other file may
+/// contain no attribute that allows or expects `unsafe_code`.
+pub const UNSAFE_EXCEPTIONS: &[(&str, usize)] = &[("crates/base/src/crc32c.rs", 2)];
+
+/// Checks one file against [`UNSAFE_EXCEPTIONS`].
+///
+/// An attribute line (starting with `#`) that names `unsafe_code` and does
+/// not forbid or deny it counts as an exception; a line containing
+/// `unsafe {` that is not a comment counts as an `unsafe` block. Crate
+/// `deny(unsafe_code)` can be overridden by `allow`, so this check is what
+/// keeps the exception to the listed file.
+///
+/// # Returns
+/// The violations, empty when the file conforms.
+///
+/// # Complexity
+/// O(file length).
+pub fn check_unsafe(path: &Path, contents: &str) -> Vec<Violation> {
+    let rel = path.to_string_lossy().replace('\\', "/");
+    if rel.starts_with("crates/sys/") {
+        return Vec::new();
+    }
+    let allowed = UNSAFE_EXCEPTIONS
+        .iter()
+        .find(|(p, _)| *p == rel)
+        .map(|e| e.1);
+    let (mut exceptions, mut blocks) = (0, 0);
+    for line in contents.lines().map(str::trim) {
+        if line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('#')
+            && line.contains("unsafe_code")
+            && !line.contains("forbid(")
+            && !line.contains("deny(")
+        {
+            exceptions += 1;
+        }
+        blocks += line.matches("unsafe {").count();
+    }
+    let mut v = Vec::new();
+    match allowed {
+        None if exceptions > 0 => v.push(Violation(format!(
+            "{rel}: lifts the unsafe_code lint, which only the files in UNSAFE_EXCEPTIONS may do"
+        ))),
+        Some(_) if exceptions != 1 => v.push(Violation(format!(
+            "{rel}: must lift the unsafe_code lint exactly once, found {exceptions}"
+        ))),
+        Some(max) if blocks > max => v.push(Violation(format!(
+            "{rel}: {blocks} unsafe blocks, at most {max} allowed (ADR 0019)"
+        ))),
+        _ => {}
+    }
+    v
+}
+
 /// Recursively lists `.rs` files below `root/dir`, skipping `target` and
 /// hidden directories. Paths are returned relative to `root`, sorted.
 ///
@@ -334,6 +393,39 @@ mod tests {
         let v = check_spdx(Path::new("x.rs"), "fn main() {}").unwrap();
         assert!(v.0.contains("first line must be"));
         assert!(check_spdx(Path::new("x.rs"), "").is_some());
+    }
+
+    #[test]
+    fn unsafe_rules() {
+        let base = Path::new("crates/base/src/crc32c.rs");
+        let one = "#[allow(unsafe_code)] // why\nmod hw { unsafe { a() }; unsafe { b() } }\n";
+        assert!(check_unsafe(base, one).is_empty());
+        // A third block, a second exception, or none at all.
+        let three = format!("{one}fn f() {{ unsafe {{ c() }} }}\n");
+        assert!(check_unsafe(base, &three)[0].0.contains("3 unsafe blocks"));
+        let two = format!("{one}#[expect(unsafe_code)]\n");
+        assert!(check_unsafe(base, &two)[0].0.contains("found 2"));
+        assert!(check_unsafe(base, "fn f() {}\n")[0].0.contains("found 0"));
+        // Any other file, crate attributes included; comments and forbid or
+        // deny do not count; columnite-sys is exempt.
+        let other = Path::new("crates/base/src/hash.rs");
+        for text in [
+            "#[allow(unsafe_code)]\n",
+            "#![allow(clippy::x, unsafe_code)]\n",
+            "    #[expect(unsafe_code, reason = \"x\")]\n",
+        ] {
+            assert!(!check_unsafe(other, text).is_empty(), "{text}");
+        }
+        for text in [
+            "#![forbid(unsafe_code)]\n",
+            "#![deny(unsafe_code)]\n",
+            "// #[allow(unsafe_code)]\n",
+        ] {
+            assert!(check_unsafe(other, text).is_empty(), "{text}");
+        }
+        assert!(
+            check_unsafe(Path::new("crates/sys/src/buf.rs"), "#[allow(unsafe_code)]").is_empty()
+        );
     }
 
     #[test]

@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use xtask::{
-    Violation, check_layers, check_spdx, coverage_args, packages_from_metadata,
+    Violation, check_layers, check_spdx, check_unsafe, coverage_args, packages_from_metadata,
     portable_coverage_args, rust_files,
 };
 
-const USAGE: &str = "usage: cargo xtask <check-layers|check-spdx|coverage|ci|docker-test>";
+const USAGE: &str =
+    "usage: cargo xtask <check-layers|check-spdx|check-unsafe|coverage|ci|docker-test>";
 
 fn main() -> ExitCode {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -20,6 +21,7 @@ fn main() -> ExitCode {
     let ok = match cmd.as_str() {
         "check-layers" => layers(&root),
         "check-spdx" => spdx(&root),
+        "check-unsafe" => unsafe_exceptions(&root),
         "coverage" => cargo(&root, &coverage_args()),
         "ci" => ci(&root),
         "docker-test" => docker_test(&root),
@@ -92,6 +94,24 @@ fn spdx(root: &Path) -> bool {
     report("check-spdx", &violations)
 }
 
+fn unsafe_exceptions(root: &Path) -> bool {
+    let files = match rust_files(root, &["crates", "testing", "tools", "xtask"]) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("check-unsafe: {e}");
+            return false;
+        }
+    };
+    let violations: Vec<Violation> = files
+        .iter()
+        .flat_map(|f| match std::fs::read_to_string(root.join(f)) {
+            Ok(text) => check_unsafe(f, &text),
+            Err(e) => vec![Violation(format!("{}: {e}", f.display()))],
+        })
+        .collect();
+    report("check-unsafe", &violations)
+}
+
 fn cargo(root: &Path, args: &[String]) -> bool {
     println!("$ cargo {}", args.join(" "));
     Command::new(env!("CARGO"))
@@ -159,6 +179,7 @@ fn ci(root: &Path) -> bool {
     }
     layers(root)
         && spdx(root)
+        && unsafe_exceptions(root)
         && cargo(root, &coverage_args())
         && cargo(root, &portable_coverage_args())
 }
