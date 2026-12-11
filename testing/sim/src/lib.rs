@@ -4,6 +4,9 @@
 //!
 //! * [`durability`] — the "write, fsync, crash, read" scenario and checker.
 //! * [`determinism`] — the same seed must yield the same trace.
+//! * [`oracle`] — the storage checker's reference model and fault oracle
+//!   (Phase 1, P1-D12).
+//! * [`shrink`] — minimizes a failing case (amendment A4).
 //! * [`run_seeds`] — runs a scenario over a seed range on several threads
 //!   (one independent simulator per seed, rule M7), catching panics so a
 //!   failing seed is reported instead of aborting the run.
@@ -12,6 +15,8 @@
 pub mod cli;
 pub mod determinism;
 pub mod durability;
+pub mod oracle;
+pub mod shrink;
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};

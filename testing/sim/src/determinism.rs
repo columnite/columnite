@@ -29,6 +29,13 @@ pub fn trace(seed: u64) -> (u64, u64) {
         io_error_ppm: 20_000,
         short_io_ppm: 100_000,
         torn_ppm: 200_000,
+        // Phase 1 faults: the same seed must inject them identically too.
+        lost_write_ppm: 20_000,
+        misdirected_write_ppm: 5_000,
+        bit_rot_ppm: 100_000,
+        capacity: None,
+        slow_io_ppm: 50_000,
+        strict_dir_sync: true,
     };
     let env = SimEnv::new(
         seed,
@@ -130,7 +137,9 @@ mod tests {
         assert_eq!(trace(1), GOLDEN_SEED_1);
     }
 
-    const GOLDEN_SEED_1: (u64, u64) = (3_708_611_976_079_396_788, 181);
+    // Updated when the workload gained the Phase 1 faults; with them off the
+    // previous values still hold (checked when they were added).
+    const GOLDEN_SEED_1: (u64, u64) = (4_467_146_738_877_440_590, 183);
 
     /// Seeds 0..1000 folded into one value. Every CI runner (x86-64 and
     /// aarch64 Linux) and every developer machine checks it, which turns
@@ -144,5 +153,5 @@ mod tests {
         assert_eq!(digest, GOLDEN_DIGEST_1000);
     }
 
-    const GOLDEN_DIGEST_1000: u64 = 10_622_259_769_630_972_048;
+    const GOLDEN_DIGEST_1000: u64 = 6_186_365_595_702_469_657;
 }

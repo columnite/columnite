@@ -15,7 +15,15 @@
 //!   (extended by any written data); unwritten bytes read as zero.
 //! * Namespace changes (`create_dir`, `create`, `remove`, `rename`) form a
 //!   journal; `sync_dir` commits it and a crash keeps a random prefix, as
-//!   with an ordered metadata journal (ext4, xfs).
+//!   with an ordered metadata journal (ext4, xfs). With
+//!   [`DiskFaults::strict_dir_sync`], `sync_dir(d)` commits only the changes
+//!   to entries of `d`, so a missing per-directory sync is caught.
+//! * Phase 1 faults (decision P1-D12): a write that completes but never
+//!   becomes durable (lost after `fsync`), a write that lands at another
+//!   sector (misdirected), a bit flipped in durable data at a crash (bit
+//!   rot), a capacity limit (disk full) and occasional slow operations.
+//!   Every injected fault is recorded in [`SimDisk::injected`] so a checker
+//!   can classify what it observes.
 //! * Direct-I/O alignment is enforced: offsets and lengths must be
 //!   multiples of 4 KiB.
 //! * Two in-flight operations on overlapping ranges where at least one is a
@@ -66,6 +74,56 @@ pub struct DiskFaults {
     /// Probability that a sector with several candidate versions is torn at
     /// crash time.
     pub torn_ppm: u32,
+    /// Probability that a completed write is silently dropped by the device:
+    /// it is visible until the next crash, `fsync` reports success, but it
+    /// never becomes durable.
+    pub lost_write_ppm: u32,
+    /// Probability that a completed write lands at a different, randomly
+    /// chosen sector range of the same file instead of the requested one.
+    pub misdirected_write_ppm: u32,
+    /// Probability, per file and crash, that one bit of one durable sector
+    /// flips.
+    pub bit_rot_ppm: u32,
+    /// Total bytes the device can hold, summed over file lengths. Growing a
+    /// file beyond it fails with [`SysError::NoSpace`].
+    pub capacity: Option<u64>,
+    /// Probability that an operation takes 100 times the normal latency.
+    pub slow_io_ppm: u32,
+    /// `sync_dir(d)` commits only metadata changes to entries of `d`
+    /// (rename: of either parent) instead of the whole journal.
+    pub strict_dir_sync: bool,
+}
+
+/// Draws a fault with probability `ppm`, consuming no randomness when the
+/// fault is off, so that seeds recorded before a fault existed replay the
+/// same way.
+fn roll(rng: &impl Rng, ppm: u32) -> bool {
+    ppm != 0 && rng.chance_ppm(ppm)
+}
+
+/// Kinds of injected faults, as recorded in [`SimDisk::injected`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaultKind {
+    /// A completed write that was dropped and will not survive a crash.
+    LostWrite,
+    /// A write that landed at another sector.
+    MisdirectedWrite,
+    /// A bit flipped in durable data at a crash.
+    BitRot,
+    /// A write, `allocate` or `set_len` refused for lack of space.
+    DiskFull,
+}
+
+/// One injected fault: what, in which file (by its path when injected) and
+/// at which sector (for a misdirected write, the intended sector).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InjectedFault {
+    /// The kind of fault.
+    pub kind: FaultKind,
+    /// Path of the file, if it had one.
+    pub path: Option<String>,
+    /// First sector affected.
+    pub sector: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +228,45 @@ struct State {
     crashed: bool,
     next_op: u64,
     faults: DiskFaults,
+    injected: Vec<InjectedFault>,
+}
+
+impl State {
+    fn path_of(&self, ino: usize) -> Option<String> {
+        self.names
+            .iter()
+            .find(|(_, e)| **e == Entry::File(ino))
+            .map(|(p, _)| p.clone())
+    }
+
+    fn record(&mut self, kind: FaultKind, ino: usize, sector: u64) {
+        let path = self.path_of(ino);
+        self.injected.push(InjectedFault { kind, path, sector });
+    }
+
+    /// Fails with `NoSpace` if growing `ino` to `new_len` exceeds capacity.
+    fn check_space(&mut self, ino: usize, new_len: u64) -> Result<()> {
+        let Some(cap) = self.faults.capacity else {
+            return Ok(());
+        };
+        let total: u64 = self
+            .inodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                if i == ino {
+                    new_len.max(n.current_len)
+                } else {
+                    n.current_len
+                }
+            })
+            .sum();
+        if total > cap {
+            self.record(FaultKind::DiskFull, ino, new_len / SECTOR_U64);
+            return Err(SysError::NoSpace);
+        }
+        Ok(())
+    }
 }
 
 /// The simulated disk. Cloning shares the same device.
@@ -230,6 +327,7 @@ impl SimDisk {
                 crashed: false,
                 next_op: 0,
                 faults,
+                injected: Vec::new(),
             })),
         }
     }
@@ -243,6 +341,11 @@ impl SimDisk {
     /// The current fault settings.
     pub fn faults(&self) -> DiskFaults {
         self.st.borrow().faults.clone()
+    }
+
+    /// Every fault injected so far, oldest first.
+    pub fn injected(&self) -> Vec<InjectedFault> {
+        self.st.borrow().injected.clone()
     }
 
     /// Number of I/O operations issued so far.
@@ -278,7 +381,12 @@ impl SimDisk {
 
     fn latency(&self) -> Sleep {
         let max = self.core.cfg.max_io_latency_ns;
-        Sleep::new(Rc::clone(&self.core), self.core.faults.below(max.max(1)))
+        let mut ns = self.core.faults.below(max.max(1));
+        if roll(&self.core.faults, self.st.borrow().faults.slow_io_ppm) {
+            ns = ns.saturating_mul(100).max(max.saturating_mul(10));
+            self.core.trace.record(Tag::Fault, 7, ns);
+        }
+        Sleep::new(Rc::clone(&self.core), ns)
     }
 
     fn inode_of(&self, f: FileId) -> Result<usize> {
@@ -416,6 +524,26 @@ impl SimDisk {
             inode.current = inode.durable.clone();
             inode.current_len = len;
         }
+        let rot_ppm = st.faults.bit_rot_ppm;
+        for ino in 0..st.inodes.len() {
+            let mut sectors: Vec<u64> = st.inodes[ino].durable.keys().copied().collect();
+            if sectors.is_empty() || !roll(rng, rot_ppm) {
+                continue;
+            }
+            sectors.sort_unstable();
+            #[allow(clippy::cast_possible_truncation)] // below(len) < len
+            let s = sectors[rng.below(sectors.len() as u64) as usize];
+            #[allow(clippy::cast_possible_truncation)] // below(SECTOR * 8) fits
+            let bit = rng.below(SECTOR_U64 * 8) as usize;
+            let inode = &mut st.inodes[ino];
+            for map in [&mut inode.durable, &mut inode.current] {
+                if let Some(sec) = map.get_mut(&s) {
+                    Rc::make_mut(sec)[bit / 8] ^= 1 << (bit % 8);
+                }
+            }
+            self.core.trace.record(Tag::Fault, 8, s);
+            st.record(FaultKind::BitRot, ino, s);
+        }
         #[allow(clippy::cast_possible_truncation)]
         let keep = rng.below(st.meta_log.len() as u64 + 1) as usize;
         for op in &st.meta_log[..keep] {
@@ -451,6 +579,44 @@ impl SimDisk {
             }
         }
         hit
+    }
+}
+
+impl SimDisk {
+    /// `sync_dir` under [`DiskFaults::strict_dir_sync`]: commits, in journal
+    /// order, only the changes whose entry (either entry, for a rename) is in
+    /// `dir`; other changes stay in the journal.
+    async fn sync_one_dir(&self, dir: &str) -> Result<()> {
+        let snapshot = self.st.borrow().meta_log.len();
+        let guard = MustComplete {
+            core: &self.core,
+            what: "sync_dir",
+            done: false,
+        };
+        self.latency().await;
+        guard.done();
+        self.after_crash_check()?;
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        let in_dir = |op: &MetaOp| match op {
+            MetaOp::Insert(p, _) | MetaOp::Remove(p) => parent(p) == dir,
+            MetaOp::Rename(a, b) => parent(a) == dir || parent(b) == dir,
+        };
+        let limit = snapshot.min(st.meta_log.len());
+        let mut kept = Vec::with_capacity(st.meta_log.len());
+        for (i, op) in std::mem::take(&mut st.meta_log).into_iter().enumerate() {
+            if i < limit && in_dir(&op) {
+                apply_meta(&mut st.durable_names, &op);
+                st.meta_retired += 1;
+            } else {
+                kept.push(op);
+            }
+        }
+        st.meta_log = kept;
+        self.core
+            .trace
+            .record(Tag::DiskDone, op::SYNC_DIR, st.meta_retired);
+        Ok(())
     }
 }
 
@@ -562,6 +728,13 @@ impl Disk for SimDisk {
         }
         let first = offset / SECTOR_U64;
         let sectors = self.short(buf.len() as u64 / SECTOR_U64);
+        if let Err(e) = self
+            .st
+            .borrow_mut()
+            .check_space(ino, (first + sectors) * SECTOR_U64)
+        {
+            return (Err(e), buf);
+        }
         let n = usize::try_from(sectors).unwrap_or(0);
         let (chunks, _) = buf.as_chunks::<SECTOR>();
         let data: Vec<Sector> = chunks[..n].iter().map(|c| Rc::new(*c)).collect();
@@ -581,14 +754,33 @@ impl Disk for SimDisk {
         let Some(done) = self.unregister(ino, id) else {
             return (Err(SysError::Crashed), buf);
         };
-        let mut st = self.st.borrow_mut();
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        let lost = roll(&self.core.faults, st.faults.lost_write_ppm);
+        let mut target = first;
+        if roll(&self.core.faults, st.faults.misdirected_write_ppm) {
+            // Anywhere within the file as it is, other than the intended place.
+            let span = (st.inodes[ino].current_len / SECTOR_U64).max(first + sectors);
+            let other = self.core.faults.below(span);
+            if other != first {
+                target = other;
+                st.record(FaultKind::MisdirectedWrite, ino, first);
+                self.core.trace.record(Tag::Fault, 9, first);
+            }
+        }
+        if lost {
+            st.record(FaultKind::LostWrite, ino, first);
+            self.core.trace.record(Tag::Fault, 6, first);
+        }
         let inode = &mut st.inodes[ino];
         for (i, sec) in done.data.unwrap_or_default().into_iter().enumerate() {
-            let s = first + i as u64;
+            let s = target + i as u64;
             inode.current.insert(s, Rc::clone(&sec));
-            inode.pending.entry(s).or_default().push(sec);
+            if !lost {
+                inode.pending.entry(s).or_default().push(sec);
+            }
         }
-        inode.current_len = inode.current_len.max((first + sectors) * SECTOR_U64);
+        inode.current_len = inode.current_len.max((target + sectors) * SECTOR_U64);
         self.core.trace.record(Tag::DiskDone, op::WRITE, sectors);
         (Ok(n * SECTOR), buf)
     }
@@ -648,6 +840,7 @@ impl Disk for SimDisk {
         self.latency().await;
         self.after_crash_check()?;
         let mut st = self.st.borrow_mut();
+        st.check_space(ino, len)?;
         let inode = &mut st.inodes[ino];
         inode.current_len = len;
         truncate_map(&mut inode.current, len);
@@ -661,6 +854,7 @@ impl Disk for SimDisk {
         self.latency().await;
         self.after_crash_check()?;
         let mut st = self.st.borrow_mut();
+        st.check_space(ino, end)?;
         let inode = &mut st.inodes[ino];
         inode.current_len = inode.current_len.max(end);
         Ok(())
@@ -722,6 +916,9 @@ impl Disk for SimDisk {
         check_dir(dir)?;
         self.require_dir(dir)?;
         self.begin(op::SYNC_DIR, 0, false)?;
+        if self.st.borrow().faults.strict_dir_sync {
+            return self.sync_one_dir(dir).await;
+        }
         let committed = {
             let st = self.st.borrow();
             st.meta_retired + st.meta_log.len() as u64

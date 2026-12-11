@@ -884,3 +884,231 @@ fn concurrent_sync_dirs_commit_the_journal_once() {
         assert_eq!(names, ["0", "1", "2", "3"], "every synced name survives");
     }
 }
+
+// ---- Phase 1 faults (P1-D12) --------------------------------------------------
+
+/// Writes `v` to sector 0 of a new synced file `f`, fsyncs, crashes and
+/// returns what sector 0 holds after the restart.
+fn write_sync_crash(e: &SimEnv, v: u8) -> Vec<u8> {
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let f = d.create("f").await.unwrap();
+        d.fsync(f).await.unwrap();
+        d.sync_dir("").await.unwrap();
+        let (r, _) = d.write_at(f, 0, sector(v)).await;
+        r.unwrap();
+        d.fsync(f).await.unwrap();
+        // Visible until the crash, whatever the device does.
+        assert_eq!(read_sector(d, f, 0).await.1, vec![v; ALIGN]);
+    })
+    .unwrap();
+    e.crash();
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let f = d.open("f").await.unwrap();
+        read_sector(d, f, 0).await.1
+    })
+    .unwrap()
+}
+
+#[test]
+fn lost_write_survives_fsync_but_not_a_crash() {
+    let e = env_with(
+        1,
+        DiskFaults {
+            lost_write_ppm: 1_000_000,
+            ..DiskFaults::default()
+        },
+    );
+    let after = write_sync_crash(&e, 7);
+    // The file's durable length covers the sector, but its data never landed.
+    assert_eq!(after, vec![0; ALIGN]);
+    let inj = e.sim_disk().injected();
+    assert_eq!(inj.len(), 1);
+    assert_eq!(inj[0].kind, FaultKind::LostWrite);
+    assert_eq!(inj[0].path.as_deref(), Some("f"));
+    assert_eq!(inj[0].sector, 0);
+}
+
+#[test]
+fn misdirected_write_lands_elsewhere() {
+    let mut seen = false;
+    for seed in 0..50 {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                misdirected_write_ppm: 1_000_000,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        let (intended, other) = e
+            .block_on(async move {
+                let d = e2.disk();
+                let f = d.create("f").await.unwrap();
+                // Grow the file to four sectors first; the fault is armed for
+                // these writes too, so look only at the last one.
+                let (r, _) = d.write_at(f, 0, AlignedBuf::zeroed(4 * ALIGN)).await;
+                r.unwrap();
+                let before = e2.sim_disk().injected().len();
+                let (r, _) = d.write_at(f, 2 * ALIGN as u64, sector(9)).await;
+                r.unwrap();
+                let inj = e2.sim_disk().injected();
+                let mut other = None;
+                if inj.len() > before {
+                    for s in 0..d.len(f).await.unwrap() / ALIGN as u64 {
+                        if s != 2 && read_sector(d, f, s).await.1 == vec![9; ALIGN] {
+                            other = Some(s);
+                        }
+                    }
+                }
+                (read_sector(d, f, 2).await.1, other)
+            })
+            .unwrap();
+        if let Some(s) = other {
+            assert_ne!(s, 2);
+            assert_ne!(intended, vec![9; ALIGN]);
+            assert_eq!(
+                e.sim_disk().injected().last().map(|f| (f.kind, f.sector)),
+                Some((FaultKind::MisdirectedWrite, 2))
+            );
+            seen = true;
+        }
+    }
+    assert!(seen);
+}
+
+#[test]
+fn bit_rot_flips_one_durable_bit_at_a_crash() {
+    let e = env_with(
+        3,
+        DiskFaults {
+            bit_rot_ppm: 1_000_000,
+            ..DiskFaults::default()
+        },
+    );
+    let after = write_sync_crash(&e, 0);
+    let flipped: u32 = after.iter().map(|b| b.count_ones()).sum();
+    assert_eq!(flipped, 1);
+    let inj = e.sim_disk().injected();
+    assert_eq!(inj.len(), 1);
+    assert_eq!(inj[0].kind, FaultKind::BitRot);
+    // No durable data, no rot.
+    let e = env_with(
+        3,
+        DiskFaults {
+            bit_rot_ppm: 1_000_000,
+            ..DiskFaults::default()
+        },
+    );
+    e.crash();
+    assert!(e.sim_disk().injected().is_empty());
+}
+
+#[test]
+fn capacity_refuses_growth() {
+    let e = env_with(
+        4,
+        DiskFaults {
+            capacity: Some(2 * ALIGN as u64),
+            ..DiskFaults::default()
+        },
+    );
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let f = d.create("f").await.unwrap();
+        let (r, _) = d.write_at(f, 0, sector(1)).await;
+        r.unwrap();
+        // Overwriting inside the file needs no space.
+        let (r, _) = d.write_at(f, 0, sector(2)).await;
+        r.unwrap();
+        let (r, _) = d.write_at(f, 2 * ALIGN as u64, sector(3)).await;
+        assert_eq!(r, Err(SysError::NoSpace));
+        assert_eq!(
+            d.allocate(f, 0, 3 * ALIGN as u64).await,
+            Err(SysError::NoSpace)
+        );
+        assert_eq!(d.set_len(f, 3 * ALIGN as u64).await, Err(SysError::NoSpace));
+        d.allocate(f, 0, 2 * ALIGN as u64).await.unwrap();
+        d.set_len(f, ALIGN as u64).await.unwrap();
+        // Space counts every file.
+        let g = d.create("g").await.unwrap();
+        d.set_len(g, ALIGN as u64).await.unwrap();
+        assert_eq!(d.set_len(g, 2 * ALIGN as u64).await, Err(SysError::NoSpace));
+    })
+    .unwrap();
+    let inj = e.sim_disk().injected();
+    assert_eq!(inj.len(), 4);
+    assert!(inj.iter().all(|f| f.kind == FaultKind::DiskFull));
+}
+
+#[test]
+fn slow_io_takes_longer() {
+    let elapsed = |ppm| {
+        let e = env_with(
+            5,
+            DiskFaults {
+                slow_io_ppm: ppm,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let start = e2.now();
+            let f = d.create("f").await.unwrap();
+            for _ in 0..20 {
+                let (r, _) = d.write_at(f, 0, sector(1)).await;
+                r.unwrap();
+            }
+            e2.now().saturating_since(start)
+        })
+        .unwrap()
+    };
+    let slow = elapsed(1_000_000);
+    let normal = elapsed(0);
+    assert!(slow > normal * 10, "{slow:?} vs {normal:?}");
+    assert!(slow >= Duration::from_millis(40));
+}
+
+#[test]
+fn strict_dir_sync_commits_only_that_directory() {
+    for seed in 0..100 {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                strict_dir_sync: true,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            d.create_dir("wal").await.unwrap();
+            d.create_dir("pages").await.unwrap();
+            d.sync_dir("").await.unwrap();
+            let f = d.create("wal/1").await.unwrap();
+            d.close(f).await.unwrap();
+            let f = d.create("pages/main").await.unwrap();
+            d.close(f).await.unwrap();
+            d.rename("wal/1", "wal/2").await.unwrap();
+            d.sync_dir("wal").await.unwrap();
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let (wal, pages) = e
+            .block_on(async move {
+                let d = e2.disk();
+                (d.list("wal").await.unwrap(), d.list("pages").await.unwrap())
+            })
+            .unwrap();
+        // `wal` was synced: its creation and rename are durable.
+        assert_eq!(wal, vec!["2".to_owned()]);
+        // `pages/main` was never synced and may vanish.
+        assert!(pages.is_empty() || pages == vec!["main".to_owned()]);
+    }
+}

@@ -32,7 +32,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
-pub use disk::{DiskFaults, SECTOR, SimDisk};
+pub use disk::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimDisk};
 pub use net::{SimListener, SimNet, SimStream};
 use runtime::Core;
 pub use runtime::{Event, SimError, Sleep, Tag};

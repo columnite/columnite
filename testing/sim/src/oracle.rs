@@ -1,0 +1,414 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The storage checker's oracle (decision P1-D12).
+//!
+//! Two parts:
+//!
+//! * [`History`] — the reference model. Operations are recorded in commit
+//!   order (the order of their WAL groups) and marked acknowledged when the
+//!   engine reported them durable. After a crash and recovery the observed
+//!   key-value state must equal the model after *some* prefix of the
+//!   operations that contains every acknowledged one: acknowledged writes
+//!   survive, and every operation is wholly present or wholly absent.
+//! * [`expect`] — the fault oracle. Given the faults the simulated disk
+//!   injected, it says which outcomes are correct: whether the engine may
+//!   refuse to open with a corruption error, and how strictly the recovered
+//!   state is checked.
+
+use std::collections::BTreeMap;
+
+use columnite_sys::sim::{FaultKind, InjectedFault};
+
+/// Keys and values of the reference model.
+pub type Key = u64;
+/// See [`Key`].
+pub type Value = u64;
+
+/// One write to the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Sets `key` to `value`.
+    Put(Key, Value),
+    /// Removes `key`.
+    Delete(Key),
+}
+
+impl Op {
+    fn key(self) -> Key {
+        match self {
+            Self::Put(k, _) | Self::Delete(k) => k,
+        }
+    }
+
+    fn apply(self, map: &mut BTreeMap<Key, Value>) {
+        match self {
+            Self::Put(k, v) => {
+                map.insert(k, v);
+            }
+            Self::Delete(k) => {
+                map.remove(&k);
+            }
+        }
+    }
+}
+
+/// Operations in commit order, with acknowledgements.
+#[derive(Clone, Debug, Default)]
+pub struct History {
+    /// State before the first recorded operation (after earlier rounds).
+    base: BTreeMap<Key, Value>,
+    ops: Vec<Op>,
+    /// Number of leading operations that must be present: one past the
+    /// last acknowledged operation.
+    must: usize,
+}
+
+/// Why a recovered state is wrong.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mismatch {
+    /// Number of operations that had to be present.
+    pub acknowledged: usize,
+    /// Number of operations recorded.
+    pub recorded: usize,
+    /// The first key, in order, where the observed state differs from the
+    /// state after every acknowledged operation.
+    pub first_key: Key,
+    /// Observed value at that key.
+    pub observed: Option<Value>,
+    /// Model value at that key after the acknowledged prefix.
+    pub expected: Option<Value>,
+}
+
+impl History {
+    /// An empty history over an empty database.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records the next operation in commit order and returns its index.
+    pub fn commit(&mut self, op: Op) -> usize {
+        self.ops.push(op);
+        self.ops.len() - 1
+    }
+
+    /// Marks operation `index` acknowledged; every operation before it in
+    /// commit order is then required too (the WAL is a prefix).
+    ///
+    /// # Panics
+    /// If `index` was never recorded.
+    pub fn acknowledge(&mut self, index: usize) {
+        assert!(index < self.ops.len(), "acknowledged an unknown operation");
+        self.must = self.must.max(index + 1);
+    }
+
+    /// Number of operations that must survive.
+    pub fn acknowledged(&self) -> usize {
+        self.must
+    }
+
+    /// Checks a recovered state and, when it is correct, rebases the history
+    /// on it: the operations it contains become the base and later ones are
+    /// forgotten (they were lost with the crash).
+    ///
+    /// # Errors
+    /// A [`Mismatch`] if no allowed prefix produces `observed`.
+    ///
+    /// # Complexity
+    /// O((keys + operations) · log keys): the state after the acknowledged
+    /// prefix is built once, then each further operation updates a count of
+    /// differing keys in O(log keys).
+    pub fn check(&mut self, observed: &BTreeMap<Key, Value>) -> Result<(), Mismatch> {
+        let mut model = self.base.clone();
+        for op in &self.ops[..self.must] {
+            op.apply(&mut model);
+        }
+        let differs = |k: Key, model: &BTreeMap<Key, Value>| model.get(&k) != observed.get(&k);
+        let mut diff = model
+            .keys()
+            .chain(observed.keys())
+            .filter(|k| differs(**k, &model))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let first = model
+            .keys()
+            .chain(observed.keys())
+            .copied()
+            .filter(|k| differs(*k, &model))
+            .min();
+        let mut end = self.must;
+        while diff != 0 && end < self.ops.len() {
+            let op = self.ops[end];
+            let before = differs(op.key(), &model);
+            op.apply(&mut model);
+            let after = differs(op.key(), &model);
+            diff = diff + usize::from(after) - usize::from(before);
+            end += 1;
+        }
+        if diff != 0 {
+            let mut at_must = self.base.clone();
+            for op in &self.ops[..self.must] {
+                op.apply(&mut at_must);
+            }
+            let k = first.unwrap_or_default();
+            return Err(Mismatch {
+                acknowledged: self.must,
+                recorded: self.ops.len(),
+                first_key: k,
+                observed: observed.get(&k).copied(),
+                expected: at_must.get(&k).copied(),
+            });
+        }
+        self.base = model;
+        self.ops.clear();
+        self.must = 0;
+        Ok(())
+    }
+}
+
+/// Which file of the database a fault hit (P1-D2 to P1-D5 layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileClass {
+    /// `pages/…`
+    Pages,
+    /// `wal/…`
+    Wal,
+    /// `MANIFEST.a`, `MANIFEST.b` (or their temporary names)
+    Manifest,
+    /// Anything else.
+    Other,
+}
+
+/// Classifies a path.
+pub fn file_class(path: Option<&str>) -> FileClass {
+    match path {
+        Some(p) if p.starts_with("pages/") => FileClass::Pages,
+        Some(p) if p.starts_with("wal/") => FileClass::Wal,
+        Some(p) if p.starts_with("MANIFEST") => FileClass::Manifest,
+        _ => FileClass::Other,
+    }
+}
+
+/// How strictly the recovered state is checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StateCheck {
+    /// [`History::check`] must pass.
+    Exact,
+    /// Every operation must be wholly present or absent, but acknowledged
+    /// ones may be missing: the fault is outside what Phase 1 detects
+    /// (P1-D12: a lost write of the last durable WAL batch).
+    AnyPrefix,
+    /// Not checked: the fault is out of scope in Phase 1 (a lost write in
+    /// the page file, P1-A7).
+    Skip,
+}
+
+/// Correct outcomes for a round, given the faults injected in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expectation {
+    /// The engine may refuse to open with a corruption error (`XX001`).
+    pub may_refuse: bool,
+    /// How the recovered state is checked if it opens.
+    pub state: StateCheck,
+}
+
+/// The fault oracle: the P1-D12 table as a function.
+///
+/// | File | Fault | Behaviour |
+/// | --- | --- | --- |
+/// | pages | bit rot, misdirected write | detected or repaired: may refuse, state exact if it opens |
+/// | pages | lost write | out of scope: may refuse, state not checked |
+/// | WAL | bit rot | detected: may refuse, state exact if it opens |
+/// | WAL | lost write | detected unless it was the last durable batch: may refuse, any prefix |
+/// | manifest | one copy hit | tolerated: must open, state exact |
+/// | manifest | both copies hit | may refuse |
+/// | any | disk full | writes refused, nothing else: state exact |
+///
+/// Torn writes, fsync and I/O errors need no entry: they are tolerated with
+/// the exact check (fsync errors stop the engine before an acknowledgement).
+pub fn expect(faults: &[InjectedFault]) -> Expectation {
+    let mut e = Expectation {
+        may_refuse: false,
+        state: StateCheck::Exact,
+    };
+    let mut manifest_copies = std::collections::BTreeSet::new();
+    for f in faults {
+        let class = file_class(f.path.as_deref());
+        match (class, f.kind) {
+            (_, FaultKind::DiskFull) | (FileClass::Other, _) => {}
+            (FileClass::Manifest, _) => {
+                manifest_copies.insert(
+                    f.path
+                        .as_deref()
+                        .map_or(String::new(), |p| p.trim_end_matches(".tmp").to_owned()),
+                );
+            }
+            (FileClass::Pages, FaultKind::LostWrite) => {
+                e.may_refuse = true;
+                e.state = e.state.max(StateCheck::Skip);
+            }
+            (FileClass::Wal, FaultKind::LostWrite) => {
+                e.may_refuse = true;
+                e.state = e.state.max(StateCheck::AnyPrefix);
+            }
+            (
+                FileClass::Pages | FileClass::Wal,
+                FaultKind::BitRot | FaultKind::MisdirectedWrite,
+            ) => {
+                e.may_refuse = true;
+            }
+        }
+    }
+    if manifest_copies.len() >= 2 {
+        e.may_refuse = true;
+    }
+    e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: &[(Key, Value)]) -> BTreeMap<Key, Value> {
+        pairs.iter().copied().collect()
+    }
+
+    fn history(ops: &[Op], acked: Option<usize>) -> History {
+        let mut h = History::new();
+        for op in ops {
+            h.commit(*op);
+        }
+        if let Some(i) = acked {
+            h.acknowledge(i);
+        }
+        h
+    }
+
+    const OPS: [Op; 4] = [
+        Op::Put(1, 10),
+        Op::Put(2, 20),
+        Op::Delete(1),
+        Op::Put(2, 21),
+    ];
+
+    #[test]
+    fn every_prefix_from_the_acknowledged_one_is_accepted() {
+        let states = [map(&[(1, 10), (2, 20)]), map(&[(2, 20)]), map(&[(2, 21)])];
+        for s in &states {
+            let mut h = history(&OPS, Some(1));
+            assert_eq!(h.acknowledged(), 2);
+            h.check(s).unwrap();
+        }
+        // With nothing acknowledged even the empty state is fine.
+        history(&OPS, None).check(&map(&[])).unwrap();
+    }
+
+    #[test]
+    fn a_lost_acknowledged_write_is_reported() {
+        let mut h = history(&OPS, Some(1));
+        let m = h.check(&map(&[(1, 10)])).unwrap_err();
+        assert_eq!((m.acknowledged, m.recorded, m.first_key), (2, 4, 2));
+        assert_eq!((m.observed, m.expected), (None, Some(20)));
+    }
+
+    #[test]
+    fn a_partial_or_foreign_state_is_reported() {
+        // Key 2's later value without key 1's deletion is no prefix.
+        let mut h = history(&OPS, Some(0));
+        assert!(h.check(&map(&[(1, 10), (2, 21)])).is_err());
+        // A value never written.
+        let mut h = history(&OPS, None);
+        let m = h.check(&map(&[(7, 1)])).unwrap_err();
+        assert_eq!((m.first_key, m.observed, m.expected), (7, Some(1), None));
+    }
+
+    #[test]
+    fn check_rebases_on_the_recovered_state() {
+        let mut h = history(&OPS, Some(0));
+        h.check(&map(&[(2, 20)])).unwrap();
+        assert_eq!(h.acknowledged(), 0);
+        // The next round starts from {2: 20}.
+        h.commit(Op::Put(3, 30));
+        h.acknowledge(0);
+        h.check(&map(&[(2, 20), (3, 30)])).unwrap();
+        assert!(h.check(&map(&[(3, 30)])).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown operation")]
+    fn acknowledging_an_unknown_operation_panics() {
+        History::new().acknowledge(0);
+    }
+
+    fn fault(kind: FaultKind, path: &str) -> InjectedFault {
+        InjectedFault {
+            kind,
+            path: Some(path.to_owned()),
+            sector: 0,
+        }
+    }
+
+    #[test]
+    fn oracle_follows_the_table() {
+        use FaultKind::{BitRot, DiskFull, LostWrite, MisdirectedWrite};
+        let exact = Expectation {
+            may_refuse: false,
+            state: StateCheck::Exact,
+        };
+        assert_eq!(expect(&[]), exact);
+        assert_eq!(expect(&[fault(DiskFull, "wal/1.wal")]), exact);
+        assert_eq!(expect(&[fault(BitRot, "other")]), exact);
+        let detected = Expectation {
+            may_refuse: true,
+            state: StateCheck::Exact,
+        };
+        assert_eq!(expect(&[fault(BitRot, "pages/main.db")]), detected);
+        assert_eq!(
+            expect(&[fault(MisdirectedWrite, "pages/main.db")]),
+            detected
+        );
+        assert_eq!(
+            expect(&[fault(BitRot, "wal/0000000000000001.wal")]),
+            detected
+        );
+        assert_eq!(
+            expect(&[fault(LostWrite, "wal/0000000000000001.wal")]),
+            Expectation {
+                may_refuse: true,
+                state: StateCheck::AnyPrefix
+            }
+        );
+        // The weakest check wins when faults combine.
+        assert_eq!(
+            expect(&[
+                fault(LostWrite, "pages/main.db"),
+                fault(LostWrite, "wal/1.wal")
+            ])
+            .state,
+            StateCheck::Skip
+        );
+        // One manifest copy is tolerated, both are not.
+        assert_eq!(expect(&[fault(BitRot, "MANIFEST.a")]), exact);
+        assert_eq!(
+            expect(&[fault(BitRot, "MANIFEST.a"), fault(LostWrite, "MANIFEST.a")]),
+            exact
+        );
+        assert!(expect(&[fault(BitRot, "MANIFEST.a"), fault(BitRot, "MANIFEST.b")]).may_refuse);
+        assert_eq!(
+            expect(&[InjectedFault {
+                kind: BitRot,
+                path: None,
+                sector: 3
+            }]),
+            exact
+        );
+    }
+
+    #[test]
+    fn file_classes() {
+        assert_eq!(file_class(Some("pages/main.db")), FileClass::Pages);
+        assert_eq!(file_class(Some("wal/1.wal")), FileClass::Wal);
+        assert_eq!(file_class(Some("MANIFEST.b")), FileClass::Manifest);
+        assert_eq!(file_class(Some("tmp/x")), FileClass::Other);
+        assert_eq!(file_class(None), FileClass::Other);
+    }
+}
