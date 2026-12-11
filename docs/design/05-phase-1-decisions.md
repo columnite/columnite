@@ -1,0 +1,443 @@
+# Phase 1 implementation decisions
+
+Status: **accepted after EGM review** (Dec 11, 2026). Scope: Phase 1 of the
+[Phase plan](03-phase-plan.md), the storage core. Requirements come from
+[Architecture and rules](02-architecture-and-rules.md) (sections "Disk layout and persistent
+formats", "Storage engine", "Transactions, isolation and recovery", "Memory management").
+
+Constraints behind every decision:
+
+- Formats written to disk in this phase: the page file (with mapping pages as one page type),
+  the WAL and the manifest. The architecture's fourth format, the cold block, is Phase 3. Each
+  format is documented under `docs/format/` in the pull request that first writes it.
+- Until the Phase 3 technical preview there is no user data, so a format version may still be
+  bumped without a migration (rule S6). Fields later phases need are reserved now anyway
+  (P1-D14), because a reserved field is cheaper than a migration.
+- Rule C1: `unsafe` only in `columnite-sys`, `columnite-buffer` and the CRC instructions of
+  `columnite-base` ([ADR 0019](../adr/0019-hardware-crc32c.md)). `columnite-btree`,
+  `columnite-hot`, `columnite-wal`, `columnite-types` and `columnite-storage` forbid it.
+- Rule S4: pull requests that touch a persistent format or `unsafe` code get two independent
+  reviews (ADR 0015) before the maintainer merges them.
+- Rules S5 and T4: the oracle comes first. The simulation checker and its fault model are the
+  first step of the work (see "Order of work").
+- One maintainer. Everything a later phase can add without a format change is deferred, with
+  the deferral listed as an amendment (gate rule 2).
+
+## Review record
+
+Four EGM reviewers read the first draft: `egm-design` (durability and concurrency),
+`egm-inventive-catalyst` (contradictions), `egm-zoom-out` (scope), `egm-codebase-details`
+(claims against the code). They agreed on the defects below; the draft is rewritten around
+them. Where a finding changed a decision, the decision names it (D = design, I = inventive,
+Z = zoom-out, C = codebase).
+
+- `page_lsn` was an end LSN compared against a start LSN, which skips the second of two
+  consecutive records for a page (D B6, I 2, C 4) → P1-D2, P1-D6.
+- The full-page-image test and the redo LSN used different points, so some torn pages could
+  not be repaired (D B1, I 1) → P1-D6.
+- The checkpoint never fsynced the page file (D B5, I 5) → P1-D6.
+- One WAL record per structure left partly applied operations after a crash, against gate item
+  1 (D B4, I 6, Z 1) → atomic groups, P1-D4.
+- A corrupt record in the middle of the log was taken for the end of the log, and after two
+  crashes a stale record at a reused LSN could be accepted (D B2, B3, I 19, Z 2) → chained
+  records and the durable-LSN claim, P1-D4.
+- Upward exclusive latching during splits deadlocks against top-down readers (D M6, I 8) →
+  P1-D8.
+- Guards that are "not `Send`" do not stop them crossing an `.await`, because no future in
+  this runtime is `Send`; frames cannot be lent to `write_at`, which takes buffers by value;
+  the I/O types are not `Sync` (D M7, I 7, C 2, 9, 10) → P1-D7.
+- Lost-write detection as drafted made every flush a mapping update and produced false errors
+  after ordinary crashes (D M1, I 3) → deferred, field reserved, P1-D3.
+- The simulator lacks most of the faults the checker was to test (C 5) → step 1 of the work.
+- Key and value limits did not guarantee a splittable node (D M5, I 10) → P1-D8.
+- A unique index mapping key → RowId cannot hold MVCC's stale entries (D M8) → P1-D11.
+- Scope too large for one maintainer (Z 4) → amendments P1-A1 to P1-A12.
+
+Rejected or changed: the inventive reviewer's copy-on-write mapping at checkpoint (I 3) is
+recorded as the Phase 6 direction rather than built now; the zoom-out reviewer's advice to
+defer the hardware CRC (Z 4) came after it was written and measured (ADR 0019), so it stays.
+A second pass by `egm-design` on the revision found three blockers in the new mechanisms
+(appending by pre-reserved position broke LSN order; the durable claim stamped at append
+could miss corruption across two batches; multi-page atomic changes needed awaits under
+latches) and eight majors; all are folded in and marked "second review" where they changed a
+decision. A third, targeted pass by the same reviewer confirmed the three blockers
+and six of the majors resolved and named three remaining majors (recovery's first block and
+durable LSN, a group bound that was asserted rather than derived, a segment end with fewer than
+24 bytes left); they are folded in as the end-of-recovery rule, credit computed from tree
+heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
+
+## P1-D1. Conventions shared by all formats
+
+- **Byte order:** little-endian for every integer on disk. B+tree keys are stored in their
+  order-preserving encoding (P1-D9) and compared as bytes.
+- **Checksums:** CRC32C (`columnite-base::crc32c`, with the streaming `Crc32c` for checksums
+  over several pieces).
+- **Versions:** every file starts with a magic number and a format version; every page carries
+  its page-type format version. Unknown versions are rejected with a clear error.
+- **Sizes are constants in Phase 1:** page 16 KiB, WAL segment 64 MiB, I/O alignment 4 KiB
+  (`AlignedBuf`'s alignment). The manifest records page and segment size only so that a
+  mismatch is rejected. The `wal.segment_size` configuration key is removed (C 6). Two-byte
+  in-page offsets cap a future page size at 64 KiB.
+- **Corruption errors** use SQLSTATE `XX001` (`SqlState::DATA_CORRUPTED`) with a message that
+  names the file, offset or page and the check that failed.
+
+## P1-D2. Page file and page header
+
+- **`pages/main.db`, 16 KiB slots.** Slot *n* is at byte *n* × 16384. Slot 0 is the file
+  header: magic, format version, cluster ID, page size, CRC32C.
+- **Pages are updated in place**, protected against torn writes by full page images (P1-D6).
+- **Page header, 32 bytes:**
+
+  | Offset | Field | Size | Meaning |
+  | --- | --- | --- | --- |
+  | 0 | `checksum` | 4 | CRC32C of bytes 4..page_size |
+  | 4 | `type` | 1 | 1 mapping, 3 B+tree inner, 4 B+tree leaf, 5 hot row, 7 system root; 0 invalid; 2 and 6 reserved (free-space, overflow) |
+  | 5 | `flags` | 1 | type-specific |
+  | 6 | `format` | 2 | format version of this page type |
+  | 8 | `page_lsn` | 8 | **end** LSN of the last WAL record applied to the page |
+  | 16 | `page_id` | 8 | logical page ID |
+  | 24 | `owner` | 4 | bit 31 clear: table ID; set: index ID; 0: system |
+  | 28 | `count` | 2 | type-specific |
+  | 30 | `free` | 2 | type-specific |
+
+- **LSN convention, used everywhere** (page header, redo, full page images, WAL-before-data):
+  an LSN is a byte position in the log; a record occupies [start, end); `page_lsn` is the end
+  of the last record applied. A record applies to a page if `record.start >= page.page_lsn`.
+  A page may be written only when `durable_lsn >= page.page_lsn`.
+- **Read verification:** checksum, non-zero `type`, `page_id` equal to the ID requested
+  (catches misdirected writes). Failure is `XX001`. During redo, pages that analysis found to
+  be re-initialised or imaged in the redo range are not read or verified (D M11).
+
+## P1-D3. Page mapping layer
+
+- **Logical page IDs** are 64-bit and allocated from a counter; never reused (the counter
+  cannot run out). ID 1 is the **system root page** (P1-D11). Physical slots are allocated
+  from the file's high-water mark; the file grows in 64 MiB steps with `allocate`.
+- **Mapping: a three-level radix tree of mapping pages**, 1,020 entries of 16 bytes per page:
+  physical slot (48 bits), flags (16 bits: allocated; bit 15 reserved as "shared, copy
+  before write" for Phase 6 branches), and 8 bytes reserved for the expected `page_lsn`
+  (zero in Phase 1). Three levels address about 10⁹ pages (16 TiB). Mapping pages are ordinary
+  pages: their `page_id`s come from a reserved range (top bit set), and their changes are
+  WAL-logged and imaged like any page.
+- **Freeing pages is deferred** (P1-A6): Phase 1 frees no pages (no merges, no freezer).
+  `columnitectl check` counts unreachable pages. The free-space design comes with its first
+  user, together with Phase 6's sharing (I 11, D M9).
+- **Lost-write detection is deferred** (P1-A7). The expected-LSN field is reserved. The
+  direction for the later design (I 3): record the LSNs of pages flushed since the last
+  checkpoint into the mapping at checkpoint time, after the data fsync, writing mapping pages
+  copy-on-write so the manifest switches the root; Phase 6 branching reuses the same
+  mechanism.
+
+## P1-D4. Write-ahead log
+
+- **Segments:** `wal/<16 hex digits>.wal`, 64 MiB, created ahead of use with `allocate`,
+  zeroed, fsynced, with `sync_dir("wal")`, so appending never changes file metadata. A 4 KiB
+  segment header holds magic, format version, segment number, first LSN, cluster ID, a
+  reserved 8-byte timeline (Phase 7 promotion), CRC32C. Records start at offset 4096.
+- **LSN ↔ position:** LSN = segment number × (64 MiB − 4 KiB) + (offset − 4096).
+- **Record header, 24 bytes**, plus 16 bytes when flag bit 1 is set (transaction fields,
+  Phase 2):
+
+  | Offset | Field | Size | Meaning |
+  | --- | --- | --- | --- |
+  | 0 | `len` | 4 | total length, multiple of 8, ≥ 24 |
+  | 4 | `crc` | 4 | CRC32C over the record's start LSN (8 bytes, not stored), then bytes 0..4 and 8..len |
+  | 8 | `prev_crc` | 4 | `crc` of the previous record in the log |
+  | 12 | `durable_back` | 4 | (start LSN − the durable LSN when the flusher wrote the record) / 8, saturating |
+  | 16 | `rm` | 1 | resource manager |
+  | 17 | `kind` | 1 | operation |
+  | 18 | `flags` | 2 | bit 0: ends an atomic group; bit 1: transaction fields follow; bit 2: contains full page images |
+  | 20 | `space` | 4 | page space (0 = main); reserved for Phase 6 branches (D M9) |
+  | 24 | `txn`, `prev` | 16 | only with flag bit 1 (Phase 2) |
+
+- **Atomic groups** (D B4, I 6, Z 1): every logical operation (a B+tree split cascade, a row
+  insert with its index entries, an allocation) is a contiguous group of records whose last
+  record has flag bit 0. Redo applies a group only when it is complete. An operation is
+  **acknowledged** when the end LSN of its group is durable.
+- **Appending** (second review B1): before latching, an operation takes WAL buffer *credit*
+  for its group's maximum size (`wal.credit(n).await`); credit is space, not a position.
+  Inside the synchronous latched section (P1-D7) each record is appended: the LSN is assigned
+  then, so LSN order equals the order pages change, and the append returns the LSN that the
+  page's `page_lsn` takes. Unused credit is returned when the section ends.
+- **Record and group sizes** (second review M7): each record changes one page, so a record is
+  at most 32 KiB (a full image plus the change). A group's credit is computed in the prepare
+  phase from the current height of every tree the operation touches (a split cascade changes
+  at most two pages per level plus a new root and its mapping pages, each possibly imaged) and
+  re-checked in the apply phase; if a tree grew in between, the operation restarts. The WAL
+  buffer grows, through its memory reservation, to hold the largest outstanding credit.
+- **The flusher stamps records** (second review B2a): `durable_back`, `prev_crc` and `crc` are
+  filled in when the flusher writes a batch, not at append. It writes batch N+1 only after
+  batch N is durable, so every record in N+1 claims at least the end of N.
+- **The durable LSN advances only to group ends** (second review M1), so a page is never
+  written while the group that changed it is incomplete on disk.
+- **No rewrite of durable bytes** (D M10, second review M8): each flush is padded with a
+  filler record to the next 4 KiB boundary (to the boundary after it when fewer than 24 bytes
+  remain, since a filler needs a header). `O_DIRECT` writes whole blocks anyway, so this
+  costs log space only, and no device sector-atomicity assumption is needed.
+- **Segment end:** a record never crosses a segment end; the rest of the segment is closed with
+  a filler record, and the reader continues in the next segment (second review M2). When fewer
+  than 24 bytes remain in a segment, no filler is written and the reader moves on to the next
+  segment; a flush padding to that point needs no filler either.
+- **First record after recovery** (second review M4, M8): an end-of-recovery record carrying
+  a random 64-bit nonce, so no later record can be byte-identical to a stale one at the same
+  LSN. It is written at open, before any page is written or any durable LSN is published: the
+  4 KiB block holding the stopping point is rewritten from the bytes read off disk with the
+  record appended and padded, then fsynced. This is the only rewrite of a written block, and
+  it is safe: the bytes after the last fsync of the previous run were never acknowledged, and
+  the fsync makes the records redo relied on durable before redone pages can be flushed.
+- **End of log and corruption** (D B2, B3, I 19, I 20):
+  - Reading stops at the first record that fails: `len` out of bounds (below 24, not a
+    multiple of 8, above 32 KiB, past the segment end), CRC mismatch, or
+    `prev_crc` not equal to the previous record's `crc`. The chain makes a stale record from
+    before an earlier crash unacceptable even at the same LSN.
+  - Then recovery looks ahead, through the rest of that segment and **the records of every
+    later segment** (second review B2b), for any record with a valid own CRC whose durable
+    claim (start LSN − 8 × `durable_back`) is above the stopping point. Such a record proves
+    the bytes at the stopping point were once durable: the database refuses to open with
+    `XX001`. Otherwise the stopping point is a torn tail of unacknowledged records. The scan
+    tries 8-byte offsets until it finds a valid record and then follows `len` (second review
+    M2b).
+  - An incomplete group followed by further valid records is corruption: groups are written
+    whole into the buffer, so only the tail can hold an incomplete one.
+  - Also refused: an end of log below the checkpoint record, or a page met during redo whose
+    `page_lsn` is above the end of log.
+  - Out of scope (an invariant, I 20): a lost write of the last durable batch with nothing
+    after it is indistinguishable from a clean tail.
+- **Group commit:** one flusher task writes the buffer in 4 KiB-aligned blocks with `O_DIRECT`
+  and calls `fsync`, then publishes the durable LSN and wakes waiters. Short writes are
+  retried.
+- **Failures are fatal** (D M4, C 11): an error from `write_at` or `fsync` on the WAL or the
+  page file stops the engine (no durable LSN is published past it) and the next start runs
+  recovery. `fsync` is never retried. Disk full (`SysError::NoSpace`) while creating a
+  segment or growing the page file makes the engine refuse writes (`53100`) and stay readable.
+- **Old segments are deleted, not recycled** (P1-A8): a segment wholly below the older
+  manifest copy's redo LSN is removed (I 4), and new segments are preallocated in the
+  background. `fsync` is used everywhere; the `Disk` trait has no `fdatasync` (C 1).
+
+## P1-D5. Manifest
+
+- **`MANIFEST.a` and `MANIFEST.b`, 4 KiB each:** magic, format version, cluster ID (128-bit,
+  random at creation), sequence number, page and segment size, checkpoint record LSN, redo LSN,
+  mapping root slot, next logical page ID, file high-water mark, CRC32C.
+- **Update:** overwrite the copy with the lower sequence number with the next sequence number,
+  `fsync`. **Open:** use the valid copy with the higher sequence; if its WAL from the redo LSN
+  is not contiguous (segment numbers, first LSNs, cluster ID), refuse (D M3). Because WAL and
+  slots are kept until the *older* copy's redo LSN passes, a lost or torn write of the newer
+  copy is tolerated: the older copy still finds all its WAL (I 4).
+- **Creation:** write the page file header and the first WAL segment, fsync them,
+  `sync_dir("pages")` and `sync_dir("wal")`; write both manifests under temporary names,
+  fsync, rename, `sync_dir("")`. On open, a directory with neither manifest but leftover
+  temporary files is an interrupted creation: the files are removed and creation restarts. A
+  directory with one manifest is opened from that copy (C 12).
+
+## P1-D6. Recovery v1 and checkpoints
+
+- **No undo pass in Phase 1:** atomic groups make every logged operation all-or-nothing.
+- **Redo is physiological and idempotent** under the LSN convention of P1-D2.
+- **Checkpoint** (D B1, B5, I 1, I 5):
+  1. R = the WAL insert position now (taken under the append lock, so every record after it
+     has a start LSN of at least R). From this moment, the first modification of a page whose
+     `page_lsn <= R` logs the page's full image first.
+  2. Flush every page that was dirty at R (not stopping writers), then `fsync` `main.db`.
+  3. Append the checkpoint record (R, next page ID, high-water mark, mapping root; a versioned
+     list of per-resource-manager sections, so Phase 2 adds active transactions and Phase 3
+     delete bitmaps) and make the WAL durable.
+  4. Write and fsync the manifest.
+  5. Delete segments below the older manifest copy's redo LSN.
+- **Analysis** reads from R (second review M3), not from the checkpoint record, to the end of
+  the log; the checkpoint record's fields are those at the moment it is appended. It collects complete
+  groups, the pages re-initialised or imaged in the range, and the next page ID and
+  high-water mark. **Redo** replays complete groups from R, first growing the page file to the
+  high-water mark if a crash lost an `allocate`.
+- **Interval:** a checkpoint every 1 GiB of WAL or 5 minutes, configurable
+  (`checkpoint.wal_bytes`, `checkpoint.interval`, which needs a duration parser in the config,
+  C 7). No rate limit in Phase 1.
+
+## P1-D7. Buffer manager (unsafe, S4)
+
+- **Split by thread-safety** (C 2): a `Sync` core (frames, latch words, page table, clock
+  hand) with no `Env` inside it, tested by shuttle, loom and Miri; and an I/O part generic over
+  `E: Env`, owned by the worker, which does the reads and writes. Phase 1 has one worker; in
+  Phase 3 each worker gets its own I/O part and opens its own `FileId`s.
+- **Frames** come in 2 MiB chunks (128 frames), each covered by one `MemoryReservation`, so a
+  page miss does not touch the budget (I 16). Phase 1 grows the pool up to its share of
+  `memory_limit` and does not shrink it (P1-A9).
+- **Latch per frame:** one 64-bit word: exclusive bit, 15-bit shared count, 48-bit version.
+- **Readers take shared latches** (P1-A2). Optimistic reads with plain loads under a version
+  check are a data race in Rust's memory model; atomic-load readers would need atomic-store
+  writers and epoch reclamation of frames (D M7). Both are measured in Phase 3 (P1-A2).
+- **Access is closure-scoped** (D M7, C 9): `pool.with_read(&pin, |page: &Page| ..)` and
+  `pool.with_write(&pins, |pages: &mut [PageMut], log: &mut GroupWriter| ..)` take synchronous
+  closures, so a latch can never be held across an `.await`. A panic inside a closure aborts
+  the process (rule C4, `panic = abort`). `Page` exposes typed accessors (`u16_at`, `u64_at`,
+  `bytes_at` compare and copy-out), not `&[u8]`, so Phase 3 can change how page memory is read
+  without changing callers (I 15).
+- **Two-phase operations** (Z 5, second review B3). Every change is:
+  1. *Prepare (async):* pin every page the operation may touch (`pool.pin(id).await`; all
+     I/O happens here, never under a latch), reserve frames for new pages, take WAL credit,
+     grow the page file if needed.
+  2. *Apply (synchronous, one `with_write`):* latch all pinned pages in a fixed order
+     (tree top-down, then left to right, then mapping pages), re-check everything the
+     prepare phase assumed (versions, free space, uniqueness), then either append the whole
+     group and change the pages, or change nothing, release, and restart from step 1.
+  Reads use the same shape with shared latches. A descent learns child IDs by latching a
+  parent, reading, releasing and pinning the child; versions detect changes in between.
+- **I/O ownership** (C 10, C 11): a read moves the frame's `AlignedBuf` into `read_at` while
+  the frame is `Loading` (other pinners wait). Write-back copies the page under a shared latch
+  into a write buffer from a small pool, checksums the copy and writes it; one write per frame
+  is in flight, and a frame being written is not read from disk. When the write completes, the
+  frame is marked clean only if its version is unchanged since the copy (second review M6).
+- **WAL-before-data:** `columnite-buffer` depends on `columnite-wal` (an allowed L1 → L1 edge,
+  no cycle) and waits for the durable LSN before writing a page (C 13).
+
+## P1-D8. B+tree
+
+- **Node layout:** page header; node header (level, right sibling, low and high fence key
+  offsets); slot array of 2-byte offsets; entries growing from the end. No prefix truncation in
+  Phase 1 (P1-A10).
+- **Size limits** (D M5, I 10): an entry (key and value) is at most 2 KiB, fence keys are
+  separators no longer than a key, so a node always holds at least four entries. Longer keys
+  are an error in Phase 1 (P1-A3).
+- **Latching** (D M6, I 8): top-down only. A descent takes shared latches; at the leaf it
+  takes the leaf exclusively. A split needs the parent: the operation releases everything and
+  restarts from the root, taking exclusive latches from the highest node that may split
+  (restart with exclusive coupling). Sibling latches are taken left to right.
+- **Splits** are one atomic group including the parents, a new root and the mapping changes.
+  **Merges are deferred** (P1-A10); underfull nodes are allowed and accepted by `check`.
+- **Range scans** follow right-sibling links. **Bulk loading is deferred** (P1-A10): the
+  billion-key gate loads through ordinary inserts in key order.
+
+## P1-D9. `columnite-types` v1 and key encoding
+
+- **Types:** boolean, int2, int4, int8, float4, float8, text, bytea, date, timestamp,
+  timestamptz, uuid; numeric in Phase 2. `Datum` is an enum over them plus null.
+- **Order-preserving encoding** (compared with `memcmp`): a leading null-marker byte (nulls
+  last); integers big-endian with the sign bit flipped; floats with the IEEE total-order
+  transform after canonicalising -0.0 to +0.0 and every NaN to one NaN, which sorts last;
+  text and bytea with 0x00 escaped as 0x00 0xFF and terminated by 0x00 0x00; descending
+  columns invert every byte. Text compares bytewise (`C` collation) in Phase 1.
+- Property tests: encoding preserves each type's order; decoding returns the canonical value.
+
+## P1-D10. Hot row page (PAX)
+
+- **Layout:** page header; schema version; column directory; per row a slot byte (live,
+  deleted; bit 7 reserved for "has versions", Phase 2); per column a null bitmap and an array
+  of fixed-width values, each array 8-byte aligned (I 14); variable-length values in an area
+  growing from the end, referenced by (offset, length).
+- **Capacity** is computed from the schema when the page is created; rows never move within a
+  page.
+- **Growth** (Z 6.5): an update that does not fit compacts the variable area; if it still does
+  not fit, the update becomes delete plus insert with a new RowId and the indexes are updated,
+  in one atomic group, the same rule the architecture uses for cold rows.
+- **Values over 2 KiB are an error in Phase 1** (P1-A11); overflow pages come later.
+
+## P1-D11. System root, row ID tree and table skeleton
+
+- **System root page** (logical page 1, Z 6.1): the list of tables with their row ID tree
+  root, index roots and next RowId. Phase 2's catalog starts from it.
+- **Row ID tree:** a B+tree keyed by the first RowId of a range; value: a target tag (1 = hot
+  page; 2 = cold block, Phase 3), the target, and the row count (Z 6.2).
+- **Indexes, the primary key included, are keyed by `encode(key) || RowId`** (D M8); the
+  value is 8 bytes reserved for the last-seen page hint. Uniqueness is checked by a probe on
+  the key prefix inside the apply phase, under the exclusive latches of the target leaf and,
+  at a leaf boundary, its neighbour, so two inserts cannot both pass (second review M5). Keys
+  containing a null never conflict. At most 16 indexes per table in Phase 1.
+- **Table API without transactions:** `insert`, `get`, `update`, `delete`, `scan`; every
+  operation is one atomic group and is acknowledged when its group is durable. Index access
+  uses static dispatch (C10).
+
+## P1-D12. Verification
+
+- **Fault oracle** (Z 2, Phase 0 design #14):
+
+  | File | Fault | Required behaviour |
+  | --- | --- | --- |
+  | page file | torn write at crash | tolerated: repaired from a full page image |
+  | page file | bit rot, misdirected write | detected (`XX001`) or repaired by redo; never returned as data |
+  | page file | lost write after fsync | out of scope in Phase 1 (P1-A7) |
+  | WAL | torn tail | tolerated: unacknowledged records dropped |
+  | WAL | bit rot or lost write before a later durable record | detected (`XX001`) |
+  | WAL | lost write of the last durable batch | out of scope (an invariant, P1-D4) |
+  | manifest | torn or lost write of one copy | tolerated: the other copy |
+  | any | fsync or write error | engine stops; recovery on restart |
+  | any | disk full | writes refused; reads continue |
+
+- **Checker:** after each crash and recovery, the state equals the reference model (an
+  ordered map) after some prefix of operations that includes every acknowledged one; each
+  operation is wholly present or absent; and the fault oracle above holds.
+- **Workload per seed** (Z 7): at least 200 operations over 10,000 keys, at least one crash,
+  faults drawn from the plan. The ten-million-seed gate runs as
+  `cargo run --release -p columnite-sim -- storage --seeds 10000000` on the ADR 0018 large VM.
+- **Shrinking** of failing seeds (amendment A4).
+- **Shuttle** (added to ADR 0013, dev-only) and **loom** for the latch word, the page table
+  and descent with splits, 10,000 iterations per scenario in CI; **Miri** for
+  `columnite-buffer`. The CRC instructions' substitute is ADR 0019's differential test.
+- **Tools:** decoders are pure functions over `&[u8]` exported by `columnite-wal` and
+  `columnite-buffer`; `columnitectl dump-page`, `dump-wal` and `check` (checksums, tree
+  invariants, unreachable pages) read a stopped database's files directly.
+
+## P1-D13. Measurements and the gate
+
+- Micro-benchmarks (criterion): B+tree search and insert, commit latency through group commit,
+  page miss cost, and shared-latch contention with plain threads on the `Sync` core (I 15).
+- **One billion keys** (Z 7): 16-byte keys, 8-byte values, inserted in ascending order with a
+  1 GiB pool; verified by `columnitectl check`, a full scan against the expected count and
+  checksum, and one million random lookups; on the ADR 0018 large VM.
+- **Empty engine memory** against the 50 MB target with the rig's process-memory metric. The
+  WAL buffer and the pool grow lazily.
+
+## P1-D14. Fields reserved for later phases
+
+| Field | Where | For |
+| --- | --- | --- |
+| "shared" mapping flag | mapping entry | Phase 6 copy-on-write branches |
+| expected `page_lsn` | mapping entry | lost-write detection |
+| `space` | WAL record header | Phase 6 branches |
+| timeline | WAL segment header | Phase 7 promotion |
+| transaction fields | WAL record header (flag bit 1) | Phase 2 undo chain |
+| "has versions" slot bit | hot row page | Phase 2 MVCC |
+| cold block target tag | row ID tree value | Phase 3 freezer |
+| page hint | index entry value | primary key lookups |
+| per-resource-manager sections | checkpoint record | Phases 2 and 3 |
+
+## Phase 1 amendments (gate rule 2)
+
+| # | Phase 1 item | Change | Where it goes |
+| --- | --- | --- | --- |
+| P1-A1 | runtime | One worker as in Phase 0; the buffer core is `Sync` and tested with shuttle and loom | Workers: Phase 3 |
+| P1-A2 | 1, 5 optimistic latch and lock coupling | Shared latches and top-down coupling with restarts; optimistic reads measured in Phase 3 | Phase 3 |
+| P1-A3 | 5 keys | Entries at most 2 KiB; longer keys are an error | With their first user |
+| P1-A4 | 13 stream B | Not started: one maintainer | Phase 2 |
+| P1-A5 | gate: one billion keys | Run on the ADR 0018 large VM | Phase 1 gate |
+| P1-A6 | 2 free space | No page is freed in Phase 1; allocation from the high-water mark | With merges or the freezer |
+| P1-A7 | (new) lost writes in the page file | Field reserved; detection deferred | Phase 3 hardening |
+| P1-A8 | 3 segment recycling | Old segments deleted; new ones preallocated | When measured |
+| P1-A9 | 1 elastic pool, D2 hard and reclaimable bytes, leases | Pool grows in chunks, does not shrink | Phase 3 (query memory) |
+| P1-A10 | 5 prefix truncation, merge, bulk load | Deferred | Phase 3 |
+| P1-A11 | 7 overflow pages | Values over 2 KiB are an error | Phase 2 |
+| P1-A12 | 1 read-ahead; Phase 0 `uring` hand-offs (wake queue, `statx` alignment, restriction policy, `MSG_RING`, `openat2`, `TCP_NODELAY`) | Deferred | Phase 3 (workers, scans) |
+
+## Order of work
+
+Each step is a pull request with its tests and, where it touches a format or `unsafe`, its
+format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises gate items
+1 to 3 before the B+tree exists (Z 3).
+
+1. **Simulator faults and the checker skeleton:** in `columnite-sys`, lost writes after fsync,
+   misdirected writes, seeded bit rot, disk full, a latency distribution; in `testing/sim`, the
+   reference-model checker, the fault oracle and shrinking.
+2. **Page format:** header, verification, file header; `dump-page`; `docs/format/page.md`.
+3. **WAL:** segments, records, atomic groups, chained CRCs, group commit, reader with the
+   corruption look-ahead; `dump-wal`; `docs/format/wal.md`.
+4. **Manifest and creation;** `docs/format/manifest.md`; config keys for checkpoints.
+5. **Buffer manager** (`unsafe`, S4): `Sync` core, latches, closure API, I/O part.
+6. **Recovery and checkpoints** over a test resource manager (fixed-slot key-value pages),
+   checked against the model with crashes at every I/O and the faults of step 1.
+7. **Page mapping** with high-water allocation.
+8. **B+tree** with splits, checked against a `BTreeMap` model, shuttle scenarios.
+9. **`columnite-types` and key encoding** (independent; may run in parallel at any point).
+10. **Hot row page, system root, row ID tree, indexes and the table.**
+11. **`columnitectl check`, micro-benchmarks, the gate report**, then the billion-key and
+    ten-million-seed runs with the first measurement round on Google Cloud.
+
+The hardware CRC (ADR 0019) was written before this revision and is in review separately.
