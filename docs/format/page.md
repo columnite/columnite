@@ -125,10 +125,8 @@ torn escapes with probability 2^-32, as with any 32-bit checksum):
   physical replicas) keep their slots and their cluster ID: the cluster ID names a lineage, not
   a copy.
 - **Damage in place.** Every error of one or two bits is detected, and all damage confined to
-  four consecutive bytes, if they lie within bytes 4..16384 or are the checksum field. Damage to
-  both the checksum field and the bytes after it has no such guarantee, however short, because
-  the field comes first in the page but last in the CRC codeword: it escapes with a probability
-  of about 2^-32, like any larger damage.
+  four consecutive bytes, anywhere in the page. Other damage escapes with a probability of about
+  2^-32.
 - **What no checksum catches:** a lost write leaves an older, correctly sealed version of the
   right page in the right slot. (Once slots are reused it can also leave the slot's previous
   page, which the `page_id` check catches.) Only the expected `page_lsn` in the mapping can catch that
@@ -172,7 +170,8 @@ a slot's header fields and verification status without modifying the file. It ch
 checksum with the cluster ID from the file's own header, or the one given. It reports the
 checksum as not checked when slot 0 is unusable and no ID is given, and always when slot 0 is
 intact but has an unknown format or another page size: the fields are then read as if the file
-had format 1, which may be wrong. For slot 0 itself, a given ID is compared with the header's.
+had format 1, which may be wrong. An all-zero slot is reported as never written in every case, with a note if
+slot 0 is unusable. For slot 0 itself, a given ID is compared with the header's.
 
 ## Changes
 

@@ -1482,15 +1482,16 @@ mod tests {
         }
     }
 
-    /// `page.md`, "Damage in place": all damage to four consecutive covered
-    /// bytes is detected, at every offset. A window's 2^32 - 1 patterns are
+    /// `page.md`, "Damage in place": all damage to four consecutive bytes
+    /// is detected, at every offset, the checksum field included. A window's 2^32 - 1 patterns are
     /// all detected if and only if its 32 syndromes are linearly independent.
     #[test]
     fn all_damage_to_four_consecutive_bytes_is_detected() {
         let p = sealed(&sample());
         let good = codec().checksum(SLOT, &p);
         let mut q = p.clone();
-        let mut syndromes = Vec::new();
+        // A flipped bit of the checksum field changes the stored value itself.
+        let mut syndromes: Vec<u32> = (0..32).map(|b| 1 << b).collect();
         for bit in 32..PAGE_SIZE * 8 {
             q[bit / 8] ^= 1 << (bit % 8);
             syndromes.push(codec().checksum(SLOT, &q) ^ good);
@@ -1500,7 +1501,7 @@ mod tests {
             let mut basis: Vec<u32> = Vec::new();
             for &s in window {
                 let v = basis.iter().fold(s, |v, b| v.min(v ^ b));
-                assert_ne!(v, 0, "four bytes at {}", 4 + i / 8);
+                assert_ne!(v, 0, "four bytes at {}", i / 8);
                 basis.push(v);
             }
         }
