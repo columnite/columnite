@@ -64,12 +64,17 @@ Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundn
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, follow-up | `b573b3b` (diff since `9bbc7c1`) | `b573b3b` | yes | yes | 0 | `approve with findings` | [lens B follow-up](2026-12-12-claude-opus-5.5-formats-lens-b-followup.md) | All fixed in `212e921`: `dump-page` F1, F6, F7; how a format is raised (F2) and what a type format may change (F3) are specified; P1-D2 corrected (F4); a test ties page types to `FILE_FORMAT` (F5); text (F8). Its tests are kept where lens A's do not repeat them |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, second follow-up | `212e921` (diff since `b573b3b`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens A follow-up 2](2026-12-12-claude-opus-5.5-formats-lens-a-followup-2.md) | Both fixed in `a65801a`: the damage guarantee is stated in bytes, true in any bit order (N1), with an exhaustive test; an empty slot of a newer file names the format (N2) |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, second follow-up | `212e921` (diff since `b573b3b`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 2](2026-12-12-claude-opus-5.5-formats-lens-b-followup-2.md) | All four (texts) fixed in `a65801a`; a test kept |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, third follow-up | `a65801a` (diff since `212e921`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens A follow-up 3](2026-12-12-claude-opus-5.5-formats-lens-a-followup-3.md) | The one finding (a guarantee stated too weakly) fixed in `abc50ea` with the reviewer's wording; the test covers it |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, third follow-up | `a65801a` (diff since `212e921`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 3](2026-12-12-claude-opus-5.5-formats-lens-b-followup-3.md) | Same finding, and one sentence on empty slots; both fixed in `abc50ea` |
 
 The two reviews cover different commits, so there is no disagreement to cross-examine: lens A saw
 the unseeded checksum, whose value for an all-zero page is a fixed non-zero number (Q3 yes). The
 seed added after it brought in the defects of Gemini's F1 and F2.
 
-**S4 status:** not met. A follow-up review by each lens of the fixes is pending.
+**S4 status:** the conditions of ADR 0015 are met for `a65801a`: both lenses approve with
+findings, lens B was first reviewed by another model family (Gemini), and every finding is
+handled. Since `a65801a`, `abc50ea` changes two sentences of `page.md` as both reviewers proposed
+and extends one test; no reviewer has seen that diff. Awaiting the maintainer's sign-off.
 
 ## Maintainer checklist, per report
 
