@@ -10,9 +10,11 @@
 //! | --- | --- |
 //! | `check-layers` | M1: dependencies only point to the same or a lower layer; `columnite-gem-api` depends on no Columnite crate (license model rule 1) |
 //! | `check-spdx` | License model rule 3: every source file starts with an SPDX header |
+//! | `check-unsafe` | C1: no file exports a macro, and every target of every local package outside [`UNSAFE_MANIFESTS`] starts with `#![forbid(unsafe_code)]` |
 //! | `coverage` | Line coverage at least [`COVERAGE_MIN_LINES`] percent |
 //! | `ci` | Everything a pull request must pass |
 
+#![forbid(unsafe_code)]
 // Tooling crate: it is allowed to touch the file system and spawn processes.
 #![allow(clippy::disallowed_methods, clippy::print_stdout, clippy::print_stderr)]
 
@@ -175,12 +177,151 @@ pub fn check_spdx(path: &Path, contents: &str) -> Option<Violation> {
     }
 }
 
-/// Recursively lists `.rs` files below `root/dir`, skipping `target` and
-/// hidden directories. Paths are returned relative to `root`, sorted.
+/// Manifests of the packages that contain `unsafe` code (rule C1, ADR 0019). One joins the list by a reviewed change when it first needs
+/// `unsafe`; every other package is held to `#![forbid(unsafe_code)]` by
+/// [`check_unsafe`]. Manifests, not names or directories: a package elsewhere
+/// could have the same name, and one could be nested in the directory.
+pub const UNSAFE_MANIFESTS: &[&str] = &["crates/sys/Cargo.toml", "crates/crc32c/Cargo.toml"];
+
+/// One build target (library, binary, test, benchmark, example or build
+/// script) of a local package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// Target kinds as Cargo names them (`lib`, `bin`, `proc-macro`, ...).
+    pub kinds: Vec<String>,
+    /// The package's `Cargo.toml`.
+    pub manifest: PathBuf,
+    /// Root source file.
+    pub root: PathBuf,
+}
+
+/// Extracts the targets of every local package from `cargo metadata`.
+///
+/// Local means without a registry or git source: workspace members, and path
+/// dependencies outside the workspace if the metadata was made without
+/// `--no-deps`.
+///
+/// # Errors
+/// A description of the problem if the JSON does not have the expected shape.
+pub fn targets_from_metadata(json: &str) -> Result<Vec<Target>, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("invalid metadata JSON: {e}"))?;
+    let array = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .ok_or(format!("metadata has no `{key}` array"))
+    };
+    let string = |v: &Value, key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or(format!("metadata has no `{key}` string"))
+    };
+    let mut out = Vec::new();
+    for p in array(&v, "packages")? {
+        if p.get("source").is_some_and(|s| !s.is_null()) {
+            continue;
+        }
+        for t in array(&p, "targets")? {
+            out.push(Target {
+                kinds: array(&t, "kind")?
+                    .iter()
+                    .filter_map(|k| k.as_str().map(str::to_owned))
+                    .collect(),
+                manifest: string(&p, "manifest_path")?.into(),
+                root: string(&t, "src_path")?.into(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Checks that one target cannot contain `unsafe` code, given the contents
+/// of its root file. The target's paths are relative to the repository.
+///
+/// The compiler does the real work: `forbid` cannot be lifted further in
+/// (unlike `deny`), and it covers the whole crate, whatever the file names,
+/// `include!`s or formatting. What it cannot do is notice its own absence, so
+/// this requires `#![forbid(unsafe_code)]` as the first line of the root file
+/// that is neither blank nor a line comment. That position needs no parsing:
+/// nothing before it can comment it out.
+///
+/// The lint does not report `unsafe` that comes from a macro of another
+/// crate. Local macros of that kind are refused here (procedural macros) and
+/// by [`check_no_exported_macro`]. ADR 0019 lists what remains uncovered.
+///
+/// # Returns
+/// The violation, or `None`.
+pub fn check_unsafe(target: &Target, contents: &str) -> Option<Violation> {
+    let at = target.root.display();
+    if target.kinds.iter().any(|k| k == "proc-macro") {
+        return Some(Violation(format!(
+            "{at}: a procedural macro can put `unsafe` into crates that forbid it (ADR 0019)"
+        )));
+    }
+    if UNSAFE_MANIFESTS
+        .iter()
+        .any(|m| target.manifest == Path::new(m))
+    {
+        return None;
+    }
+    let first = contents
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("//"));
+    (first != Some("#![forbid(unsafe_code)]")).then(|| {
+        Violation(format!(
+            "{at}: the first line after the comments must be `#![forbid(unsafe_code)]`; \
+             only {} may contain unsafe code (rule C1)",
+            UNSAFE_MANIFESTS.join(" and ")
+        ))
+    })
+}
+
+/// Breaks `forbid(unsafe_code)`; compiled only by `cargo xtask check-unsafe`,
+/// which expects the compiler to refuse it. If it compiles, something in the
+/// Cargo configuration or the environment has switched the lint off.
+#[cfg(unsafe_canary)]
+pub const fn unsafe_canary() {
+    unsafe {}
+}
+
+/// The attribute that makes a macro usable in other crates. Split, so that
+/// this file does not contain it.
+const EXPORTED_MACRO: &str = concat!("macro_", "export");
+
+/// Checks that a file, of any type, does not export a macro.
+///
+/// Neither the crate that defines a macro nor the crate that expands it
+/// reports `unsafe` in the macro's body, even if both forbid it.
+///
+/// # Returns
+/// The violation, or `None`.
+pub fn check_no_exported_macro(path: &Path, contents: &str) -> Option<Violation> {
+    contents.contains(EXPORTED_MACRO).then(|| {
+        Violation(format!(
+            "{}: exports a macro, which can carry `unsafe` into crates that forbid it (ADR 0019)",
+            path.display()
+        ))
+    })
+}
+
+/// Recursively lists `.rs` files below `root/dir`; see [`files`].
 ///
 /// # Errors
 /// Any I/O error while reading directories.
 pub fn rust_files(root: &Path, dirs: &[&str]) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = files(root, dirs)?;
+    out.retain(|p| p.extension().is_some_and(|e| e == "rs"));
+    Ok(out)
+}
+
+/// Recursively lists all files below `root/dir`, skipping `.git` and Cargo's
+/// build directories (a `target` next to a `Cargo.toml`). Paths are returned
+/// relative to `root`, sorted.
+///
+/// # Errors
+/// Any I/O error while reading directories.
+pub fn files(root: &Path, dirs: &[&str]) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     let mut stack: Vec<PathBuf> = dirs
         .iter()
@@ -189,13 +330,17 @@ pub fn rust_files(root: &Path, dirs: &[&str]) -> std::io::Result<Vec<PathBuf>> {
         .collect();
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if path.is_dir() {
-                if name != "target" && !name.starts_with('.') {
-                    stack.push(path);
-                }
-            } else if path.extension().is_some_and(|e| e == "rs") {
+            let entry = entry?;
+            let path = entry.path();
+            let name = entry.file_name();
+            // By name first: `target` may be a symbolic link to another disk.
+            if name == ".git" || (name == "target" && dir.join("Cargo.toml").exists()) {
+                continue;
+            }
+            // Symbolic links are not followed: they could form a cycle.
+            if entry.file_type()?.is_dir() {
+                stack.push(path);
+            } else {
                 out.push(path.strip_prefix(root).unwrap_or(&path).to_path_buf());
             }
         }
@@ -334,6 +479,98 @@ mod tests {
         let v = check_spdx(Path::new("x.rs"), "fn main() {}").unwrap();
         assert!(v.0.contains("first line must be"));
         assert!(check_spdx(Path::new("x.rs"), "").is_some());
+    }
+
+    fn target(manifest: &str, kind: &str) -> Target {
+        Target {
+            kinds: vec![kind.to_owned()],
+            manifest: manifest.into(),
+            root: "x.rs".into(),
+        }
+    }
+
+    #[test]
+    fn unsafe_is_forbidden_at_every_root() {
+        let t = target("crates/base/Cargo.toml", "lib");
+        for ok in [
+            "#![forbid(unsafe_code)]\n",
+            "// SPDX\n\n//! Docs.\n\n#![forbid(unsafe_code)]\n#![allow(x)]\n",
+        ] {
+            assert_eq!(check_unsafe(&t, ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "//! #![forbid(unsafe_code)]\n",
+            "#![deny(unsafe_code)]\n",
+            "/*\n#![forbid(unsafe_code)]\n*/\n",
+            "#![doc = \"\n#![forbid(unsafe_code)]\n\"]\n",
+            "#![cfg_attr(x, forbid(unsafe_code))]\n",
+            "mod a;\n#![forbid(unsafe_code)]\n",
+            "#![forbid(unsafe_code)] /* open\n*/\n",
+        ] {
+            assert!(check_unsafe(&t, bad).is_some(), "{bad}");
+        }
+        // Tests and benchmarks are crates of their own.
+        assert!(check_unsafe(&target("crates/base/Cargo.toml", "test"), "fn f() {}").is_some());
+        for m in UNSAFE_MANIFESTS {
+            assert_eq!(check_unsafe(&target(m, "lib"), ""), None);
+            assert!(check_unsafe(&target(m, "proc-macro"), "").is_some());
+        }
+        for m in [
+            "crates/sys/nested/Cargo.toml",
+            "gems/crates/sys/Cargo.toml",
+            "/x/crates/sys/Cargo.toml",
+        ] {
+            assert!(check_unsafe(&target(m, "lib"), "").is_some(), "{m}");
+        }
+        let v = check_unsafe(
+            &target("m/Cargo.toml", "proc-macro"),
+            "#![forbid(unsafe_code)]\n",
+        );
+        assert!(v.unwrap().0.contains("procedural macro"));
+    }
+
+    /// From the S4 reviews: `forbid` is silent about the body of a macro, in
+    /// the crate that defines it and in the one that expands it.
+    #[test]
+    fn no_file_exports_a_macro() {
+        let p = Path::new("crates/base/src/m.inc");
+        assert_eq!(
+            check_no_exported_macro(p, "macro_rules! m { () => {} }"),
+            None
+        );
+        let text = format!(
+            "#[{EXPORTED_MACRO}]\nmacro_rules! m {{ ($p:expr) => {{ unsafe {{ *$p }} }} }}"
+        );
+        assert!(check_no_exported_macro(p, &text).is_some());
+    }
+
+    #[test]
+    fn targets_are_those_of_local_packages() {
+        let json = r#"{"packages":[
+            {"name":"a","source":null,"manifest_path":"/a/Cargo.toml","targets":[
+                {"kind":["lib"],"src_path":"/a/lib.rs"},{"kind":["bench"],"src_path":"/a/b.rs"}]},
+            {"name":"libc","source":"registry+x","manifest_path":"/l/Cargo.toml","targets":[{"kind":["lib"],"src_path":"/l"}]}
+        ]}"#;
+        let t = targets_from_metadata(json).unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[1].manifest, Path::new("/a/Cargo.toml"));
+        assert_eq!(t[1].kinds, ["bench"]);
+        assert_eq!(t[1].root, Path::new("/a/b.rs"));
+        for (bad, msg) in [
+            ("x", "invalid metadata JSON"),
+            ("{}", "`packages`"),
+            (r#"{"packages":[{"name":"a"}]}"#, "`targets`"),
+            (
+                r#"{"packages":[{"manifest_path":"/a","targets":[{"kind":["lib"]}]}]}"#,
+                "`src_path`",
+            ),
+        ] {
+            assert!(
+                targets_from_metadata(bad).unwrap_err().contains(msg),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

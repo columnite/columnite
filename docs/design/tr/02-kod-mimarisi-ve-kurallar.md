@@ -29,14 +29,14 @@ Depo tek bir Cargo workspace'tir. Crate'ler beş katmana ayrılır ve bir crate 
 
 ```mermaid
 ---
-title: "Bağımlılık yalnızca aşağı akar: beş katman, 25 crate"
+title: "Bağımlılık yalnızca aşağı akar: beş katman, 26 crate"
 ---
 flowchart TB
     L4["<b>L4 · Uçlar</b> — istemciye açılan yüzler<br/>pgwire · http · embedded · server"]
     L3["<b>L3 · Oturum ve gem</b> — oturum durumu, plan önbelleği, gem kaydı<br/>session · gem-api · gem-host"]
     L2["<b>L2 · Sorgu</b> — SQL metninden sonuca<br/>parser · plan · binder · optimizer · functions · exec"]
     L1["<b>L1 · Depolama</b> — kalıcı veri ve transaction<br/>buffer · wal · btree · encoding · hot · cold · txn · storage · catalog"]
-    L0["<b>L0 · Temel</b> — sistem çağrısı, saat ve rastgelelik yalnızca sys içinde<br/>base · sys · types"]
+    L0["<b>L0 · Temel</b> — sistem çağrısı, saat ve rastgelelik yalnızca sys içinde<br/>crc32c · base · sys · types"]
     L4 --> L3 --> L2 --> L1 --> L0
     style L0 fill:#e3eefb,stroke:#2a74d5
 ```
@@ -48,7 +48,7 @@ En alttaki vurgulu katman projenin test edilebilirliğini taşır: işletim sist
 ├─ Cargo.toml              # workspace, ortak lint ve derleme profilleri
 ├─ rust-toolchain.toml     # sabitlenmiş derleyici sürümü
 ├─ deny.toml               # lisans ve güvenlik politikası (cargo-deny)
-├─ crates/                 # 25 çekirdek crate (aşağıdaki tablo)
+├─ crates/                 # 26 çekirdek crate (aşağıdaki tablo)
 ├─ gems/                   # analytics, agent, vector, realtime, search
 ├─ testing/
 │  ├─ sim/                 # deterministik simülasyon koşucusu ve denetleyiciler
@@ -65,7 +65,8 @@ En alttaki vurgulu katman projenin test edilebilirliğini taşır: işletim sist
 
 | Crate | Katman | Sorumluluk | Bağımlı olabildiği |
 | --- | --- | --- | --- |
-| `columnite-base` | K0 | Kimlik türleri (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), hata iskeleti, yapılandırma, bellek bütçesi, CRC32C, metrik sayaçları. I/O yapmaz. | yok |
+| `columnite-crc32c` | K0 | CPU komutlarıyla CRC32C sağlaması ve yazılım yedeği. `unsafe` gerektirdiği için ayrıdır ([ADR 0019](../../adr/0019-hardware-crc32c.md)). | yok |
+| `columnite-base` | K0 | Kimlik türleri (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), hata iskeleti, yapılandırma, bellek bütçesi, metrik sayaçları; crc32c'yi yeniden dışa aktarır. I/O yapmaz. | crc32c |
 | `columnite-sys` | K0 | `Clock`, `Rng`, `Disk`, `Net`, `Executor` arayüzleri; `uring` ve `sim` arka uçları. Sistem çağrısı yapabilen tek crate. Nesne depolama arayüzü ve S3 uyumlu istemci de buradadır. | base |
 | `columnite-types` | K0 | SQL tipleri, `Datum`, `Vector`, şema, sıralanabilir anahtar kodlaması | base |
 | `columnite-buffer` | K1 | Sayfa havuzu, optimistic latch, tahliye, okuma-önü, mantıksal-fiziksel sayfa eşlemesi | base, sys |
@@ -597,7 +598,7 @@ GUI ve kullandıkça öde servis 1.0 sonrasına bırakılır, ama ikisinin dayan
 
 | Bileşen | Lisans | Yeri |
 | --- | --- | --- |
-| Sunucu çekirdeği (`columnite-gem-api` dışındaki 24 crate) ve resmî gem'ler | AGPL-3.0 | `crates/`, `gems/` |
+| Sunucu çekirdeği (`columnite-gem-api` dışındaki 25 crate) ve resmî gem'ler | AGPL-3.0 | `crates/`, `gems/` |
 | Gem arayüzü ve gem SDK'sı | Apache-2.0 | `crates/gem-api/`, `sdk/gem/` |
 | Sürücüler ve istemci SDK'ları (realtime istemcileri dahil) | Apache-2.0 | Ayrı depolar |
 | Protokol, biçim ve SQL belgeleri | Apache-2.0 | `docs/` |
@@ -637,7 +638,7 @@ Kuralların çoğu araçla zorlanır; araçla zorlanamayan kural incelemede aran
 
 | No | Kural |
 | --- | --- |
-| C1 | `unsafe` yalnızca `columnite-sys`, `columnite-buffer`, `columnite-encoding`, `columnite-exec` çekirdekleri ve `columnite-gem-host` içinde serbesttir. Diğer crate'ler `#![forbid(unsafe_code)]` taşır. |
+| C1 | `unsafe` yalnızca `columnite-sys`, `columnite-crc32c` ([ADR 0019](../../adr/0019-hardware-crc32c.md)), `columnite-buffer`, `columnite-encoding`, `columnite-exec` çekirdekleri ve `columnite-gem-host` içinde serbesttir. `unsafe` içermeyen her crate'in her hedefi (kütüphane, program, test, benchmark) `#![forbid(unsafe_code)]` taşır; `cargo xtask check-unsafe` bunu zorunlu kılar. |
 | C2 | Her `unsafe` bloğunun üstünde neden güvenli olduğunu anlatan `// SAFETY:` yorumu ve onu Miri altında çalıştıran bir test bulunur. |
 | C3 | Kullanıcı girdisinden veya ortamdan doğan her hata `Result` ile döner. Üretim kodunda `unwrap` ve `expect` yasaktır. |
 | C4 | İç değişmezin ihlali `assert!` ile süreci durdurur (`panic = abort`). Bozuk durumla devam etmek veri kaybından kötüdür; kurtarma en çok sınanan yoldur. Pahalı denetimler `debug_assert!` olur. |

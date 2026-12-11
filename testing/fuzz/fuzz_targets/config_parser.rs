@@ -4,6 +4,8 @@
 //! `ConfigError`, never a panic, and every accepted configuration must
 //! survive `to_toml` and parse back unchanged.
 
+#![forbid(unsafe_code)]
+
 #![no_main]
 
 use columnite_base::config::{Config, parse_size};

@@ -1,6 +1,8 @@
 # ADR 0012: CRC32C in software first, hardware path in Phase 1
 
-- **Status:** Accepted
+- **Status:** Accepted; the Phase 1 step is taken by [ADR 0019](0019-hardware-crc32c.md), which
+  puts CRC32C in a crate of its own, `columnite-crc32c`; `columnite-base` keeps
+  `forbid(unsafe_code)`
 - **Date:** 2026-12-11
 - **Source:** decision D1 in [Phase 0 decisions](../design/04-phase-0-decisions.md)
 

@@ -38,14 +38,14 @@ flowchart TD
         storage["buffer · wal · btree · encoding · hot · cold · txn · storage · catalog"]
     end
     subgraph L0["L0 · foundation"]
-        base["columnite-base"] --- sys["columnite-sys (sim | uring)"] --- types["columnite-types"]
+        crc["columnite-crc32c"] --- base["columnite-base"] --- sys["columnite-sys (sim | uring)"] --- types["columnite-types"]
     end
     L4 --> L3 --> L2 --> L1 --> L0
 ```
 
 | Path | Contents |
 | --- | --- |
-| `crates/` | The 25 crates of the server, in layers L0–L4 (checked by `cargo xtask check-layers`) |
+| `crates/` | The 26 crates of the server, in layers L0–L4 (checked by `cargo xtask check-layers`) |
 | `testing/sim` | `columnite-sim`: simulation scenarios, seed runner, `regressions.txt` |
 | `xtask/` | Build tooling: CI pipeline, layer and SPDX checks, coverage gate |
 | `docker/` | Linux test environment for the `io_uring` backend |

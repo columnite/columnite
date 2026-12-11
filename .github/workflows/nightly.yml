@@ -71,6 +71,14 @@ jobs:
         run: |
           cargo "+$NIGHTLY" miri test --locked -p columnite-sys --lib -- buf:: task:: 2>&1 | tee miri.log
           grep -Eq "test result: ok\. [1-9][0-9]* passed" miri.log
+      # CRC32C (ADR 0019): the hardware path is compiled out under Miri, so
+      # this covers the software path only.
+      - name: Miri (crc32c)
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          cargo "+$NIGHTLY" miri test --locked -p columnite-crc32c --lib 2>&1 | tee miri-crc.log
+          grep -Eq "test result: ok\. [1-9][0-9]* passed" miri-crc.log
       # The one uring test without system calls: pointers handed to the
       # kernel survive moves into the slab, under both aliasing models.
       - name: Miri (uring kernel pointers)

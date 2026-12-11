@@ -2,7 +2,7 @@
 
 //! Foundation layer (L0) of Columnite.
 //!
-//! `columnite-base` holds the small, dependency-free building blocks every other
+//! `columnite-base` holds the small building blocks every other
 //! crate uses. It performs no I/O and has no global mutable state (rule M7).
 //!
 //! | Module | Contents |
@@ -11,11 +11,13 @@
 //! | [`error`] | SQLSTATE codes and the [`error::SqlError`] trait shared by crate errors |
 //! | [`config`] | Dependency-free configuration parser and the typed [`config::Config`] |
 //! | [`memory`] | Hierarchical [`memory::MemoryBudget`] and RAII [`memory::MemoryReservation`] |
-//! | [`crc32c`] | CRC32C checksums (portable slicing-by-8) |
+//! | [`crc32c`] | CRC32C checksums (CPU instructions, portable slicing-by-8 fallback) |
 //! | [`metrics`] | Lock-free counters, gauges and log-linear histograms |
 //! | [`hash`] | Fast deterministic hashing for internal hash tables |
 //!
-//! The crate contains no `unsafe` code (rule C1).
+//! [`crc32c`] is the crate `columnite-crc32c`, re-exported: its calls into the
+//! CPU's CRC32C instructions need `unsafe`, which this crate forbids (rule C1,
+//! ADR 0019).
 
 #![forbid(unsafe_code)]
 
@@ -23,11 +25,12 @@
 compile_error!("Columnite supports 64-bit targets only (decision K2)");
 
 pub mod config;
-pub mod crc32c;
 pub mod error;
 pub mod hash;
 pub mod id;
 pub mod memory;
 pub mod metrics;
+
+pub use columnite_crc32c as crc32c;
 
 mod sync;

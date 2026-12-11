@@ -16,6 +16,7 @@ repository = "https://github.com/columnite/columnite"
 
 [workspace.dependencies]
 # Internal crates (layer order, see docs/design/02-architecture-and-rules.md).
+columnite-crc32c = { path = "crates/crc32c" }
 columnite-base = { path = "crates/base" }
 columnite-sys = { path = "crates/sys" }
 columnite-types = { path = "crates/types" }
@@ -55,7 +56,7 @@ loom = "0.7.3"
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(coverage_nightly)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(coverage_nightly)', 'cfg(unsafe_canary)'] }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
