@@ -106,6 +106,14 @@ whether the code keeps both alive that long.
   example Gemini CLI started in the checkout. If it cannot run commands, add this sentence to
   the end of the prompt: "You cannot run commands: do rules 1, 2, 4 and 5, skip rule 3, and do
   not give the verdict `approve`."
+- **Follow-up review** (ADR 0015, item 5). After a `reject` is fixed, each lens reviews the fixes.
+  Pass the same text and lens, and append this paragraph, with the commits filled in:
+  "This is a follow-up review. Its scope is the diff `<reviewed>..<fixed>` in `crates/sys/` and
+  every function that diff touches. Reading that diff is allowed. Re-answer the questions only
+  for the files it changes. Write at least one adversarial test against the fixes."
+- **Cross-examination** (ADR 0015, item 7). Give a fresh session both reports and the code, and
+  list the questions on which the reports disagree. For each one, the session settles it with a
+  test or a code trace, or marks it unresolved. It does not edit the reports.
 - **Afterwards.** Save the report as `docs/review/reports/<date>-<reviewer>-<lens>.md` and add
   its row to `docs/review/reports/README.md`. ADR 0015 lists the rest: at least one model family
   other than the author's, cross-examination when the two reports disagree, and the
