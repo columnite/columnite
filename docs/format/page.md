@@ -23,8 +23,8 @@ flowchart LR
 ```
 
 Logical page IDs are mapped to slots by the mapping tree (P1-D3; its pages are pages of type 1
-in this file). Outside the mapping, only the manifest and the checkpoint record hold a slot
-number: the one of the mapping's root.
+in this file). Outside the mapping, only the manifest and the checkpoint record (the slot of the
+mapping's root) and the WAL records of mapping changes hold slot numbers.
 
 ## File header (slot 0)
 
@@ -50,7 +50,9 @@ interprets them only after it has accepted the format, and a later format that u
 36..16384 gives them their own checksum.
 
 A never-written slot 0 means a new file only when no manifest exists; with a manifest it is
-corruption, and the opener refuses rather than initialising the file.
+corruption, and the opener refuses rather than initialising the file. The opener also refuses a
+file header whose cluster ID differs from the manifest's: a file header of another database is
+valid by itself.
 
 ## Page header (every other slot)
 
@@ -82,7 +84,12 @@ Bytes 32..16384 belong to the page type.
 
 A release that writes a new page type (a reserved or invalid value above) also raises the file
 format. An older release then refuses the file when it opens it, instead of reporting intact
-pages as corrupt. A new layout of an existing type raises that type's format.
+pages as corrupt. A new layout of an existing type raises that type's format; the checksum rule
+and the common 32-byte header belong to the file format and are the same for every type format.
+
+A release that raises the format of an existing file makes the new slot 0 durable before it
+writes the first page that needs it, and must be able to finish or undo a torn rewrite of
+slot 0. How it does so is specified with the first such format.
 
 The layouts of types 1, 3, 4, 5 and 7 are specified with the steps that implement them.
 
@@ -117,9 +124,14 @@ torn escapes with probability 2^-32, as with any 32-bit checksum):
   seals the page anyway, because it changes `page_lsn`. Byte copies of the whole file (backups,
   physical replicas) keep their slots and their cluster ID: the cluster ID names a lineage, not
   a copy.
+- **Damage in place.** Every error of one or two bits is detected, and every burst of at most
+  32 bits within bytes 4..16384 or within the checksum field. A burst that crosses from the
+  checksum field into byte 4 has no such guarantee, because the field comes first in the page
+  but last in the CRC codeword: it escapes with probability 2^-32 like any larger damage.
 - **What no checksum catches:** a lost write leaves an older, correctly sealed version of the
   right page in the right slot. Only the expected `page_lsn` in the mapping can catch that
-  (P1-A7).
+  (P1-A7). Nor does it tell apart two copies of a database that share a cluster ID and then
+  diverged: a page of one passes in the same slot of the other.
 
 Test vector: a page of zeros with type 4, format 1 and `page_id` 7 (bytes 4, 6..8 and 16..24
 set), sealed for slot 3 with the cluster ID of 16 bytes `0x5A`, has checksum `0x2C4CB751`
@@ -155,7 +167,8 @@ the page may be written to this file only when the WAL is durable up to `page_ls
 
 `columnitectl dump-page pages/main.db <slot> [--cluster-id HEX]` (slot 0 to 2^32 − 1) prints a slot's header fields
 and verification status without modifying the file. It checks the checksum with the cluster ID
-from the file's own header, or the one given; when slot 0 is unusable and none is given, it
+from the file's own header, or the one given, unless the header says the file has a newer
+format; when slot 0 is unusable and none is given, it
 prints the fields and reports the checksum as not checked.
 
 ## Changes

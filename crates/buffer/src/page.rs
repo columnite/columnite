@@ -49,7 +49,9 @@ pub const fn slot_offset(slot: Slot) -> u64 {
 }
 
 /// Page types (header byte 4). Values 2 (free-space) and 6 (overflow) are
-/// reserved for later phases; 0 is never valid.
+/// reserved for later phases; 0 is never valid. Adding a type raises
+/// [`FILE_FORMAT`], so that older releases refuse the file instead of
+/// reporting its new pages as corrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PageType {
@@ -206,7 +208,7 @@ impl PageHeader {
     }
 
     /// Writes the header into the first 32 bytes of `page`, leaving the
-    /// checksum field alone ([`seal`] fills it).
+    /// checksum field alone ([`PageCodec::seal`] fills it).
     ///
     /// # Panics
     /// If `page` is shorter than [`HEADER_SIZE`].
@@ -319,11 +321,13 @@ impl PageCodec {
     /// * `page` - the page; bytes `0..4` are overwritten.
     ///
     /// # Panics
-    /// If `page` is shorter than 4 bytes.
+    /// If `page` is not [`PAGE_SIZE`] bytes long: sealing it would write a
+    /// page that no reader accepts.
     ///
     /// # Complexity
     /// O(page size): one CRC32C pass (about 1.4 µs for 16 KiB, ADR 0019).
     pub fn seal(&self, slot: Slot, page: &mut [u8]) {
+        assert_eq!(page.len(), PAGE_SIZE, "sealing a partial page");
         let crc = self.checksum(slot, page);
         page[..4].copy_from_slice(&crc.to_le_bytes());
     }
@@ -383,7 +387,8 @@ impl PageCodec {
 
 /// Magic number at the start of `pages/main.db`.
 pub const FILE_MAGIC: [u8; 8] = *b"CLMNPAGE";
-/// Format version of the page file header.
+/// Format version of the page file. A release that writes a new page type
+/// raises it (`docs/format/page.md`).
 pub const FILE_FORMAT: u32 = 1;
 /// Bytes of slot 0 covered by the file header and its checksum.
 const FILE_HEADER_LEN: usize = 36;
@@ -489,7 +494,8 @@ pub enum PageError {
         /// The format found.
         format: u16,
     },
-    /// The slot holds another page (a misdirected or lost write).
+    /// The slot holds another page: the mapping points at the wrong slot. (A
+    /// misdirected write fails the checksum, which covers the slot.)
     WrongPage {
         /// The page that was requested.
         expected: PageId,
@@ -1287,5 +1293,191 @@ mod tests {
         let mut slot0 = vec![0u8; PAGE_SIZE];
         slot0[FILE_HEADER_LEN..].fill(0xFF);
         assert_eq!(FileHeader::decode(&slot0), Err(PageError::BadMagic));
+    }
+
+    // ---- From the S4 lens B follow-up reviews ----
+
+    /// A plausible version 2: any meaning of bytes 12..32 and 36..16384 of
+    /// slot 0, with only the frozen part kept. Version 1 must call it newer,
+    /// never damaged, and a damaged one damaged, never newer.
+    #[test]
+    fn frozen_part_tells_newer_from_damaged() {
+        for (format, fill) in [(2u32, 0u8), (2, 0xFF), (0x0100_0000, 0x50), (u32::MAX, 1)] {
+            let mut s = vec![fill; PAGE_SIZE];
+            s[..8].copy_from_slice(b"CLMNPAGE");
+            s[8..12].copy_from_slice(&format.to_le_bytes());
+            let crc = spec_crc32c(&s[..32]);
+            s[32..36].copy_from_slice(&crc.to_le_bytes());
+            let e = FileHeader::decode(&s).unwrap_err();
+            assert_eq!(e, PageError::UnknownFileFormat(format));
+            assert_eq!(e.sqlstate(), SqlState::FEATURE_NOT_SUPPORTED);
+            for bit in 0..36 * 8 {
+                let mut bad = s.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                let e = FileHeader::decode(&bad).unwrap_err();
+                assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED, "bit {bit}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "sealing a partial page")]
+    fn a_partial_page_is_not_sealed() {
+        codec().seal(SLOT, &mut [0; 512]);
+    }
+
+    /// The accepted page types belong to the file format: a new type must
+    /// raise `FILE_FORMAT` (`docs/format/page.md`, Page header), and both
+    /// change here together.
+    #[test]
+    fn page_types_are_tied_to_the_file_format() {
+        let types: Vec<u8> = (0..=255)
+            .filter(|&t| PageType::from_u8(t).is_some())
+            .collect();
+        assert_eq!((FILE_FORMAT, types), (1, vec![1, 3, 4, 5, 7]));
+    }
+
+    /// Proof, not a sample, for every pair of valid slots: the checksum is
+    /// affine in the slot's 32 bits, so no pair collides if and only if the 32
+    /// per-bit differences are linearly independent over GF(2).
+    #[test]
+    fn slot_to_checksum_is_injective_on_all_valid_slots() {
+        for page in [sealed(&sample()), vec![0xFF; PAGE_SIZE]] {
+            let crc = |s: u64| codec().checksum(slot(s), &page);
+            let base = crc(1) ^ crc(3) ^ crc(2); // the value at "slot 0"
+            let mut basis: Vec<u32> = Vec::new();
+            for bit in 0..32 {
+                let mut v = crc(1 << bit) ^ base;
+                for b in &basis {
+                    v = v.min(v ^ b);
+                }
+                assert_ne!(v, 0, "slot bit {bit} depends on lower bits");
+                basis.push(v);
+            }
+            // Affinity itself, on far slots.
+            for s in [0x8000_0001u64, 0xDEAD_BEEF, u64::from(u32::MAX)] {
+                let sum = (0..32).filter(|b| s >> b & 1 == 1);
+                let want = sum.fold(base, |c, b| c ^ crc(1 << b) ^ base);
+                assert_eq!(crc(s), want);
+            }
+        }
+    }
+
+    /// All one- and two-bit errors, through the distinctness of the 131,072
+    /// single-bit syndromes.
+    #[test]
+    fn all_one_and_two_bit_errors_are_detected() {
+        let p = sealed(&sample());
+        let good = codec().checksum(SLOT, &p);
+        let mut syn: Vec<u32> = (0..32).map(|b| 1 << b).collect();
+        let mut q = p.clone();
+        for bit in 32..PAGE_SIZE * 8 {
+            q[bit / 8] ^= 1 << (bit % 8);
+            syn.push(codec().checksum(SLOT, &q) ^ good);
+            q[bit / 8] ^= 1 << (bit % 8);
+        }
+        syn.sort_unstable();
+        assert_ne!(syn[0], 0);
+        assert!(syn.windows(2).all(|w| w[0] != w[1]));
+    }
+
+    /// `page.md`, "Another database": a foreign page passes in slot `s ^ x`,
+    /// `x = crc(a) ^ crc(b)`, whatever the page, and nowhere else.
+    #[test]
+    fn foreign_page_passes_in_exactly_one_slot() {
+        let (a, b) = (*b"another-databas!", CLUSTER);
+        let x = u64::from(crc32c(&a) ^ crc32c(&b));
+        assert_ne!(x, 0);
+        for s in [1u64, 9, 0x1234_5678] {
+            let mut p = sealed(&sample());
+            p[500] = s.to_le_bytes()[0];
+            PageCodec::new(a).seal(slot(s), &mut p);
+            assert_eq!(codec().verify_checksum(slot(s ^ x), &p), Ok(()));
+            for d in (0..32).map(|b| 1u64 << b).chain(1..512) {
+                if let Some(t) = Slot::new(s ^ x ^ d) {
+                    assert!(codec().verify_checksum(t, &p).is_err());
+                }
+            }
+        }
+    }
+
+    /// A burst of 32 bits across the end of the checksum field is NOT always
+    /// detected: the field is first in the page but last in the CRC codeword.
+    /// This one turns every sealed leaf into an accepted inner node.
+    #[test]
+    fn burst_across_the_checksum_field_escapes() {
+        for (cluster, s) in [(CLUSTER, 9u64), ([0x5A; 16], 3), ([0; 16], 77)] {
+            let c = PageCodec::new(cluster);
+            let mut h = sample();
+            h.page_type = PageType::BtreeLeaf;
+            let mut p = sealed(&h);
+            c.seal(slot(s), &mut p);
+            // Bits 3..=34 of the page: a span of 32 bits.
+            for (b, e) in p.iter_mut().zip([0x18, 0x48, 0xDC, 0x65, 0x07]) {
+                *b ^= e;
+            }
+            let got = c.verify(slot(s), &p, h.page_id).unwrap();
+            assert_eq!(got.page_type, PageType::BtreeInner);
+        }
+    }
+
+    /// Slot 0 overwritten, wholly or from any sector on or up to any sector,
+    /// by a sealed page of any type; and the file header written over a page.
+    #[test]
+    fn slot_zero_and_page_slots_do_not_mix() {
+        let fh = FileHeader {
+            cluster_id: CLUSTER,
+        }
+        .encode();
+        for t in [1u8, 3, 4, 5, 7] {
+            let mut h = sample();
+            h.page_type = PageType::from_u8(t).unwrap();
+            let p = sealed(&h);
+            for cut in (0..=PAGE_SIZE).step_by(512) {
+                let mut head = fh.clone();
+                head[..cut].copy_from_slice(&p[..cut]);
+                assert_eq!(FileHeader::decode(&head).is_ok(), cut == 0);
+                let mut tail = fh.clone();
+                tail[cut..].copy_from_slice(&p[cut..]);
+                assert_eq!(FileHeader::decode(&tail).is_ok(), cut == PAGE_SIZE);
+            }
+        }
+        assert!(codec().verify(SLOT, &fh, PageId::new(0)).is_err());
+        // Even if the checksum happened to hold, the type byte refuses it.
+        assert_eq!(PageHeader::read_from(&fh), Err(PageError::BadType(0x50)));
+    }
+
+    proptest! {
+        /// A crash leaves any subset of 512-byte sectors new and the rest old,
+        /// never written (zero) or from a foreign page in the same slot.
+        #[test]
+        fn torn_subset_of_sectors_is_refused(
+            new in prop::collection::vec(any::<u8>(), PAGE_SIZE - HEADER_SIZE),
+            old in prop::collection::vec(any::<u8>(), PAGE_SIZE - HEADER_SIZE),
+            mask in prop_oneof![any::<u32>(), (0..32u32).prop_map(|b| 1 << b), (0..32u32).prop_map(|b| !(1 << b))],
+            base in 0u8..3,
+        ) {
+            let build = |body: &[u8], lsn, cluster| {
+                let mut p = vec![0u8; PAGE_SIZE];
+                let mut h = sample();
+                h.page_lsn = Lsn::new(lsn);
+                h.write_to(&mut p);
+                p[HEADER_SIZE..].copy_from_slice(body);
+                PageCodec::new(cluster).seal(SLOT, &mut p);
+                p
+            };
+            let new = build(&new, 900, CLUSTER);
+            let old = match base {
+                0 => build(&old, 100, CLUSTER),
+                1 => vec![0u8; PAGE_SIZE],
+                _ => build(&old, 100, *b"another-databas!"),
+            };
+            let mut torn = old.clone();
+            for s in (0..32).filter(|s| mask >> s & 1 == 1) {
+                torn[s * 512..(s + 1) * 512].copy_from_slice(&new[s * 512..(s + 1) * 512]);
+            }
+            let ok = codec().verify(SLOT, &torn, sample().page_id).is_ok();
+            prop_assert_eq!(ok, torn == new || (base == 0 && torn == old));
+        }
     }
 }

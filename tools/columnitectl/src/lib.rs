@@ -19,7 +19,9 @@ use std::process::ExitCode;
 
 use columnite_base::config::Config;
 use columnite_base::id::Slot;
-use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageHeader, slot_offset};
+use columnite_buffer::page::{
+    FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, slot_offset,
+};
 
 /// Text printed by `help`.
 pub const USAGE: &str = "\
@@ -69,7 +71,8 @@ pub enum Command {
 
 /// Parses 32 hexadecimal digits.
 fn parse_cluster_id(hex: &str) -> Option<[u8; 16]> {
-    if hex.len() != 32 || !hex.is_ascii() {
+    // Checked first: `from_str_radix` would also take a sign.
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut id = [0u8; 16];
@@ -175,7 +178,8 @@ where
 /// * `slot` - the page slot, or `None` for slot 0, the file header.
 /// * `bytes` - the slot's bytes; shorter than a page if the file ends inside
 ///   it.
-/// * `codec` - the codec of the page's database (unused for slot 0), or why
+/// * `codec` - the codec of the page's database (for slot 0, only its cluster
+///   ID is compared with the header's), or why
 ///   there is none; without it the checksum cannot be checked.
 ///
 /// # Returns
@@ -205,7 +209,11 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         match FileHeader::decode(bytes) {
             Ok(h) => {
                 let id = hex(&h.cluster_id);
-                let _ = writeln!(out, "kind: file header\ncluster_id: {id}\nstatus: ok");
+                let status = match codec {
+                    Ok(c) if c.cluster_id() != h.cluster_id => "file header of another database",
+                    _ => "ok",
+                };
+                let _ = writeln!(out, "kind: file header\ncluster_id: {id}\nstatus: {status}");
             }
             Err(e) => {
                 let _ = writeln!(out, "kind: file header\nstatus: {e}");
@@ -213,11 +221,16 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         }
         return out;
     };
+    if bytes.iter().all(|&b| b == 0) {
+        // Needs no codec.
+        let _ = writeln!(out, "status: {}", PageError::NeverWritten);
+        return out;
+    }
     let checksum = match codec {
         Ok(c) => {
             let _ = writeln!(out, "cluster_id: {}", hex(&c.cluster_id()));
             c.verify_checksum(slot, bytes).map_err(|e| match e {
-                columnite_buffer::page::PageError::Checksum { .. } => {
+                PageError::Checksum { .. } => {
                     format!("{e} (damaged, or written by another database or to another slot)")
                 }
                 e => e.to_string(),
@@ -342,14 +355,31 @@ where
         }) => {
             let bytes = read(&path, Some((slot.map_or(0, slot_offset), PAGE_SIZE)))
                 .map_err(|e| format!("cannot read {path}: {e}"));
-            let codec = || match cluster_id {
-                Some(id) => Ok(PageCodec::new(id)),
-                None if slot.is_none() => Err("slot 0".to_owned()),
-                None => read(&path, Some((0, PAGE_SIZE)))
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| FileHeader::decode(&b).map_err(|e| e.to_string()))
-                    .map(|h| PageCodec::new(h.cluster_id))
-                    .map_err(|e| format!("file header unusable ({e}); pass --cluster-id")),
+            let codec = || {
+                if slot.is_none() {
+                    // Only compared with the header's own ID.
+                    return cluster_id
+                        .map(PageCodec::new)
+                        .ok_or_else(|| "slot 0".to_owned());
+                }
+                let header = match read(&path, Some((0, PAGE_SIZE))) {
+                    Ok(b) => {
+                        FileHeader::decode(&b).map_err(|e| (e.is_unsupported(), e.to_string()))
+                    }
+                    Err(e) => Err((false, e.to_string())),
+                };
+                match (header, cluster_id) {
+                    // Intact but newer: this release's rules say nothing
+                    // about its pages, whatever the cluster ID.
+                    (Err((true, e)), _) => Err(format!(
+                        "{e}; fields shown as in page file format {FILE_FORMAT}"
+                    )),
+                    (_, Some(id)) => Ok(PageCodec::new(id)),
+                    (Ok(h), None) => Ok(PageCodec::new(h.cluster_id)),
+                    (Err((_, e)), None) => {
+                        Err(format!("file header unusable ({e}); pass --cluster-id"))
+                    }
+                }
             };
             match bytes {
                 Ok(b) => {
@@ -746,11 +776,17 @@ mod dump_tests {
             ]
         );
 
-        // Slot 3 with --cluster-id: reads ONLY slot 3 (does not even touch slot 0).
+        // Slot 3 with --cluster-id: slot 0 is still read, for the file format.
         let hex_id = "ab".repeat(16);
         let (out3, calls3) = run_spy(&["dump-page", "main.db", "3", "--cluster-id", &hex_id]);
         assert!(out3.ends_with("status: ok\n"), "{out3}");
-        assert_eq!(calls3, vec![Some((3 * PAGE_SIZE as u64, PAGE_SIZE))]);
+        assert_eq!(
+            calls3,
+            vec![
+                Some((3 * PAGE_SIZE as u64, PAGE_SIZE)),
+                Some((0, PAGE_SIZE))
+            ]
+        );
 
         // Never writes: succeeds against a read-only (0o444) file on disk, bytes unchanged.
         let dir = std::env::temp_dir().join(format!("columnitectl-ro-{}", std::process::id()));
@@ -788,5 +824,46 @@ mod dump_tests {
                 "damaged page reported as ok:\n{rendered}"
             );
         }
+    }
+
+    // ---- From the S4 lens B follow-up reviews ----
+
+    /// An intact file of a newer format, read with `--cluster-id`: a page must
+    /// not be called `ok` or corrupt by this release's rules without a word
+    /// about the file format.
+    #[test]
+    fn newer_file_with_cluster_id_is_not_interpreted_silently() {
+        let mut f = file();
+        f[8] = 2;
+        let crc = columnite_base::crc32c::crc32c(&f[..32]);
+        f[32..36].copy_from_slice(&crc.to_le_bytes());
+        f[PAGE_SIZE + 4] = 6; // an overflow page, say, introduced by format 2
+        seal(&mut f[PAGE_SIZE..]);
+        let id = "ab".repeat(16);
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1", "--cluster-id", &id], &f);
+        assert!(out.contains("file format 2"), "{out}");
+    }
+
+    /// `+a` is not two hexadecimal digits.
+    #[test]
+    fn cluster_id_takes_only_hex_digits() {
+        assert_eq!(parse_cluster_id(&"0a".repeat(16)), Some([10; 16]));
+        assert_eq!(parse_cluster_id(&"+a".repeat(16)), None);
+    }
+
+    /// "Never written" needs no cluster ID, so an unusable file header must
+    /// not turn an empty slot into one with a damaged type.
+    #[test]
+    fn empty_slot_is_never_written_without_a_codec() {
+        let out = dump_page(Some(Slot::MIN), &[0; PAGE_SIZE], &Err("x".into()));
+        assert!(out.contains("never written"), "{out}");
+    }
+
+    /// Slot 0 of another database is not `ok` for the ID the user gave.
+    #[test]
+    fn slot_zero_is_compared_with_the_given_cluster_id() {
+        let other = "cd".repeat(16);
+        let (out, _, _) = exec_bytes(&["dump-page", "f", "0", "--cluster-id", &other], &file());
+        assert!(!out.ends_with("status: ok\n"), "{out}");
     }
 }

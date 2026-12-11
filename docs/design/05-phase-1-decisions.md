@@ -107,7 +107,9 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   A page may be written only when `durable_lsn >= page.page_lsn`.
 - **Read verification:** checksum for this database and slot (catches pages of another
   database and misdirected writes, P1-A13), a valid `type`, `page_id` equal to the ID requested
-  (catches a mapping that points at the wrong page). Failure is `XX001`. During redo, pages that analysis found to
+  (catches a mapping that points at the wrong page). The full list and order are in
+  `docs/format/page.md`, Verification. Failure is `XX001`, or `0A000` for an intact page or file
+  of a newer format. During redo, pages that analysis found to
   be re-initialised or imaged in the redo range are not read or verified (D M11).
 
 ## P1-D3. Page mapping layer
