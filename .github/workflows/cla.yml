@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Contributor license agreement check (CLA.md). Signatures are recorded in
-# signatures/cla.json on the `cla-signatures` branch, which must exist and
-# be writable by the workflow; `main` must be protected (ADR 0014).
+# signatures/cla.json on the `cla-signatures` branch; the file must exist
+# (at least `{"signedContributors": []}`), or every check fails with a 404.
+# GitHub blocks `pull_request_target` on public repositories unless an
+# Actions policy allows it: .github/actions-policies/ allows it for this
+# file only (ADR 0017). The action never checks out or runs pull request
+# code; keep it that way.
 
 name: cla
 
@@ -29,7 +33,6 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
-      statuses: write
     steps:
       - uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
