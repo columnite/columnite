@@ -3,8 +3,10 @@ resolver = "3"
 members = [
     "crates/*",
     "testing/sim",
+    "tools/karsctl",
     "xtask",
 ]
+exclude = ["testing/fuzz"]
 
 [workspace.package]
 version = "0.0.1"

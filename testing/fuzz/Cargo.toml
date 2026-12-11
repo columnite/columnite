@@ -1,0 +1,27 @@
+# Fuzz targets, run with cargo-fuzz on nightly (decision D7). This is its own
+# workspace so the main build never needs a nightly compiler or libFuzzer.
+#
+#   cd testing/fuzz && cargo +nightly fuzz run --fuzz-dir . config_parser -- -max_total_time=600
+
+[package]
+name = "kars-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kars-base = { path = "../../crates/base" }
+
+[[bin]]
+name = "config_parser"
+path = "fuzz_targets/config_parser.rs"
+test = false
+doc = false
+bench = false
