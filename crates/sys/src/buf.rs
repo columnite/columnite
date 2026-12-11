@@ -40,7 +40,8 @@ impl AlignedBuf {
     /// the rounded-up capacity.
     ///
     /// # Panics
-    /// Panics if the rounded size overflows `isize`; aborts via
+    /// Panics if the size rounded up to [`ALIGN`] overflows `usize` or
+    /// `isize`; aborts via
     /// [`alloc::handle_alloc_error`] if the allocator fails.
     ///
     /// # Complexity
@@ -55,7 +56,11 @@ impl AlignedBuf {
     /// assert!(b.iter().all(|&x| x == 0));
     /// ```
     pub fn zeroed(size: usize) -> Self {
-        let cap = size.div_ceil(ALIGN) * ALIGN;
+        // Checked here rather than left to `overflow-checks`: a workspace
+        // that depends on this crate chooses its own profiles.
+        let Some(cap) = size.checked_next_multiple_of(ALIGN) else {
+            panic!("aligned buffer of {size} bytes is too large")
+        };
         if cap == 0 {
             // A dangling but aligned pointer: never dereferenced for zero bytes.
             let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN))

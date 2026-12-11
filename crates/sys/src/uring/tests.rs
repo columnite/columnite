@@ -931,3 +931,158 @@ fn a_queued_read_never_reaches_a_reused_descriptor() {
     })
     .unwrap();
 }
+
+/// A NOP: the restriction set refuses it, so it completes at once with
+/// `EACCES` and holds no pointers.
+fn nop() -> Submission {
+    Submission {
+        entry: io_uring::opcode::Nop::new().build(),
+        owned: Owned::None,
+        fds: [None, None],
+        on_abandon: Abandon::Free,
+    }
+}
+
+/// The key of an earlier use of a slot never reaches a later use of the
+/// same slot (S4 question 12): polling or abandoning the stale key, before
+/// and after the later use completes, leaves the later use intact.
+#[test]
+fn a_stale_key_never_reaches_a_reused_slot() {
+    let (rt, _d) = runtime();
+    let inner = Rc::clone(&rt.rt);
+    rt.block_on(async move {
+        // SAFETY: a NOP holds no pointers.
+        let first = unsafe { inner.submit(nop(), true) }
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let stale = first.key;
+        assert_eq!(first.await.0, -libc::EACCES);
+        // SAFETY: as above.
+        let second = unsafe { inner.submit(nop(), true) }
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let ((i1, g1), (i2, g2)) = (crate::task::unpack(stale), crate::task::unpack(second.key));
+        assert_eq!(i1, i2, "the slot is reused");
+        assert_eq!(g2, g1.wrapping_add(1));
+        {
+            let mut ring = inner.ring.borrow_mut();
+            let ring = ring.as_mut().unwrap();
+            // Later use queued, not yet completed.
+            ring.abandon(stale, true);
+            assert!(matches!(
+                ring.poll_op(stale, Waker::noop()),
+                Poll::Ready((r, Owned::None)) if r == -libc::ECANCELED
+            ));
+            // Later use completed, not yet observed.
+            ring.enter(1, None).unwrap();
+            assert_eq!(ring.in_flight(), 0);
+            assert!(matches!(
+                ring.poll_op(stale, Waker::noop()),
+                Poll::Ready((r, Owned::None)) if r == -libc::ECANCELED
+            ));
+            ring.abandon(stale, true);
+        }
+        assert_eq!(
+            second.await.0,
+            -libc::EACCES,
+            "the stale key reached the later use"
+        );
+    })
+    .unwrap();
+}
+
+// ---- S4 follow-up (lens B) ----------------------------------------------
+
+/// A waker that panics when woken.
+struct PushPanicWake;
+
+impl std::task::Wake for PushPanicWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        panic!("waker panicked inside push");
+    }
+}
+
+/// A cancel of a key that does not exist: the kernel completes it inline
+/// with `-ENOENT`, and it holds no memory.
+fn bogus_cancel() -> Submission {
+    Submission {
+        entry: io_uring::opcode::AsyncCancel::new(u64::MAX - 1).build(),
+        owned: Owned::None,
+        fds: [None, None],
+        on_abandon: Abandon::Free,
+    }
+}
+
+/// The submission queue is full, so the next `submit` must enter the
+/// kernel inside `push`. That reaps a pipe read that completed inline and
+/// whose waker panics. The slot index `submit` had chosen must not be lost:
+/// once everything is collected, `ENTRIES + 1` concurrent operations fit
+/// into the `ENTRIES + 1` slots without growing the slab.
+#[test]
+fn a_waker_panic_inside_a_full_queue_push_loses_no_slot() {
+    let (rt, _d) = runtime();
+    let mut p = [0i32; 2];
+    // SAFETY: test: `p` has room for two descriptors.
+    assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+    let (rfd, wfd) = (Rc::new(Fd::new(p[0])), Fd::new(p[1]));
+    // SAFETY: test: writes one byte from a static buffer.
+    let written = unsafe { libc::write(wfd.raw(), b"x".as_ptr().cast(), 1) };
+    assert_eq!(written, 1);
+    let bomb = Waker::from(std::sync::Arc::new(PushPanicWake));
+    let mut guard = rt.rt.ring.borrow_mut();
+    let ring = guard.as_mut().unwrap();
+    let mut keys = Vec::new();
+    let mut buf = vec![0u8; 8];
+    let entry =
+        io_uring::opcode::Read::new(io_uring::types::Fd(rfd.raw()), buf.as_mut_ptr(), 8).build();
+    let read = Submission {
+        entry,
+        owned: Owned::Bytes(buf),
+        fds: [Some(Rc::clone(&rfd)), None],
+        on_abandon: Abandon::Free,
+    };
+    // SAFETY: test: the entry points into the `Vec` heap data in `owned`.
+    let key = unsafe { ring.submit(read) }.ok().unwrap();
+    assert!(ring.poll_op(key, &bomb).is_pending());
+    keys.push(key);
+    for _ in 1..ENTRIES {
+        // SAFETY: test: a cancel entry holds no pointers.
+        keys.push(unsafe { ring.submit(bogus_cancel()) }.ok().unwrap());
+    }
+    // The queue is full: this submit enters the kernel, the read completes
+    // and its waker panics while `push` is still looping.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: test: a cancel entry holds no pointers.
+        let _ = unsafe { ring.submit(bogus_cancel()) };
+    }));
+    assert!(panicked.is_err(), "the waker did not run inside push");
+    while ring.in_flight() > 0 {
+        ring.enter(1, None).unwrap();
+    }
+    for k in keys.drain(..) {
+        assert!(ring.poll_op(k, Waker::noop()).is_ready());
+    }
+    // The slab grew to ENTRIES + 1 slots, and all of them are free now.
+    let slab = ENTRIES as usize + 1;
+    for _ in 0..slab {
+        // SAFETY: test: a cancel entry holds no pointers.
+        keys.push(unsafe { ring.submit(bogus_cancel()) }.ok().unwrap());
+    }
+    let highest = keys
+        .iter()
+        .map(|&k| crate::task::unpack(k).0)
+        .max()
+        .unwrap();
+    assert!(
+        (highest as usize) < slab,
+        "slot index {highest} >= {slab}: a slot was lost by the panic"
+    );
+    while ring.in_flight() > 0 {
+        ring.enter(1, None).unwrap();
+    }
+    for k in keys.drain(..) {
+        assert!(ring.poll_op(k, Waker::noop()).is_ready());
+    }
+    drop(guard);
+    drop((rfd, wfd));
+}

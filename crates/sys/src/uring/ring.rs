@@ -352,7 +352,8 @@ impl Ring {
     /// descriptor the entry names.
     ///
     /// # Complexity
-    /// O(1) amortised; no allocation once the slab has grown.
+    /// O(1) amortised, plus O(r) for the r completions reaped when the
+    /// submission queue is full; no allocation once the slab has grown.
     pub(crate) unsafe fn submit(&mut self, sub: Submission) -> Result<u64, (SysError, Owned)> {
         // The index stays on the free list until the entry is queued: a
         // waker that panics while `push` reaps completions then loses
@@ -381,7 +382,8 @@ impl Ring {
             return Err((e, sub.owned));
         }
         // `push` may have reaped completions that freed other slots after
-        // `index`; take `index` itself. It is among the last few entries.
+        // `index`; take `index` itself. The scan from the end covers only
+        // the slots freed by those completions.
         if let Some(pos) = self.free.iter().rposition(|&i| i == index) {
             self.free.swap_remove(pos);
         }

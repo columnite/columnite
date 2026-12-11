@@ -388,6 +388,10 @@ impl Future for Op {
     type Output = (i32, Owned);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<(i32, Owned)> {
+        if self.done {
+            // Polled again after completing: the slot may already be reused.
+            return Poll::Ready((-libc::ECANCELED, Owned::None));
+        }
         let polled = match self.rt.upgrade() {
             Some(rt) => match rt.ring.borrow_mut().as_mut() {
                 Some(ring) => ring.poll_op(self.key, cx.waker()),
