@@ -1,7 +1,7 @@
 # testing/sqltest
 
 SQL correctness tests: a [sqllogictest](https://www.sqlite.org/sqllogictest/) runner and a
-differential runner that compares Kars results with PostgreSQL and DuckDB used as oracles
+differential runner that compares Columnite results with PostgreSQL and DuckDB used as oracles
 (decision K4).
 
 **Status:** empty until there is SQL to test. The runner arrives with the first SQL surface in

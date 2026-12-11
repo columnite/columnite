@@ -11,10 +11,10 @@
 
 use std::time::Duration;
 
-use kars_sys::buf::AlignedBuf;
-use kars_sys::rng::Rng;
-use kars_sys::sim::{DiskFaults, SECTOR, SimConfig, SimEnv};
-use kars_sys::{Disk, Env, Listener, Net, Stream};
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::rng::Rng;
+use columnite_sys::sim::{DiskFaults, SECTOR, SimConfig, SimEnv};
+use columnite_sys::{Disk, Env, Listener, Net, Stream};
 
 use crate::Failure;
 

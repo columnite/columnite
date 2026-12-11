@@ -31,7 +31,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use kars_base::hash::FxHashMap;
+use columnite_base::hash::FxHashMap;
 
 use super::runtime::{Core, Sleep, Tag};
 use crate::buf::{ALIGN, AlignedBuf};

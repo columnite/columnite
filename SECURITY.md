@@ -18,15 +18,15 @@ authentication, gem sandbox, storage, ...), steps to reproduce, and the impact y
 
 ## Supported versions
 
-Kars has no release yet. Until 1.0, only the latest commit on the default branch receives
+Columnite has no release yet. Until 1.0, only the latest commit on the default branch receives
 security fixes.
 
 ## Hardening in place
 
 - `unsafe` code is confined to the crates listed in rule C1 and every block carries a
   `SAFETY` comment, enforced by clippy.
-- The `io_uring` ring is created disabled, restricted to the opcodes Kars uses, then enabled.
+- The `io_uring` ring is created disabled, restricted to the opcodes Columnite uses, then enabled.
 - Container tests run under Docker's default seccomp profile plus the three `io_uring`
-  system calls (`docker/seccomp-kars.json`), never unconfined.
+  system calls (`docker/seccomp-columnite.json`), never unconfined.
 - Dependencies are few, each needs an ADR, and `cargo deny` checks licenses, advisories and
   bans.

@@ -1,5 +1,5 @@
 [package]
-name = "kars-sim"
+name = "columnite-sim"
 description = "Deterministic simulation runner: seed loops, scenarios, checkers and the regression list."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -12,5 +12,5 @@ publish = false
 workspace = true
 
 [dependencies]
-kars-base = { workspace = true }
-kars-sys = { workspace = true }
+columnite-base = { workspace = true }
+columnite-sys = { workspace = true }

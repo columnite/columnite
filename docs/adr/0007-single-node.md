@@ -6,7 +6,7 @@
 
 ## Context
 
-Distribution is one of the ten decisions that shape the rest of the architecture of Kars.
+Distribution is one of the ten decisions that shape the rest of the architecture of Columnite.
 
 ## Decision
 

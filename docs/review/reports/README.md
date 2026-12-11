@@ -9,10 +9,14 @@ first published (2026-12-11), the history was rewritten once to change the autho
 hash, including those quoted in the reviewers' reports, was mapped to its rewritten commit.
 Tree contents are unchanged.
 
+The project was named Kars until 2026-12-11. The reports keep the name and paths they were
+written with (`kars-sys`, `tools/karsctl`, ...); today these are `columnite-sys`,
+`tools/columnitectl` and so on.
+
 Each report is saved here as `<date>-<reviewer>-<lens>.md`. Every run gets a row, including
 discarded runs (ADR 0015, item 6).
 
-## `unsafe` code in `kars-sys`
+## `unsafe` code in `columnite-sys`
 
 | Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -42,10 +46,10 @@ cause: dropping a future no longer enters the kernel.
 
 **S4 status:** both lenses have an `approve` or `approve with findings` from the author's model
 family, and lens B also from another model family (ADR 0015 item 4). Every finding is fixed or
-recorded. The conditions of ADR 0015 are met for the `unsafe` code in `kars-sys` as of
+recorded. The conditions of ADR 0015 are met for the `unsafe` code in `columnite-sys` as of
 `4755c60`.
 
-**Signed off:** 2026-12-11, by the maintainer, for the `unsafe` code in `kars-sys` at
+**Signed off:** 2026-12-11, by the maintainer, for the `unsafe` code in `columnite-sys` at
 `4755c60`. Changes to that code after `4755c60` are not covered by this sign-off.
 
 Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundness issue).

@@ -40,7 +40,7 @@ use crate::task::{pack, unpack};
 /// `user_data` of cancel requests; their completions are ignored.
 const CANCEL: u64 = u64::MAX;
 
-/// Opcodes Kars needs. The ring is restricted to exactly these plus the
+/// Opcodes Columnite needs. The ring is restricted to exactly these plus the
 /// optional ones that the kernel supports (`IORING_REGISTER_RESTRICTIONS`).
 /// Everything here exists since Linux 5.15, below the 6.1 floor of K2.
 pub(crate) const OPCODES: [(u8, &str); 13] = [
@@ -592,7 +592,7 @@ impl Ring {
     reason = "the process aborts; there is no other channel"
 )]
 fn completion_mismatch(key: u64) -> ! {
-    eprintln!("kars: io_uring completion {key:#x} matches no in-flight operation; aborting");
+    eprintln!("columnite: io_uring completion {key:#x} matches no in-flight operation; aborting");
     std::process::abort()
 }
 
@@ -612,7 +612,7 @@ fn slot_index(i: usize) -> u32 {
     reason = "the process aborts; there is no other channel"
 )]
 fn completions_dropped(count: u32) -> ! {
-    eprintln!("kars: the kernel dropped {count} io_uring completions; aborting");
+    eprintln!("columnite: the kernel dropped {count} io_uring completions; aborting");
     std::process::abort()
 }
 

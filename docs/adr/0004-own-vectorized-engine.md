@@ -6,7 +6,7 @@
 
 ## Context
 
-Execution engine is one of the ten decisions that shape the rest of the architecture of Kars.
+Execution engine is one of the ten decisions that shape the rest of the architecture of Columnite.
 
 ## Decision
 

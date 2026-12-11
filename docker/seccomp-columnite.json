@@ -1254,7 +1254,7 @@
         "io_uring_register"
       ],
       "action": "SCMP_ACT_ALLOW",
-      "comment": "Kars: io_uring backend (docs/design/04-phase-0-decisions.md, D6). Everything else is Docker's default profile, github.com/moby/profiles seccomp/default.json at commit 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae."
+      "comment": "Columnite: io_uring backend (docs/design/04-phase-0-decisions.md, D6). Everything else is Docker's default profile, github.com/moby/profiles seccomp/default.json at commit 9ee3204f0d0cfa19ca2c6a7b0fcf5a2b353954ae."
     }
   ]
 }

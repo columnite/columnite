@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Micro-benchmarks for `kars-base`: CRC32C throughput, memory budget
+//! Micro-benchmarks for `columnite-base`: CRC32C throughput, memory budget
 //! reservation cost and histogram recording.
 
 #![allow(missing_docs)]
 
 use std::hint::black_box;
 
+use columnite_base::crc32c::crc32c;
+use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_base::metrics::Histogram;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use kars_base::crc32c::crc32c;
-use kars_base::memory::{Limit, MemoryBudget};
-use kars_base::metrics::Histogram;
 
 fn bench_crc(c: &mut Criterion) {
     let mut g = c.benchmark_group("crc32c");

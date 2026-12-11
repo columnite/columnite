@@ -27,10 +27,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use kars_sys::buf::AlignedBuf;
-use kars_sys::rng::Rng;
-use kars_sys::sim::{DiskFaults, SECTOR, SimConfig, SimEnv};
-use kars_sys::{Disk, Env, FileId, SysError};
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::rng::Rng;
+use columnite_sys::sim::{DiskFaults, SECTOR, SimConfig, SimEnv};
+use columnite_sys::{Disk, Env, FileId, SysError};
 
 use crate::Failure;
 

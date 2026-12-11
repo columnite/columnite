@@ -1,7 +1,7 @@
 # gems
 
 Official gems: analytics, agent, vector, realtime and search extensions loaded by
-`kars-gem-host` through the `kars-gem-api` interface.
+`columnite-gem-host` through the `columnite-gem-api` interface.
 
 Gems are AGPL-3.0 like the server core; the API crate is Apache-2.0 so third-party gems may use
 any license (see [GEM-EXCEPTION.md](../GEM-EXCEPTION.md)).

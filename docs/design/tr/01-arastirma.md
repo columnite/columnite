@@ -242,7 +242,7 @@ Yeni bir veritabanına güveni hız değil, kanıtlanabilir doğruluk kazandır�
 
 **2027'de ilgi çekmenin koşulları.** Tekrar üretilebilir tek bir başlık ölçümü (örneğin "1 GB RAM'de Postgres + ClickHouse ikilisinin işini yapar"), tek komutla kurulum, mevcut Postgres sürücüleriyle çalışma ve doğruluk kanıtının açıkça yayımlanması. AI ile yazılmış veritabanlarının çoğaldığı bir yılda topluluk en çok sonuncusuna bakacak.
 
-**Lisans.** Karar: sunucu çekirdeği ve resmî gem'ler AGPL-3.0; sürücüler, istemci SDK'ları ve gem arayüzü Apache-2.0; kontrol düzlemi kapalı kaynak. Kendi sunucusuna kuran kullanıcıya ek yükümlülük doğmaz; Kars'ı değiştirip servis olarak sunan, değişikliklerini yayımlamak zorundadır. AGPL barındırmayı yasaklamaz; asıl ayrışma kontrol düzlemi, marka ve uzmanlıktan gelir. BSL ve SSPL gibi lisanslar açık kaynak sayılmadığı için hedefle çelişir. Bileşen bazında ayrıntı Kod mimarisi ve kurallar sekmesinde.
+**Lisans.** Karar: sunucu çekirdeği ve resmî gem'ler AGPL-3.0; sürücüler, istemci SDK'ları ve gem arayüzü Apache-2.0; kontrol düzlemi kapalı kaynak. Kendi sunucusuna kuran kullanıcıya ek yükümlülük doğmaz; Columnite'ı değiştirip servis olarak sunan, değişikliklerini yayımlamak zorundadır. AGPL barındırmayı yasaklamaz; asıl ayrışma kontrol düzlemi, marka ve uzmanlıktan gelir. BSL ve SSPL gibi lisanslar açık kaynak sayılmadığı için hedefle çelişir. Bileşen bazında ayrıntı Kod mimarisi ve kurallar sekmesinde.
 
 ## Yol haritası
 
@@ -293,7 +293,7 @@ En büyük risk teknik değil: aynı fikri uygulayan projelerin arasında ayırt
 
 | Konu | Karar |
 | --- | --- |
-| Proje adı | Kars; uygunluğu proje sahibi tarafından doğrulandı |
+| Proje adı | Columnite; uygunluğu proje sahibi tarafından doğrulandı |
 | Lisans | Sunucu çekirdeği ve resmî gem'ler AGPL-3.0; sürücüler, SDK'lar ve gem arayüzü Apache-2.0; kontrol düzlemi kapalı kaynak |
 | Postgres uyum seviyesi | Yalnızca wire protokolü ve Postgres'e yakın SQL lehçesi; birebir uyum hedef değil |
 | Gem sırası | analytics, agent (vector ile birlikte), realtime, search |

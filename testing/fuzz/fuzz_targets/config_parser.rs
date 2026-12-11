@@ -6,7 +6,7 @@
 
 #![no_main]
 
-use kars_base::config::{Config, parse_size};
+use columnite_base::config::{Config, parse_size};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

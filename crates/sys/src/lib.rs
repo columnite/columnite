@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Operating system boundary of Kars (layer L0).
+//! Operating system boundary of Columnite (layer L0).
 //!
 //! This is the only crate allowed to make system calls or read clocks and
 //! randomness from the environment (rule M2). The engine sees the world

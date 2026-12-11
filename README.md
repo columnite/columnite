@@ -1,6 +1,6 @@
-# Kars
+# Columnite
 
-Kars is a single-node HTAP database written in Rust: transactions and analytics on the same
+Columnite is a single-node HTAP database written in Rust: transactions and analytics on the same
 data, one binary, speaking the PostgreSQL wire protocol.
 
 - **Storage:** PAX hot pages for fresh rows, compressed column blocks for cold data, MVCC with
@@ -12,7 +12,7 @@ data, one binary, speaking the PostgreSQL wire protocol.
   network faults, and crashes, so every failure can be replayed.
 
 > **Status: Phase 0 (foundation).** There is no SQL yet. This phase builds the workspace,
-> the rules and their tooling, `kars-base`, the OS boundary `kars-sys` with its simulation
+> the rules and their tooling, `columnite-base`, the OS boundary `columnite-sys` with its simulation
 > and `io_uring` backends, and the simulation runner. See the
 > [phase plan](docs/design/03-phase-plan.md) and the [Phase 0 gate](docs/gates/phase-0.md).
 
@@ -21,11 +21,11 @@ data, one binary, speaking the PostgreSQL wire protocol.
 ```mermaid
 flowchart TD
     subgraph L4["L4 · front ends"]
-        server["kars-server (binary)"]
-        pgwire["kars-pgwire"] --- http["kars-http"] --- embedded["kars-embedded"]
+        server["columnite-server (binary)"]
+        pgwire["columnite-pgwire"] --- http["columnite-http"] --- embedded["columnite-embedded"]
     end
     subgraph L3["L3 · session and extensions"]
-        session["kars-session"] --- gemhost["kars-gem-host"] --- gemapi["kars-gem-api"]
+        session["columnite-session"] --- gemhost["columnite-gem-host"] --- gemapi["columnite-gem-api"]
     end
     subgraph L2["L2 · query"]
         parser["parser · binder · plan · optimizer · functions · exec"]
@@ -34,7 +34,7 @@ flowchart TD
         storage["buffer · wal · btree · encoding · hot · cold · txn · storage · catalog"]
     end
     subgraph L0["L0 · foundation"]
-        base["kars-base"] --- sys["kars-sys (sim | uring)"] --- types["kars-types"]
+        base["columnite-base"] --- sys["columnite-sys (sim | uring)"] --- types["columnite-types"]
     end
     L4 --> L3 --> L2 --> L1 --> L0
 ```
@@ -42,7 +42,7 @@ flowchart TD
 | Path | Contents |
 | --- | --- |
 | `crates/` | The 25 crates of the server, in layers L0–L4 (checked by `cargo xtask check-layers`) |
-| `testing/sim` | `kars-sim`: simulation scenarios, seed runner, `regressions.txt` |
+| `testing/sim` | `columnite-sim`: simulation scenarios, seed runner, `regressions.txt` |
 | `xtask/` | Build tooling: CI pipeline, layer and SPDX checks, coverage gate |
 | `docker/` | Linux test environment for the `io_uring` backend |
 | `docs/design/` | Research, architecture and rules, phase plan, Phase 0 decisions (Turkish originals in `tr/`) |
@@ -56,7 +56,7 @@ Requirements: Rust (the pinned toolchain installs itself from `rust-toolchain.to
 ```sh
 cargo xtask ci            # fmt, clippy, tests, layer and SPDX checks, simulation, coverage ≥ 95%
 cargo xtask docker-test   # the same on Linux, including the io_uring backend
-cargo run -p kars-sim --profile sim -- crash-durability --seeds 1000000
+cargo run -p columnite-sim --profile sim -- crash-durability --seeds 1000000
 ```
 
 On macOS everything except the `io_uring` backend is developed and tested through the
@@ -71,7 +71,7 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md). The engineering rules are in
 ## License
 
 The server and the official gems are licensed under the
-[GNU Affero General Public License v3.0](LICENSE). The gem interface (`kars-gem-api`) is
+[GNU Affero General Public License v3.0](LICENSE). The gem interface (`columnite-gem-api`) is
 licensed under [Apache-2.0](LICENSE-APACHE). Gems that use only the gem interface are not
 covered by the AGPL; see [GEM-EXCEPTION.md](GEM-EXCEPTION.md). Contributions require the
 [CLA](CLA.md).

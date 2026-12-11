@@ -9,7 +9,7 @@ yanked = "deny"
 
 [licenses]
 version = 2
-# Licenses compatible with distributing Kars under AGPL-3.0.
+# Licenses compatible with distributing Columnite under AGPL-3.0.
 allow = [
     "AGPL-3.0-only",
     "Apache-2.0",
@@ -35,9 +35,9 @@ wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
     # M9: the core has its own runtime (K5).
-    { name = "tokio", reason = "rule M9: no async runtimes in Kars" },
-    { name = "async-std", reason = "rule M9: no async runtimes in Kars" },
-    { name = "smol", reason = "rule M9: no async runtimes in Kars" },
+    { name = "tokio", reason = "rule M9: no async runtimes in Columnite" },
+    { name = "async-std", reason = "rule M9: no async runtimes in Columnite" },
+    { name = "smol", reason = "rule M9: no async runtimes in Columnite" },
 ]
 
 [sources]

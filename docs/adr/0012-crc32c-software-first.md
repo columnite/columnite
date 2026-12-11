@@ -13,10 +13,10 @@ and the buffer pool in Phase 1.
 
 ## Decision
 
-- Phase 0: a safe slicing-by-8 CRC32C in `kars-base` (tables built by `const fn`), tested
-  against the RFC 3720 vectors, a bit-at-a-time oracle and proptest. `kars-base` keeps
+- Phase 0: a safe slicing-by-8 CRC32C in `columnite-base` (tables built by `const fn`), tested
+  against the RFC 3720 vectors, a bit-at-a-time oracle and proptest. `columnite-base` keeps
   `#![forbid(unsafe_code)]`.
-- Phase 1: the hardware path, chosen by benchmark, in one module of `kars-base` with an ADR
+- Phase 1: the hardware path, chosen by benchmark, in one module of `columnite-base` with an ADR
   amending C1. Miri cannot run the intrinsics, so the C2 substitute is a differential test
   against the software version over every length up to 3×4096+64 and every start alignment.
 

@@ -9,7 +9,7 @@
 //! # comment
 //! [server]
 //! listen = "127.0.0.1:5432"
-//! data_dir = "/var/lib/kars"
+//! data_dir = "/var/lib/columnite"
 //!
 //! [memory]
 //! limit = "256MiB"        # or "auto": 70% of the cgroup memory limit
@@ -38,7 +38,7 @@ use crate::error::{SqlError, SqlState};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryLimit {
     /// Derive from the environment: 70% of the cgroup or physical memory.
-    /// Resolved by `kars-sys`, which may inspect the system.
+    /// Resolved by `columnite-sys`, which may inspect the system.
     Auto,
     /// Exactly this many bytes.
     Bytes(u64),
@@ -62,7 +62,7 @@ impl LogLevel {
     ///
     /// # Examples
     /// ```
-    /// assert_eq!(kars_base::config::LogLevel::Warn.as_str(), "warn");
+    /// assert_eq!(columnite_base::config::LogLevel::Warn.as_str(), "warn");
     /// ```
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -114,7 +114,7 @@ impl Config {
     ///
     /// # Examples
     /// ```
-    /// use kars_base::config::{Config, MemoryLimit};
+    /// use columnite_base::config::{Config, MemoryLimit};
     /// let c = Config::from_toml("[memory]\nlimit = \"1GiB\"\n").unwrap();
     /// assert_eq!(c.memory_limit, MemoryLimit::Bytes(1 << 30));
     /// ```
@@ -148,7 +148,7 @@ impl Config {
     ///
     /// # Examples
     /// ```
-    /// use kars_base::config::Config;
+    /// use columnite_base::config::Config;
     /// let c = Config::default();
     /// assert_eq!(Config::from_toml(&c.to_toml()), Ok(c));
     /// ```
@@ -303,7 +303,7 @@ fn quote(s: &str) -> String {
 ///
 /// # Examples
 /// ```
-/// use kars_base::config::parse_size;
+/// use columnite_base::config::parse_size;
 /// assert_eq!(parse_size("64MiB"), Some(64 << 20));
 /// assert_eq!(parse_size("1 GB"), Some(1_000_000_000));
 /// assert_eq!(parse_size("1XB"), None);
@@ -508,7 +508,7 @@ fn parse_string(body: &str, line: u32) -> Result<(Value<'_>, &str), ConfigError>
 pub enum ErrorKind {
     /// Malformed syntax.
     Syntax(&'static str),
-    /// A `section.key` Kars does not know.
+    /// A `section.key` Columnite does not know.
     UnknownKey(String),
     /// The same `section.key` appears twice.
     DuplicateKey(String),

@@ -1,6 +1,6 @@
-# Agent audit of `unsafe` in `kars-sys`, 2026-12-11
+# Agent audit of `unsafe` in `columnite-sys`, 2026-12-11
 
-One agent audited every `unsafe` site in `kars-sys` before the S4 reviews. Its findings, and
+One agent audited every `unsafe` site in `columnite-sys` before the S4 reviews. Its findings, and
 how each one was handled, are below. S4 reviewers read this page only after writing their own
 findings. They then check that the fixes are right instead of assuming so.
 

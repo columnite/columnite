@@ -1,4 +1,4 @@
-# Kars — working rules for AI agents
+# Columnite — working rules for AI agents
 
 Design sources: `docs/design/01-research.md`, `docs/design/02-architecture-and-rules.md`,
 `docs/design/03-phase-plan.md` (Turkish originals in `docs/design/tr/`). The engineering

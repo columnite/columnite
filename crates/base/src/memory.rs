@@ -21,7 +21,7 @@
 //!
 //! # Examples
 //! ```
-//! use kars_base::memory::{Limit, MemoryBudget};
+//! use columnite_base::memory::{Limit, MemoryBudget};
 //! let root = MemoryBudget::root("server", Limit::Bytes(1024));
 //! let queries = root.child("queries", Limit::Bytes(512));
 //! let mut r = queries.try_reserve(256).unwrap();

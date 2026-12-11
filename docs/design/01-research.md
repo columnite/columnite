@@ -244,7 +244,7 @@ Heading into 2027, there are at least three implementations of the idea of a dat
 
 **Conditions for getting attention in 2027.** A single reproducible headline measurement (for example "does the job of the Postgres + ClickHouse pair in 1 GB of RAM"), one-command installation, working with existing Postgres drivers, and openly publishing the evidence of correctness. In a year when AI-written databases are multiplying, the community will look most closely at the last one.
 
-**License.** Decision: the server core and official gems are AGPL-3.0; drivers, client SDKs and the gem interface are Apache-2.0; the control plane is closed source. Users who install it on their own servers take on no additional obligations; anyone who modifies Kars and offers it as a service must publish their changes. AGPL does not prohibit hosting; the real differentiation comes from the control plane, the brand and expertise. Licenses such as BSL and SSPL are not considered open source and therefore conflict with the goal. Per-component details are in the [Code architecture and rules](02-architecture-and-rules.md) tab.
+**License.** Decision: the server core and official gems are AGPL-3.0; drivers, client SDKs and the gem interface are Apache-2.0; the control plane is closed source. Users who install it on their own servers take on no additional obligations; anyone who modifies Columnite and offers it as a service must publish their changes. AGPL does not prohibit hosting; the real differentiation comes from the control plane, the brand and expertise. Licenses such as BSL and SSPL are not considered open source and therefore conflict with the goal. Per-component details are in the [Code architecture and rules](02-architecture-and-rules.md) tab.
 
 ## Roadmap
 
@@ -295,7 +295,7 @@ The biggest risk is not technical: failing to stand out among projects implement
 
 | Topic | Decision |
 | --- | --- |
-| Project name | Kars; availability verified by the project owner |
+| Project name | Columnite; availability verified by the project owner |
 | License | Server core and official gems AGPL-3.0; drivers, SDKs and the gem interface Apache-2.0; control plane closed source |
 | Postgres compatibility level | Only the wire protocol and a SQL dialect close to Postgres; exact compatibility is not a goal |
 | Gem order | analytics, agent (together with vector), realtime, search |

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Foundation layer (L0) of Kars.
+//! Foundation layer (L0) of Columnite.
 //!
-//! `kars-base` holds the small, dependency-free building blocks every other
+//! `columnite-base` holds the small, dependency-free building blocks every other
 //! crate uses. It performs no I/O and has no global mutable state (rule M7).
 //!
 //! | Module | Contents |
@@ -20,7 +20,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_pointer_width = "64"))]
-compile_error!("Kars supports 64-bit targets only (decision K2)");
+compile_error!("Columnite supports 64-bit targets only (decision K2)");
 
 pub mod config;
 pub mod crc32c;

@@ -6,7 +6,7 @@
 
 ## Context
 
-Object storage is one of the ten decisions that shape the rest of the architecture of Kars.
+Object storage is one of the ten decisions that shape the rest of the architecture of Columnite.
 
 ## Decision
 

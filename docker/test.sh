@@ -4,17 +4,17 @@
 # Runs the full CI suite on Linux, including the io_uring backend.
 #
 # - seccomp: Docker's default profile plus the three io_uring syscalls
-#   (docker/seccomp-kars.json); never seccomp=unconfined.
+#   (docker/seccomp-columnite.json); never seccomp=unconfined.
 # - The target directory and test files live on a named volume: bind mounts
 #   from macOS do not support O_DIRECT.
 #
 # Usage: sh docker/test.sh [command...]   (default: cargo xtask ci)
-# KARS_TARGET_VOLUME names the target volume (default kars-target), so two
+# COLUMNITE_TARGET_VOLUME names the target volume (default columnite-target), so two
 # runs from different worktrees do not share build output.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-image=kars-dev:latest
+image=columnite-dev:latest
 
 docker build -q -t "$image" -f "$root/docker/dev.Dockerfile" "$root" >/dev/null
 
@@ -23,8 +23,8 @@ if [ "$#" -eq 0 ]; then
 fi
 
 exec docker run --rm \
-  --security-opt "seccomp=$root/docker/seccomp-kars.json" \
+  --security-opt "seccomp=$root/docker/seccomp-columnite.json" \
   -v "$root":/work \
-  -v "${KARS_TARGET_VOLUME:-kars-target}":/target \
-  -v kars-cargo-registry:/usr/local/cargo/registry \
-  "$image" sh -c 'mkdir -p "$KARS_TEST_DIR" && "$@"' sh "$@"
+  -v "${COLUMNITE_TARGET_VOLUME:-columnite-target}":/target \
+  -v columnite-cargo-registry:/usr/local/cargo/registry \
+  "$image" sh -c 'mkdir -p "$COLUMNITE_TEST_DIR" && "$@"' sh "$@"

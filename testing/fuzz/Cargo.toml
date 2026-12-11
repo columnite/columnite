@@ -4,7 +4,7 @@
 #   cd testing/fuzz && cargo +nightly fuzz run --fuzz-dir . config_parser -- -max_total_time=600
 
 [package]
-name = "kars-fuzz"
+name = "columnite-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "AGPL-3.0-only"
@@ -17,7 +17,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-kars-base = { path = "../../crates/base" }
+columnite-base = { path = "../../crates/base" }
 
 [[bin]]
 name = "config_parser"

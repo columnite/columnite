@@ -1,5 +1,5 @@
 [package]
-name = "kars-wal"
+name = "columnite-wal"
 description = "Write-ahead log: record format, group commit, segments and checkpoint records."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -8,12 +8,12 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
-[package.metadata.kars]
+[package.metadata.columnite]
 layer = "L1"
 
 [lints]
 workspace = true
 
 [dependencies]
-kars-base = { workspace = true }
-kars-sys = { workspace = true }
+columnite-base = { workspace = true }
+columnite-sys = { workspace = true }

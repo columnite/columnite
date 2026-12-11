@@ -18,7 +18,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kars_sys::rng::RNG_VERSION;
+use columnite_sys::rng::RNG_VERSION;
 
 /// A failing seed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +47,7 @@ impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}: {}\n  reproduce: cargo run -p kars-sim --profile sim -- {} --from {} --seeds 1",
+            "{}: {}\n  reproduce: cargo run -p columnite-sim --profile sim -- {} --from {} --seeds 1",
             self.regression_line(),
             self.message,
             self.scenario,

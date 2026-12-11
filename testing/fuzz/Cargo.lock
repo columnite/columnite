@@ -75,17 +75,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "kars-base"
+name = "columnite-base"
 version = "0.0.1"
 dependencies = [
  "loom",
 ]
 
 [[package]]
-name = "kars-fuzz"
+name = "columnite-fuzz"
 version = "0.0.0"
 dependencies = [
- "kars-base",
+ "columnite-base",
  "libfuzzer-sys",
 ]
 

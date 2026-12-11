@@ -9,9 +9,9 @@
 //!
 //! # Examples
 //! ```
-//! use kars_sys::sim::{SimConfig, SimEnv};
-//! use kars_sys::{Disk, Env};
-//! use kars_sys::buf::AlignedBuf;
+//! use columnite_sys::sim::{SimConfig, SimEnv};
+//! use columnite_sys::{Disk, Env};
+//! use columnite_sys::buf::AlignedBuf;
 //!
 //! let env = SimEnv::new(42, SimConfig::default());
 //! let e = env.clone();

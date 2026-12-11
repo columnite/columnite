@@ -1,6 +1,6 @@
 # Kod mimarisi ve kurallar
 
-Bu sekme Kars'ın kod yapısını, kalıcı biçimlerini ve uyulacak kuralları tanımlar. Crate'ler `kars-` önekini taşır; sunucu ikilisinin adı `kars`, yönetim aracının adı `karsctl`'dir.
+Bu sekme Columnite'ın kod yapısını, kalıcı biçimlerini ve uyulacak kuralları tanımlar. Crate'ler `columnite-` önekini taşır; sunucu ikilisinin adı `columnite`, yönetim aracının adı `columnitectl`'dir.
 
 ## Kesinleşen kararlar
 
@@ -16,7 +16,7 @@ Aşağıdaki on karar mimarinin geri kalanını belirler. K1–K3, K9 ve K10 pro
 | K6 | Vektör biçimi | İçeride kendi `Vector` türleri, Arrow ile yerleşim uyumlu. Sınırlarda (gem, Parquet, dışa aktarım) Arrow C Data Interface. | Gem'ler ve dış araçlar standart biçim görür; çekirdek Arrow kütüphanesine bağımlı kalmaz. |
 | K7 | Dağıtım | Tek düğüm. WAL akışıyla replika Faz 7'de. Sharding kapsam dışı. | Dağıtık transaction karmaşıklığı yok. |
 | K8 | GUI ve kullandıkça öde servis | İkisi de 1.0 sonrasına. Çekirdekte şimdiden: sorgu başına kaynak ölçümü, `sys` şeması, yönetim HTTP API'si, veritabanı başına kota. | Servis ve GUI çekirdeğe sonradan yama gerektirmez. |
-| K9 | Lisans | Sunucu çekirdeği ve resmî gem'ler AGPL-3.0. Sürücüler, istemci SDK'ları, gem arayüzü ve gem SDK'sı Apache-2.0. Kontrol düzlemi kapalı kaynak. | Kendi sunucusuna kuran kullanıcı etkilenmez. Kars'ı değiştirip servis olarak sunan değişikliğini yayımlar. Kapalı kaynak uygulamaya gömmek ticari lisans ister. |
+| K9 | Lisans | Sunucu çekirdeği ve resmî gem'ler AGPL-3.0. Sürücüler, istemci SDK'ları, gem arayüzü ve gem SDK'sı Apache-2.0. Kontrol düzlemi kapalı kaynak. | Kendi sunucusuna kuran kullanıcı etkilenmez. Columnite'ı değiştirip servis olarak sunan değişikliğini yayımlar. Kapalı kaynak uygulamaya gömmek ticari lisans ister. |
 | K10 | Nesne depolama | S3 uyumlu API üzerinden AWS S3, Cloudflare R2 ve Google Cloud Storage desteklenir. Üç kullanım: dış dosyalar, yedek ve WAL arşivi, soğuk katman. Azure Blob Storage 1.0 sonrasında. | Sıcak veri ve WAL yerelde kalır. S3 istemcisi elle yazılır, çünkü hazır kütüphaneler tokio'ya bağlıdır. |
 
 K1'in modeli Spanner'ın PostgreSQL arayüzüdür. Google'ın belgesi bu arayüzün PostgreSQL uyumlu şema, tip, sorgu ve istemciler sunduğunu, ama PostgreSQL'in bütün özelliklerini desteklemediğini ve mevcut bir uygulamayı taşımanın büyük olasılıkla yeniden çalışma gerektirdiğini açıkça söyler ([Spanner PostgreSQL interface](https://docs.cloud.google.com/spanner/docs/postgresql-interface)). Bu proje aynı sözü verir: sürücün çalışır, uygulaman taşınmaz.
@@ -41,7 +41,7 @@ flowchart TB
     style L0 fill:#e3eefb,stroke:#2a74d5
 ```
 
-En alttaki vurgulu katman projenin test edilebilirliğini taşır: işletim sistemine dokunan her şey `kars-sys` arkasındadır ve simülasyonda sahte uygulamayla değiştirilir.
+En alttaki vurgulu katman projenin test edilebilirliğini taşır: işletim sistemine dokunan her şey `columnite-sys` arkasındadır ve simülasyonda sahte uygulamayla değiştirilir.
 
 ```
 /
@@ -55,7 +55,7 @@ En alttaki vurgulu katman projenin test edilebilirliğini taşır: işletim sist
 │  ├─ sqltest/             # sqllogictest ve diferansiyel koşucu
 │  ├─ bench/               # TPC-C, ClickBench, CH-benCHmark, YCSB sürücüleri
 │  └─ fuzz/                # cargo-fuzz hedefleri
-├─ tools/karsctl/            # yönetim aracı: check, dump, backup, gem
+├─ tools/columnitectl/            # yönetim aracı: check, dump, backup, gem
 ├─ xtask/                  # katman denetimi, lint, sürüm işleri
 └─ docs/
    ├─ adr/                 # mimari karar kayıtları
@@ -65,31 +65,31 @@ En alttaki vurgulu katman projenin test edilebilirliğini taşır: işletim sist
 
 | Crate | Katman | Sorumluluk | Bağımlı olabildiği |
 | --- | --- | --- | --- |
-| `kars-base` | K0 | Kimlik türleri (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), hata iskeleti, yapılandırma, bellek bütçesi, CRC32C, metrik sayaçları. I/O yapmaz. | yok |
-| `kars-sys` | K0 | `Clock`, `Rng`, `Disk`, `Net`, `Executor` arayüzleri; `uring` ve `sim` arka uçları. Sistem çağrısı yapabilen tek crate. Nesne depolama arayüzü ve S3 uyumlu istemci de buradadır. | base |
-| `kars-types` | K0 | SQL tipleri, `Datum`, `Vector`, şema, sıralanabilir anahtar kodlaması | base |
-| `kars-buffer` | K1 | Sayfa havuzu, optimistic latch, tahliye, okuma-önü, mantıksal-fiziksel sayfa eşlemesi | base, sys |
-| `kars-wal` | K1 | Log kaydı biçimi, grup commit, segmentler, checkpoint kaydı | base, sys |
-| `kars-btree` | K1 | B+ağacı, optimistic lock coupling, aralık taraması | buffer, wal, types |
-| `kars-encoding` | K1 | Kolon kodlamaları ve SIMD çözücüler | types |
-| `kars-hot` | K1 | PAX düzenli sıcak satır sayfaları, taşma sayfaları | buffer, wal, types |
-| `kars-cold` | K1 | Değişmez kolon blokları, zone map, silme bitmap'i | sys, encoding, types |
-| `kars-txn` | K1 | Zaman damgaları, sürüm zincirleri, görünürlük, commit, GC, kilit beklemesi | wal, types |
-| `kars-storage` | K1 | Tablo arayüzü: satır kimliği ağacı, sıcak ve soğuk depo, indeksler, dondurucu, kurtarma ve checkpoint yönetimi | btree, hot, cold, txn |
-| `kars-catalog` | K1 | Şema nesneleri, sistem tabloları, transaction'lı DDL | storage |
-| `kars-parser` | K2 | sqlparser-rs sarmalayıcısı ve lehçe süzgeci | base |
-| `kars-plan` | K2 | Mantıksal plan, fiziksel plan ve ifade ara gösterimi | types |
-| `kars-binder` | K2 | Ad çözümleme, tip denetimi | parser, plan, catalog |
-| `kars-optimizer` | K2 | Yeniden yazım kuralları, maliyet modeli, join sıralama, istatistik | plan, catalog |
-| `kars-functions` | K2 | Yerleşik skaler ve toplama fonksiyonları; fonksiyon kayıt defteri | types |
-| `kars-exec` | K2 | OLTP hızlı yolu, vektörize operatörler, pipeline'lar, morsel zamanlayıcı | plan, functions, storage, sys |
-| `kars-session` | K3 | Oturum, hazır ifadeler, plan önbelleği, transaction denetimi, ayarlar, yetki | binder, optimizer, exec |
-| `kars-gem-api` | K3 | Gem arayüzü: Rust trait'leri, C ABI başlığı, WIT tanımı. Semver ile sürümlenir. Apache-2.0 lisanslıdır ve kendi kendine yeter. | yok (çekirdek crate'lere bağımlı olamaz) |
-| `kars-gem-host` | K3 | Gem kayıt defteri, yükleyici, Wasmtime, yetki denetimi | gem-api, session, types, plan |
-| `kars-pgwire` | K4 | Protokol v3, TLS, SCRAM, tip OID eşlemesi, COPY | session |
-| `kars-http` | K4 | Yönetim API'si, metrik ve sağlık uçları; ileride WebSocket | session, gem-host |
-| `kars-embedded` | K4 | Süreç içi kütüphane yüzü | session, gem-host |
-| `kars-server` | K4 | Çalıştırılabilir ikili: yapılandırma, başlatma, kurtarma sırası, sinyaller | hepsi |
+| `columnite-base` | K0 | Kimlik türleri (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), hata iskeleti, yapılandırma, bellek bütçesi, CRC32C, metrik sayaçları. I/O yapmaz. | yok |
+| `columnite-sys` | K0 | `Clock`, `Rng`, `Disk`, `Net`, `Executor` arayüzleri; `uring` ve `sim` arka uçları. Sistem çağrısı yapabilen tek crate. Nesne depolama arayüzü ve S3 uyumlu istemci de buradadır. | base |
+| `columnite-types` | K0 | SQL tipleri, `Datum`, `Vector`, şema, sıralanabilir anahtar kodlaması | base |
+| `columnite-buffer` | K1 | Sayfa havuzu, optimistic latch, tahliye, okuma-önü, mantıksal-fiziksel sayfa eşlemesi | base, sys |
+| `columnite-wal` | K1 | Log kaydı biçimi, grup commit, segmentler, checkpoint kaydı | base, sys |
+| `columnite-btree` | K1 | B+ağacı, optimistic lock coupling, aralık taraması | buffer, wal, types |
+| `columnite-encoding` | K1 | Kolon kodlamaları ve SIMD çözücüler | types |
+| `columnite-hot` | K1 | PAX düzenli sıcak satır sayfaları, taşma sayfaları | buffer, wal, types |
+| `columnite-cold` | K1 | Değişmez kolon blokları, zone map, silme bitmap'i | sys, encoding, types |
+| `columnite-txn` | K1 | Zaman damgaları, sürüm zincirleri, görünürlük, commit, GC, kilit beklemesi | wal, types |
+| `columnite-storage` | K1 | Tablo arayüzü: satır kimliği ağacı, sıcak ve soğuk depo, indeksler, dondurucu, kurtarma ve checkpoint yönetimi | btree, hot, cold, txn |
+| `columnite-catalog` | K1 | Şema nesneleri, sistem tabloları, transaction'lı DDL | storage |
+| `columnite-parser` | K2 | sqlparser-rs sarmalayıcısı ve lehçe süzgeci | base |
+| `columnite-plan` | K2 | Mantıksal plan, fiziksel plan ve ifade ara gösterimi | types |
+| `columnite-binder` | K2 | Ad çözümleme, tip denetimi | parser, plan, catalog |
+| `columnite-optimizer` | K2 | Yeniden yazım kuralları, maliyet modeli, join sıralama, istatistik | plan, catalog |
+| `columnite-functions` | K2 | Yerleşik skaler ve toplama fonksiyonları; fonksiyon kayıt defteri | types |
+| `columnite-exec` | K2 | OLTP hızlı yolu, vektörize operatörler, pipeline'lar, morsel zamanlayıcı | plan, functions, storage, sys |
+| `columnite-session` | K3 | Oturum, hazır ifadeler, plan önbelleği, transaction denetimi, ayarlar, yetki | binder, optimizer, exec |
+| `columnite-gem-api` | K3 | Gem arayüzü: Rust trait'leri, C ABI başlığı, WIT tanımı. Semver ile sürümlenir. Apache-2.0 lisanslıdır ve kendi kendine yeter. | yok (çekirdek crate'lere bağımlı olamaz) |
+| `columnite-gem-host` | K3 | Gem kayıt defteri, yükleyici, Wasmtime, yetki denetimi | gem-api, session, types, plan |
+| `columnite-pgwire` | K4 | Protokol v3, TLS, SCRAM, tip OID eşlemesi, COPY | session |
+| `columnite-http` | K4 | Yönetim API'si, metrik ve sağlık uçları; ileride WebSocket | session, gem-host |
+| `columnite-embedded` | K4 | Süreç içi kütüphane yüzü | session, gem-host |
+| `columnite-server` | K4 | Çalıştırılabilir ikili: yapılandırma, başlatma, kurtarma sırası, sinyaller | hepsi |
 
 Dış bağımlılıklar bilinçli olarak azdır: sqlparser-rs (ayrıştırma), rustls (TLS), wasmtime (gem sandbox'ı), io-uring (çekirdek arayüzü), bir bellek ayırıcı ve analytics gem'inde parquet. Protokol katmanı elle yazılır, çünkü hazır pgwire crate'i tokio'ya bağlıdır ve K5 ile çelişir.
 
@@ -117,7 +117,7 @@ Sunucu tek süreçtir ve çekirdek sayısı kadar işçi iş parçacığı çal�
 **Simülasyon.** `sim` arka ucunda aynı kod tek iş parçacığında, tohumlanmış bir zamanlayıcıyla çalışır; görevlerin sırası, I/O tamamlanma zamanları ve arızalar tohumdan türetilir. Gerçek çok iş parçacıklı yarışlar bu yöntemle yakalanmaz; latch, kuyruk ve sayaç gibi ilkel yapılar ayrıca shuttle ve loom ile sınanır.
 
 ```rust
-// kars-sys: çekirdeğin dış dünyayı gördüğü tek yüzey (özet)
+// columnite-sys: çekirdeğin dış dünyayı gördüğü tek yüzey (özet)
 pub trait Disk {
     async fn open(&self, path: &Path, opts: OpenOptions) -> Result<FileId>;
     async fn read_at(&self, f: FileId, off: u64, buf: AlignedBuf) -> (Result<usize>, AlignedBuf);
@@ -198,7 +198,7 @@ Mini vektör düzeni iki işi birden görür: tarama 1.024'lük parçaları doğ
 
 ## Depolama motoru
 
-Bir tablo dört parçadan oluşur: satır kimliği ağacı, sıcak satır sayfaları, soğuk kolon blokları ve ikincil indeksler. `kars-storage` bunları tek bir tablo arayüzünün arkasında birleştirir.
+Bir tablo dört parçadan oluşur: satır kimliği ağacı, sıcak satır sayfaları, soğuk kolon blokları ve ikincil indeksler. `columnite-storage` bunları tek bir tablo arayüzünün arkasında birleştirir.
 
 **Satır kimliği (RowId).** Her satır, tablo içinde tekdüze artan 64 bitlik bir kimlik alır. Kimlik satırın ömrü boyunca sabittir ve fiziksel konum içermez. Yeni kimlik yeni veri demektir; bu, sıcak ve soğuk ayrımını bedavaya verir.
 
@@ -244,7 +244,7 @@ pub struct ScanRequest {
 
 ## Nesne depolama
 
-Kars, S3 uyumlu nesne depolamayı üç iş için kullanır: dış dosyaları okuyup yazmak, yedek almak ve soğuk veriyi ucuz depolamaya taşımak. Sıcak veri ve WAL her zaman yerel diskte kalır.
+Columnite, S3 uyumlu nesne depolamayı üç iş için kullanır: dış dosyaları okuyup yazmak, yedek almak ve soğuk veriyi ucuz depolamaya taşımak. Sıcak veri ve WAL her zaman yerel diskte kalır.
 
 | Kullanım | Ne yapar | Faz |
 | --- | --- | --- |
@@ -264,7 +264,7 @@ Kars, S3 uyumlu nesne depolamayı üç iş için kullanır: dış dosyaları oku
 -- söz dizimi taslağı
 CREATE STORAGE arsiv TYPE s3
   ENDPOINT 'https://<hesap>.r2.cloudflarestorage.com'
-  BUCKET 'kars-cold'
+  BUCKET 'columnite-cold'
   CREDENTIALS (access_key = '...', secret_key = '...');
 
 SELECT count(*) FROM read_parquet('arsiv://olaylar/2027/*.parquet');
@@ -274,7 +274,7 @@ ALTER TABLE olaylar SET (cold_storage = 'arsiv', tier_after = '30 days');
 
 **Tasarım kuralları**
 
-1. **Arayüz.** `ObjectStore` arayüzü `kars-sys` içindedir: aralık okuma, yazma, çok parçalı yükleme, silme, listeleme, üst veri sorgusu. İstemci elle yazılır (SigV4 imzalama, yeniden deneme); hazır `object_store` crate'i ve AWS SDK'sı tokio'ya bağlı olduğu için M9 kuralına uymaz.
+1. **Arayüz.** `ObjectStore` arayüzü `columnite-sys` içindedir: aralık okuma, yazma, çok parçalı yükleme, silme, listeleme, üst veri sorgusu. İstemci elle yazılır (SigV4 imzalama, yeniden deneme); hazır `object_store` crate'i ve AWS SDK'sı tokio'ya bağlı olduğu için M9 kuralına uymaz.
 2. **Kimlik bilgileri.** Anahtarlar katalogda şifreli saklanır ve hiçbir `sys` görünümünde gösterilmez. Bir depolama bağlantısını kullanmak rol bazlı yetki ister.
 3. **Soğuk katmanda yazma sırası.** Blok önce yüklenir ve sağlaması doğrulanır; ancak ondan sonra tek bir WAL kaydıyla satır kimliği ağacı uzak bloğu gösterir. Yerel dondurmayla aynı kuraldır.
 4. **Dizinler yerelde kalır.** Blok dizinleri ve zone map'ler yerel diskte tutulur. Budama uzak istek yapmadan çalışır; yalnızca gereken kolon parçaları aralık isteğiyle çekilir.
@@ -380,7 +380,7 @@ Tahmin yanlış çıkarsa hızlı yol satır eşiğini aşınca durur ve sorgu v
 **Tek fonksiyon çekirdeği.** Her yerleşik fonksiyon bir kez, tek değer üstünde tanımlanır. Bir makro bu tanımdan hem satır girişini hem vektör döngüsünü üretir. Taşma, null ve yuvarlama davranışı böylece iki yolda ayrışamaz.
 
 ```rust
-// kars-functions: tek tanım, iki giriş noktası
+// columnite-functions: tek tanım, iki giriş noktası
 scalar_fn! {
     name: "add", args: (a: i64, b: i64) -> i64,
     null: propagate,
@@ -492,7 +492,7 @@ impl MemoryReservation {
 Bir gem, çekirdeğe yalnızca `Registry` üzerinden yetenek ekler; çekirdeğin iç yapılarına doğrudan erişemez.
 
 ```rust
-// kars-gem-api (özet)
+// columnite-gem-api (özet)
 pub trait Gem: Send + Sync {
     fn manifest(&self) -> &GemManifest;   // ad, sürüm, api sürümü, istenen yetkiler
     fn register(&self, reg: &mut Registry) -> Result<()>;
@@ -530,7 +530,7 @@ impl Registry {
 
 **WASM sınırları.** Dosya ve ağ erişimi varsayılan olarak yoktur. Her çağrının yakıt ve süre sınırı, her gem'in bellek kotası vardır. Sınırı aşan çağrı yalnızca kendi sorgusunu düşürür.
 
-**Sürümleme.** `kars-gem-api` semver izler. Sunucu, arayüzün güncel ve bir önceki ana sürümünü destekler. WASM arayüzü bir WIT dünyası olarak yayımlanır; yerel arayüz bir C başlık dosyasıdır ve 1.0'da dondurulur.
+**Sürümleme.** `columnite-gem-api` semver izler. Sunucu, arayüzün güncel ve bir önceki ana sürümünü destekler. WASM arayüzü bir WIT dünyası olarak yayımlanır; yerel arayüz bir C başlık dosyasıdır ve 1.0'da dondurulur.
 
 ### analytics gem'i (Faz 5)
 
@@ -593,11 +593,11 @@ GUI ve kullandıkça öde servis 1.0 sonrasına bırakılır, ama ikisinin dayan
 
 **Ayrı depolar.** GUI ve kontrol düzlemi çekirdek deposuna girmez. Yalnızca yukarıdaki dört sözleşmeyi kullanırlar; çekirdeğin iç API'sine bağlanan bir GUI, çekirdeğin her değişikliğinde kırılır.
 
-**Lisans modeli (K9).** Sunucu AGPL-3.0, çevresi Apache-2.0, kontrol düzlemi kapalı kaynaktır. Amaç: herkes Kars'ı Postgres gibi indirip kurabilsin, uygulamalar ve gem'ler lisans kaygısı olmadan bağlanabilsin, yönetilen servisin farkı kontrol düzleminde kalsın.
+**Lisans modeli (K9).** Sunucu AGPL-3.0, çevresi Apache-2.0, kontrol düzlemi kapalı kaynaktır. Amaç: herkes Columnite'ı Postgres gibi indirip kurabilsin, uygulamalar ve gem'ler lisans kaygısı olmadan bağlanabilsin, yönetilen servisin farkı kontrol düzleminde kalsın.
 
 | Bileşen | Lisans | Yeri |
 | --- | --- | --- |
-| Sunucu çekirdeği (`kars-gem-api` dışındaki 24 crate) ve resmî gem'ler | AGPL-3.0 | `crates/`, `gems/` |
+| Sunucu çekirdeği (`columnite-gem-api` dışındaki 24 crate) ve resmî gem'ler | AGPL-3.0 | `crates/`, `gems/` |
 | Gem arayüzü ve gem SDK'sı | Apache-2.0 | `crates/gem-api/`, `sdk/gem/` |
 | Sürücüler ve istemci SDK'ları (realtime istemcileri dahil) | Apache-2.0 | Ayrı depolar |
 | Protokol, biçim ve SQL belgeleri | Apache-2.0 | `docs/` |
@@ -606,7 +606,7 @@ GUI ve kullandıkça öde servis 1.0 sonrasına bırakılır, ama ikisinin dayan
 
 Bu modelin kod tabanına getirdiği kurallar:
 
-1. `kars-gem-api` hiçbir çekirdek crate'e bağımlı olamaz. Kendi kararlı tiplerini ve Arrow C Data Interface yapılarını tanımlar; çekirdek tiplere çeviri `kars-gem-host` içinde yapılır. Aksi hâlde Apache lisanslı gem'ler AGPL koda bağlanmış olur. `xtask check-layers` bunu denetler.
+1. `columnite-gem-api` hiçbir çekirdek crate'e bağımlı olamaz. Kendi kararlı tiplerini ve Arrow C Data Interface yapılarını tanımlar; çekirdek tiplere çeviri `columnite-gem-host` içinde yapılır. Aksi hâlde Apache lisanslı gem'ler AGPL koda bağlanmış olur. `xtask check-layers` bunu denetler.
 2. Lisans dosyasına, gem arayüzü üzerinden çalışan gem'lerin türev iş sayılmadığını söyleyen açık bir istisna eklenir.
 3. Her kaynak dosya SPDX lisans başlığı taşır; CI başlığı eksik dosyayı reddeder.
 4. `cargo-deny`, AGPL-3.0 ile bağdaşmayan lisanslı bağımlılıkları reddeder.
@@ -624,7 +624,7 @@ Kuralların çoğu araçla zorlanır; araçla zorlanamayan kural incelemede aran
 | No | Kural | Nasıl zorlanır |
 | --- | --- | --- |
 | M1 | Bağımlılık yalnızca aynı veya alt katmana gider. | `xtask check-layers`, CI |
-| M2 | Sistem çağrısı, saat, rastgelelik, iş parçacığı ve uyku yalnızca `kars-sys` içinde kullanılır. | clippy `disallowed_methods` ve `disallowed_types` |
+| M2 | Sistem çağrısı, saat, rastgelelik, iş parçacığı ve uyku yalnızca `columnite-sys` içinde kullanılır. | clippy `disallowed_methods` ve `disallowed_types` |
 | M3 | Operatörlerin hesaplama kodu G/Ç yapmaz; G/Ç yalnızca kaynak, hedef ve indeks araması aşamalarındadır. | Operatör trait'i senkron; inceleme |
 | M4 | Her SQL fonksiyonunun tek tanımı vardır; satır ve vektör girişleri ondan üretilir. | `scalar_fn!` dışında kayıt kabul edilmez |
 | M5 | Kalıcı her biçim sürüm numarası ve sağlama taşır, `docs/format/` altında belgelenir. | Biçim değişikliği geçiş testi olmadan birleşmez |
@@ -637,7 +637,7 @@ Kuralların çoğu araçla zorlanır; araçla zorlanamayan kural incelemede aran
 
 | No | Kural |
 | --- | --- |
-| C1 | `unsafe` yalnızca `kars-sys`, `kars-buffer`, `kars-encoding`, `kars-exec` çekirdekleri ve `kars-gem-host` içinde serbesttir. Diğer crate'ler `#![forbid(unsafe_code)]` taşır. |
+| C1 | `unsafe` yalnızca `columnite-sys`, `columnite-buffer`, `columnite-encoding`, `columnite-exec` çekirdekleri ve `columnite-gem-host` içinde serbesttir. Diğer crate'ler `#![forbid(unsafe_code)]` taşır. |
 | C2 | Her `unsafe` bloğunun üstünde neden güvenli olduğunu anlatan `// SAFETY:` yorumu ve onu Miri altında çalıştıran bir test bulunur. |
 | C3 | Kullanıcı girdisinden veya ortamdan doğan her hata `Result` ile döner. Üretim kodunda `unwrap` ve `expect` yasaktır. |
 | C4 | İç değişmezin ihlali `assert!` ile süreci durdurur (`panic = abort`). Bozuk durumla devam etmek veri kaybından kötüdür; kurtarma en çok sınanan yoldur. Pahalı denetimler `debug_assert!` olur. |

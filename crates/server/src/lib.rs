@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The `kars` server: configuration, startup, recovery order and signals.
+//! The `columnite` server: configuration, startup, recovery order and signals.
 //!
 //! Layer L4. Only argument handling exists so far; the engine arrives in
 //! later phases (see `docs/design/03-phase-plan.md`).
@@ -11,10 +11,10 @@ use std::process::ExitCode;
 
 /// Text printed by `--help`.
 pub const USAGE: &str = "\
-kars — single-node HTAP database (pre-alpha)
+columnite — single-node HTAP database (pre-alpha)
 
 USAGE:
-    kars [OPTIONS]
+    columnite [OPTIONS]
 
 OPTIONS:
     -h, --help       Print this help
@@ -63,7 +63,7 @@ where
     let (text, code) = match parse_args(args) {
         Ok(Command::Help) => (USAGE.to_owned(), ExitCode::SUCCESS),
         Ok(Command::Version) => (
-            format!("kars {}\n", env!("CARGO_PKG_VERSION")),
+            format!("columnite {}\n", env!("CARGO_PKG_VERSION")),
             ExitCode::SUCCESS,
         ),
         Err(a) => (
@@ -99,7 +99,7 @@ mod tests {
     fn help_version_and_errors() {
         assert_eq!(out(&[]), (USAGE.to_owned(), ExitCode::SUCCESS));
         assert_eq!(out(&["-h"]).0, USAGE);
-        assert!(out(&["--version"]).0.starts_with("kars 0."));
+        assert!(out(&["--version"]).0.starts_with("columnite 0."));
         assert_eq!(parse_args(["-V"]), Ok(Command::Version));
         let (text, code) = out(&["--bogus"]);
         assert!(text.starts_with("error: unknown argument `--bogus`"));

@@ -1,4 +1,4 @@
-# Kars: research, architecture and phase plan
+# Columnite: research, architecture and phase plan
 
 Export date: Dec 7, 2026
 

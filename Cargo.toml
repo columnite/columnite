@@ -3,7 +3,7 @@ resolver = "3"
 members = [
     "crates/*",
     "testing/sim",
-    "tools/karsctl",
+    "tools/columnitectl",
     "xtask",
 ]
 exclude = ["testing/fuzz"]
@@ -12,36 +12,36 @@ exclude = ["testing/fuzz"]
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.98"
-repository = "https://github.com/kars-db/kars"
+repository = "https://github.com/columnite/columnite"
 
 [workspace.dependencies]
 # Internal crates (layer order, see docs/design/02-architecture-and-rules.md).
-kars-base = { path = "crates/base" }
-kars-sys = { path = "crates/sys" }
-kars-types = { path = "crates/types" }
-kars-buffer = { path = "crates/buffer" }
-kars-wal = { path = "crates/wal" }
-kars-btree = { path = "crates/btree" }
-kars-encoding = { path = "crates/encoding" }
-kars-hot = { path = "crates/hot" }
-kars-cold = { path = "crates/cold" }
-kars-txn = { path = "crates/txn" }
-kars-storage = { path = "crates/storage" }
-kars-catalog = { path = "crates/catalog" }
-kars-parser = { path = "crates/parser" }
-kars-plan = { path = "crates/plan" }
-kars-binder = { path = "crates/binder" }
-kars-optimizer = { path = "crates/optimizer" }
-kars-functions = { path = "crates/functions" }
-kars-exec = { path = "crates/exec" }
-kars-session = { path = "crates/session" }
-kars-gem-api = { path = "crates/gem-api" }
-kars-gem-host = { path = "crates/gem-host" }
-kars-pgwire = { path = "crates/pgwire" }
-kars-http = { path = "crates/http" }
-kars-embedded = { path = "crates/embedded" }
-kars-server = { path = "crates/server" }
-kars-sim = { path = "testing/sim" }
+columnite-base = { path = "crates/base" }
+columnite-sys = { path = "crates/sys" }
+columnite-types = { path = "crates/types" }
+columnite-buffer = { path = "crates/buffer" }
+columnite-wal = { path = "crates/wal" }
+columnite-btree = { path = "crates/btree" }
+columnite-encoding = { path = "crates/encoding" }
+columnite-hot = { path = "crates/hot" }
+columnite-cold = { path = "crates/cold" }
+columnite-txn = { path = "crates/txn" }
+columnite-storage = { path = "crates/storage" }
+columnite-catalog = { path = "crates/catalog" }
+columnite-parser = { path = "crates/parser" }
+columnite-plan = { path = "crates/plan" }
+columnite-binder = { path = "crates/binder" }
+columnite-optimizer = { path = "crates/optimizer" }
+columnite-functions = { path = "crates/functions" }
+columnite-exec = { path = "crates/exec" }
+columnite-session = { path = "crates/session" }
+columnite-gem-api = { path = "crates/gem-api" }
+columnite-gem-host = { path = "crates/gem-host" }
+columnite-pgwire = { path = "crates/pgwire" }
+columnite-http = { path = "crates/http" }
+columnite-embedded = { path = "crates/embedded" }
+columnite-server = { path = "crates/server" }
+columnite-sim = { path = "testing/sim" }
 
 # External dependencies. Every entry needs an ADR (rule C7); see docs/adr/0013.
 io-uring = "0.7.17"

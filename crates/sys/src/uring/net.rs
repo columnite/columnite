@@ -80,7 +80,7 @@ fn parse(addr: &str) -> Result<SocketAddr> {
         .map_err(|_| SysError::InvalidInput("expected an IP socket address such as 127.0.0.1:5432"))
 }
 
-/// Disables Nagle's algorithm: Kars writes whole protocol messages, so
+/// Disables Nagle's algorithm: Columnite writes whole protocol messages, so
 /// delaying small segments only adds latency.
 #[allow(clippy::cast_possible_truncation)] // size_of::<c_int>() fits socklen_t
 fn set_nodelay(fd: &Fd) {

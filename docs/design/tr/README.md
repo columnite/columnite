@@ -1,4 +1,4 @@
-# Kars: araştırma, mimari ve faz planı
+# Columnite: araştırma, mimari ve faz planı
 
 Dışa aktarım tarihi: 7 Aralık 2026
 

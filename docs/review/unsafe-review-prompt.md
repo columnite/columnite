@@ -1,13 +1,13 @@
-# Prompt: independent review of the `unsafe` code in `kars-sys`
+# Prompt: independent review of the `unsafe` code in `columnite-sys`
 
 The prompt for each of the two independent reviews that rule S4 requires
 ([ADR 0015](../adr/0015-s4-independent-agent-reviews.md)). Every reviewer, human or AI, gets the
 same text. Paste only the part between the two lines, replacing `<LENS>` with the full text of
-one lens from "Lenses" and `<VOLUME>` with `kars-target-lens-a` or `kars-target-lens-b`.
+one lens from "Lenses" and `<VOLUME>` with `columnite-target-lens-a` or `columnite-target-lens-b`.
 
 ---
 
-You are reviewing the `unsafe` Rust code of Kars, a database written by an AI agent. Your
+You are reviewing the `unsafe` Rust code of Columnite, a database written by an AI agent. Your
 review is one of two independent reviews that must pass before this code is accepted. Another
 reviewer works separately, and you will not see their work. Your task is not to approve the
 code. It is to find out, with evidence, whether the code is sound.
@@ -35,8 +35,8 @@ code. It is to find out, with evidence, whether the code is sound.
 3. **Try to break the code.** Write at least one adversarial test in
    `crates/sys/src/uring/tests.rs`, or in `crates/sys/src/buf.rs` for `AlignedBuf`, and run
    it. Use these commands from the repository root:
-   - Linux suite: `KARS_TARGET_VOLUME=<VOLUME> sh docker/test.sh cargo nextest run -p kars-sys`
-   - Miri: `cargo +nightly miri test -p kars-sys --lib buf::`
+   - Linux suite: `COLUMNITE_TARGET_VOLUME=<VOLUME> sh docker/test.sh cargo nextest run -p columnite-sys`
+   - Miri: `cargo +nightly miri test -p columnite-sys --lib buf::`
 
    For each test you cite as evidence, make the one-line change to the code under review that
    makes the test fail, run the test to show the failure, and revert the change. A test that
@@ -98,7 +98,7 @@ whether the code keeps both alive that long.
 ## For the operator (do not paste)
 
 - **Setup.** Make a separate checkout of the reviewed commit for each reviewer, before any
-  report is committed, for example `git worktree add ../kars-review-a <commit>`. The session that
+  report is committed, for example `git worktree add ../columnite-review-a <commit>`. The session that
   starts a reviewer passes the text above verbatim with one lens, and nothing else.
 - **Claude Code.** Start a fresh session in the checkout, or have another session start an
   agent with the text.

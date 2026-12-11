@@ -13,8 +13,8 @@ keeps external dependencies few, and M9 bans tokio, async-std and smol from the 
 
 | Dependency | Where | Why |
 | --- | --- | --- |
-| `io-uring` | `kars-sys`, Linux only | Kernel interface (K2, K5) |
-| `libc` | `kars-sys`, Linux only | System calls not covered by `std` |
+| `io-uring` | `columnite-sys`, Linux only | Kernel interface (K2, K5) |
+| `libc` | `columnite-sys`, Linux only | System calls not covered by `std` |
 | `serde_json` | `xtask` only | Reads `cargo metadata` |
 | `proptest` | dev only | Property tests (T1) |
 | `criterion` | dev only | Benchmarks (P1) |

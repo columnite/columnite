@@ -69,7 +69,7 @@ impl SqlState {
     pub const CONNECTION_FAILURE: Self = Self::new(b"08006");
     /// Protocol violation.
     pub const PROTOCOL_VIOLATION: Self = Self::new(b"08P01");
-    /// Feature not supported by the Kars dialect.
+    /// Feature not supported by the Columnite dialect.
     pub const FEATURE_NOT_SUPPORTED: Self = Self::new(b"0A000");
     /// Numeric value out of range (overflow).
     pub const NUMERIC_VALUE_OUT_OF_RANGE: Self = Self::new(b"22003");

@@ -1,5 +1,5 @@
 [package]
-name = "kars-pgwire"
+name = "columnite-pgwire"
 description = "PostgreSQL wire protocol v3, TLS, SCRAM, type OID mapping and COPY."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -8,11 +8,11 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
-[package.metadata.kars]
+[package.metadata.columnite]
 layer = "L4"
 
 [lints]
 workspace = true
 
 [dependencies]
-kars-session = { workspace = true }
+columnite-session = { workspace = true }

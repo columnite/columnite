@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `karsctl`, the Kars administration tool.
+//! `columnitectl`, the Columnite administration tool.
 //!
 //! Phase 0 ships one real command, `check-config`, which validates a
 //! configuration file with the server's own parser
-//! ([`kars_base::config::Config`]) and prints the effective settings. Data
+//! ([`columnite_base::config::Config`]) and prints the effective settings. Data
 //! directory checks, dumps, backups and gem management arrive with the
 //! phases that create those formats (see `docs/design/03-phase-plan.md`).
 //!
@@ -15,14 +15,14 @@
 
 use std::process::ExitCode;
 
-use kars_base::config::Config;
+use columnite_base::config::Config;
 
 /// Text printed by `help`.
 pub const USAGE: &str = "\
-karsctl — Kars administration tool (pre-alpha)
+columnitectl — Columnite administration tool (pre-alpha)
 
 USAGE:
-    karsctl <COMMAND>
+    columnitectl <COMMAND>
 
 COMMANDS:
     check-config <FILE> [--set KEY=VALUE]...
@@ -106,7 +106,7 @@ where
 ///
 /// # Examples
 /// ```
-/// let out = karsctl::check_config("[memory]\nlimit = \"1GiB\"\n", &[]).unwrap();
+/// let out = columnitectl::check_config("[memory]\nlimit = \"1GiB\"\n", &[]).unwrap();
 /// assert!(out.contains("[memory]\nlimit = \"1073741824\""));
 /// ```
 pub fn check_config(text: &str, overrides: &[String]) -> Result<String, String> {
@@ -144,7 +144,7 @@ where
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
-            let _ = writeln!(out, "karsctl {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(out, "columnitectl {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Ok(Command::CheckConfig { path, overrides }) => {
@@ -217,7 +217,7 @@ mod tests {
             );
         }
         for args in [["version"], ["-V"], ["--version"]] {
-            assert!(exec(&args, None).0.starts_with("karsctl 0."));
+            assert!(exec(&args, None).0.starts_with("columnitectl 0."));
         }
         assert_eq!(run(["--version"]), ExitCode::SUCCESS);
     }
@@ -241,13 +241,13 @@ mod tests {
     #[test]
     fn check_config_prints_effective_settings() {
         let (out, _, code) = exec(
-            &["check-config", "kars.toml", "--set", "log.level=debug"],
+            &["check-config", "columnite.toml", "--set", "log.level=debug"],
             Some("[memory]\nlimit = \"1GiB\"\n"),
         );
         assert_eq!(code, ExitCode::SUCCESS);
         let expected = Config {
-            memory_limit: kars_base::config::MemoryLimit::Bytes(1 << 30),
-            log_level: kars_base::config::LogLevel::Debug,
+            memory_limit: columnite_base::config::MemoryLimit::Bytes(1 << 30),
+            log_level: columnite_base::config::LogLevel::Debug,
             ..Config::default()
         };
         assert_eq!(Config::from_toml(&out), Ok(expected));

@@ -1,4 +1,4 @@
-# Contributing to Kars
+# Contributing to Columnite
 
 Thank you for helping. Before the first pull request, please read this page and the
 engineering rules in [Architecture and rules](docs/design/02-architecture-and-rules.md).
@@ -16,7 +16,7 @@ External contributions require the [CLA](CLA.md).
 
 | Group | Examples |
 | --- | --- |
-| **M** architecture | Layers L0–L4 only depend downwards (`cargo xtask check-layers`); OS access only in `kars-sys` (clippy `disallowed-methods`); no global mutable state; no tokio. |
+| **M** architecture | Layers L0–L4 only depend downwards (`cargo xtask check-layers`); OS access only in `columnite-sys` (clippy `disallowed-methods`); no global mutable state; no tokio. |
 | **C** code | `unsafe` only in the crates listed in C1, each block with a `// SAFETY:` comment; no `unwrap`/`expect` outside tests; overflow checks on in release; no `dyn` or allocation on hot paths; code and docs in English. |
 | **T** testing | Every bug gets a test first; failing simulation seeds go to `testing/sim/regressions.txt` and are never removed; line coverage stays at or above 95%. |
 | **P** performance | Changes on hot paths come with a benchmark; complexity is documented. |
@@ -37,8 +37,8 @@ External contributions require the [CLA](CLA.md).
 ```sh
 cargo xtask ci            # everything CI runs, on this machine
 cargo xtask docker-test   # the same on Linux with the io_uring backend
-cargo nextest run -p kars-sys
-cargo run -p kars-sim --profile sim -- crash-durability --from 0 --seeds 100000
+cargo nextest run -p columnite-sys
+cargo run -p columnite-sim --profile sim -- crash-durability --from 0 --seeds 100000
 ```
 
 A failing simulation seed prints a reproduction command. Fix the bug, add the seed line to

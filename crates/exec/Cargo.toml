@@ -1,5 +1,5 @@
 [package]
-name = "kars-exec"
+name = "columnite-exec"
 description = "OLTP fast path, vectorized operators, pipelines and the morsel scheduler."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -8,14 +8,14 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
-[package.metadata.kars]
+[package.metadata.columnite]
 layer = "L2"
 
 [lints]
 workspace = true
 
 [dependencies]
-kars-plan = { workspace = true }
-kars-functions = { workspace = true }
-kars-storage = { workspace = true }
-kars-sys = { workspace = true }
+columnite-plan = { workspace = true }
+columnite-functions = { workspace = true }
+columnite-storage = { workspace = true }
+columnite-sys = { workspace = true }

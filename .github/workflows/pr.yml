@@ -64,9 +64,9 @@ jobs:
           sysctl kernel.io_uring_disabled || true
       - name: cargo xtask ci
         env:
-          KARS_TEST_DIR: ${{ runner.temp }}/kars-test
+          COLUMNITE_TEST_DIR: ${{ runner.temp }}/columnite-test
         run: |
-          mkdir -p "$KARS_TEST_DIR"
+          mkdir -p "$COLUMNITE_TEST_DIR"
           cargo xtask ci
 
   macos:

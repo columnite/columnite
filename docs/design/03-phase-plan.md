@@ -82,13 +82,13 @@ Goal: establish the rules, the simulation infrastructure and the comparison base
 1. **Repository skeleton.** Workspace with 25 empty crates, pinned compiler, `rustfmt` and `clippy` settings, `cargo-deny`, `xtask check-layers`, license file, contribution guide, ADR template.
 2. **First ADRs.** One record for each of decisions K1–K9; the license files, the gem exception text and the contributor license agreement (CLA) are added to the repository in this phase.
 3. **CI.** PR pipeline (build, lint, unit tests, layer check) and nightly pipeline (long simulation, Miri, fuzzing, benchmarks). x86-64 and aarch64 runners.
-4. **`kars-base`.** Identifier types, error skeleton and SQLSTATE table, configuration loader, `MemoryBudget` and `MemoryReservation`, CRC32C, metric counters.
-5. **`kars-sys` interfaces.** `Disk`, `Net`, `Clock`, `Rng`, `Executor`; aligned buffer type; object storage interface and an in-memory sim implementation.
+4. **`columnite-base`.** Identifier types, error skeleton and SQLSTATE table, configuration loader, `MemoryBudget` and `MemoryReservation`, CRC32C, metric counters.
+5. **`columnite-sys` interfaces.** `Disk`, `Net`, `Clock`, `Rng`, `Executor`; aligned buffer type; object storage interface and an in-memory sim implementation.
 6. **`sim` backend.** Single-threaded deterministic executor, virtual clock, in-memory disk (with a write cache in which un-fsynced data can be lost), fault injection hooks, reproduction from a seed.
 7. **`uring` backend.** One ring per worker, core pinning, O\_DIRECT file operations, registered buffer pool, TCP accept and read/write, timers, work-stealing morsel queue.
 8. **Simulation runner skeleton.** Seed loop, workload and checker interfaces, shrinking and recording of failing seeds.
 9. **Measurement harness and baselines.** TPC-C, ClickBench and YCSB drivers; measuring each system's memory and CPU in its own cgroup. PostgreSQL 19 and ClickHouse baseline measurements on the same machines. Two fixed machines: ClickBench's standard instance type and a small 2 vCPU / 2 GB machine.
-10. **Name and identity.** The name has been set as Kars. Its availability has been verified. Remaining work: reserve the crates.io name, the GitHub organization and the domain name.
+10. **Name and identity.** The name has been set as Columnite. Its availability has been verified. Remaining work: reserve the crates.io name, the GitHub organization and the domain name.
 
 **Exit gate**
 
@@ -114,10 +114,10 @@ Goal: a crash-safe page store, B+tree and hot row store that do not yet have tra
 3. **WAL.** Record format, 64 MiB segments, LSN allocation, group commit task, full page images, segment recycling.
 4. **Recovery v1.** Analysis and redo passes, fuzzy checkpoint, dual-copy manifest.
 5. **B+tree.** Variable-length keys, prefix truncation, search, insert and delete with optimistic lock coupling, WAL-logged split and merge, range scanner, bulk loading.
-6. **`kars-types` v1.** Basic types, `Datum`, comparison and byte-level sortable key encoding.
+6. **`columnite-types` v1.** Basic types, `Datum`, comparison and byte-level sortable key encoding.
 7. **Hot row page.** PAX layout, null bitmap, variable-length area, overflow pages.
 8. **Row ID tree and table skeleton.** RowId allocation; transactionless `insert`, `get`, `update`, `delete`, `scan`; secondary index maintenance.
-9. **Tools.** `karsctl check` (checksums and tree invariants), `karsctl dump-wal`, `karsctl dump-page`.
+9. **Tools.** `columnitectl check` (checksums and tree invariants), `columnitectl dump-wal`, `columnitectl dump-page`.
 10. **Simulation scenarios.** Random operation sequences, a crash at every I/O point, an in-memory ordered map as the reference model. Faults: torn writes, lost writes, bit corruption, disk full, slow disk.
 11. **Concurrency tests.** Shuttle scenarios for latches and the B+tree; Miri for `unsafe` modules.
 12. **Micro-benchmarks.** B+tree search and insert speed, commit latency, page miss cost; io\_uring options (registered buffers, batched submission) are chosen by measurement.
@@ -237,7 +237,7 @@ Goal: produce good plans for complex queries, complete large queries under a mem
 6. **In-block sorting.** Per-table `CLUSTER BY` option: the freezer sorts rows within a block by the chosen key; zone map pruning becomes sharper.
 7. **Catalog faces.** The `sys` schema, `information_schema`, the subset of `pg_catalog` that drivers query.
 8. **Observability.** `EXPLAIN (ANALYZE, FORMAT JSON)`, slow query log, Prometheus metrics, structured logging.
-9. **Local backup.** Consistent online backup from checkpoint and WAL; `karsctl backup` and `karsctl restore`.
+9. **Local backup.** Consistent online backup from checkpoint and WAL; `columnitectl backup` and `columnitectl restore`.
 10. **SQLancer.** Hunting optimizer bugs that change results; every bug found becomes a regression test.
 11. **TPC-H.** Correctness and measurement of the 22 queries; plan regression suite (each query's plan and duration are tracked).
 12. **Performance pass.** Profile-driven optimization: the gap is closed with ClickHouse on ClickBench and with PostgreSQL on TPC-C.
@@ -259,10 +259,10 @@ Goal: make the gem system work, release analytics as the first gem, and move to 
 
 **Work items: gem infrastructure**
 
-1. **`kars-gem-api` v0.** The `Gem` trait, manifest, `Registry`, `GemContext`; compile-time gem registration.
+1. **`columnite-gem-api` v0.** The `Gem` trait, manifest, `Registry`, `GemContext`; compile-time gem registration.
 2. **Lifecycle.** `INSTALL GEM`, `ENABLE GEM`, `DISABLE GEM`; `sys.gems`; per-database enablement; permission approval.
 3. **WASM tier.** Wasmtime embedding, WIT world, Arrow batch transfer, fuel and time limits, memory quota, permission model. Scalar, aggregate and table functions.
-4. **Developer tools.** `karsctl gem new`, `build`, `test`, `package`; Rust SDK and macros; example gem; gem authoring guide.
+4. **Developer tools.** `columnitectl gem new`, `build`, `test`, `package`; Rust SDK and macros; example gem; gem authoring guide.
 5. **Negative tests.** Unauthorized file and network access, infinite loops, memory overflow, malformed batches; each must bring down only its own query.
 
 **Work items: analytics gem**

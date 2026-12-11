@@ -15,7 +15,7 @@
 //!
 //! # Examples
 //! ```
-//! use kars_base::crc32c::{crc32c, crc32c_append};
+//! use columnite_base::crc32c::{crc32c, crc32c_append};
 //! // RFC 3720 test vector: 32 bytes of zeros.
 //! assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
 //! // Incremental computation equals one-shot computation.
@@ -108,7 +108,7 @@ fn update(mut reg: u32, data: &[u8]) -> u32 {
 ///
 /// # Examples
 /// ```
-/// use kars_base::crc32c::{crc32c, Crc32c};
+/// use columnite_base::crc32c::{crc32c, Crc32c};
 /// let mut h = Crc32c::new();
 /// h.update(b"page ");
 /// h.update(b"body");

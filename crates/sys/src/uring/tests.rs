@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Tests run on Linux only. They fail, never skip, when `io_uring` is
-//! unavailable (decision D6). `KARS_TEST_DIR` selects a directory on a file
+//! unavailable (decision D6). `COLUMNITE_TEST_DIR` selects a directory on a file
 //! system with `O_DIRECT` support (inside Docker: a named volume).
 
 #![allow(clippy::many_single_char_names)]
@@ -25,9 +25,10 @@ struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
         static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::var_os("KARS_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let base =
+            std::env::var_os("COLUMNITE_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let dir = base.join(format!(
-            "kars-uring-{}-{}",
+            "columnite-uring-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
@@ -115,7 +116,7 @@ fn contract_stream_rules() {
 
 #[test]
 fn setup_errors_are_explained() {
-    let missing = std::env::temp_dir().join("kars-definitely-missing-dir");
+    let missing = std::env::temp_dir().join("columnite-definitely-missing-dir");
     let e = UringRuntime::new(&missing).unwrap_err();
     assert_eq!(e.step, "open data directory");
     assert!(!e.io_uring);
@@ -1579,7 +1580,7 @@ fn raise_fd_limit(want: libc::rlim_t) {
 /// statx pointer and reading the path and address pointers afterwards
 /// must stay valid; a `Box` or `CString` here would fail under Stacked
 /// Borrows. Run: `cargo +nightly miri test --target <linux triple> -p
-/// kars-sys uring::tests::kernel_pointers`.
+/// columnite-sys uring::tests::kernel_pointers`.
 #[test]
 fn kernel_pointers_survive_moves_into_the_slab() {
     let path = disk::cpath("a/b").unwrap();

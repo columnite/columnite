@@ -1,6 +1,6 @@
 # Phase 0 implementation decisions
 
-Status: **accepted after EGM review** (Dec 11, 2026). Scope: `kars-base`, `kars-sys`
+Status: **accepted after EGM review** (Dec 11, 2026). Scope: `columnite-base`, `columnite-sys`
 (interfaces, `sim` and `uring` backends) and `testing/sim`. Requirements come from
 [Architecture and rules](02-architecture-and-rules.md) and the Phase 0 section of the
 [Phase plan](03-phase-plan.md).
@@ -12,7 +12,7 @@ Constraints behind every decision:
   runs in Docker locally (aarch64) and on native CI runners (x86-64 and aarch64).
 - Line coverage of at least 95% is a merge gate (see D8).
 - Rules C1 (where `unsafe` may live), C4 (`panic = abort`), C10 (no `dyn` or allocation on hot
-  paths), M2 (OS access only in `kars-sys`), M7 (no global mutable state) and M9 (no tokio).
+  paths), M2 (OS access only in `columnite-sys`), M7 (no global mutable state) and M9 (no tokio).
 
 ## Review record
 
@@ -25,15 +25,15 @@ for the whole build. So the CRC hardware path cannot avoid `unsafe` (D1).
 
 ## D1. CRC32C: safe software implementation now, hardware path in Phase 1
 
-- **Phase 0:** a safe slicing-by-8 CRC32C in `kars-base` with tables built by `const fn`.
-  No `unsafe`, so `kars-base` keeps `#![forbid(unsafe_code)]` and rule C1 is unchanged. Tested
+- **Phase 0:** a safe slicing-by-8 CRC32C in `columnite-base` with tables built by `const fn`.
+  No `unsafe`, so `columnite-base` keeps `#![forbid(unsafe_code)]` and rule C1 is unchanged. Tested
   against the RFC 3720 vectors, a bit-at-a-time oracle and proptest.
 - **Why:** nothing behind the Phase 0 gate needs fast CRC. Its first real users are the WAL and
   the buffer pool in Phase 1, and Phase 1 item 12 already says such choices are made by
   measurement (zoom-out). The first draft's three-lane interleaved design was premature.
 - **Phase 1 work item added:** hardware CRC (SSE4.2, ARMv8 CRC), chosen by benchmark. It needs
   `unsafe` (verified above), so it goes in one module with an ADR amending C1 (preferred over
-  moving it to `kars-sys`, because CRC is pure computation, not OS access). Miri cannot run
+  moving it to `columnite-sys`, because CRC is pure computation, not OS access). Miri cannot run
   these intrinsics, so the C2 substitute is a differential test against the software version
   over every length 0..3×4096+64 and every start alignment, plus block-boundary tests.
 
@@ -96,7 +96,7 @@ for the whole build. So the CRC hardware path cannot avoid `unsafe` (D1).
   in **two separate processes** and compares hashes; on mismatch it dumps both logs for diffing
   (design #8, zoom-out #6). Traces must match across macOS and Linux and across arm64 and x86-64,
   so a CI seed reproduces on a laptop. Nondeterminism sources are banned by lint: `RandomState`
-  through clippy `disallowed_types`, plus the deterministic `kars_base::hash::FxHashMap`.
+  through clippy `disallowed_types`, plus the deterministic `columnite_base::hash::FxHashMap`.
 - **Panics:** release builds abort (C4), so the simulator builds in a dedicated `sim` profile
   with `panic = "unwind"` and runs each seed under `catch_unwind`. A failing seed is recorded with
   its full parameters (seed, workload size, fault settings, `RNG_VERSION`, commit) in
@@ -147,7 +147,7 @@ catches violations.
 - **Phase 0 scope** (zoom-out #3; amendment A2): one ring on the calling thread. O\_DIRECT file
   operations (all `Disk` calls), TCP listen, accept, connect, read and write, and timers. A
   shared `Env` contract test suite runs on both `sim` and `uring`. The two executors share one
-  task slab (`kars_sys::task::TaskSlab`); only the scheduling policy differs (seeded choice in
+  task slab (`columnite_sys::task::TaskSlab`); only the scheduling policy differs (seeded choice in
   `sim`, FIFO in `uring`).
 - **Kernel floor: Linux 6.1** (ADR 0002). Startup requires the `EXT_ARG` and `NODROP` ring
   features and probes every opcode it restricts to. `ftruncate` goes through the ring where the
@@ -218,11 +218,11 @@ catches violations.
   - **One reader and one writer per stream**, on both backends: a second concurrent read or write
     fails with `InvalidInput`, as does an empty read buffer (indistinguishable from end of
     stream). These rules are in the shared contract suite.
-- **Argument rules shared with `sim`** (`kars_sys::path`): path syntax, O\_DIRECT alignment,
+- **Argument rules shared with `sim`** (`columnite_sys::path`): path syntax, O\_DIRECT alignment,
   `offset + len` and file lengths within `i64::MAX`, empty `allocate` accepted, renaming a
   directory refused.
 - **Security (design #18):** the ring is created with `IORING_SETUP_R_DISABLED`, restricted with
-  `IORING_REGISTER_RESTRICTIONS` to the opcodes Kars uses (no SQE flags, no later `register`
+  `IORING_REGISTER_RESTRICTIONS` to the opcodes Columnite uses (no SQE flags, no later `register`
   calls), then enabled. A test checks that an opcode outside the set (`NOP`) is refused. The
   restrictions do not cover the arguments of allowed opcodes (paths and descriptors are checked
   in Rust only), `io_uring_enter` flags, or completions posted into this ring by another ring
@@ -230,7 +230,7 @@ catches violations.
   the ring descriptor could forge one. That needs code inside the process and is out of scope. At
   startup one cancel round trip proves `io_uring_enter` works; failures name the step and, for
   ring steps only, explain the `io_uring_disabled` sysctl and seccomp. Tests fail rather than skip
-  when io_uring is unavailable. Docker tests use `docker/seccomp-kars.json`, Docker's default
+  when io_uring is unavailable. Docker tests use `docker/seccomp-columnite.json`, Docker's default
   profile (moby/profiles at a recorded commit) plus the three io\_uring syscalls, never
   `seccomp=unconfined`, and run on a named volume (ext4 inside the Docker VM) because bind mounts
   from macOS do not support O\_DIRECT. The test image and tools are pinned by digest and SHA-256.
@@ -276,7 +276,7 @@ placed inside the data directory is followed, so the directory must be trusted);
 
 ### Unsafe audit (before the S4 reviews)
 
-An agent audit of every `unsafe` site in `kars-sys` ran on 2026-12-11. Its findings and how
+An agent audit of every `unsafe` site in `columnite-sys` ran on 2026-12-11. Its findings and how
 each was handled are in `docs/review/audits/2026-12-11-unsafe-audit.md`. It found one
 soundness defect, in the shutdown drain on a panic, and it was fixed as described above. The
 EGM review of the fix (`egm-design`, `egm-zoom-out`, `egm-inventive-catalyst`,
@@ -302,11 +302,11 @@ The S4 reviews and their handling are in `docs/review/reports/`.
 
 ## D7. Dependencies (ADR 0013)
 
-- Runtime: `io-uring` and `libc` (Linux only, `kars-sys`).
+- Runtime: `io-uring` and `libc` (Linux only, `columnite-sys`).
 - Tooling: `serde_json` (xtask).
-- Dev only: `proptest`, `criterion`, `loom` (with the `cfg(loom)` atomics shim in `kars-base`).
+- Dev only: `proptest`, `criterion`, `loom` (with the `cfg(loom)` atomics shim in `columnite-base`).
 - **Written in-house, by decision:** the PRNG (D4), the configuration parser (a small TOML
-  subset, no dependency), and the hash function (`kars_base::hash`).
+  subset, no dependency), and the hash function (`columnite_base::hash`).
 - **Deferred, with their first users:** `shuttle` (latch tests, Phase 1), a global allocator
   (chosen by measurement, Phase 1), `libfuzzer-sys` (the fuzz workspace under `testing/fuzz`
   stays outside the main workspace; first target: the config parser, Phase 0 nightly), and
@@ -335,5 +335,5 @@ shutdown).
 | A4 | 8 shrinking failing seeds | Failing seeds are recorded with full parameters; no shrinking | Phase 1 |
 | A5 | 6 fault injection | Phase 0 faults as listed in D5; lost writes, bit rot, disk full and latency deferred | Phase 1 item 10 |
 | A6 | (new) hardware CRC32C | Added | Phase 1 |
-| A7 | (Phase 1 item 9) `karsctl` | Skeleton pulled forward with one command, `check-config`; the rest stays in Phase 1 | Phase 1 |
+| A7 | (Phase 1 item 9) `columnitectl` | Skeleton pulled forward with one command, `check-config`; the rest stays in Phase 1 | Phase 1 |
 | A8 | 3 CI | Cross-architecture trace equality is checked by a pinned 1000-seed digest on every machine; P2's regression gate waits for the A1 machines (ADR 0014) | — |

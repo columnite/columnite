@@ -9,7 +9,7 @@
 Evidence comes from two environments, with the same commit and toolchain (Rust 1.98.1):
 
 - **macOS arm64** (the development machine), with the `sim` backend.
-- **Linux arm64 in Docker** (`sh docker/test.sh`; kernel 7.0, ext4 named volume, Kars seccomp
+- **Linux arm64 in Docker** (`sh docker/test.sh`; kernel 7.0, ext4 named volume, Columnite seccomp
   profile), with both backends.
 
 The x86-64 evidence arrives with the first CI run.
@@ -47,7 +47,7 @@ Other evidence:
 
 ## Micro-benchmarks
 
-`cargo bench -p kars-base` on macOS arm64. Shared or desktop machines give a trend, not a gate
+`cargo bench -p columnite-base` on macOS arm64. Shared or desktop machines give a trend, not a gate
 (ADR 0014).
 
 | Benchmark | Result |
@@ -69,8 +69,8 @@ Phase 1 item (amendment A6).
 | 1 Repository skeleton | Done |
 | 2 First ADRs, licenses, gem exception, CLA | Done (ADRs 0001–0014) |
 | 3 CI | Workflows written and linted (actionlint); the first run needs the GitHub repository |
-| 4 `kars-base` | Done |
-| 5 `kars-sys` interfaces | Done; object storage deferred to Phase 5 (A3) |
+| 4 `columnite-base` | Done |
+| 5 `columnite-sys` interfaces | Done; object storage deferred to Phase 5 (A3) |
 | 6 `sim` backend | Done; Phase 0 faults as in D5 (A5) |
 | 7 `uring` backend | One ring, one thread (A2) |
 | 8 Simulation runner | Done; shrinking deferred (A4) |
@@ -87,7 +87,7 @@ Phase 1 item (amendment A6).
 2. **First CI evidence:** a green `pr` run on both architectures (closes items 3, 5 and 6) and a
    green `nightly` run.
 3. **S4 review: done.** Two independent reviews of the agent-written `unsafe` code in
-   `kars-sys`, as rule S4 requires (ADR 0015: human or AI, with different lenses), plus a
+   `columnite-sys`, as rule S4 requires (ADR 0015: human or AI, with different lenses), plus a
    review from another model family (Gemini). The maintainer signed off on 2026-12-11 at
    `4755c60`; the reports and the sign-off are in `docs/review/reports/`.
 4. **Baselines and names:** items 9 and 10, or an explicit decision to close Phase 0 with them

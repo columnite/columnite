@@ -1,4 +1,4 @@
-# Review brief: `unsafe` code in `kars-sys`
+# Review brief: `unsafe` code in `columnite-sys`
 
 This is the brief for the two independent reviews that rule S4 requires. The rules for those
 reviews are in [ADR 0015](../adr/0015-s4-independent-agent-reviews.md). Reviewers get the
@@ -103,7 +103,7 @@ Write the attempts as tests in `crates/sys/src/uring/tests.rs` (or in `buf.rs` f
 - Use a waker that panics, and one that calls into the runtime.
 - Run under AddressSanitizer. This needs nightly with `rust-src` in the container and is not
   part of `docker/test.sh`:
-  `RUSTFLAGS=-Zsanitizer=address cargo +nightly test -Zbuild-std --target <host triple> -p kars-sys`.
+  `RUSTFLAGS=-Zsanitizer=address cargo +nightly test -Zbuild-std --target <host triple> -p columnite-sys`.
   ASan does not see the kernel's writes directly. It does catch Rust code reusing memory that
   is freed while still in flight.
 

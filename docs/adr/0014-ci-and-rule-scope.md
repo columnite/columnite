@@ -80,7 +80,7 @@ Rule text says a rule is never bypassed silently, so both limits are recorded he
 - **Kernel 6.1 floor.** It is tested only through the failure hooks of the startup probe and the
   `ftruncate` fallback, because hosted runners boot newer kernels. A nightly job on a 6.1 kernel
   (virtme-ng or QEMU) is a Phase 1 item.
-- **Seccomp profile.** `docker/seccomp-kars.json` is exercised only by local Docker runs. CI
+- **Seccomp profile.** `docker/seccomp-columnite.json` is exercised only by local Docker runs. CI
   runs on the host.
 - **Runner availability.** GitHub's hosted aarch64 Linux runners were free only for public
   repositories when this was written; check the current terms. If the
@@ -90,7 +90,7 @@ Rule text says a rule is never bypassed silently, so both limits are recorded he
 
 ## EGM review
 
-All five reviewers read the first draft of the workflows, `karsctl` and the fuzz workspace:
+All five reviewers read the first draft of the workflows, `columnitectl` and the fuzz workspace:
 `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-implementation-readiness` and
 `egm-codebase-details`.
 
@@ -100,7 +100,7 @@ All five reviewers read the first draft of the workflows, `karsctl` and the fuzz
   Advisories moved to the nightly run, and the fuzz lockfile is now checked too.
 - **Config round trip.**
   - The fuzz target's round-trip invariant was false for valid inputs.
-  - `karsctl`'s output was not valid configuration syntax.
+  - `columnitectl`'s output was not valid configuration syntax.
 
   The fix is `Config::to_toml`, checked by a unit test, a proptest and the fuzz target. With
   it, `set` takes strings literally and sizes use the full `u64` range.
@@ -123,13 +123,13 @@ All five reviewers read the first draft of the workflows, `karsctl` and the fuzz
   - Cross-architecture trace check (item 3 above).
   - Portable-code coverage gate and macOS job.
   - C2 and P2 scope (items 4 and 5).
-  - `karsctl` pulled forward from Phase 1 is recorded as amendment A7.
+  - `columnitectl` pulled forward from Phase 1 is recorded as amendment A7.
   - The fuzz workspace builds in every PR.
 
 **Not adopted:**
 
 - **Committing a golden trace file.** One pinned digest over 1000 seeds gives the same check
   with nothing to regenerate.
-- **Sharing CLI code between `kars` and `karsctl`.** Sharing would need an L0 helper for about
+- **Sharing CLI code between `columnite` and `columnitectl`.** Sharing would need an L0 helper for about
   20 lines.
 - **SPDX headers in every configuration file.** See item 8.

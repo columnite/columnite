@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Repository automation for Kars.
+//! Repository automation for Columnite.
 //!
 //! The checks are plain functions over parsed input so they can be unit
 //! tested; `main.rs` only gathers input (running `cargo metadata`, walking the
@@ -8,7 +8,7 @@
 //!
 //! | Command | Rule |
 //! | --- | --- |
-//! | `check-layers` | M1: dependencies only point to the same or a lower layer; `kars-gem-api` depends on no Kars crate (license model rule 1) |
+//! | `check-layers` | M1: dependencies only point to the same or a lower layer; `columnite-gem-api` depends on no Columnite crate (license model rule 1) |
 //! | `check-spdx` | License model rule 3: every source file starts with an SPDX header |
 //! | `coverage` | Line coverage at least [`COVERAGE_MIN_LINES`] percent |
 //! | `ci` | Everything a pull request must pass |
@@ -26,7 +26,7 @@ use serde_json::Value;
 pub const COVERAGE_MIN_LINES: u32 = 95;
 
 /// Workspace packages that are tooling, not part of the layered engine.
-pub const TOOLING: &[&str] = &["xtask", "karsctl", "kars-sim"];
+pub const TOOLING: &[&str] = &["xtask", "columnitectl", "columnite-sim"];
 
 /// A rule violation found by a check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,7 +43,7 @@ impl fmt::Display for Violation {
 pub struct Package {
     /// Package name.
     pub name: String,
-    /// Layer from `[package.metadata.kars] layer = "Ln"`, if declared.
+    /// Layer from `[package.metadata.columnite] layer = "Ln"`, if declared.
     pub layer: Option<u8>,
     /// Names of normal (non-dev, non-build) dependencies.
     pub deps: Vec<String>,
@@ -66,7 +66,7 @@ pub fn packages_from_metadata(json: &str) -> Result<Vec<Package>, String> {
             .get("name")
             .and_then(Value::as_str)
             .ok_or("package without a name")?;
-        let layer = match p.pointer("/metadata/kars/layer") {
+        let layer = match p.pointer("/metadata/columnite/layer") {
             None | Some(Value::Null) => None,
             Some(l) => Some(
                 parse_layer(l.as_str().unwrap_or(""))
@@ -97,7 +97,7 @@ fn parse_layer(s: &str) -> Option<u8> {
     (n <= 4).then_some(n)
 }
 
-/// Checks rule M1 and the `kars-gem-api` isolation rule.
+/// Checks rule M1 and the `columnite-gem-api` isolation rule.
 ///
 /// # Complexity
 /// O(P + D) with P packages and D dependency edges.
@@ -111,7 +111,7 @@ pub fn check_layers(pkgs: &[Package]) -> Vec<Violation> {
         }
         let Some(own) = p.layer else {
             v.push(Violation(format!(
-                "{}: missing [package.metadata.kars] layer",
+                "{}: missing [package.metadata.columnite] layer",
                 p.name
             )));
             continue;
@@ -120,9 +120,9 @@ pub fn check_layers(pkgs: &[Package]) -> Vec<Violation> {
             let Some(dep_layer) = layers.get(d.as_str()) else {
                 continue;
             };
-            if p.name == "kars-gem-api" {
+            if p.name == "columnite-gem-api" {
                 v.push(Violation(format!(
-                    "kars-gem-api must not depend on Kars crates (found {d}); it is Apache-2.0 and self-contained"
+                    "columnite-gem-api must not depend on Columnite crates (found {d}); it is Apache-2.0 and self-contained"
                 )));
                 continue;
             }
@@ -253,14 +253,14 @@ mod tests {
     #[test]
     fn parses_metadata() {
         let json = r#"{"packages":[
-            {"name":"kars-base","metadata":{"kars":{"layer":"L0"}},"dependencies":[]},
-            {"name":"kars-sys","metadata":{"kars":{"layer":"L0"}},"dependencies":[
-                {"name":"kars-base","kind":null},{"name":"proptest","kind":"dev"}]},
+            {"name":"columnite-base","metadata":{"columnite":{"layer":"L0"}},"dependencies":[]},
+            {"name":"columnite-sys","metadata":{"columnite":{"layer":"L0"}},"dependencies":[
+                {"name":"columnite-base","kind":null},{"name":"proptest","kind":"dev"}]},
             {"name":"xtask","metadata":null,"dependencies":[{"name":"serde_json"}]}
         ]}"#;
         let p = packages_from_metadata(json).unwrap();
-        assert_eq!(p[0], pkg("kars-base", Some(0), &[]));
-        assert_eq!(p[1], pkg("kars-sys", Some(0), &["kars-base"]));
+        assert_eq!(p[0], pkg("columnite-base", Some(0), &[]));
+        assert_eq!(p[1], pkg("columnite-sys", Some(0), &["columnite-base"]));
         assert_eq!(p[2], pkg("xtask", None, &["serde_json"]));
     }
 
@@ -281,43 +281,43 @@ mod tests {
                 .unwrap_err()
                 .contains("name")
         );
-        let bad = r#"{"packages":[{"name":"a","metadata":{"kars":{"layer":"K9"}}}]}"#;
+        let bad = r#"{"packages":[{"name":"a","metadata":{"columnite":{"layer":"K9"}}}]}"#;
         assert!(
             packages_from_metadata(bad)
                 .unwrap_err()
                 .contains("layer must be")
         );
-        let bad = r#"{"packages":[{"name":"a","metadata":{"kars":{"layer":3}}}]}"#;
+        let bad = r#"{"packages":[{"name":"a","metadata":{"columnite":{"layer":3}}}]}"#;
         assert!(packages_from_metadata(bad).is_err());
     }
 
     #[test]
     fn layer_rules() {
         let ok = [
-            pkg("kars-base", Some(0), &[]),
-            pkg("kars-buffer", Some(1), &["kars-base", "libc"]),
-            pkg("kars-gem-api", Some(3), &[]),
+            pkg("columnite-base", Some(0), &[]),
+            pkg("columnite-buffer", Some(1), &["columnite-base", "libc"]),
+            pkg("columnite-gem-api", Some(3), &[]),
             pkg("xtask", None, &["serde_json"]),
-            pkg("kars-sim", None, &["kars-base"]),
+            pkg("columnite-sim", None, &["columnite-base"]),
         ];
         assert!(check_layers(&ok).is_empty());
 
         let bad = [
-            pkg("kars-base", Some(0), &["kars-buffer"]),
-            pkg("kars-buffer", Some(1), &["kars-sim"]),
-            pkg("kars-gem-api", Some(3), &["kars-base"]),
-            pkg("kars-new", None, &[]),
-            pkg("kars-sim", None, &[]),
+            pkg("columnite-base", Some(0), &["columnite-buffer"]),
+            pkg("columnite-buffer", Some(1), &["columnite-sim"]),
+            pkg("columnite-gem-api", Some(3), &["columnite-base"]),
+            pkg("columnite-new", None, &[]),
+            pkg("columnite-sim", None, &[]),
         ];
         let v: Vec<String> = check_layers(&bad)
             .into_iter()
             .map(|v| v.to_string())
             .collect();
         assert_eq!(v.len(), 4, "{v:#?}");
-        assert!(v[0].contains("kars-base (L0) depends on kars-buffer (L1)"));
-        assert!(v[1].contains("must not depend on tooling crate kars-sim"));
-        assert!(v[2].contains("kars-gem-api must not depend"));
-        assert!(v[3].contains("kars-new: missing"));
+        assert!(v[0].contains("columnite-base (L0) depends on columnite-buffer (L1)"));
+        assert!(v[1].contains("must not depend on tooling crate columnite-sim"));
+        assert!(v[2].contains("columnite-gem-api must not depend"));
+        assert!(v[3].contains("columnite-new: missing"));
     }
 
     #[test]

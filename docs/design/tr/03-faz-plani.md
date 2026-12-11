@@ -80,13 +80,13 @@ Amaç: motorun ilk satırı yazılmadan önce kuralları, simülasyon altyapıs�
 1. **Depo iskeleti.** 25 boş crate'li workspace, sabitlenmiş derleyici, `rustfmt` ve `clippy` ayarları, `cargo-deny`, `xtask check-layers`, lisans dosyası, katkı rehberi, ADR şablonu.
 2. **İlk ADR'ler.** K1–K9 kararlarının her biri için bir kayıt; lisans dosyaları, gem istisnası metni ve katkı sözleşmesi (CLA) bu fazda depoya eklenir.
 3. **CI.** PR hattı (derleme, lint, birim test, katman denetimi) ve gece hattı (uzun simülasyon, Miri, bulanık test, benchmark). x86-64 ve aarch64 koşucuları.
-4. **`kars-base`.** Kimlik türleri, hata iskeleti ve SQLSTATE tablosu, yapılandırma yükleyici, `MemoryBudget` ve `MemoryReservation`, CRC32C, metrik sayaçları.
-5. **`kars-sys` arayüzleri.** `Disk`, `Net`, `Clock`, `Rng`, `Executor`; hizalı tampon türü; nesne depolama arayüzü ve bellek-içi sim uygulaması.
+4. **`columnite-base`.** Kimlik türleri, hata iskeleti ve SQLSTATE tablosu, yapılandırma yükleyici, `MemoryBudget` ve `MemoryReservation`, CRC32C, metrik sayaçları.
+5. **`columnite-sys` arayüzleri.** `Disk`, `Net`, `Clock`, `Rng`, `Executor`; hizalı tampon türü; nesne depolama arayüzü ve bellek-içi sim uygulaması.
 6. **`sim` arka ucu.** Tek iş parçacıklı deterministik yürütücü, sanal saat, bellek-içi disk (fsync edilmemiş verinin kaybolabildiği yazma önbelleğiyle), arıza enjeksiyon kancaları, tohumdan yeniden üretim.
 7. **`uring` arka ucu.** İşçi başına halka, çekirdeğe sabitleme, O\_DIRECT dosya işlemleri, kayıtlı tampon havuzu, TCP kabul ve okuma/yazma, zamanlayıcılar, iş çalan morsel kuyruğu.
 8. **Simülasyon koşucusu iskeleti.** Tohum döngüsü, iş yükü ve denetleyici arayüzleri, başarısız tohumun küçültülmesi ve kaydı.
 9. **Ölçüm düzeneği ve tabanlar.** TPC-C, ClickBench ve YCSB sürücüleri; her sistemin belleğini ve işlemcisini kendi cgroup'unda ölçme. Aynı makinelerde PostgreSQL 19 ve ClickHouse taban ölçümleri. İki sabit makine: ClickBench'in standart örnek türü ve 2 vCPU / 2 GB'lık küçük makine.
-10. **Ad ve kimlik.** Ad Kars olarak belirlendi. Uygunluğu doğrulandı. Kalan iş: crates.io adını, GitHub organizasyonunu ve alan adını ayırmak.
+10. **Ad ve kimlik.** Ad Columnite olarak belirlendi. Uygunluğu doğrulandı. Kalan iş: crates.io adını, GitHub organizasyonunu ve alan adını ayırmak.
 
 **Çıkış kapısı**
 
@@ -110,10 +110,10 @@ Amaç: transaction'ı henüz olmayan ama çökmeye dayanıklı bir sayfa deposu,
 3. **WAL.** Kayıt biçimi, 64 MiB segmentler, LSN tahsisi, grup commit görevi, tam sayfa görüntüsü, segment geri dönüşümü.
 4. **Kurtarma v1.** Analiz ve yeniden yapma geçişleri, bulanık checkpoint, çift kopyalı manifest.
 5. **B+ağacı.** Değişken uzunluklu anahtar, önek kırpma, optimistic lock coupling ile arama, ekleme ve silme, WAL'lı bölünme ve birleşme, aralık tarayıcı, toplu yükleme.
-6. **`kars-types` v1.** Temel tipler, `Datum`, karşılaştırma ve bayt düzeyinde sıralanabilir anahtar kodlaması.
+6. **`columnite-types` v1.** Temel tipler, `Datum`, karşılaştırma ve bayt düzeyinde sıralanabilir anahtar kodlaması.
 7. **Sıcak satır sayfası.** PAX düzeni, null bitmap'i, değişken uzunluk alanı, taşma sayfaları.
 8. **Satır kimliği ağacı ve tablo iskeleti.** RowId tahsisi; transaction'sız `insert`, `get`, `update`, `delete`, `scan`; ikincil indeks bakımı.
-9. **Araçlar.** `karsctl check` (sağlamalar ve ağaç değişmezleri), `karsctl dump-wal`, `karsctl dump-page`.
+9. **Araçlar.** `columnitectl check` (sağlamalar ve ağaç değişmezleri), `columnitectl dump-wal`, `columnitectl dump-page`.
 10. **Simülasyon senaryoları.** Rastgele işlem dizileri, her G/Ç noktasında çökme, başvuru modeli olarak bellek-içi sıralı harita. Arızalar: yarım yazma, kayıp yazma, bit bozulması, disk dolması, yavaş disk.
 11. **Eşzamanlılık testleri.** Latch ve B+ağacı için shuttle senaryoları; `unsafe` modüller için Miri.
 12. **Mikro ölçümler.** B+ağacı arama ve ekleme hızı, commit gecikmesi, sayfa ıskası maliyeti; io\_uring seçenekleri (kayıtlı tamponlar, toplu gönderim) ölçülerek seçilir.
@@ -233,7 +233,7 @@ Amaç: karmaşık sorgularda iyi plan üretmek, bellek sınırı altında büyü
 6. **Blok içi sıralama.** Tablo başına `CLUSTER BY` seçeneği: dondurucu satırları blok içinde seçilen anahtara göre sıralar; zone map budaması keskinleşir.
 7. **Katalog yüzleri.** `sys` şeması, `information_schema`, sürücülerin sorguladığı `pg_catalog` alt kümesi.
 8. **Gözlemlenebilirlik.** `EXPLAIN (ANALYZE, FORMAT JSON)`, yavaş sorgu günlüğü, Prometheus metrikleri, yapılandırılmış günlük.
-9. **Yerel yedekleme.** Checkpoint ve WAL'dan tutarlı çevrimiçi yedek; `karsctl backup` ve `karsctl restore`.
+9. **Yerel yedekleme.** Checkpoint ve WAL'dan tutarlı çevrimiçi yedek; `columnitectl backup` ve `columnitectl restore`.
 10. **SQLancer.** Sonuç değiştiren optimizer hatalarının avı; bulunan her hata regresyon testine dönüşür.
 11. **TPC-H.** 22 sorgunun doğruluğu ve ölçümü; plan regresyon paketi (her sorgunun planı ve süresi izlenir).
 12. **Performans turu.** Profil temelli iyileştirme: ClickBench'te ClickHouse ile, TPC-C'de PostgreSQL ile fark kapatılır.
@@ -255,10 +255,10 @@ Amaç: gem sistemini çalışır hâle getirmek, ilk gem olarak analytics'i yay�
 
 **İşler: gem altyapısı**
 
-1. **`kars-gem-api` v0.** `Gem` trait'i, manifest, `Registry`, `GemContext`; derleme zamanı gem kaydı.
+1. **`columnite-gem-api` v0.** `Gem` trait'i, manifest, `Registry`, `GemContext`; derleme zamanı gem kaydı.
 2. **Yaşam döngüsü.** `INSTALL GEM`, `ENABLE GEM`, `DISABLE GEM`; `sys.gems`; veritabanı başına etkinleştirme; yetki onayı.
 3. **WASM kademesi.** Wasmtime gömme, WIT dünyası, Arrow batch aktarımı, yakıt ve süre sınırı, bellek kotası, yetki modeli. Skaler, toplama ve tablo fonksiyonları.
-4. **Geliştirici araçları.** `karsctl gem new`, `build`, `test`, `package`; Rust SDK'sı ve makroları; örnek gem; gem yazım rehberi.
+4. **Geliştirici araçları.** `columnitectl gem new`, `build`, `test`, `package`; Rust SDK'sı ve makroları; örnek gem; gem yazım rehberi.
 5. **Negatif testler.** Yetkisiz dosya ve ağ erişimi, sonsuz döngü, bellek taşması, bozuk batch; her biri yalnızca kendi sorgusunu düşürmeli.
 
 **İşler: analytics gem'i**

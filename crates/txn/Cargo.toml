@@ -1,5 +1,5 @@
 [package]
-name = "kars-txn"
+name = "columnite-txn"
 description = "Timestamps, version chains, visibility, commit, garbage collection and lock waits."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -8,12 +8,12 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
-[package.metadata.kars]
+[package.metadata.columnite]
 layer = "L1"
 
 [lints]
 workspace = true
 
 [dependencies]
-kars-wal = { workspace = true }
-kars-types = { workspace = true }
+columnite-wal = { workspace = true }
+columnite-types = { workspace = true }

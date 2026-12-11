@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Entry point of the `karsctl` binary.
+//! Entry point of the `columnitectl` binary.
 
 #![forbid(unsafe_code)]
 
 fn main() -> std::process::ExitCode {
-    karsctl::run(std::env::args().skip(1))
+    columnitectl::run(std::env::args().skip(1))
 }

@@ -15,7 +15,7 @@
 //!
 //! # Security
 //!
-//! The ring is created disabled, restricted to the opcodes Kars uses
+//! The ring is created disabled, restricted to the opcodes Columnite uses
 //! (`IORING_REGISTER_RESTRICTIONS`; no SQE flags, no later `register`
 //! calls) and only then enabled. A startup probe makes one real round trip,
 //! so a kernel or seccomp policy that blocks `io_uring` fails at startup
@@ -24,10 +24,10 @@
 //! # Examples
 //!
 //! ```no_run
-//! use kars_sys::uring::UringRuntime;
-//! use kars_sys::{Disk, Env};
+//! use columnite_sys::uring::UringRuntime;
+//! use columnite_sys::{Disk, Env};
 //!
-//! let rt = UringRuntime::new("/var/lib/kars".as_ref()).expect("io_uring");
+//! let rt = UringRuntime::new("/var/lib/columnite".as_ref()).expect("io_uring");
 //! let env = rt.env();
 //! rt.block_on(async move { env.disk().create_dir("wal").await }).expect("mkdir");
 //! ```
@@ -49,8 +49,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use columnite_base::hash::FxHashMap;
 use io_uring::{IoUring, register, squeue};
-use kars_base::hash::FxHashMap;
 
 pub use disk::UringDisk;
 pub use net::{UringListener, UringNet, UringStream};
@@ -88,10 +88,10 @@ impl fmt::Display for SetupError {
         if self.io_uring {
             write!(
                 f,
-                "io_uring is unavailable ({}: {}). Kars needs Linux 6.1 or newer with io_uring \
+                "io_uring is unavailable ({}: {}). Columnite needs Linux 6.1 or newer with io_uring \
                  enabled: check the kernel.io_uring_disabled sysctl and, in containers, use a \
                  seccomp profile that allows io_uring_setup, io_uring_enter and \
-                 io_uring_register (docker/seccomp-kars.json)",
+                 io_uring_register (docker/seccomp-columnite.json)",
                 self.step, self.source
             )
         } else {

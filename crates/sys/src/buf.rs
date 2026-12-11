@@ -56,7 +56,7 @@ impl AlignedBuf {
     ///
     /// # Examples
     /// ```
-    /// use kars_sys::buf::{AlignedBuf, ALIGN};
+    /// use columnite_sys::buf::{AlignedBuf, ALIGN};
     /// let b = AlignedBuf::zeroed(100);
     /// assert_eq!(b.capacity(), ALIGN);
     /// assert_eq!(b.as_ptr() as usize % ALIGN, 0);

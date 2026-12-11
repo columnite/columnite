@@ -1,28 +1,28 @@
 # Rule M2: system calls, clocks, randomness, threads and sleeping live only in
-# `kars-sys`. Tooling crates (xtask, karsctl, kars-sim's CLI) opt out explicitly.
+# `columnite-sys`. Tooling crates (xtask, columnitectl, columnite-sim's CLI) opt out explicitly.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
 disallowed-methods = [
-    { path = "std::time::Instant::now", reason = "use kars_sys::Clock (rule M2)" },
-    { path = "std::time::SystemTime::now", reason = "use kars_sys::Clock (rule M2)" },
-    { path = "std::thread::spawn", reason = "use kars_sys::Executor (rule M2)" },
-    { path = "std::thread::sleep", reason = "use kars_sys::Clock::sleep (rule M2)" },
-    { path = "std::fs::read", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::write", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::read_to_string", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::read_dir", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::metadata", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::create_dir_all", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::remove_file", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::rename", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::File::options", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::File::open", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::File::create", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::fs::OpenOptions::open", reason = "use kars_sys::Disk (rule M2)" },
-    { path = "std::net::TcpListener::bind", reason = "use kars_sys::Net (rule M2)" },
-    { path = "std::net::TcpStream::connect", reason = "use kars_sys::Net (rule M2)" },
-    { path = "std::env::var", reason = "configuration flows through kars_base::config (rule M7)" },
+    { path = "std::time::Instant::now", reason = "use columnite_sys::Clock (rule M2)" },
+    { path = "std::time::SystemTime::now", reason = "use columnite_sys::Clock (rule M2)" },
+    { path = "std::thread::spawn", reason = "use columnite_sys::Executor (rule M2)" },
+    { path = "std::thread::sleep", reason = "use columnite_sys::Clock::sleep (rule M2)" },
+    { path = "std::fs::read", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::write", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::read_to_string", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::read_dir", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::metadata", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::create_dir_all", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::remove_file", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::rename", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::File::options", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::File::open", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::File::create", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::fs::OpenOptions::open", reason = "use columnite_sys::Disk (rule M2)" },
+    { path = "std::net::TcpListener::bind", reason = "use columnite_sys::Net (rule M2)" },
+    { path = "std::net::TcpStream::connect", reason = "use columnite_sys::Net (rule M2)" },
+    { path = "std::env::var", reason = "configuration flows through columnite_base::config (rule M7)" },
 ]
 disallowed-types = [
     { path = "std::collections::hash_map::RandomState", reason = "nondeterministic; use a fixed hasher (rule M2)" },

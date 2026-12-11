@@ -3,9 +3,9 @@
 //! Command-line front end.
 //!
 //! ```text
-//! kars-sim crash-durability [--from S] [--seeds N] [--threads T]
-//! kars-sim determinism      [--from S] [--seeds N] [--threads T] [--cross-process K]
-//! kars-sim trace --from S          # prints "<hash> <events>" for one seed
+//! columnite-sim crash-durability [--from S] [--seeds N] [--threads T]
+//! columnite-sim determinism      [--from S] [--seeds N] [--threads T] [--cross-process K]
+//! columnite-sim trace --from S          # prints "<hash> <events>" for one seed
 //! ```
 //!
 //! Failing seeds are printed with a reproduction command and appended to
@@ -37,7 +37,7 @@ pub struct Options {
 }
 
 /// Usage text.
-pub const USAGE: &str = "usage: kars-sim <crash-durability|determinism|trace> [--from S] [--seeds N] \
+pub const USAGE: &str = "usage: columnite-sim <crash-durability|determinism|trace> [--from S] [--seeds N] \
 [--threads T] [--cross-process K] [--record FILE]";
 
 /// Parses arguments (without the program name).
@@ -75,7 +75,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-/// Compares `count` seeds' traces with a child `kars-sim trace` process.
+/// Compares `count` seeds' traces with a child `columnite-sim trace` process.
 fn cross_process(from: u64, count: u64) -> Vec<Failure> {
     let Ok(exe) = std::env::current_exe() else {
         return vec![Failure {
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn failures_are_recorded() {
-        let dir = std::env::temp_dir().join(format!("kars-sim-rec-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("columnite-sim-rec-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("reg.txt");
         std::fs::write(&path, "").unwrap();

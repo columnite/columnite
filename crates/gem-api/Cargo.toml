@@ -1,5 +1,5 @@
 [package]
-name = "kars-gem-api"
+name = "columnite-gem-api"
 description = "Stable gem interface: Rust traits, C ABI header and WIT definition. Self-contained and Apache-2.0 licensed."
 license = "Apache-2.0"
 version.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
-[package.metadata.kars]
+[package.metadata.columnite]
 layer = "L3"
 
 [lints]

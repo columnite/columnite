@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-11
-- **Source:** maintainer decision. Kars has one maintainer, so it cannot find two human
+- **Source:** maintainer decision. Columnite has one maintainer, so it cannot find two human
   reviewers for every agent-written change to `unsafe` code, persistent formats or transaction
   logic.
 
@@ -11,7 +11,7 @@
 Rule S4 required two human reviews for agent PRs that touch a persistent format, `unsafe` code
 or transaction logic. The project has a single maintainer and no second human reviewer, so the
 rule could never be met. Such a rule ends up either bypassed silently, which the rules forbid, or
-blocking the work forever. The `unsafe` code in `kars-sys` has waited on it since Phase 0.
+blocking the work forever. The `unsafe` code in `columnite-sys` has waited on it since Phase 0.
 
 The two reviews exist to bring in two looks that are independent of the author and of each
 other, from reviewers who try to break the change. Two AI reviews can serve that purpose, but
@@ -93,7 +93,7 @@ the [prompt](../review/unsafe-review-prompt.md) apply them to `unsafe` code. The
 
 ## Consequences
 
-- The `unsafe` code in `kars-sys` can be signed off without a second human, which closes the S4
+- The `unsafe` code in `columnite-sys` can be signed off without a second human, which closes the S4
   item on the Phase 0 gate's open list.
 - The guarantee is weaker than two expert humans. Two models can share a misconception about
   io_uring or the Rust memory model. The mitigations are:

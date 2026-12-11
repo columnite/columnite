@@ -35,4 +35,4 @@ RUN cd /tmp/toolchain && rustup toolchain install
 
 WORKDIR /work
 ENV CARGO_TARGET_DIR=/target \
-    KARS_TEST_DIR=/target/kars-test
+    COLUMNITE_TEST_DIR=/target/columnite-test

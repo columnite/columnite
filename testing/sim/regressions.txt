@@ -1,4 +1,4 @@
 # Failing simulation seeds (rule T2). One per line:
 #   <scenario> seed=<u64> ops=<n> rng=<RNG_VERSION>
-# Every entry is replayed by `cargo test -p kars-sim`; entries are never
+# Every entry is replayed by `cargo test -p columnite-sim`; entries are never
 # removed, only fixed.

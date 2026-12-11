@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use kars_base::error::{SqlError, SqlState};
+use columnite_base::error::{SqlError, SqlState};
 
 /// Error from a [`crate::Disk`], [`crate::Net`] or runtime operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +85,7 @@ impl SqlError for SysError {
         match self {
             Self::NoSpace => Some("free disk space or move the data directory"),
             Self::Unsupported(_) => Some(
-                "Kars needs io_uring: check the kernel.io_uring_disabled sysctl and the container seccomp profile",
+                "Columnite needs io_uring: check the kernel.io_uring_disabled sysctl and the container seccomp profile",
             ),
             _ => None,
         }

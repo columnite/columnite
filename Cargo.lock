@@ -130,6 +130,228 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "columnite-base"
+version = "0.0.1"
+dependencies = [
+ "criterion",
+ "loom",
+ "proptest",
+]
+
+[[package]]
+name = "columnite-binder"
+version = "0.0.1"
+dependencies = [
+ "columnite-catalog",
+ "columnite-parser",
+ "columnite-plan",
+]
+
+[[package]]
+name = "columnite-btree"
+version = "0.0.1"
+dependencies = [
+ "columnite-buffer",
+ "columnite-types",
+ "columnite-wal",
+]
+
+[[package]]
+name = "columnite-buffer"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "columnite-sys",
+]
+
+[[package]]
+name = "columnite-catalog"
+version = "0.0.1"
+dependencies = [
+ "columnite-storage",
+]
+
+[[package]]
+name = "columnite-cold"
+version = "0.0.1"
+dependencies = [
+ "columnite-encoding",
+ "columnite-sys",
+ "columnite-types",
+]
+
+[[package]]
+name = "columnite-embedded"
+version = "0.0.1"
+dependencies = [
+ "columnite-gem-host",
+ "columnite-session",
+]
+
+[[package]]
+name = "columnite-encoding"
+version = "0.0.1"
+dependencies = [
+ "columnite-types",
+]
+
+[[package]]
+name = "columnite-exec"
+version = "0.0.1"
+dependencies = [
+ "columnite-functions",
+ "columnite-plan",
+ "columnite-storage",
+ "columnite-sys",
+]
+
+[[package]]
+name = "columnite-functions"
+version = "0.0.1"
+dependencies = [
+ "columnite-types",
+]
+
+[[package]]
+name = "columnite-gem-api"
+version = "0.0.1"
+
+[[package]]
+name = "columnite-gem-host"
+version = "0.0.1"
+dependencies = [
+ "columnite-gem-api",
+ "columnite-plan",
+ "columnite-session",
+ "columnite-types",
+]
+
+[[package]]
+name = "columnite-hot"
+version = "0.0.1"
+dependencies = [
+ "columnite-buffer",
+ "columnite-types",
+ "columnite-wal",
+]
+
+[[package]]
+name = "columnite-http"
+version = "0.0.1"
+dependencies = [
+ "columnite-gem-host",
+ "columnite-session",
+]
+
+[[package]]
+name = "columnite-optimizer"
+version = "0.0.1"
+dependencies = [
+ "columnite-catalog",
+ "columnite-plan",
+]
+
+[[package]]
+name = "columnite-parser"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+]
+
+[[package]]
+name = "columnite-pgwire"
+version = "0.0.1"
+dependencies = [
+ "columnite-session",
+]
+
+[[package]]
+name = "columnite-plan"
+version = "0.0.1"
+dependencies = [
+ "columnite-types",
+]
+
+[[package]]
+name = "columnite-server"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "columnite-gem-host",
+ "columnite-http",
+ "columnite-pgwire",
+ "columnite-session",
+ "columnite-sys",
+]
+
+[[package]]
+name = "columnite-session"
+version = "0.0.1"
+dependencies = [
+ "columnite-binder",
+ "columnite-exec",
+ "columnite-optimizer",
+]
+
+[[package]]
+name = "columnite-sim"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "columnite-sys",
+]
+
+[[package]]
+name = "columnite-storage"
+version = "0.0.1"
+dependencies = [
+ "columnite-btree",
+ "columnite-cold",
+ "columnite-hot",
+ "columnite-txn",
+]
+
+[[package]]
+name = "columnite-sys"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "io-uring",
+ "libc",
+ "proptest",
+]
+
+[[package]]
+name = "columnite-txn"
+version = "0.0.1"
+dependencies = [
+ "columnite-types",
+ "columnite-wal",
+]
+
+[[package]]
+name = "columnite-types"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+]
+
+[[package]]
+name = "columnite-wal"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "columnite-sys",
+]
+
+[[package]]
+name = "columnitectl"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+]
+
+[[package]]
 name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -255,228 +477,6 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
-
-[[package]]
-name = "kars-base"
-version = "0.0.1"
-dependencies = [
- "criterion",
- "loom",
- "proptest",
-]
-
-[[package]]
-name = "kars-binder"
-version = "0.0.1"
-dependencies = [
- "kars-catalog",
- "kars-parser",
- "kars-plan",
-]
-
-[[package]]
-name = "kars-btree"
-version = "0.0.1"
-dependencies = [
- "kars-buffer",
- "kars-types",
- "kars-wal",
-]
-
-[[package]]
-name = "kars-buffer"
-version = "0.0.1"
-dependencies = [
- "kars-base",
- "kars-sys",
-]
-
-[[package]]
-name = "kars-catalog"
-version = "0.0.1"
-dependencies = [
- "kars-storage",
-]
-
-[[package]]
-name = "kars-cold"
-version = "0.0.1"
-dependencies = [
- "kars-encoding",
- "kars-sys",
- "kars-types",
-]
-
-[[package]]
-name = "kars-embedded"
-version = "0.0.1"
-dependencies = [
- "kars-gem-host",
- "kars-session",
-]
-
-[[package]]
-name = "kars-encoding"
-version = "0.0.1"
-dependencies = [
- "kars-types",
-]
-
-[[package]]
-name = "kars-exec"
-version = "0.0.1"
-dependencies = [
- "kars-functions",
- "kars-plan",
- "kars-storage",
- "kars-sys",
-]
-
-[[package]]
-name = "kars-functions"
-version = "0.0.1"
-dependencies = [
- "kars-types",
-]
-
-[[package]]
-name = "kars-gem-api"
-version = "0.0.1"
-
-[[package]]
-name = "kars-gem-host"
-version = "0.0.1"
-dependencies = [
- "kars-gem-api",
- "kars-plan",
- "kars-session",
- "kars-types",
-]
-
-[[package]]
-name = "kars-hot"
-version = "0.0.1"
-dependencies = [
- "kars-buffer",
- "kars-types",
- "kars-wal",
-]
-
-[[package]]
-name = "kars-http"
-version = "0.0.1"
-dependencies = [
- "kars-gem-host",
- "kars-session",
-]
-
-[[package]]
-name = "kars-optimizer"
-version = "0.0.1"
-dependencies = [
- "kars-catalog",
- "kars-plan",
-]
-
-[[package]]
-name = "kars-parser"
-version = "0.0.1"
-dependencies = [
- "kars-base",
-]
-
-[[package]]
-name = "kars-pgwire"
-version = "0.0.1"
-dependencies = [
- "kars-session",
-]
-
-[[package]]
-name = "kars-plan"
-version = "0.0.1"
-dependencies = [
- "kars-types",
-]
-
-[[package]]
-name = "kars-server"
-version = "0.0.1"
-dependencies = [
- "kars-base",
- "kars-gem-host",
- "kars-http",
- "kars-pgwire",
- "kars-session",
- "kars-sys",
-]
-
-[[package]]
-name = "kars-session"
-version = "0.0.1"
-dependencies = [
- "kars-binder",
- "kars-exec",
- "kars-optimizer",
-]
-
-[[package]]
-name = "kars-sim"
-version = "0.0.1"
-dependencies = [
- "kars-base",
- "kars-sys",
-]
-
-[[package]]
-name = "kars-storage"
-version = "0.0.1"
-dependencies = [
- "kars-btree",
- "kars-cold",
- "kars-hot",
- "kars-txn",
-]
-
-[[package]]
-name = "kars-sys"
-version = "0.0.1"
-dependencies = [
- "io-uring",
- "kars-base",
- "libc",
- "proptest",
-]
-
-[[package]]
-name = "kars-txn"
-version = "0.0.1"
-dependencies = [
- "kars-types",
- "kars-wal",
-]
-
-[[package]]
-name = "kars-types"
-version = "0.0.1"
-dependencies = [
- "kars-base",
-]
-
-[[package]]
-name = "kars-wal"
-version = "0.0.1"
-dependencies = [
- "kars-base",
- "kars-sys",
-]
-
-[[package]]
-name = "karsctl"
-version = "0.0.1"
-dependencies = [
- "kars-base",
-]
 
 [[package]]
 name = "lazy_static"

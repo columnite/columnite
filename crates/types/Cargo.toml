@@ -1,5 +1,5 @@
 [package]
-name = "kars-types"
+name = "columnite-types"
 description = "SQL types, Datum, Vector, schemas and order-preserving key encoding."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -8,11 +8,11 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
-[package.metadata.kars]
+[package.metadata.columnite]
 layer = "L0"
 
 [lints]
 workspace = true
 
 [dependencies]
-kars-base = { workspace = true }
+columnite-base = { workspace = true }

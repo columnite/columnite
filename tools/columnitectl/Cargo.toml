@@ -1,6 +1,6 @@
 [package]
-name = "karsctl"
-description = "Kars administration tool: configuration checks now; dump, backup and gem management later."
+name = "columnitectl"
+description = "Columnite administration tool: configuration checks now; dump, backup and gem management later."
 license = "AGPL-3.0-only"
 version.workspace = true
 edition.workspace = true
@@ -12,4 +12,4 @@ publish = false
 workspace = true
 
 [dependencies]
-kars-base = { workspace = true }
+columnite-base = { workspace = true }

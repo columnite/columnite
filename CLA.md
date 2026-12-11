@@ -1,9 +1,9 @@
-# Kars Individual Contributor License Agreement
+# Columnite Individual Contributor License Agreement
 
 Adapted from the Apache Software Foundation Individual Contributor License Agreement V2.2.
-The changes: "the Foundation" is replaced by "the Kars Maintainers", the nonprofit clause and
+The changes: "the Foundation" is replaced by "the Columnite Maintainers", the nonprofit clause and
 the postal signing procedure are removed, and the agreement is accepted on the pull request.
-Why Kars asks for a CLA is explained in the license model section of
+Why Columnite asks for a CLA is explained in the license model section of
 [Architecture and rules](docs/design/02-architecture-and-rules.md).
 
 **How to sign:** on your first pull request, the CLA bot asks you to post the comment
@@ -12,11 +12,11 @@ account and the date.
 
 ---
 
-Thank you for your interest in Kars. To clarify the intellectual property license granted
-with Contributions from any person or entity, the Kars Maintainers (the "Maintainers") must
+Thank you for your interest in Columnite. To clarify the intellectual property license granted
+with Contributions from any person or entity, the Columnite Maintainers (the "Maintainers") must
 have on record an agreement from each Contributor, indicating agreement with the license
 terms below. This agreement is for your protection as a Contributor as well as the
-protection of the Maintainers and the users of Kars. It does not change your rights to use
+protection of the Maintainers and the users of Columnite. It does not change your rights to use
 your own Contributions for any other purpose.
 
 You accept and agree to the following terms and conditions for Your Contributions (present
@@ -37,7 +37,7 @@ title, and interest in and to Your Contributions.
 
    "Contribution" shall mean any original work of authorship, including any modifications
    or additions to an existing work, that is intentionally submitted by You to the
-   Maintainers for inclusion in, or documentation of, Kars or any of the products owned or
+   Maintainers for inclusion in, or documentation of, Columnite or any of the products owned or
    managed by the Maintainers (the "Work"). For the purposes of this definition,
    "submitted" means any form of electronic, verbal, or written communication sent to the
    Maintainers or their representatives, including but not limited to communication on

@@ -6,7 +6,7 @@
 
 ## Context
 
-Platform is one of the ten decisions that shape the rest of the architecture of Kars.
+Platform is one of the ten decisions that shape the rest of the architecture of Columnite.
 
 ## Decision
 

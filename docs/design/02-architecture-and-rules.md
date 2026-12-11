@@ -2,7 +2,7 @@
 
 > Translated from the Turkish original: [tr/02-kod-mimarisi-ve-kurallar.md](tr/02-kod-mimarisi-ve-kurallar.md).
 
-This tab defines Kars's code structure, its persistent formats and the rules to follow. Crates carry the `kars-` prefix; the server binary is named `kars` and the administration tool is named `karsctl`.
+This tab defines Columnite's code structure, its persistent formats and the rules to follow. Crates carry the `columnite-` prefix; the server binary is named `columnite` and the administration tool is named `columnitectl`.
 
 ## Settled decisions
 
@@ -18,7 +18,7 @@ The ten decisions below determine the rest of the architecture. K1–K3, K9 and 
 | K6 | Vector format | Its own `Vector` types internally, layout-compatible with Arrow. At the boundaries (gems, Parquet, export) the Arrow C Data Interface. | Gems and external tools see a standard format; the core does not depend on the Arrow library. |
 | K7 | Distribution | Single node. Replicas via WAL streaming in Phase 7. Sharding is out of scope. | No distributed transaction complexity. |
 | K8 | GUI and pay-as-you-go service | Both after 1.0. Already in the core: per-query resource metering, the `sys` schema, the management HTTP API, per-database quotas. | The service and the GUI do not require patching the core later. |
-| K9 | License | Server core and official gems AGPL-3.0. Drivers, client SDKs, the gem interface and the gem SDK Apache-2.0. Control plane closed source. | A user who installs it on their own server is not affected. Anyone who modifies Kars and offers it as a service publishes their changes. Embedding it in a closed-source application requires a commercial license. |
+| K9 | License | Server core and official gems AGPL-3.0. Drivers, client SDKs, the gem interface and the gem SDK Apache-2.0. Control plane closed source. | A user who installs it on their own server is not affected. Anyone who modifies Columnite and offers it as a service publishes their changes. Embedding it in a closed-source application requires a commercial license. |
 | K10 | Object storage | AWS S3, Cloudflare R2 and Google Cloud Storage are supported through the S3-compatible API. Three uses: external files, backup and WAL archive, cold tier. Azure Blob Storage after 1.0. | Hot data and the WAL stay local. The S3 client is written by hand, because the off-the-shelf libraries depend on tokio. |
 
 The model for K1 is Spanner's PostgreSQL interface. Google's documentation states plainly that this interface offers PostgreSQL-compatible schemas, types, queries and clients, but does not support all PostgreSQL features, and that migrating an existing application will most likely require rework ([Spanner PostgreSQL interface](https://docs.cloud.google.com/spanner/docs/postgresql-interface)). This project makes the same promise: your driver works, your application does not port over unchanged.
@@ -43,7 +43,7 @@ flowchart TB
     style L0 fill:#e3eefb,stroke:#2a74d5
 ```
 
-The highlighted bottom layer carries the project's testability: everything that touches the operating system sits behind `kars-sys` and is replaced with a fake implementation in simulation.
+The highlighted bottom layer carries the project's testability: everything that touches the operating system sits behind `columnite-sys` and is replaced with a fake implementation in simulation.
 
 ```
 /
@@ -57,7 +57,7 @@ The highlighted bottom layer carries the project's testability: everything that 
 │  ├─ sqltest/             # sqllogictest and differential runner
 │  ├─ bench/               # TPC-C, ClickBench, CH-benCHmark, YCSB drivers
 │  └─ fuzz/                # cargo-fuzz targets
-├─ tools/karsctl/            # administration tool: check, dump, backup, gem
+├─ tools/columnitectl/            # administration tool: check, dump, backup, gem
 ├─ xtask/                  # layer checking, lint, release tasks
 └─ docs/
    ├─ adr/                 # architecture decision records
@@ -67,31 +67,31 @@ The highlighted bottom layer carries the project's testability: everything that 
 
 | Crate | Layer | Responsibility | May depend on |
 | --- | --- | --- | --- |
-| `kars-base` | L0 | Identifier types (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), error skeleton, configuration, memory budget, CRC32C, metric counters. Does no I/O. | none |
-| `kars-sys` | L0 | `Clock`, `Rng`, `Disk`, `Net`, `Executor` interfaces; `uring` and `sim` backends. The only crate allowed to make system calls. The object storage interface and the S3-compatible client also live here. | base |
-| `kars-types` | L0 | SQL types, `Datum`, `Vector`, schema, sortable key encoding | base |
-| `kars-buffer` | L1 | Page pool, optimistic latch, eviction, read-ahead, logical-to-physical page mapping | base, sys |
-| `kars-wal` | L1 | Log record format, group commit, segments, checkpoint record | base, sys |
-| `kars-btree` | L1 | B+tree, optimistic lock coupling, range scan | buffer, wal, types |
-| `kars-encoding` | L1 | Column encodings and SIMD decoders | types |
-| `kars-hot` | L1 | PAX-layout hot row pages, overflow pages | buffer, wal, types |
-| `kars-cold` | L1 | Immutable column blocks, zone map, delete bitmap | sys, encoding, types |
-| `kars-txn` | L1 | Timestamps, version chains, visibility, commit, GC, lock waiting | wal, types |
-| `kars-storage` | L1 | Table interface: row ID tree, hot and cold stores, indexes, freezer, recovery and checkpoint management | btree, hot, cold, txn |
-| `kars-catalog` | L1 | Schema objects, system tables, transactional DDL | storage |
-| `kars-parser` | L2 | sqlparser-rs wrapper and dialect filter | base |
-| `kars-plan` | L2 | Logical plan, physical plan and expression intermediate representation | types |
-| `kars-binder` | L2 | Name resolution, type checking | parser, plan, catalog |
-| `kars-optimizer` | L2 | Rewrite rules, cost model, join ordering, statistics | plan, catalog |
-| `kars-functions` | L2 | Built-in scalar and aggregate functions; function registry | types |
-| `kars-exec` | L2 | OLTP fast path, vectorized operators, pipelines, morsel scheduler | plan, functions, storage, sys |
-| `kars-session` | L3 | Session, prepared statements, plan cache, transaction control, settings, authorization | binder, optimizer, exec |
-| `kars-gem-api` | L3 | Gem interface: Rust traits, C ABI header, WIT definition. Versioned with semver. Apache-2.0 licensed and self-contained. | none (may not depend on core crates) |
-| `kars-gem-host` | L3 | Gem registry, loader, Wasmtime, permission checks | gem-api, session, types, plan |
-| `kars-pgwire` | L4 | Protocol v3, TLS, SCRAM, type OID mapping, COPY | session |
-| `kars-http` | L4 | Management API, metrics and health endpoints; WebSocket later | session, gem-host |
-| `kars-embedded` | L4 | In-process library surface | session, gem-host |
-| `kars-server` | L4 | Executable binary: configuration, startup, recovery order, signals | all |
+| `columnite-base` | L0 | Identifier types (`TableId`, `RowId`, `Lsn`, `TxnId`, `Ts`), error skeleton, configuration, memory budget, CRC32C, metric counters. Does no I/O. | none |
+| `columnite-sys` | L0 | `Clock`, `Rng`, `Disk`, `Net`, `Executor` interfaces; `uring` and `sim` backends. The only crate allowed to make system calls. The object storage interface and the S3-compatible client also live here. | base |
+| `columnite-types` | L0 | SQL types, `Datum`, `Vector`, schema, sortable key encoding | base |
+| `columnite-buffer` | L1 | Page pool, optimistic latch, eviction, read-ahead, logical-to-physical page mapping | base, sys |
+| `columnite-wal` | L1 | Log record format, group commit, segments, checkpoint record | base, sys |
+| `columnite-btree` | L1 | B+tree, optimistic lock coupling, range scan | buffer, wal, types |
+| `columnite-encoding` | L1 | Column encodings and SIMD decoders | types |
+| `columnite-hot` | L1 | PAX-layout hot row pages, overflow pages | buffer, wal, types |
+| `columnite-cold` | L1 | Immutable column blocks, zone map, delete bitmap | sys, encoding, types |
+| `columnite-txn` | L1 | Timestamps, version chains, visibility, commit, GC, lock waiting | wal, types |
+| `columnite-storage` | L1 | Table interface: row ID tree, hot and cold stores, indexes, freezer, recovery and checkpoint management | btree, hot, cold, txn |
+| `columnite-catalog` | L1 | Schema objects, system tables, transactional DDL | storage |
+| `columnite-parser` | L2 | sqlparser-rs wrapper and dialect filter | base |
+| `columnite-plan` | L2 | Logical plan, physical plan and expression intermediate representation | types |
+| `columnite-binder` | L2 | Name resolution, type checking | parser, plan, catalog |
+| `columnite-optimizer` | L2 | Rewrite rules, cost model, join ordering, statistics | plan, catalog |
+| `columnite-functions` | L2 | Built-in scalar and aggregate functions; function registry | types |
+| `columnite-exec` | L2 | OLTP fast path, vectorized operators, pipelines, morsel scheduler | plan, functions, storage, sys |
+| `columnite-session` | L3 | Session, prepared statements, plan cache, transaction control, settings, authorization | binder, optimizer, exec |
+| `columnite-gem-api` | L3 | Gem interface: Rust traits, C ABI header, WIT definition. Versioned with semver. Apache-2.0 licensed and self-contained. | none (may not depend on core crates) |
+| `columnite-gem-host` | L3 | Gem registry, loader, Wasmtime, permission checks | gem-api, session, types, plan |
+| `columnite-pgwire` | L4 | Protocol v3, TLS, SCRAM, type OID mapping, COPY | session |
+| `columnite-http` | L4 | Management API, metrics and health endpoints; WebSocket later | session, gem-host |
+| `columnite-embedded` | L4 | In-process library surface | session, gem-host |
+| `columnite-server` | L4 | Executable binary: configuration, startup, recovery order, signals | all |
 
 External dependencies are deliberately few: sqlparser-rs (parsing), rustls (TLS), wasmtime (gem sandbox), io-uring (kernel interface), a memory allocator, and parquet in the analytics gem. The protocol layer is written by hand, because the off-the-shelf pgwire crate depends on tokio and conflicts with K5.
 
@@ -119,7 +119,7 @@ The server is a single process and runs as many worker threads as there are core
 **Simulation.** In the `sim` backend the same code runs on a single thread with a seeded scheduler; task order, I/O completion times and faults are derived from the seed. Real multi-threaded races are not caught this way; primitives such as latches, queues and counters are additionally tested with shuttle and loom.
 
 ```rust
-// kars-sys: the only surface through which the core sees the outside world (summary)
+// columnite-sys: the only surface through which the core sees the outside world (summary)
 pub trait Disk {
     async fn open(&self, path: &Path, opts: OpenOptions) -> Result<FileId>;
     async fn read_at(&self, f: FileId, off: u64, buf: AlignedBuf) -> (Result<usize>, AlignedBuf);
@@ -200,7 +200,7 @@ The mini vector layout does two jobs at once: a scan hands the 1,024-row chunks 
 
 ## Storage engine
 
-A table consists of four parts: the row ID tree, hot row pages, cold column blocks and secondary indexes. `kars-storage` combines them behind a single table interface.
+A table consists of four parts: the row ID tree, hot row pages, cold column blocks and secondary indexes. `columnite-storage` combines them behind a single table interface.
 
 **Row ID (RowId).** Every row gets a 64-bit ID that increases monotonically within the table. The ID is fixed for the lifetime of the row and contains no physical location. A new ID means new data; this gives the hot/cold split for free.
 
@@ -246,7 +246,7 @@ pub struct ScanRequest {
 
 ## Object storage
 
-Kars uses S3-compatible object storage for three jobs: reading and writing external files, taking backups, and moving cold data to cheap storage. Hot data and the WAL always stay on local disk.
+Columnite uses S3-compatible object storage for three jobs: reading and writing external files, taking backups, and moving cold data to cheap storage. Hot data and the WAL always stay on local disk.
 
 | Use | What it does | Phase |
 | --- | --- | --- |
@@ -266,7 +266,7 @@ Kars uses S3-compatible object storage for three jobs: reading and writing exter
 -- syntax draft
 CREATE STORAGE archive TYPE s3
   ENDPOINT 'https://<account>.r2.cloudflarestorage.com'
-  BUCKET 'kars-cold'
+  BUCKET 'columnite-cold'
   CREDENTIALS (access_key = '...', secret_key = '...');
 
 SELECT count(*) FROM read_parquet('archive://events/2027/*.parquet');
@@ -276,7 +276,7 @@ ALTER TABLE events SET (cold_storage = 'archive', tier_after = '30 days');
 
 **Design rules**
 
-1. **Interface.** The `ObjectStore` interface lives in `kars-sys`: range read, write, multipart upload, delete, list, metadata query. The client is written by hand (SigV4 signing, retries); the off-the-shelf `object_store` crate and the AWS SDK depend on tokio and therefore violate rule M9.
+1. **Interface.** The `ObjectStore` interface lives in `columnite-sys`: range read, write, multipart upload, delete, list, metadata query. The client is written by hand (SigV4 signing, retries); the off-the-shelf `object_store` crate and the AWS SDK depend on tokio and therefore violate rule M9.
 2. **Credentials.** Keys are stored encrypted in the catalog and are never shown in any `sys` view. Using a storage connection requires role-based permission.
 3. **Write order in the cold tier.** The block is uploaded first and its checksum verified; only after that does a single WAL record make the row ID tree point to the remote block. It is the same rule as local freezing.
 4. **Indexes stay local.** Block indexes and zone maps are kept on local disk. Pruning runs without making remote requests; only the needed column chunks are fetched with range requests.
@@ -382,7 +382,7 @@ If the estimate turns out wrong, the fast path stops once it exceeds the row thr
 **Single function kernel.** Every built-in function is defined once, over a single value. A macro generates both the row entry point and the vector loop from this definition. This way overflow, null and rounding behavior cannot diverge between the two paths.
 
 ```rust
-// kars-functions: one definition, two entry points
+// columnite-functions: one definition, two entry points
 scalar_fn! {
     name: "add", args: (a: i64, b: i64) -> i64,
     null: propagate,
@@ -494,7 +494,7 @@ impl MemoryReservation {
 A gem adds capabilities to the core only through the `Registry`; it cannot access the core's internal structures directly.
 
 ```rust
-// kars-gem-api (summary)
+// columnite-gem-api (summary)
 pub trait Gem: Send + Sync {
     fn manifest(&self) -> &GemManifest;   // name, version, api version, requested permissions
     fn register(&self, reg: &mut Registry) -> Result<()>;
@@ -532,7 +532,7 @@ impl Registry {
 
 **WASM limits.** File and network access are off by default. Every call has a fuel and time limit, and every gem has a memory quota. A call that exceeds its limit only brings down its own query.
 
-**Versioning.** `kars-gem-api` follows semver. The server supports the current and the previous major version of the interface. The WASM interface is published as a WIT world; the native interface is a C header file and is frozen at 1.0.
+**Versioning.** `columnite-gem-api` follows semver. The server supports the current and the previous major version of the interface. The WASM interface is published as a WIT world; the native interface is a C header file and is frozen at 1.0.
 
 ### analytics gem (Phase 5)
 
@@ -595,11 +595,11 @@ The GUI and the pay-as-you-go service are deferred to after 1.0, but the four co
 
 **Separate repositories.** The GUI and the control plane do not go into the core repository. They use only the four contracts above; a GUI that binds to the core's internal API breaks with every change to the core.
 
-**License model (K9).** The server is AGPL-3.0, its surroundings Apache-2.0, the control plane closed source. Goal: anyone can download and install Kars like Postgres, applications and gems can connect without license concerns, and the managed service's differentiation stays in the control plane.
+**License model (K9).** The server is AGPL-3.0, its surroundings Apache-2.0, the control plane closed source. Goal: anyone can download and install Columnite like Postgres, applications and gems can connect without license concerns, and the managed service's differentiation stays in the control plane.
 
 | Component | License | Location |
 | --- | --- | --- |
-| Server core (24 crates other than `kars-gem-api`) and official gems | AGPL-3.0 | `crates/`, `gems/` |
+| Server core (24 crates other than `columnite-gem-api`) and official gems | AGPL-3.0 | `crates/`, `gems/` |
 | Gem interface and gem SDK | Apache-2.0 | `crates/gem-api/`, `sdk/gem/` |
 | Drivers and client SDKs (including realtime clients) | Apache-2.0 | Separate repositories |
 | Protocol, format and SQL documents | Apache-2.0 | `docs/` |
@@ -608,7 +608,7 @@ The GUI and the pay-as-you-go service are deferred to after 1.0, but the four co
 
 Rules this model brings to the codebase:
 
-1. `kars-gem-api` may not depend on any core crate. It defines its own stable types and Arrow C Data Interface structures; translation to core types happens inside `kars-gem-host`. Otherwise Apache-licensed gems would be linked to AGPL code. `xtask check-layers` checks this.
+1. `columnite-gem-api` may not depend on any core crate. It defines its own stable types and Arrow C Data Interface structures; translation to core types happens inside `columnite-gem-host`. Otherwise Apache-licensed gems would be linked to AGPL code. `xtask check-layers` checks this.
 2. An explicit exception is added to the license file stating that gems working through the gem interface are not considered derivative works.
 3. Every source file carries an SPDX license header; CI rejects files missing the header.
 4. `cargo-deny` rejects dependencies with licenses incompatible with AGPL-3.0.
@@ -626,7 +626,7 @@ Most rules are enforced by tooling; a rule that cannot be enforced by tooling is
 | No | Rule | How it is enforced |
 | --- | --- | --- |
 | M1 | Dependencies only go to the same or a lower layer. | `xtask check-layers`, CI |
-| M2 | System calls, clocks, randomness, threads and sleep are used only inside `kars-sys`. | clippy `disallowed_methods` and `disallowed_types` |
+| M2 | System calls, clocks, randomness, threads and sleep are used only inside `columnite-sys`. | clippy `disallowed_methods` and `disallowed_types` |
 | M3 | Operators' compute code does no I/O; I/O happens only in the source, sink and index lookup stages. | Operator trait is synchronous; review |
 | M4 | Every SQL function has a single definition; row and vector entry points are generated from it. | No registration accepted outside `scalar_fn!` |
 | M5 | Every persistent format carries a version number and a checksum and is documented under `docs/format/`. | A format change does not merge without a migration test |
@@ -639,7 +639,7 @@ Most rules are enforced by tooling; a rule that cannot be enforced by tooling is
 
 | No | Rule |
 | --- | --- |
-| C1 | `unsafe` is allowed only in `kars-sys`, `kars-buffer`, the `kars-encoding` and `kars-exec` kernels, and `kars-gem-host`. Other crates carry `#![forbid(unsafe_code)]`. |
+| C1 | `unsafe` is allowed only in `columnite-sys`, `columnite-buffer`, the `columnite-encoding` and `columnite-exec` kernels, and `columnite-gem-host`. Other crates carry `#![forbid(unsafe_code)]`. |
 | C2 | Above every `unsafe` block there is a `// SAFETY:` comment explaining why it is safe, and a test that runs it under Miri. |
 | C3 | Every error arising from user input or the environment is returned via `Result`. `unwrap` and `expect` are forbidden in production code. |
 | C4 | A violation of an internal invariant stops the process with `assert!` (`panic = abort`). Continuing with corrupted state is worse than data loss; recovery is the most tested path. Expensive checks become `debug_assert!`. |

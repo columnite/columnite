@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use kars_base::hash::mix;
+use columnite_base::hash::mix;
 
 use super::SimConfig;
 use crate::rng::{Rng, Xoshiro256};

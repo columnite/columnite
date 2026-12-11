@@ -6,7 +6,7 @@
 
 ## Context
 
-GUI and pay-as-you-go service is one of the ten decisions that shape the rest of the architecture of Kars.
+GUI and pay-as-you-go service is one of the ten decisions that shape the rest of the architecture of Columnite.
 
 ## Decision
 
