@@ -796,6 +796,134 @@ mod tests {
     /// See `checksum_test_vector`.
     const TEST_VECTOR: u32 = 0x2C4C_B751;
 
+    // ---- From the S4 lens A review (adversarial), ported to PageCodec ----
+
+    /// Every single-bit flip of a sealed page, exhaustively (not sampled),
+    /// plus every 32-bit burst at a 4-byte stride and every 512-byte sector
+    /// replaced by zeros or by the matching sector of an older version (a
+    /// torn write).
+    #[test]
+    fn exhaustive_flips_bursts_and_torn_sectors() {
+        let h = sample();
+        let p = sealed(&h);
+        assert_eq!(codec().verify(SLOT, &p, h.page_id), Ok(h));
+        for bit in 0..PAGE_SIZE * 8 {
+            let mut q = p.clone();
+            q[bit / 8] ^= 1 << (bit % 8);
+            assert!(
+                codec().verify(SLOT, &q, h.page_id).is_err(),
+                "bit {bit} undetected"
+            );
+        }
+        for at in (0..PAGE_SIZE - 4).step_by(4) {
+            let mut q = p.clone();
+            q[at..at + 4].iter_mut().for_each(|b| *b ^= 0xFF);
+            assert!(
+                codec().verify(SLOT, &q, h.page_id).is_err(),
+                "burst at {at}"
+            );
+        }
+        let mut old_h = h;
+        old_h.page_lsn = Lsn::new(1);
+        let mut old = sealed(&old_h);
+        old[HEADER_SIZE..]
+            .iter_mut()
+            .for_each(|b| *b = b.wrapping_add(1));
+        codec().seal(SLOT, &mut old);
+        for sector in 0..PAGE_SIZE / 512 {
+            let r = sector * 512..(sector + 1) * 512;
+            let mut zero = p.clone();
+            zero[r.clone()].fill(0);
+            assert!(
+                codec().verify(SLOT, &zero, h.page_id).is_err(),
+                "zero sector {sector}"
+            );
+            if old[r.clone()] != p[r.clone()] {
+                let mut torn = p.clone();
+                torn[r.clone()].copy_from_slice(&old[r]);
+                assert!(
+                    codec().verify(SLOT, &torn, h.page_id).is_err(),
+                    "torn {sector}"
+                );
+            }
+        }
+    }
+
+    /// A page sealed for one logical ID and found in the slot of another is
+    /// refused, for neighbouring and far IDs.
+    #[test]
+    fn misdirected_write_is_refused() {
+        for (written, read) in [
+            (1u64, 2u64),
+            (2, 1),
+            (7, 7 | 1 << 63),
+            (0, 1),
+            (u64::MAX, 0),
+        ] {
+            let mut h = sample();
+            h.page_id = PageId::new(written);
+            let p = sealed(&h);
+            assert_eq!(
+                codec().verify(SLOT, &p, PageId::new(read)),
+                Err(PageError::WrongPage {
+                    expected: PageId::new(read),
+                    found: PageId::new(written)
+                })
+            );
+        }
+    }
+
+    /// Question 5: a page of another database (another cluster ID) with the
+    /// same logical page ID, e.g. the system root (logical page 1) that every
+    /// database has, landing in this database's slot through a misdirected
+    /// write or a mixed-up restore. Refused since the checksum is seeded with
+    /// the cluster ID (it was accepted before).
+    #[test]
+    fn page_of_another_database_is_refused() {
+        // Database A and database B each have a system root, logical page 1,
+        // with different contents.
+        let mut root_a = PageHeader::new(PageType::SystemRoot, PageId::new(1), Owner::SYSTEM);
+        root_a.page_lsn = Lsn::new(100);
+        let mut root_b = root_a;
+        root_b.page_lsn = Lsn::new(900);
+        let mut page_b = vec![0u8; PAGE_SIZE];
+        root_b.write_to(&mut page_b);
+        page_b[HEADER_SIZE..HEADER_SIZE + 8].copy_from_slice(b"B's data");
+        PageCodec::new(*b"another-databas!").seal(SLOT, &mut page_b);
+        // Database A reads logical page 1 and finds B's page in the slot.
+        assert!(
+            codec().verify(SLOT, &page_b, root_a.page_id).is_err(),
+            "a page of another database was accepted: {:?}",
+            codec().verify(SLOT, &page_b, root_a.page_id)
+        );
+    }
+
+    /// Every bit flip in the file header's 36 covered bytes is refused.
+    #[test]
+    fn file_header_every_bit_flip() {
+        let slot = FileHeader {
+            cluster_id: [0x5A; 16],
+        }
+        .encode();
+        for bit in 0..FILE_HEADER_LEN * 8 {
+            let mut bad = slot.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(FileHeader::decode(&bad).is_err(), "bit {bit}");
+        }
+    }
+
+    /// The specification says bytes 36..16384 of slot 0 are zero; they are
+    /// not covered by the checksum, so they are checked.
+    #[test]
+    fn file_header_padding_must_be_zero() {
+        let mut slot = FileHeader {
+            cluster_id: [0x5A; 16],
+        }
+        .encode();
+        slot[100] = 1;
+        assert!(FileHeader::decode(&slot).is_err());
+    }
+
     proptest! {
         #[test]
         fn pages_of_other_databases_are_refused(a in any::<[u8; 16]>(), b in any::<[u8; 16]>()) {
@@ -824,6 +952,44 @@ mod tests {
             let mut p = sealed(&sample());
             p[bit / 8] ^= 1 << (bit % 8);
             prop_assert!(codec().verify(SLOT, &p, sample().page_id).is_err());
+        }
+
+        /// Arbitrary 16 KiB input: no panic, and never accepted unless its
+        /// checksum holds (here it holds with probability 2^-32).
+        #[test]
+        fn arbitrary_pages_are_refused_by_checksum(
+            bytes in prop::collection::vec(any::<u8>(), PAGE_SIZE),
+            id: u64,
+        ) {
+            let r = codec().verify(SLOT, &bytes, PageId::new(id));
+            prop_assert!(
+                matches!(r, Err(PageError::Checksum { .. } | PageError::NeverWritten)),
+                "{r:?}"
+            );
+            let _ = FileHeader::decode(&bytes);
+        }
+
+        /// Arbitrary content, correctly sealed: accepted only with a valid
+        /// type, format 1 and the expected ID; never panics.
+        #[test]
+        fn arbitrary_sealed_pages(
+            mut bytes in prop::collection::vec(any::<u8>(), PAGE_SIZE),
+            t: u8, fmt_lo in 0u8..4, fmt_hi in prop::sample::select(vec![0u8, 1, 255]),
+            id: u64, same_id: bool,
+        ) {
+            bytes[4] = t;
+            bytes[6] = fmt_lo;
+            bytes[7] = fmt_hi;
+            if same_id {
+                bytes[16..24].copy_from_slice(&id.to_le_bytes());
+            }
+            codec().seal(SLOT, &mut bytes);
+            let r = codec().verify(SLOT, &bytes, PageId::new(id));
+            let ok = PageType::from_u8(t).is_some()
+                && u16_at(&bytes, 6) == PAGE_FORMAT
+                && u32_at(&bytes, 24) != INDEX_BIT
+                && u64_at(&bytes, 16) == id;
+            prop_assert_eq!(r.is_ok(), ok);
         }
 
         #[test]
