@@ -36,10 +36,10 @@ base -- crc32c`, criterion, release profile):
    `#![forbid(unsafe_code)]`, which no `allow` further in can lift.
    - `cargo xtask check-unsafe` (part of `ci`) requires `#![forbid(unsafe_code)]` as the first
      line after the comments in the root file of every target (library, binary, test,
-     benchmark, build script) of every local package, the fuzz package and path dependencies
-     included, except the packages in `crates/sys` and `crates/crc32c`. The compiler does the
-     rest, and the check proves that it does: a function with `unsafe` in a crate that forbids
-     it must fail to compile.
+     benchmark, build script) of every Cargo package in the repository, with a workspace of its
+     own or not, and of path dependencies, except the packages in `crates/sys` and `crates/crc32c`. The compiler does the
+     rest. As a test that nothing has switched the lint off, the check compiles a function with
+     `unsafe` in `xtask`, for the host only, and requires that to fail.
    - Neither the crate that defines a macro nor the one that expands it reports `unsafe` in the
      macro's body, even if both forbid it (verified on 1.98.1). The check therefore refuses
      exported macros in every file of the repository, and procedural macro crates. A crate that
@@ -50,6 +50,8 @@ base -- crc32c`, criterion, release profile):
      `rust-toolchain.toml`), are left to the maintainer's review before a pull request is
      queued; nothing enforces that automatically. This is an accepted risk: a check cannot
      defend against edits to itself.
+   - Code behind a `cfg` that CI does not build (another operating system, for example) is not
+     seen until it is built; the compiler then refuses it.
    - Also not covered: macros of external dependencies, which rule C7 keeps few and reviewed,
      and doctests, which are not product code.
 4. **C2 substitute**, as ADR 0012 prescribed. The hardware path is compiled out under Miri, so
