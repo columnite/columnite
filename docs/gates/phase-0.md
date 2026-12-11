@@ -33,7 +33,7 @@ The x86-64 evidence arrives with the first CI run.
 | Linux arm64, `sh docker/test.sh`, all code | 180 passed | 98.04% |
 | Linux arm64, portable code (without `uring`) | (same run) | 98.58% |
 
-Measured at `a60c3d8`. `uring` is not compiled on macOS, so the macOS figure covers the same
+Measured at `4755c60`. `uring` is not compiled on macOS, so the macOS figure covers the same
 portable code as the third row.
 
 Other evidence:
@@ -89,6 +89,6 @@ Phase 1 item (amendment A6).
 3. **S4 review: done.** Two independent reviews of the agent-written `unsafe` code in
    `kars-sys`, as rule S4 requires (ADR 0015: human or AI, with different lenses), plus a
    review from another model family (Gemini). The maintainer signed off on 2026-12-11 at
-   `a60c3d8`; the reports and the sign-off are in `docs/review/reports/`.
+   `4755c60`; the reports and the sign-off are in `docs/review/reports/`.
 4. **Baselines and names:** items 9 and 10, or an explicit decision to close Phase 0 with them
    carried into Phase 1.

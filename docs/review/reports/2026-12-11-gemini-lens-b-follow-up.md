@@ -3,8 +3,8 @@
 - **Reviewer:** Gemini (model version not recorded by the operator), run by the maintainer in
   a fresh session with the verbatim prompt plus the follow-up paragraph
 - **Author model:** Claude Opus 5.5
-- **Scope:** diff `d7a7138..921f826` in `crates/sys/` and every function it touches, in its own
-  worktree at `921f826`
+- **Scope:** diff `bbc36c4..a28ab8e` in `crates/sys/` and every function it touches, in its own
+  worktree at `a28ab8e`
 - **Verdict:** `approve with findings`
 
 The report below is the reviewer's output as pasted by the maintainer, unedited apart from
@@ -17,7 +17,7 @@ Markdown formatting. Its tests were ported into the main tree; see the sign-off 
 
 `approve with findings`
 
-No memory-safety or descriptor-safety soundness issue (UB, use-after-free, double close, or Stacked/Tree Borrows violation) was found in `d7a7138..921f826` or the functions it touches. Every pointer and file descriptor handed to io_uring stays alive at a stable, non-retagged heap address until its own CQE is processed (or is leaked if draining fails). However, four non-soundness issues remain in the touched paths—two demonstrated by new tests that fail on the unchanged code.
+No memory-safety or descriptor-safety soundness issue (UB, use-after-free, double close, or Stacked/Tree Borrows violation) was found in `bbc36c4..a28ab8e` or the functions it touches. Every pointer and file descriptor handed to io_uring stays alive at a stable, non-retagged heap address until its own CQE is processed (or is leaked if draining fails). However, four non-soundness issues remain in the touched paths—two demonstrated by new tests that fail on the unchanged code.
 
 ### 2. Findings
 
@@ -126,7 +126,7 @@ All changed files (`buf.rs`, `ring.rs`, `disk.rs`, `net.rs`, `mod.rs`) span Q1�
      test result: FAILED. 8 passed; 3 failed; 0 ignored; 0 measured; 48 filtered out; finished in 1.88s
      ```
 
-Test diff against `921f826`:
+Test diff against `a28ab8e`:
 
 ```diff
 diff --git a/crates/sys/src/buf.rs b/crates/sys/src/buf.rs
@@ -448,4 +448,4 @@ Review of `docs/review/audits/2026-12-11-unsafe-audit.md` (read after writing se
 - **Miri on live io_uring syscalls:** Miri cannot execute `io_uring_*` syscalls (and uring is `#[cfg(target_os = "linux")]`), so kernel DMA/io-wq concurrency was verified via Linux container tests and kernel code traces rather than Miri.
 - **AddressSanitizer and 2^32 slab/generation exhaustion:** Nightly rust-src is not installed in the `docker/test.sh` container for `-Zsanitizer=address`, and allocating `u32::MAX` (~4.29 * 10^9) live Ring or TaskSlab slots requires hundreds of GiB of RAM; those bounds (including F4 and generation wraparound) were verified by code trace.
 - **Kernel `NODROP` OOM CQE drop (`cq.overflow() != 0`):** Triggering `GFP_ATOMIC` allocation failure inside `io_cqring_event_overflow` requires kernel failslab injection unavailable in the test container, so `completions_dropped` and `completion_mismatch` were checked by code trace.
-- **Rule 1 confirmation:** Confirmed. Before writing sections 1–4, I read only the crate source/config, `docs/review/unsafe-s4.md`, lines 172–239 of `docs/design/04-phase-0-decisions.md` ("Safety invariants" through "C2 substitute"), and `git diff d7a7138..921f826 -- crates/sys/`. I did not read `docs/review/reports/`, the "Unsafe audit" section of D6, or commit logs/messages (`git log`, `git show`), and read `docs/review/audits/2026-12-11-unsafe-audit.md` only after sections 1–4 were written.
+- **Rule 1 confirmation:** Confirmed. Before writing sections 1–4, I read only the crate source/config, `docs/review/unsafe-s4.md`, lines 172–239 of `docs/design/04-phase-0-decisions.md` ("Safety invariants" through "C2 substitute"), and `git diff bbc36c4..a28ab8e -- crates/sys/`. I did not read `docs/review/reports/`, the "Unsafe audit" section of D6, or commit logs/messages (`git log`, `git show`), and read `docs/review/audits/2026-12-11-unsafe-audit.md` only after sections 1–4 were written.

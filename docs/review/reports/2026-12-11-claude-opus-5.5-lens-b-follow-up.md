@@ -3,7 +3,7 @@
 - **Reviewer:** Claude Opus 5.5, in a fresh agent session started with the verbatim prompt
   plus the follow-up paragraph
 - **Author model:** Claude Opus 5.5
-- **Scope:** diff `c685a9a..2cc9685` in `crates/sys/` and the functions it touches, checked
+- **Scope:** diff `052de3d..da789bc` in `crates/sys/` and the functions it touches, checked
   out in its own worktree
 - **Verdict:** `approve with findings`
 

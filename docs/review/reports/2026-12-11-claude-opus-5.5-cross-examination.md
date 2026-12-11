@@ -1,7 +1,7 @@
 # S4 cross-examination: Q7 and Q12
 
 - **Examiner:** Claude Opus 5.5, fresh agent session with both reports and the code
-- **Code:** `2cc9685` (reviewed commit `c685a9a`)
+- **Code:** `da789bc` (reviewed commit `052de3d`)
 - **Questions:** Q7 (lifetime) and Q12 (generations). Lens A answered Q7 with "no, except F1"
   and lens B with "yes, except F1". On Q12, lens A was unsure and lens B said yes.
 
@@ -23,7 +23,7 @@ All references are to `ring.rs`. Each way a slot's memory is released is safe:
 - **`Drop for Ring` (548-564):** the drain is retried until it completes. Later panic payloads
   are leaked, and the first is re-raised only after the drain is done.
 
-At `c685a9a` the exception was the lens A/B F1 finding, which `9b7bc94` fixed. Reverting that
+At `052de3d` the exception was the lens A/B F1 finding, which `2194ee9` fixed. Reverting that
 fix makes `a_panicking_panic_payload_does_not_escape_the_drain` fail (exit 100). With the fix
 restored it passes.
 

@@ -2,8 +2,8 @@
 
 - **Reviewer:** Claude Opus 5.5, fresh agent session started with the verbatim prompt
 - **Author model:** Claude Opus 5.5
-- **Reviewed commit:** `c685a9a`, in its own worktree
-- **Prompt commit:** `c685a9a`
+- **Reviewed commit:** `052de3d`, in its own worktree
+- **Prompt commit:** `052de3d`
 - **Verdict:** `reject` (one soundness issue, the same as lens A's F1)
 
 This is the report as delivered, condensed. The tests the maintainer kept are now in the

@@ -2,8 +2,8 @@
 
 - **Reviewer:** Claude Opus 5.5, a fresh agent session started with the verbatim prompt
 - **Author model:** Claude Opus 5.5
-- **Reviewed commit:** `c685a9a`, in its own worktree
-- **Prompt commit:** `c685a9a`
+- **Reviewed commit:** `052de3d`, in its own worktree
+- **Prompt commit:** `052de3d`
 - **Verdict:** `reject` (one soundness issue)
 
 The report is reproduced as delivered, except that the test diff is left out. The tests are

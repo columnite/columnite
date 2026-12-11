@@ -3,7 +3,7 @@
 - **Reviewer:** Gemini (model version not recorded by the operator), run by the maintainer in
   a fresh session with the verbatim prompt from `docs/review/unsafe-review-prompt.md`
 - **Author model:** Claude Opus 5.5
-- **Reviewed commit:** `d7a7138`, in its own worktree (`../kars-review-gemini`)
+- **Reviewed commit:** `bbc36c4`, in its own worktree (`../kars-review-gemini`)
 - **Verdict:** `reject`
 
 The report below is the reviewer's output as pasted by the maintainer, unedited apart from
@@ -126,7 +126,7 @@ Two soundness defects exist (`Ring::submit` 32-bit slot-index saturation overwri
      error: aborting due to 1 previous error
      ```
 
-Test diff against `d7a7138`:
+Test diff against `bbc36c4`:
 
 ```diff
 diff --git a/crates/sys/src/buf.rs b/crates/sys/src/buf.rs
