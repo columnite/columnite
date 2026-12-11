@@ -108,8 +108,9 @@ Wiki and Projects off; squash merge only; auto-delete head branches. Actions: `G
 read-only by default and unable to approve pull requests; actions must be pinned to a full
 commit SHA; workflows from forks need approval for all outside contributors. Security: private
 vulnerability reporting, Dependabot alerts and security updates, secret scanning with push
-protection, CodeQL default setup (it covers the workflow files, whose `pull_request_target`
-CLA job is the most sensitive code here, and Rust).
+protection, CodeQL default setup for the workflow files (whose `pull_request_target` CLA job
+is the most sensitive code here). Rust is added when default setup supports it; it did not at
+publication.
 
 Organization: base permission read; only owners create repositories. Requiring two-factor
 authentication is open: the maintainer decides (enabling it later removes members without
