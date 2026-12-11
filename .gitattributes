@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+* text=auto eol=lf
+
+Cargo.lock linguist-generated=true
+docs/** linguist-documentation
+docs/design/tr/** linguist-documentation

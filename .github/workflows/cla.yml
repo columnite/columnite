@@ -38,6 +38,6 @@ jobs:
           path-to-signatures: signatures/cla.json
           path-to-document: https://github.com/${{ github.repository }}/blob/main/CLA.md
           branch: cla-signatures
-          # Maintainers covered by an employment or corporate agreement go
-          # here, comma separated, next to the bots.
-          allowlist: dependabot[bot]
+          # The project owner (who does not sign a CLA to themselves) and the
+          # bots, comma separated (ADR 0016).
+          allowlist: hasan-muzak,dependabot[bot]

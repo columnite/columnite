@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The maintainer owns everything. The paths below define what the pipeline
+# checks; a pull request that touches them changes the gates themselves.
+
+* @hasan-muzak
+
+/.github/ @hasan-muzak
+/xtask/ @hasan-muzak
+/deny.toml @hasan-muzak
+/clippy.toml @hasan-muzak
+/rust-toolchain.toml @hasan-muzak
+/testing/sim/regressions.txt @hasan-muzak
+/crates/base/ @hasan-muzak
+/crates/sys/ @hasan-muzak

@@ -2,15 +2,35 @@
 
 Thank you for helping. Before the first pull request, please read this page and the
 engineering rules in [Architecture and rules](docs/design/02-architecture-and-rules.md).
-External contributions require the [CLA](CLA.md).
+External contributions require the [CLA](CLA.md). Everyone follows the
+[Code of Conduct](CODE_OF_CONDUCT.md); how the project is run is in
+[GOVERNANCE.md](GOVERNANCE.md).
+
+## What is useful now
+
+Columnite is pre-alpha: there is no SQL yet (see the [phase plan](docs/design/03-phase-plan.md)).
+Most useful today are bug reports with a reproduction, reviews of the design documents and
+ADRs, and fixes to the foundation crates. Please discuss larger features in
+[Discussions](https://github.com/columnite/columnite/discussions) before writing code: the
+design of later phases may already be decided in `docs/design/`.
 
 ## Workflow
 
 1. Open an issue for anything larger than a small fix, so the design can be agreed first.
-2. Keep commits small and finished: each one builds, passes `cargo xtask ci`, and does one
-   thing. Write commit messages in English, in the imperative ("Add WAL segment header").
+2. Keep pull requests small and finished: each one builds, passes `cargo xtask ci`, and does
+   one thing. `main` takes one squashed commit per pull request, so the pull request title is
+   the commit subject: English, imperative ("Add WAL segment header"); the description becomes
+   the commit body.
 3. Decisions that are hard to reverse (persistent formats, durability, `unsafe`, security,
    performance trade-offs) get an ADR in `docs/adr/` (start from `0000-template.md`).
+4. Pull requests land through the merge queue once the `required` and `cla` checks pass.
+
+## AI-assisted contributions
+
+AI tools are welcome; much of Columnite itself is written with them. Name the tools you used
+in the pull request description. You remain responsible for the change: you must understand it,
+it must meet the same rules and tests as any other, and by signing the CLA you confirm you have
+the right to contribute it.
 
 ## The rules, in short
 

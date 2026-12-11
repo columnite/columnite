@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/columnite/columnite/discussions
+    about: Ask questions and propose features in Discussions; accepted ideas become issues.
+  - name: Report a vulnerability
+    url: https://github.com/columnite/columnite/security/advisories/new
+    about: Report security problems privately, never in a public issue.

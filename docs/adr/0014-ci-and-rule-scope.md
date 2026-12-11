@@ -60,8 +60,9 @@ Rule text says a rule is never bypassed silently, so both limits are recorded he
    `buf` (and `task`, which has none but is the waker core). A module that adds `unsafe` must be
    added to the Miri step, and the step fails if its filter matches no test. The `uring`
    backend's substitute is recorded in D6 ("C2 substitute"): the shared contract suite on both
-   backends, drop and cancellation tests, and descriptor-leak checks. It moves to raw
-   allocations for kernel-shared memory in Phase 1.
+   backends, drop and cancellation tests, and descriptor-leak checks. Since the S4 reviews,
+   kernel-shared memory lives only in `AlignedBuf` and `Vec`, and one `uring` test that makes
+   no system calls runs under Miri (D6).
 5. **P2 scope.** P2's 5% regression gate applies on the fixed measurement machines of Phase 0
    item 9, which are still open (amendment A1). Until they exist, nightly criterion results on
    one shared runner are a trend that no one gates on. A Phase 1 item decides whether to gate on

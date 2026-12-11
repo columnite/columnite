@@ -11,7 +11,11 @@ data, one binary, speaking the PostgreSQL wire protocol.
 - **Testing:** deterministic simulation. One seed controls scheduling, time, disk and
   network faults, and crashes, so every failure can be replayed.
 
-> **Status: Phase 0 (foundation).** There is no SQL yet. This phase builds the workspace,
+[![pr](https://github.com/columnite/columnite/actions/workflows/pr.yml/badge.svg)](https://github.com/columnite/columnite/actions/workflows/pr.yml)
+[![nightly](https://github.com/columnite/columnite/actions/workflows/nightly.yml/badge.svg)](https://github.com/columnite/columnite/actions/workflows/nightly.yml)
+[![license: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+
+> **Status: pre-alpha, not usable yet; no releases.** Phase 0 (foundation): there is no SQL yet. This phase builds the workspace,
 > the rules and their tooling, `columnite-base`, the OS boundary `columnite-sys` with its simulation
 > and `io_uring` backends, and the simulation runner. See the
 > [phase plan](docs/design/03-phase-plan.md) and the [Phase 0 gate](docs/gates/phase-0.md).
@@ -47,6 +51,7 @@ flowchart TD
 | `docker/` | Linux test environment for the `io_uring` backend |
 | `docs/design/` | Research, architecture and rules, phase plan, Phase 0 decisions (Turkish originals in `tr/`) |
 | `docs/adr/` | Architecture decision records |
+| `docs/` | Everything else: see the [documentation index](docs/README.md) |
 
 ## Development
 
@@ -65,8 +70,10 @@ simulation backend ([ADR 0011](docs/adr/0011-development-platform.md)).
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md). The engineering rules are in
-[Architecture and rules](docs/design/02-architecture-and-rules.md). Security issues:
-[SECURITY.md](SECURITY.md).
+[Architecture and rules](docs/design/02-architecture-and-rules.md); how the project is run is in
+[GOVERNANCE.md](GOVERNANCE.md). Questions and ideas go to
+[Discussions](https://github.com/columnite/columnite/discussions). Security issues:
+[SECURITY.md](SECURITY.md). Everyone follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 

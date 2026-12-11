@@ -3,8 +3,9 @@
 ## Reporting a vulnerability
 
 Please report vulnerabilities privately through GitHub: open the repository's **Security**
-tab and choose **Report a vulnerability**. Do not open a public issue, pull request or
-discussion for a security problem.
+tab and choose **Report a vulnerability**. If that is not possible, email
+`security@columnite.com`. Do not open a public issue, pull request or discussion for a
+security problem.
 
 Include what you can: affected version or commit, the component (protocol decoder,
 authentication, gem sandbox, storage, ...), steps to reproduce, and the impact you see.
