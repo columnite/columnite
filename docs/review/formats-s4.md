@@ -8,7 +8,8 @@ Phase 1 format; this version covers the page file.
 ## Scope
 
 - Specification: `docs/format/page.md`.
-- Code: `crates/buffer/src/page.rs` (`PageCodec`, the decoder and encoder), and `dump-page` in
+- Code: `crates/buffer/src/page.rs` (`PageCodec`, the decoder and encoder), `Slot` in
+  `crates/base/src/id.rs`, and `dump-page` in
   `tools/columnitectl/src/lib.rs`.
 - Documents you may read: `docs/design/05-phase-1-decisions.md`, P1-D1, P1-D2, P1-D12 and
   P1-D14 (the author's claims); `docs/format/README.md`.
@@ -25,7 +26,7 @@ against corruption: a bug here either loses data or returns damaged data as vali
 3. Does verification reject every damaged page the specification says it rejects, in the stated
    order, and accept every valid one? Can any input make it panic?
 4. Is a single-bit flip anywhere in a sealed page always rejected? Is a page written to the
-   wrong slot always rejected, including a copy of the same logical page from another slot
+   wrong slot always rejected, for every pair of slots the types allow, including a copy of the same logical page from another slot
    (the slot is part of the checksum)?
 5. Can an all-zero slot, a slot of another database (other cluster ID) or a file with another
    page size be mistaken for valid data?

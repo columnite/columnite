@@ -59,8 +59,13 @@ Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundn
 | Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-11 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `03c1b20` | `03c1b20` | yes | yes | 2 (Q6, Q8) | `reject` | [lens A](2026-12-11-claude-opus-5.5-formats-lens-a.md) | F1 fixed in `503c8c8` after EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`): the checksum is seeded with the cluster ID and the slot, which also covers copy-on-write branches (one page ID in several slots). F2 documented in `page.md` (lost writes need the mapping's expected LSN, P1-A7). F3 and F5 fixed in `bf5ab85`, with Q2's owner value `0x8000_0000` and the bit range. F4 recorded in `page.md` for the opener (step 4). Q6 needs the writer (step 5); Q8: the decision note was on another branch (PR #8). Tests kept in `b9aa84c` |
+| 2026-12-12 | Gemini (version not recorded), run by the maintainer | Claude Opus 5.5 | B | `9bbc7c1` | `9bbc7c1` | yes | yes | 0 | `reject` | [Gemini lens B](2026-12-12-gemini-formats-lens-b.md) | The three failing tests were reproduced. All fixed in the commit before the one that adds this row, after EGM review (P1-A14). F1: slots bounded to 1..=2^32 − 1 by the type `Slot`, which also refuses slot 0. F2: all-zero is tested before the checksum. F3: slot 0 is never written only if all 16,384 bytes are zero. F4: the frozen part of slot 0 is specified (narrower than suggested: not page size and cluster ID), and version mismatches get their own hint and SQLSTATE. F5: the reader adds file, slot and page ID, enforced by `PageError` not being an `SqlError`. F6: rustdoc and proptest fixed. The six tests are kept, ported |
 
-**S4 status:** not met. Lens B (another model family) and a lens A follow-up of the fixes are pending.
+The two reviews cover different commits, so there is no disagreement to cross-examine: lens A saw
+the unseeded checksum, whose value for an all-zero page is a fixed non-zero number (Q3 yes). The
+seed added after it brought in the defects of Gemini's F1 and F2.
+
+**S4 status:** not met. A follow-up review by each lens of the fixes is pending.
 
 ## Maintainer checklist, per report
 
