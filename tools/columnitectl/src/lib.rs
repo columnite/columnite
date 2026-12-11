@@ -39,7 +39,9 @@ COMMANDS:
                      header for slot 0, otherwise the page header and whether
                      its checksum holds, checked with the cluster ID from the
                      file header unless --cluster-id (32 hex digits) is given;
-                     never modifies the file
+                     for slot 0 the given ID is compared with the header's;
+                     the checksum is not checked if the file has a format this
+                     version does not read; never modifies the file
     help             Print this help (also -h, --help)
     version          Print the version (also -V, --version)
 ";
@@ -222,7 +224,10 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         return out;
     };
     if bytes.iter().all(|&b| b == 0) {
-        // Needs no codec.
+        // Needs no codec, but a file of another format may have no slot here.
+        if let Err(why) = codec {
+            let _ = writeln!(out, "note: {why}");
+        }
         let _ = writeln!(out, "status: {}", PageError::NeverWritten);
         return out;
     }
@@ -865,5 +870,44 @@ mod dump_tests {
         let other = "cd".repeat(16);
         let (out, _, _) = exec_bytes(&["dump-page", "f", "0", "--cluster-id", &other], &file());
         assert!(!out.ends_with("status: ok\n"), "{out}");
+    }
+
+    /// Any file whose slot 0 is intact but not readable by this release: no
+    /// page verdict, with or without an ID, for pages valid and invalid by the
+    /// rules of format 1. A damaged slot 0 still honours the given ID.
+    #[test]
+    fn unsupported_header_never_yields_a_page_verdict() {
+        let id = "ab".repeat(16);
+        let with = ["dump-page", "f", "1", "--cluster-id", &id];
+        for (at, v) in [(8, 2u32), (8, u32::MAX), (12, 8192)] {
+            for t in [4u8, 6] {
+                let mut f = file();
+                f[at..at + 4].copy_from_slice(&v.to_le_bytes());
+                let crc = columnite_base::crc32c::crc32c(&f[..32]);
+                f[32..36].copy_from_slice(&crc.to_le_bytes());
+                f[PAGE_SIZE + 4] = t;
+                seal(&mut f[PAGE_SIZE..]);
+                for args in [&with[..], &with[..3]] {
+                    let (out, _, _) = exec_bytes(args, &f);
+                    assert!(out.contains("status: checksum not checked: "), "{out}");
+                }
+                f[20] ^= 1; // now damaged, so the ID given counts again
+                let (out, _, _) = exec_bytes(&with, &f);
+                assert_eq!(out.ends_with("status: ok\n"), t == 4, "{out}");
+            }
+        }
+    }
+
+    /// An empty range of a newer file may not be a slot at all.
+    #[test]
+    fn empty_slot_of_a_newer_file_names_the_format() {
+        let mut f = file();
+        f[8] = 2;
+        let crc = columnite_base::crc32c::crc32c(&f[..32]);
+        f[32..36].copy_from_slice(&crc.to_le_bytes());
+        f[PAGE_SIZE..].fill(0);
+        let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+        assert!(out.contains("file format 2"), "{out}");
+        assert!(out.contains("never written"), "{out}");
     }
 }

@@ -124,12 +124,14 @@ torn escapes with probability 2^-32, as with any 32-bit checksum):
   seals the page anyway, because it changes `page_lsn`. Byte copies of the whole file (backups,
   physical replicas) keep their slots and their cluster ID: the cluster ID names a lineage, not
   a copy.
-- **Damage in place.** Every error of one or two bits is detected, and every burst of at most
-  32 bits within bytes 4..16384 or within the checksum field. A burst that crosses from the
-  checksum field into byte 4 has no such guarantee, because the field comes first in the page
-  but last in the CRC codeword: it escapes with probability 2^-32 like any larger damage.
+- **Damage in place.** Every error of one or two bits is detected, and all damage confined to
+  four consecutive bytes, if they lie within bytes 4..16384 or are the checksum field. Damage to
+  both the checksum field and the bytes after it has no such guarantee, however short, because
+  the field comes first in the page but last in the CRC codeword: it escapes with a probability
+  of about 2^-32, like any larger damage.
 - **What no checksum catches:** a lost write leaves an older, correctly sealed version of the
-  right page in the right slot. Only the expected `page_lsn` in the mapping can catch that
+  right page in the right slot. (Once slots are reused it can also leave the slot's previous
+  page, which the `page_id` check catches.) Only the expected `page_lsn` in the mapping can catch that
   (P1-A7). Nor does it tell apart two copies of a database that share a cluster ID and then
   diverged: a page of one passes in the same slot of the other.
 
@@ -165,11 +167,12 @@ the page may be written to this file only when the WAL is durable up to `page_ls
 
 ## Inspecting a file
 
-`columnitectl dump-page pages/main.db <slot> [--cluster-id HEX]` (slot 0 to 2^32 − 1) prints a slot's header fields
-and verification status without modifying the file. It checks the checksum with the cluster ID
-from the file's own header, or the one given, unless the header says the file has a newer
-format; when slot 0 is unusable and none is given, it
-prints the fields and reports the checksum as not checked.
+`columnitectl dump-page pages/main.db <slot> [--cluster-id HEX]` (slot 0 to 2^32 − 1) prints
+a slot's header fields and verification status without modifying the file. It checks the
+checksum with the cluster ID from the file's own header, or the one given. It reports the
+checksum as not checked when slot 0 is unusable and no ID is given, and always when slot 0 is
+intact but has an unknown format or another page size: the fields are then read as if the file
+had format 1, which may be wrong. For slot 0 itself, a given ID is compared with the header's.
 
 ## Changes
 

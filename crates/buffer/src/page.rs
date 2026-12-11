@@ -495,7 +495,8 @@ pub enum PageError {
         format: u16,
     },
     /// The slot holds another page: the mapping points at the wrong slot. (A
-    /// misdirected write fails the checksum, which covers the slot.)
+    /// misdirected write fails the checksum, which covers the slot; once slots
+    /// are reused, a lost write can also show up here.)
     WrongPage {
         /// The page that was requested.
         expected: PageId,
@@ -1478,6 +1479,46 @@ mod tests {
             }
             let ok = codec().verify(SLOT, &torn, sample().page_id).is_ok();
             prop_assert_eq!(ok, torn == new || (base == 0 && torn == old));
+        }
+    }
+
+    /// `page.md`, "Damage in place": all damage to four consecutive covered
+    /// bytes is detected, at every offset. A window's 2^32 - 1 patterns are
+    /// all detected if and only if its 32 syndromes are linearly independent.
+    #[test]
+    fn all_damage_to_four_consecutive_bytes_is_detected() {
+        let p = sealed(&sample());
+        let good = codec().checksum(SLOT, &p);
+        let mut q = p.clone();
+        let mut syndromes = Vec::new();
+        for bit in 32..PAGE_SIZE * 8 {
+            q[bit / 8] ^= 1 << (bit % 8);
+            syndromes.push(codec().checksum(SLOT, &q) ^ good);
+            q[bit / 8] ^= 1 << (bit % 8);
+        }
+        for (i, window) in syndromes.windows(32).enumerate().step_by(8) {
+            let mut basis: Vec<u32> = Vec::new();
+            for &s in window {
+                let v = basis.iter().fold(s, |v, b| v.min(v ^ b));
+                assert_ne!(v, 0, "four bytes at {}", 4 + i / 8);
+                basis.push(v);
+            }
+        }
+    }
+
+    /// Why the promise is in bytes: a 32-bit burst that counts bits from the
+    /// most significant one touches five bytes and can escape.
+    #[test]
+    fn damage_across_five_bytes_can_escape() {
+        for err in [
+            [0x01u8, 0x03, 0x83, 0x6B, 0xF2],
+            [0x62, 0x95, 0xE3, 0xFD, 0x80],
+        ] {
+            let mut p = sealed(&sample());
+            for (b, e) in p[1000..].iter_mut().zip(err) {
+                *b ^= e;
+            }
+            assert!(codec().verify(SLOT, &p, sample().page_id).is_ok());
         }
     }
 }
