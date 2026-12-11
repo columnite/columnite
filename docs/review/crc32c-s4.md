@@ -9,6 +9,8 @@ The brief for the S4 reviews of the only `unsafe` code outside `columnite-sys` a
 - `crates/base/src/crc32c.rs`: the `hw` module (two `unsafe` calls, one per architecture, into
   `#[target_feature]` functions), `update`, `update_soft`, and the tests.
 - `crates/base/src/lib.rs`: `#![deny(unsafe_code)]` and how the exception is scoped.
+- `xtask/src/lib.rs`: `check_unsafe` and `UNSAFE_EXCEPTIONS`, which `cargo xtask ci` runs to
+  keep the exception to `crc32c.rs`.
 - Documents you may read: ADR 0019 and ADR 0012 (the author's claims).
 
 Every CRC32C in Columnite's persistent formats goes through this code; a wrong value is
@@ -27,8 +29,9 @@ silent data loss (a valid page rejected) or a missed corruption.
    `append(crc(a), b) == crc(a ++ b)`) on both paths?
 5. Is the differential test able to fail? On which runners does it run, and would it silently
    pass on a CPU without the instructions?
-6. Is `unsafe` impossible elsewhere in `columnite-base` (does `deny` plus one `allow` scope it
-   as ADR 0019 claims)?
+6. Is `unsafe` impossible elsewhere in `columnite-base` without failing `cargo xtask ci`
+   (`deny`, the one `allow`, and `cargo xtask check-unsafe`), as ADR 0019 claims? Can the check
+   be evaded by a form it does not recognise?
 7. Is the run-time detection cheap enough for the hot path, and free of global mutable state of
    Columnite's own (rule M7)?
 
@@ -39,7 +42,8 @@ silent data loss (a valid page rejected) or a missed corruption.
 - Tests go in the `tests` module of `crates/base/src/crc32c.rs`.
 - Commands: `cargo test -p columnite-base crc32c` (the development machine is AArch64);
   x86-64 and AArch64 Linux: `sh docker/test.sh cargo nextest run -p columnite-base`;
-  Miri: `cargo +nightly miri test -p columnite-base crc32c`.
+  Miri: `MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p columnite-base crc32c`
+  (proptest needs the working directory); the unsafe check: `cargo xtask check-unsafe`.
 - Ideas: lengths around multiples of 8, unaligned starts, a non-zero starting register across
   many `append` splits, `u32::MAX` registers, comparing against the bit-at-a-time `reference`.
 
