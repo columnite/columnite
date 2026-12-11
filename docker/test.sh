@@ -9,6 +9,8 @@
 #   from macOS do not support O_DIRECT.
 #
 # Usage: sh docker/test.sh [command...]   (default: cargo xtask ci)
+# KARS_TARGET_VOLUME names the target volume (default kars-target), so two
+# runs from different worktrees do not share build output.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -23,6 +25,6 @@ fi
 exec docker run --rm \
   --security-opt "seccomp=$root/docker/seccomp-kars.json" \
   -v "$root":/work \
-  -v kars-target:/target \
+  -v "${KARS_TARGET_VOLUME:-kars-target}":/target \
   -v kars-cargo-registry:/usr/local/cargo/registry \
   "$image" sh -c 'mkdir -p "$KARS_TEST_DIR" && "$@"' sh "$@"

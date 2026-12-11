@@ -674,7 +674,7 @@ Kuralların çoğu araçla zorlanır; araçla zorlanamayan kural incelemede aran
 | S1 | Mimari kararlar `docs/adr/NNNN-baslik.md` olarak kaydedilir: bağlam, karar, seçenekler, sonuçlar. |
 | S2 | Ana dal her zaman yeşildir. PR'lar küçüktür ve tek konuya odaklanır. |
 | S3 | Her PR'ı yazarı dışında bir insan inceler. AI üretimi kod aynı kurala tabidir. |
-| S4 | AI agent'leri PR açar, birleştiremez. Kalıcı biçime, `unsafe` koda veya transaction mantığına dokunan agent PR'ları iki insan incelemesi ister. |
+| S4 | AI agent'leri PR açar, birleştiremez. Kalıcı biçime, `unsafe` koda veya transaction mantığına dokunan agent PR'ları farklı bakış açılarıyla iki bağımsız inceleme ister; incelemeler insan ya da AI olabilir. AI incelemeleri [ADR 0015](../../adr/0015-s4-independent-agent-reviews.md)'teki bağımsızlık ve kanıt kurallarına uyar; her bulguya bakımcı karar verir ve birleştirmeyi bakımcı yapar. |
 | S5 | Bir agent'e görev verilmeden önce o modülün karşılaştırma ölçütü (model, diferansiyel test veya simülasyon denetleyicisi) hazır olmalıdır. Ölçütü olmayan modülde agent kodu kabul edilmez. |
 | S6 | 1.0'a kadar disk biçimi kırılabilir, ama her kırılma dışa aktar ve geri yükle yolu ile gelir. 1.0'dan sonra yerinde yükseltme zorunludur. |
 | S7 | Güvenlik açıkları özel kanaldan bildirilir (`SECURITY.md`); düzeltme yayımlanmadan ayrıntı açıklanmaz. |

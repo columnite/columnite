@@ -214,8 +214,8 @@ catches violations.
   and formally invalidates the pointer taken just before it; only the kernel uses the pointer, so
   no Rust access is affected, but no tool checks this. **Phase 1 item:** keep memory shared with
   the kernel behind raw allocations (`Box::into_raw`, as `AlignedBuf` already does) so the model
-  question disappears. Rule S4's two human reviews of this code are still outstanding; the
-  reviewer brief is `docs/review/unsafe-s4.md`.
+  question disappears. Rule S4's two independent reviews of this code (ADR 0015) are still
+  outstanding; the brief and prompt are in `docs/review/`.
 - **C10 status.** No `dyn` and no allocation per operation on the I/O path, except one `Box` per
   `statx` and per `connect` address (cold paths) and the waker clone when a task first waits.
 
@@ -242,19 +242,15 @@ placed inside the data directory is followed, so the directory must be trusted);
 
 ### Unsafe audit (before the S4 reviews)
 
-An agent audit of every `unsafe` site in `kars-sys` (2026-12-11) found one soundness defect: a
-waker or destructor that panicked during the shutdown drain unwound out of `Ring::drop`, which
-dropped the ring and then the slots while the kernel could still write into them (reachable in
-dev, test and `sim` builds; release builds abort on panic). Fixed by resuming the drain after a
-panic (above) and by freeing a slot before its abandon rule runs, with a test whose panicking
-wakers must both run. The EGM review of the fix (`egm-design`, `egm-zoom-out`,
-`egm-inventive-catalyst`, `egm-codebase-details`) chose resuming over leaking the slots, since
-resuming also closes late descriptors, and preferred it to `ManuallyDrop` slots, which would add
-an `unsafe` call. Other findings: comments now state the `mem::forget` behaviour and the Stacked
-Borrows retag at `statx` and `connect`. A size overflow in `AlignedBuf::zeroed` was already caught
-by `overflow-checks`, so it was not changed. **Phase 1 item:** run wakers and abandon rules
-after the ring borrow is released (a reusable wake queue), which removes the rule that a waker
-must not touch the runtime.
+An agent audit of every `unsafe` site in `kars-sys` ran on 2026-12-11. Its findings and how
+each was handled are in `docs/review/audits/2026-12-11-unsafe-audit.md`. It found one
+soundness defect, in the shutdown drain on a panic, and it was fixed as described above. The
+EGM review of the fix (`egm-design`, `egm-zoom-out`, `egm-inventive-catalyst`,
+`egm-codebase-details`) chose to resume the drain instead of leaking the slots, because resuming
+also closes late descriptors. It also preferred resuming to `ManuallyDrop` slots, which would
+have added an `unsafe` call. **Phase 1 item:** run wakers and abandon rules after the ring borrow
+is released, through a reusable wake queue. That removes the rule that a waker must not touch
+the runtime.
 
 ## D7. Dependencies (ADR 0013)
 
