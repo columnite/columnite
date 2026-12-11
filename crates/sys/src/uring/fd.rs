@@ -6,7 +6,10 @@
 ///
 /// Every in-flight operation holds an `Rc<Fd>` in its ring slot, so the
 /// descriptor is closed only after all operations on it have completed and
-/// its number cannot be reused under a pending SQE (decision D6). Closing a
+/// its number cannot be reused under a pending SQE (decision D6). An
+/// operation whose future was passed to `mem::forget` keeps its slot, and
+/// so the descriptor, open until the runtime drops; if the runtime cannot
+/// drain, the descriptor is never closed. Closing a
 /// descriptor nobody else uses never blocks on a socket without
 /// `SO_LINGER` or a local file opened with `O_DIRECT`, so `close(2)` is
 /// called directly rather than through the ring.

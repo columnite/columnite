@@ -358,6 +358,62 @@ fn dropping_the_runtime_cancels_pending_operations() {
     assert_eq!(open_fds(), before, "every descriptor is closed");
 }
 
+/// A waker that counts its wakes, then panics.
+struct PanicWake(AtomicU32);
+
+impl std::task::Wake for PanicWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        panic!("waker panicked");
+    }
+}
+
+#[test]
+fn a_panicking_waker_does_not_stop_the_shutdown_drain() {
+    let before = open_fds();
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let (streams, peers) = rt
+        .block_on(async move {
+            let a = pair(&env).await;
+            let b = pair(&env).await;
+            (vec![a.0, b.0], vec![a.1, b.1])
+        })
+        .unwrap();
+    let wake = std::sync::Arc::new(PanicWake(AtomicU32::new(0)));
+    let waker = Waker::from(std::sync::Arc::clone(&wake));
+    // Two receives wait with the panicking waker. Their futures outlive
+    // the runtime, so its drain sees them as still pending.
+    let mut reads: Vec<_> = streams
+        .iter()
+        .map(|s| Box::pin(s.read(vec![0; 8])))
+        .collect();
+    for read in &mut reads {
+        let polled = read.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending());
+    }
+    assert_eq!(rt.rt.ring.borrow().as_ref().unwrap().in_flight(), 2);
+    // The drain cancels both. The first cancellation panics in its waker
+    // while the other receive is still in flight; the drain goes on, so
+    // the second waker runs too, and only then does the panic propagate.
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rt)));
+    let panic = dropped.expect_err("the waker's panic propagates");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"waker panicked"));
+    assert_eq!(
+        wake.0.load(Ordering::Relaxed),
+        2,
+        "both completions processed"
+    );
+    // Every slot was released, so the streams' descriptors close with them.
+    drop(reads);
+    drop((streams, peers, waker, d));
+    assert_eq!(open_fds(), before);
+}
+
 #[test]
 fn completed_but_unobserved_opens_are_closed() {
     let (rt, _d) = runtime();

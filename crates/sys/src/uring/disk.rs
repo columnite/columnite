@@ -133,7 +133,12 @@ impl UringDisk {
         .mask(libc::STATX_SIZE | libc::STATX_TYPE)
         .build();
         // SAFETY: the entry points into the boxed statx buffer and the path,
-        // both owned by the slot, which also holds the descriptor.
+        // both owned by the slot, which also holds the descriptor. Moving
+        // the `Box` keeps its heap address. Under Stacked Borrows the move
+        // retags the box and formally invalidates the raw pointer; only the
+        // kernel uses that pointer and the result is read through the box
+        // after the completion, so no Rust access is affected (D6; Phase 1
+        // moves kernel-shared memory to raw allocations).
         let (res, owned) = unsafe {
             self.run(
                 entry,

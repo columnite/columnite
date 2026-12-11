@@ -11,7 +11,14 @@
 //! Dropping an operation's future never frees its slot: the slot is marked
 //! abandoned and freed by its completion. Socket operations also get an
 //! `ASYNC_CANCEL`. Dropping the ring cancels and drains every in-flight
-//! operation first.
+//! operation first. A waker or destructor that panics during the drain
+//! does not stop it; the panic is re-raised once the drain is done. If the
+//! ring itself fails, the slots are leaked instead: memory the kernel may
+//! still write is never freed.
+//!
+//! Wakers are called while the ring is borrowed, so a waker must not
+//! touch the runtime (submit, poll or drop an operation). The runtime's
+//! own task wakers only queue the task.
 //!
 //! Every slot expects exactly one completion. Multishot operations and
 //! zero-copy sends (which post a second, notification completion) need a
@@ -507,16 +514,39 @@ impl Ring {
 }
 
 /// Frees an abandoned slot after its completion, applying its abandon rule.
+///
+/// The slot is returned to the free list before the rule runs, so a waker
+/// or destructor that panics inside it leaves no half-released slot.
 fn release(slot: &mut Slot, free: &mut Vec<u32>, index: u32, res: i32) {
     let owned = std::mem::replace(&mut slot.owned, Owned::None);
-    std::mem::replace(&mut slot.on_abandon, Abandon::Free).on_complete(res, owned);
-    slot.fds = [None, None];
+    let rule = std::mem::replace(&mut slot.on_abandon, Abandon::Free);
+    let fds = std::mem::take(&mut slot.fds);
     slot.state = State::Free;
     free.push(index);
+    rule.on_complete(res, owned);
+    drop(fds);
 }
 
 impl Drop for Ring {
+    /// Cancels and drains every in-flight operation, then lets the fields
+    /// drop.
+    ///
+    /// The drain runs user code: stored wakers and the destructors of
+    /// abandoned values. If one panics, the drain is resumed until it
+    /// finishes, and the first panic is re-raised afterwards. Letting it
+    /// unwind at once would drop `uring` (closing the ring without waiting
+    /// for the kernel) and then `slots`, freeing buffers the kernel may
+    /// still write. Retrying ends: every panic happens after its slot or
+    /// completion was already consumed, so no step runs twice.
     fn drop(&mut self) {
-        self.drain();
+        let mut first_panic = None;
+        while let Err(panic) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain()))
+        {
+            first_panic.get_or_insert(panic);
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

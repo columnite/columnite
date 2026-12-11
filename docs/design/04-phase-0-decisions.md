@@ -178,8 +178,14 @@ catches violations.
   - **Dropping the runtime** destroys every task first (their operations become abandoned),
     submits `ASYNC_CANCEL` for every operation still in flight, waits until none remain, then
     applies the abandon rule of operations that completed unobserved. If the ring fails during
-    this drain, the slots are leaked rather than freed under the kernel. Tasks spawned after
-    shutdown are dropped at once.
+    this drain, the slots are leaked rather than freed under the kernel. The drain runs user
+    code (stored wakers, destructors of abandoned values); if that code panics, the drain is
+    resumed until it finishes and the first panic is re-raised afterwards, because unwinding
+    out of it would close the ring and free the slots while the kernel may still write into
+    them. Tasks spawned after shutdown are dropped at once.
+  - **Forgotten futures.** An operation whose future is passed to `mem::forget` keeps its slot,
+    buffer and descriptor until the runtime drops; for a stream it also keeps the read or write
+    claim. This is a leak, never a free under the kernel.
   - **Dropped futures.** Network operations submit a cancel; disk operations run to completion
     (D3). An `accept` or `open` that completes anyway has its descriptor closed. A `read` that
     completes anyway keeps its bytes (or its error) in the stream, and the next read returns them
@@ -208,7 +214,8 @@ catches violations.
   and formally invalidates the pointer taken just before it; only the kernel uses the pointer, so
   no Rust access is affected, but no tool checks this. **Phase 1 item:** keep memory shared with
   the kernel behind raw allocations (`Box::into_raw`, as `AlignedBuf` already does) so the model
-  question disappears. Rule S4's two human reviews of this code are still outstanding.
+  question disappears. Rule S4's two human reviews of this code are still outstanding; the
+  reviewer brief is `docs/review/unsafe-s4.md`.
 - **C10 status.** No `dyn` and no allocation per operation on the I/O path, except one `Box` per
   `statx` and per `connect` address (cold paths) and the waker clone when a task first waits.
 
@@ -232,6 +239,22 @@ trait so registered buffers fit the owned-buffer API; slot kinds for multishot a
 `SINGLE_ISSUER`/`DEFER_TASKRUN`; `openat2` with `RESOLVE_BENEATH` (until then a symbolic link
 placed inside the data directory is followed, so the directory must be trusted); and a
 `TCP_NODELAY` policy (always on for now).
+
+### Unsafe audit (before the S4 reviews)
+
+An agent audit of every `unsafe` site in `kars-sys` (2026-12-11) found one soundness defect: a
+waker or destructor that panicked during the shutdown drain unwound out of `Ring::drop`, which
+dropped the ring and then the slots while the kernel could still write into them (reachable in
+dev, test and `sim` builds; release builds abort on panic). Fixed by resuming the drain after a
+panic (above) and by freeing a slot before its abandon rule runs, with a test whose panicking
+wakers must both run. The EGM review of the fix (`egm-design`, `egm-zoom-out`,
+`egm-inventive-catalyst`, `egm-codebase-details`) chose resuming over leaking the slots, since
+resuming also closes late descriptors, and preferred it to `ManuallyDrop` slots, which would add
+an `unsafe` call. Other findings: comments now state the `mem::forget` behaviour and the Stacked
+Borrows retag at `statx` and `connect`. A size overflow in `AlignedBuf::zeroed` was already caught
+by `overflow-checks`, so it was not changed. **Phase 1 item:** run wakers and abandon rules
+after the ring borrow is released (a reusable wake queue), which removes the rule that a waker
+must not touch the runtime.
 
 ## D7. Dependencies (ADR 0013)
 

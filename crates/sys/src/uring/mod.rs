@@ -440,7 +440,15 @@ pub(crate) fn check(res: i32) -> Result<u32> {
 /// The runtime owner: drives the ring, the tasks and the timers.
 ///
 /// Dropping it destroys every task, cancels and drains in-flight
-/// operations, then closes the ring.
+/// operations, then closes the ring. A waker or destructor that panics
+/// during the drain does not stop it; the panic propagates once the drain
+/// is done. If the ring fails, the memory and descriptors of the remaining
+/// operations are leaked rather than freed under the kernel.
+///
+/// A future of an operation passed to `mem::forget` keeps its buffer and
+/// descriptor until the runtime drops. For a stream, it also keeps the
+/// stream's read or write claim: later reads (or writes) fail with
+/// `InvalidInput`.
 pub struct UringRuntime {
     rt: Rc<Runtime>,
 }

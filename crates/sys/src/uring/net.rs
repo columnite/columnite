@@ -168,7 +168,9 @@ impl Net for UringNet {
         let fd = Rc::new(Fd::new(raw));
         let entry = opcode::Connect::new(types::Fd(raw), addr.as_ptr(), addr.len()).build();
         // SAFETY: the entry points into the boxed address it owns; the slot
-        // holds the socket.
+        // holds the socket. Moving the `Box` keeps its heap address; the
+        // Stacked Borrows retag this causes is discussed at `statx` in
+        // `disk.rs` (only the kernel reads the pointer).
         let (res, _) = unsafe {
             run(
                 &self.rt,
