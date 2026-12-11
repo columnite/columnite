@@ -241,4 +241,24 @@ mod tests {
     fn huge_layout_panics() {
         let _ = AlignedBuf::layout(usize::MAX - ALIGN + 1);
     }
+
+    /// A size whose rounding overflows must never yield a buffer
+    /// shorter than requested (it would wrap to capacity 0).
+    #[test]
+    fn rounding_overflow_never_yields_a_short_buffer() {
+        for size in [usize::MAX, usize::MAX - ALIGN + 2] {
+            let r = std::panic::catch_unwind(|| AlignedBuf::zeroed(size).capacity());
+            if let Ok(cap) = r {
+                assert!(cap >= size, "zeroed({size}) gave capacity {cap}");
+            }
+        }
+        // Clone and from_slice keep len <= capacity and the same capacity.
+        let mut a = AlignedBuf::zeroed(3 * ALIGN);
+        a.set_len(5);
+        let c = a.clone();
+        assert_eq!((c.len(), c.capacity()), (5, 3 * ALIGN));
+        let e = AlignedBuf::from_slice(&[]);
+        assert_eq!((e.len(), e.capacity()), (0, 0));
+        assert_eq!(e.clone().capacity(), 0);
+    }
 }

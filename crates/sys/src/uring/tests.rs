@@ -892,3 +892,42 @@ fn a_forgotten_read_does_not_leak_descriptors_past_shutdown() {
         "descriptors left open after shutdown: {left:?}"
     );
 }
+
+/// A read is queued (not yet handed to the kernel), its file is closed,
+/// and a new file is opened synchronously. The read must still hit the
+/// old file: the slot keeps the old descriptor number from being reused.
+#[test]
+fn a_queued_read_never_reaches_a_reused_descriptor() {
+    let (rt, dir) = runtime();
+    let env = rt.env();
+    let root = dir.0.clone();
+    let inner = Rc::clone(&rt.rt);
+    rt.block_on(async move {
+        let d = env.disk();
+        let fill = |b: u8| {
+            let mut buf = AlignedBuf::zeroed(ALIGN);
+            buf.fill(b);
+            buf
+        };
+        let a = d.create("a").await.unwrap();
+        assert_eq!(d.write_at(a, 0, fill(0xAA)).await.0, Ok(ALIGN));
+        let c = d.create("c").await.unwrap();
+        assert_eq!(d.write_at(c, 0, fill(0xCC)).await.0, Ok(ALIGN));
+        d.close(c).await.unwrap();
+        let a_raw = inner.files.borrow()[&a.0].raw();
+        let mut read = pin!(d.read_at(a, 0, AlignedBuf::zeroed(ALIGN)));
+        assert!(poll_once(read.as_mut()).is_pending());
+        d.close(a).await.unwrap();
+        // Takes the lowest free descriptor number.
+        let other = std::fs::File::open(root.join("c")).unwrap();
+        let other_raw = std::os::fd::AsRawFd::as_raw_fd(&other);
+        let (r, buf) = read.await;
+        assert_eq!(r, Ok(ALIGN), "fds {a_raw} / {other_raw}");
+        assert!(
+            buf.iter().all(|&x| x == 0xAA),
+            "stale read hit the new file"
+        );
+        drop(other);
+    })
+    .unwrap();
+}

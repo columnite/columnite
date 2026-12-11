@@ -202,7 +202,11 @@ catches violations.
   directory refused.
 - **Security (design #18):** the ring is created with `IORING_SETUP_R_DISABLED`, restricted with
   `IORING_REGISTER_RESTRICTIONS` to the opcodes Kars uses (no SQE flags, no later `register`
-  calls), then enabled. A test checks that an opcode outside the set (`NOP`) is refused. At
+  calls), then enabled. A test checks that an opcode outside the set (`NOP`) is refused. The
+  restrictions do not cover the arguments of allowed opcodes (paths and descriptors are checked
+  in Rust only), `io_uring_enter` flags, or completions posted into this ring by another ring
+  through `IORING_OP_MSG_RING`; `process_completions` trusts every CQE, so code that obtains
+  the ring descriptor could forge one. That needs code inside the process and is out of scope. At
   startup one cancel round trip proves `io_uring_enter` works; failures name the step and, for
   ring steps only, explain the `io_uring_disabled` sysctl and seccomp. Tests fail rather than skip
   when io_uring is unavailable. Docker tests use `docker/seccomp-kars.json`, Docker's default
@@ -251,9 +255,17 @@ soundness defect, in the shutdown drain on a panic, and it was fixed as describe
 EGM review of the fix (`egm-design`, `egm-zoom-out`, `egm-inventive-catalyst`,
 `egm-codebase-details`) chose to resume the drain instead of leaking the slots, because resuming
 also closes late descriptors. It also preferred resuming to `ManuallyDrop` slots, which would
-have added an `unsafe` call. **Phase 1 item:** run wakers and abandon rules after the ring borrow
+have added an `unsafe` call. **Phase 1 items:** run wakers and abandon rules after the ring borrow
 is released, through a reusable wake queue. That removes the rule that a waker must not touch
-the runtime.
+the runtime, and with it S4 lens B finding F3: an `Op` dropped by user code while the ring is
+borrowed panics before `abandon`, so a stream read is not marked abandoned. Also from the S4
+reviews:
+- read the device's O_DIRECT alignment from `statx` (`stx_dio_mem_align`,
+  `stx_dio_offset_align`) instead of assuming 4 KiB;
+- bound the shutdown drain in time. It waits for every completion, so a hung device or a CQE
+  lost under `NODROP` allocation failure blocks `Drop` (safe, but not live).
+
+The S4 reviews and their handling are in `docs/review/reports/`.
 
 ## D7. Dependencies (ADR 0013)
 
