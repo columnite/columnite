@@ -771,3 +771,124 @@ fn ftruncate_without_the_ring_opcode() {
     })
     .unwrap();
 }
+
+// ---- adversarial review (lens A) ------------------------------------------------
+
+/// Set while a `Bomb` payload should panic in its destructor (once).
+static BOMB_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A panic payload whose destructor panics once.
+struct Bomb;
+
+impl Drop for Bomb {
+    fn drop(&mut self) {
+        assert!(
+            !BOMB_ARMED.swap(false, Ordering::SeqCst),
+            "panic payload destructor panicked"
+        );
+    }
+}
+
+/// A waker that panics with a `Bomb` payload.
+struct BombWake;
+
+impl std::task::Wake for BombWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        std::panic::panic_any(Bomb);
+    }
+}
+
+/// A waker that counts its wakes.
+struct CountWake(AtomicU32);
+
+impl std::task::Wake for CountWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Two wakers panic during the shutdown drain; the second panic's payload
+/// panics when `Ring::drop` discards it. The drain must still finish (every
+/// completion processed, the third operation's waker woken) and the first
+/// panic must be the one re-raised. If the payload's destructor unwinds out
+/// of `Ring::drop`, the ring is closed and the slots are freed while the
+/// drain is incomplete.
+#[test]
+fn a_panicking_panic_payload_does_not_escape_the_drain() {
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let (streams, peers) = rt
+        .block_on(async move {
+            let a = pair(&env).await;
+            let b = pair(&env).await;
+            let c = pair(&env).await;
+            (vec![a.0, b.0, c.0], vec![a.1, b.1, c.1])
+        })
+        .unwrap();
+    let bomb = Waker::from(std::sync::Arc::new(BombWake));
+    let count = std::sync::Arc::new(CountWake(AtomicU32::new(0)));
+    let counting = Waker::from(std::sync::Arc::clone(&count));
+    let mut reads: Vec<_> = streams
+        .iter()
+        .map(|s| Box::pin(s.read(vec![0; 8])))
+        .collect();
+    for (i, read) in reads.iter_mut().enumerate() {
+        let waker = if i < 2 { &bomb } else { &counting };
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(waker))
+                .is_pending()
+        );
+    }
+    assert_eq!(rt.rt.ring.borrow().as_ref().unwrap().in_flight(), 3);
+    BOMB_ARMED.store(true, Ordering::SeqCst);
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rt)));
+    let panic = dropped.expect_err("the first waker panic propagates");
+    BOMB_ARMED.store(false, Ordering::SeqCst);
+    assert_eq!(
+        count.0.load(Ordering::SeqCst),
+        1,
+        "the drain stopped before the third completion was processed"
+    );
+    assert!(
+        panic.downcast_ref::<Bomb>().is_some(),
+        "the propagated panic is not the first one: {:?}",
+        panic.downcast_ref::<&str>()
+    );
+    drop(reads);
+    drop((streams, peers, d));
+}
+
+/// A forgotten read keeps the runtime's shared state alive through its
+/// `Rc<Runtime>`, so the data-directory descriptor (and every registered
+/// file) stays open after the runtime and every handle are dropped.
+#[test]
+fn a_forgotten_read_does_not_leak_descriptors_past_shutdown() {
+    let before = open_fds();
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let e2 = env.clone();
+    let (s, peer) = rt.block_on(async move { pair(&e2).await }).unwrap();
+    let mut read = Box::pin(s.read(vec![0; 8]));
+    assert!(poll_once(read.as_mut()).is_pending());
+    std::mem::forget(read);
+    drop(rt);
+    drop((s, peer, env, d));
+    let left: Vec<_> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .collect();
+    assert_eq!(
+        open_fds(),
+        before,
+        "descriptors left open after shutdown: {left:?}"
+    );
+}

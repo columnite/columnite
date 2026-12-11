@@ -180,12 +180,15 @@ catches violations.
     applies the abandon rule of operations that completed unobserved. If the ring fails during
     this drain, the slots are leaked rather than freed under the kernel. The drain runs user
     code (stored wakers, destructors of abandoned values); if that code panics, the drain is
-    resumed until it finishes and the first panic is re-raised afterwards, because unwinding
+    resumed until it finishes and the first panic is re-raised afterwards (later panic payloads are
+    leaked, since dropping one runs user code that may panic again), because unwinding
     out of it would close the ring and free the slots while the kernel may still write into
     them. Tasks spawned after shutdown are dropped at once.
   - **Forgotten futures.** An operation whose future is passed to `mem::forget` keeps its slot,
     buffer and descriptor until the runtime drops; for a stream it also keeps the read or write
-    claim. This is a leak, never a free under the kernel.
+    claim. This is a leak, never a free under the kernel. The future holds the runtime only
+  weakly, so it does not keep the data-directory descriptor or open files alive after every
+  handle is gone.
   - **Dropped futures.** Network operations submit a cancel; disk operations run to completion
     (D3). An `accept` or `open` that completes anyway has its descriptor closed. A `read` that
     completes anyway keeps its bytes (or its error) in the stream, and the next read returns them
@@ -209,7 +212,7 @@ catches violations.
 - **C2 substitute.** Miri cannot execute system calls, so the `unsafe` in `uring` (SQE pointers
   into owned memory, `Box` contents handed to the kernel) is covered by the contract suite on both
   backends, the drop and cancellation tests above, and descriptor-leak checks through
-  `/proc/self/fd`. Moving a `Box` (or a `CString`) into a slot does not move its heap contents,
+  `/proc/self/fd`. Moving a `Box` (or a `CString`, which is a `Box<[u8]>` inside; every `*at` path passes one) into a slot does not move its heap contents,
   so the address in the SQE stays valid. Under Stacked Borrows, though, that move retags the box
   and formally invalidates the pointer taken just before it; only the kernel uses the pointer, so
   no Rust access is affected, but no tool checks this. **Phase 1 item:** keep memory shared with

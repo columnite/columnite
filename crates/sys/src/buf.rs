@@ -58,7 +58,8 @@ impl AlignedBuf {
         let cap = size.div_ceil(ALIGN) * ALIGN;
         if cap == 0 {
             // A dangling but aligned pointer: never dereferenced for zero bytes.
-            let ptr = NonNull::new(ALIGN as *mut u8).unwrap_or(NonNull::dangling());
+            let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN))
+                .unwrap_or(NonNull::dangling());
             return Self {
                 ptr,
                 cap: 0,
@@ -199,6 +200,34 @@ mod tests {
         );
         let b = std::thread::spawn(move || c.len()).join().unwrap();
         assert_eq!(b, 5);
+    }
+
+    /// Mimics the kernel: a raw pointer taken before the buffer moves into
+    /// an owner (as `Owned::Buf` in a slot) is written after several moves,
+    /// including a reallocation of the containing vector, then read back
+    /// through the buffer and freed. Run under Miri (Stacked Borrows).
+    #[test]
+    fn raw_pointer_survives_moves_and_shrunk_len() {
+        let mut b = AlignedBuf::zeroed(ALIGN + 1);
+        b.set_len(100);
+        let p = b.as_mut_ptr();
+        let mut slots: Vec<Option<AlignedBuf>> = Vec::with_capacity(1);
+        slots.push(Some(b));
+        for _ in 0..8 {
+            slots.push(None); // reallocates: the AlignedBuf itself moves
+        }
+        // SAFETY: test: `p` points into the live allocation, 100 bytes long.
+        unsafe { p.wrapping_add(99).write(0xAB) };
+        let b = slots.swap_remove(0).unwrap();
+        assert_eq!(b[99], 0xAB);
+        assert_eq!(b.len(), 100);
+        let c = b.clone();
+        assert_eq!((c.len(), c.capacity()), (100, 2 * ALIGN));
+        let mut z = AlignedBuf::zeroed(0);
+        let zp = z.as_mut_ptr();
+        assert_eq!(zp as usize % ALIGN, 0);
+        let z2 = z.clone();
+        drop((b, c, z, z2));
     }
 
     #[test]

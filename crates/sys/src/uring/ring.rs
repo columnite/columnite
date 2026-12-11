@@ -354,9 +354,10 @@ impl Ring {
     /// # Complexity
     /// O(1) amortised; no allocation once the slab has grown.
     pub(crate) unsafe fn submit(&mut self, sub: Submission) -> Result<u64, (SysError, Owned)> {
-        let index = if let Some(i) = self.free.pop() {
-            i
-        } else {
+        // The index stays on the free list until the entry is queued: a
+        // waker that panics while `push` reaps completions then loses
+        // nothing.
+        if self.free.is_empty() {
             self.slots.push(Slot {
                 generation: 0,
                 state: State::Free,
@@ -364,8 +365,10 @@ impl Ring {
                 fds: [None, None],
                 on_abandon: Abandon::Free,
             });
-            u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
-        };
+            self.free
+                .push(u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX));
+        }
+        let index = self.free.last().copied().unwrap_or_default();
         let generation = self.slots[index as usize].generation.wrapping_add(1);
         let key = pack(index, generation);
         let entry = sub.entry.user_data(key);
@@ -375,8 +378,12 @@ impl Ring {
         // memory only after the completion has been processed, so it
         // outlives the kernel's use of it.
         if let Err(e) = unsafe { self.push(&entry) } {
-            self.free.push(index);
             return Err((e, sub.owned));
+        }
+        // `push` may have reaped completions that freed other slots after
+        // `index`; take `index` itself. It is among the last few entries.
+        if let Some(pos) = self.free.iter().rposition(|&i| i == index) {
+            self.free.swap_remove(pos);
         }
         let slot = &mut self.slots[index as usize];
         slot.generation = generation;
@@ -543,7 +550,13 @@ impl Drop for Ring {
         while let Err(panic) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain()))
         {
-            first_panic.get_or_insert(panic);
+            if first_panic.is_none() {
+                first_panic = Some(panic);
+            } else {
+                // Dropping a payload runs user code that may panic again,
+                // outside any `catch_unwind`: leak it instead.
+                std::mem::forget(panic);
+            }
         }
         if let Some(panic) = first_panic {
             std::panic::resume_unwind(panic);

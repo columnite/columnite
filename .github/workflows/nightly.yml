@@ -66,6 +66,8 @@ jobs:
       # makes system calls (ADR 0014). The count check stops a renamed
       # module from silently matching nothing.
       - name: Miri (buf, task)
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
         run: |
           cargo "+$NIGHTLY" miri test --locked -p kars-sys --lib -- buf:: task:: 2>&1 | tee miri.log
           grep -Eq "test result: ok\. [1-9][0-9]* passed" miri.log

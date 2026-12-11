@@ -334,7 +334,7 @@ impl Runtime {
         // SAFETY: forwarded from the caller's contract.
         let key = unsafe { ring.submit(sub) }?;
         Ok(Op {
-            rt: Rc::clone(self),
+            rt: Rc::downgrade(self),
             key,
             cancel_on_drop,
             done: false,
@@ -372,8 +372,13 @@ impl Runtime {
 
 /// Future of one ring operation. Resolves to the raw result (negative errno
 /// on failure) and the memory the operation owned.
+///
+/// It holds the runtime weakly: a future that is leaked (`mem::forget`)
+/// must not keep the runtime's data-directory descriptor and open files
+/// alive after every handle is gone. The slot, not the future, owns what
+/// the kernel uses.
 pub(crate) struct Op {
-    rt: Rc<Runtime>,
+    rt: std::rc::Weak<Runtime>,
     key: u64,
     cancel_on_drop: bool,
     done: bool,
@@ -383,12 +388,12 @@ impl Future for Op {
     type Output = (i32, Owned);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<(i32, Owned)> {
-        let polled = {
-            let mut ring = self.rt.ring.borrow_mut();
-            match ring.as_mut() {
+        let polled = match self.rt.upgrade() {
+            Some(rt) => match rt.ring.borrow_mut().as_mut() {
                 Some(ring) => ring.poll_op(self.key, cx.waker()),
                 None => Poll::Ready((-libc::ECANCELED, Owned::None)),
-            }
+            },
+            None => Poll::Ready((-libc::ECANCELED, Owned::None)),
         };
         if polled.is_ready() {
             self.done = true;
@@ -400,7 +405,8 @@ impl Future for Op {
 impl Drop for Op {
     fn drop(&mut self) {
         if !self.done
-            && let Some(ring) = self.rt.ring.borrow_mut().as_mut()
+            && let Some(rt) = self.rt.upgrade()
+            && let Some(ring) = rt.ring.borrow_mut().as_mut()
         {
             ring.abandon(self.key, self.cancel_on_drop);
         }
