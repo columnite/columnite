@@ -37,8 +37,11 @@ cause: dropping a future no longer enters the kernel.
 
 **S4 status:** both lenses have an `approve` or `approve with findings` from the author's model
 family, and lens B also from another model family (ADR 0015 item 4). Every finding is fixed or
-recorded. The conditions of ADR 0015 are met for the `unsafe` code in `kars-sys` as of the
-commit that adds this paragraph; the sign-off itself is the maintainer's to record here.
+recorded. The conditions of ADR 0015 are met for the `unsafe` code in `kars-sys` as of
+`a60c3d8`.
+
+**Signed off:** 2026-12-11, by the maintainer, for the `unsafe` code in `kars-sys` at
+`a60c3d8`. Changes to that code after `a60c3d8` are not covered by this sign-off.
 
 Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundness issue).
 

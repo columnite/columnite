@@ -81,8 +81,9 @@ Phase 1 item (amendment A6).
    - confirm aarch64 runner availability.
 2. **First CI evidence:** a green `pr` run on both architectures (closes items 3, 5 and 6) and a
    green `nightly` run.
-3. **S4 review:** two independent reviews of the agent-written `unsafe` code in `kars-sys`, as
-   rule S4 requires (ADR 0015: human or AI, with different lenses). The brief, the prompt and
-   the sign-off table are in `docs/review/`.
+3. **S4 review: done.** Two independent reviews of the agent-written `unsafe` code in
+   `kars-sys`, as rule S4 requires (ADR 0015: human or AI, with different lenses), plus a
+   review from another model family (Gemini). The maintainer signed off on 2026-12-11 at
+   `a60c3d8`; the reports and the sign-off are in `docs/review/reports/`.
 4. **Baselines and names:** items 9 and 10, or an explicit decision to close Phase 0 with them
    carried into Phase 1.
