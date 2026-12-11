@@ -106,6 +106,17 @@ impl History {
         self.must
     }
 
+    /// [`History::check`] without the acknowledgement requirement: any
+    /// prefix is accepted, but each operation must still be wholly present
+    /// or absent ([`StateCheck::AnyPrefix`]).
+    ///
+    /// # Errors
+    /// A [`Mismatch`] if no prefix produces `observed`.
+    pub fn check_any_prefix(&mut self, observed: &BTreeMap<Key, Value>) -> Result<(), Mismatch> {
+        self.must = 0;
+        self.check(observed)
+    }
+
     /// Checks a recovered state and, when it is correct, rebases the history
     /// on it: the operations it contains become the base and later ones are
     /// forgotten (they were lost with the crash).
@@ -319,6 +330,14 @@ mod tests {
         let mut h = history(&OPS, None);
         let m = h.check(&map(&[(7, 1)])).unwrap_err();
         assert_eq!((m.first_key, m.observed, m.expected), (7, Some(1), None));
+    }
+
+    #[test]
+    fn any_prefix_ignores_acknowledgements_but_not_atomicity() {
+        let mut h = history(&OPS, Some(3));
+        h.check_any_prefix(&map(&[])).unwrap();
+        let mut h = history(&OPS, Some(3));
+        assert!(h.check_any_prefix(&map(&[(1, 10), (2, 21)])).is_err());
     }
 
     #[test]

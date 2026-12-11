@@ -139,7 +139,7 @@ mod tests {
 
     // Updated when the workload gained the Phase 1 faults; with them off the
     // previous values still hold (checked when they were added).
-    const GOLDEN_SEED_1: (u64, u64) = (4_467_146_738_877_440_590, 183);
+    const GOLDEN_SEED_1: (u64, u64) = (12_735_466_442_904_007_396, 183);
 
     /// Seeds 0..1000 folded into one value. Every CI runner (x86-64 and
     /// aarch64 Linux) and every developer machine checks it, which turns
@@ -153,5 +153,5 @@ mod tests {
         assert_eq!(digest, GOLDEN_DIGEST_1000);
     }
 
-    const GOLDEN_DIGEST_1000: u64 = 6_186_365_595_702_469_657;
+    const GOLDEN_DIGEST_1000: u64 = 13_219_933_488_076_457_572;
 }

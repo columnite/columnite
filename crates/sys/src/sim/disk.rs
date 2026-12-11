@@ -220,8 +220,13 @@ struct State {
     names: BTreeMap<String, Entry>,
     durable_names: BTreeMap<String, Entry>,
     meta_log: Vec<MetaOp>,
-    /// Journal entries ever removed from the front of `meta_log`; a
-    /// sequence number `n` names the `n`-th metadata change.
+    /// Sequence number of each `meta_log` entry (the order of the changes).
+    meta_seqs: Vec<u64>,
+    /// Sequence number of the next metadata change.
+    meta_next: u64,
+    /// Journal entries committed or discarded so far. Without
+    /// [`DiskFaults::strict_dir_sync`] they always leave from the front of
+    /// `meta_log`, so a sequence number `n` names the `n`-th change.
     meta_retired: u64,
     handles: Vec<Option<usize>>,
     io_count: u64,
@@ -249,16 +254,31 @@ impl State {
         let Some(cap) = self.faults.capacity else {
             return Ok(());
         };
-        let total: u64 = self
-            .inodes
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                if i == ino {
-                    new_len.max(n.current_len)
-                } else {
-                    n.current_len
-                }
+        // Space is held by files that have a name or an open handle; a
+        // removed and closed file frees its space. In-flight writes count.
+        let mut live: BTreeSet<usize> = self
+            .names
+            .values()
+            .filter_map(|e| match e {
+                Entry::File(i) => Some(*i),
+                Entry::Dir => None,
+            })
+            .collect();
+        live.extend(self.handles.iter().flatten().copied());
+        live.insert(ino);
+        let total: u64 = live
+            .into_iter()
+            .map(|i| {
+                let n = &self.inodes[i];
+                let inflight = n
+                    .inflight
+                    .iter()
+                    .filter(|f| f.data.is_some())
+                    .map(|f| f.end * SECTOR_U64)
+                    .max()
+                    .unwrap_or(0);
+                let len = n.current_len.max(inflight);
+                if i == ino { len.max(new_len) } else { len }
             })
             .sum();
         if total > cap {
@@ -321,6 +341,8 @@ impl SimDisk {
                 durable_names: names.clone(),
                 names,
                 meta_log: Vec::new(),
+                meta_seqs: Vec::new(),
+                meta_next: 0,
                 meta_retired: 0,
                 handles: Vec::new(),
                 io_count: 0,
@@ -421,6 +443,9 @@ impl SimDisk {
         let mut st = self.st.borrow_mut();
         apply_meta(&mut st.names, &op);
         st.meta_log.push(op);
+        let seq = st.meta_next;
+        st.meta_seqs.push(seq);
+        st.meta_next += 1;
     }
 
     fn lookup(&self, path: &str) -> Option<Entry> {
@@ -524,17 +549,36 @@ impl SimDisk {
             inode.current = inode.durable.clone();
             inode.current_len = len;
         }
+        #[allow(clippy::cast_possible_truncation)]
+        let keep = rng.below(st.meta_log.len() as u64 + 1) as usize;
+        for op in &st.meta_log[..keep] {
+            apply_meta(&mut st.durable_names, op);
+        }
+        st.meta_retired += st.meta_log.len() as u64;
+        st.meta_log.clear();
+        st.meta_seqs.clear();
+        st.names = st.durable_names.clone();
+        // Bit rot after the names are settled, so a fault is recorded under
+        // the name the file has after the restart; only bytes inside the
+        // file can rot.
         let rot_ppm = st.faults.bit_rot_ppm;
         for ino in 0..st.inodes.len() {
-            let mut sectors: Vec<u64> = st.inodes[ino].durable.keys().copied().collect();
+            let len = st.inodes[ino].durable_len;
+            let mut sectors: Vec<u64> = st.inodes[ino]
+                .durable
+                .keys()
+                .copied()
+                .filter(|&s| s * SECTOR_U64 < len)
+                .collect();
             if sectors.is_empty() || !roll(rng, rot_ppm) {
                 continue;
             }
             sectors.sort_unstable();
             #[allow(clippy::cast_possible_truncation)] // below(len) < len
             let s = sectors[rng.below(sectors.len() as u64) as usize];
+            let in_sector = (len - s * SECTOR_U64).min(SECTOR_U64);
             #[allow(clippy::cast_possible_truncation)] // below(SECTOR * 8) fits
-            let bit = rng.below(SECTOR_U64 * 8) as usize;
+            let bit = rng.below(in_sector * 8) as usize;
             let inode = &mut st.inodes[ino];
             for map in [&mut inode.durable, &mut inode.current] {
                 if let Some(sec) = map.get_mut(&s) {
@@ -544,14 +588,6 @@ impl SimDisk {
             self.core.trace.record(Tag::Fault, 8, s);
             st.record(FaultKind::BitRot, ino, s);
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let keep = rng.below(st.meta_log.len() as u64 + 1) as usize;
-        for op in &st.meta_log[..keep] {
-            apply_meta(&mut st.durable_names, op);
-        }
-        st.meta_retired += st.meta_log.len() as u64;
-        st.meta_log.clear();
-        st.names = st.durable_names.clone();
         st.handles.iter_mut().for_each(|h| *h = None);
         st.crashed = false;
         if st.faults.crash_after_io.is_some_and(|n| n <= st.io_count) {
@@ -583,11 +619,14 @@ impl SimDisk {
 }
 
 impl SimDisk {
-    /// `sync_dir` under [`DiskFaults::strict_dir_sync`]: commits, in journal
-    /// order, only the changes whose entry (either entry, for a rename) is in
-    /// `dir`; other changes stay in the journal.
+    /// `sync_dir` under [`DiskFaults::strict_dir_sync`]. Commits, in journal
+    /// order, the changes made before the call whose entry (either entry, for
+    /// a rename) is in `dir`, together with every earlier change to the same
+    /// paths they depend on. A change stays in the journal while the creation
+    /// of one of its ancestor directories is not durable, so a missing
+    /// `sync_dir` of a parent is caught.
     async fn sync_one_dir(&self, dir: &str) -> Result<()> {
-        let snapshot = self.st.borrow().meta_log.len();
+        let cutoff = self.st.borrow().meta_next;
         let guard = MustComplete {
             core: &self.core,
             what: "sync_dir",
@@ -598,26 +637,84 @@ impl SimDisk {
         self.after_crash_check()?;
         let mut guard = self.st.borrow_mut();
         let st = &mut *guard;
-        let in_dir = |op: &MetaOp| match op {
-            MetaOp::Insert(p, _) | MetaOp::Remove(p) => parent(p) == dir,
-            MetaOp::Rename(a, b) => parent(a) == dir || parent(b) == dir,
-        };
-        let limit = snapshot.min(st.meta_log.len());
-        let mut kept = Vec::with_capacity(st.meta_log.len());
-        for (i, op) in std::mem::take(&mut st.meta_log).into_iter().enumerate() {
-            if i < limit && in_dir(&op) {
+        let commit = strict_commit_set(&st.meta_log, &st.meta_seqs, dir, cutoff);
+        let log = std::mem::take(&mut st.meta_log);
+        let seqs = std::mem::take(&mut st.meta_seqs);
+        for ((op, seq), c) in log.into_iter().zip(seqs).zip(commit) {
+            if c {
                 apply_meta(&mut st.durable_names, &op);
                 st.meta_retired += 1;
             } else {
-                kept.push(op);
+                st.meta_log.push(op);
+                st.meta_seqs.push(seq);
             }
         }
-        st.meta_log = kept;
         self.core
             .trace
             .record(Tag::DiskDone, op::SYNC_DIR, st.meta_retired);
         Ok(())
     }
+}
+
+/// The paths a journal entry names.
+fn op_paths(op: &MetaOp) -> [Option<&str>; 2] {
+    match op {
+        MetaOp::Insert(p, _) | MetaOp::Remove(p) => [Some(p), None],
+        MetaOp::Rename(a, b) => [Some(a), Some(b)],
+    }
+}
+
+/// `true` if `a` and `b` name a common path.
+fn shares_path(a: &MetaOp, b: &MetaOp) -> bool {
+    op_paths(a)
+        .iter()
+        .flatten()
+        .any(|p| op_paths(b).iter().flatten().any(|q| p == q))
+}
+
+/// `true` if `a` creates a directory that is an ancestor of a path of `b`.
+fn creates_ancestor(a: &MetaOp, b: &MetaOp) -> bool {
+    let MetaOp::Insert(d, Entry::Dir) = a else {
+        return false;
+    };
+    op_paths(b)
+        .iter()
+        .flatten()
+        .any(|p| p.len() > d.len() && p.starts_with(d.as_str()) && p.as_bytes()[d.len()] == b'/')
+}
+
+/// Which journal entries a strict `sync_dir(dir)`, submitted when the next
+/// sequence number was `cutoff`, commits (see [`SimDisk::sync_one_dir`]).
+///
+/// # Complexity
+/// O(n²) in the journal length, which syncs and crashes keep short.
+fn strict_commit_set(log: &[MetaOp], seqs: &[u64], dir: &str, cutoff: u64) -> Vec<bool> {
+    let in_dir = |op: &MetaOp| op_paths(op).iter().flatten().any(|p| parent(p) == dir);
+    let n = log.len();
+    // Wanted: the directory's own changes and, transitively, earlier changes
+    // to the same paths.
+    let mut want: Vec<bool> = (0..n)
+        .map(|i| seqs[i] < cutoff && in_dir(&log[i]))
+        .collect();
+    for j in (0..n).rev() {
+        if want[j] {
+            for i in 0..j {
+                if shares_path(&log[i], &log[j]) {
+                    want[i] = true;
+                }
+            }
+        }
+    }
+    // Committed: wanted changes whose ancestors' creations and same-path
+    // predecessors are durable already or committed in this pass.
+    let mut commit = vec![false; n];
+    for i in 0..n {
+        commit[i] = want[i]
+            && (0..i).all(|k| {
+                commit[k] || !(creates_ancestor(&log[k], &log[i]) || shares_path(&log[k], &log[i]))
+            });
+    }
+    commit
 }
 
 impl Disk for SimDisk {
@@ -759,9 +856,10 @@ impl Disk for SimDisk {
         let lost = roll(&self.core.faults, st.faults.lost_write_ppm);
         let mut target = first;
         if roll(&self.core.faults, st.faults.misdirected_write_ppm) {
-            // Anywhere within the file as it is, other than the intended place.
+            // Anywhere inside the file (as it is, or as this write extends
+            // it) other than the intended place.
             let span = (st.inodes[ino].current_len / SECTOR_U64).max(first + sectors);
-            let other = self.core.faults.below(span);
+            let other = self.core.faults.below(span - sectors + 1);
             if other != first {
                 target = other;
                 st.record(FaultKind::MisdirectedWrite, ino, first);
@@ -780,7 +878,8 @@ impl Disk for SimDisk {
                 inode.pending.entry(s).or_default().push(sec);
             }
         }
-        inode.current_len = inode.current_len.max((target + sectors) * SECTOR_U64);
+        // The file system records the intended length wherever the data went.
+        inode.current_len = inode.current_len.max((first + sectors) * SECTOR_U64);
         self.core.trace.record(Tag::DiskDone, op::WRITE, sectors);
         (Ok(n * SECTOR), buf)
     }
@@ -981,6 +1080,55 @@ mod tests {
         assert_eq!(m[&0][100], 0);
         truncate_map(&mut m, 0);
         assert!(m.is_empty());
+    }
+
+    fn ins(p: &str) -> MetaOp {
+        MetaOp::Insert(p.into(), Entry::File(0))
+    }
+
+    fn mkdir(p: &str) -> MetaOp {
+        MetaOp::Insert(p.into(), Entry::Dir)
+    }
+
+    #[test]
+    fn strict_commit_follows_dependencies() {
+        let seqs = |n: u64| (0..n).collect::<Vec<_>>();
+        // A rename into `b` brings the creation of its source with it.
+        let log = [
+            ins("a/tmp"),
+            MetaOp::Rename("a/tmp".into(), "b/final".into()),
+        ];
+        assert_eq!(strict_commit_set(&log, &seqs(2), "b", 2), vec![true, true]);
+        // ...and a later sync of `a` finds nothing left that undoes it.
+        assert_eq!(
+            strict_commit_set(&log[..0], &[], "a", 2),
+            Vec::<bool>::new()
+        );
+        // A rename over an existing name commits the earlier creation first.
+        let log = [ins("d2/y"), MetaOp::Rename("d1/x".into(), "d2/y".into())];
+        assert_eq!(strict_commit_set(&log, &seqs(2), "d1", 2), vec![true, true]);
+        // Changes made after the sync was submitted stay in the journal.
+        let log = [ins("d2/early"), ins("d2/late")];
+        assert_eq!(strict_commit_set(&log, &[5, 9], "d2", 6), vec![true, false]);
+        // A file in a directory whose creation is not durable stays too.
+        let log = [mkdir("d"), ins("d/f")];
+        assert_eq!(
+            strict_commit_set(&log, &seqs(2), "d", 2),
+            vec![false, false]
+        );
+        // Syncing the parent first makes both committable in turn.
+        assert_eq!(strict_commit_set(&log, &seqs(2), "", 2), vec![true, false]);
+        assert_eq!(strict_commit_set(&log[1..], &[1], "d", 2), vec![true]);
+        // Nested: `d/e/f` waits for `d` as well as `d/e`; names that merely
+        // share a prefix are not ancestors.
+        let log = [mkdir("d"), mkdir("dx"), ins("dx/f")];
+        assert_eq!(
+            strict_commit_set(&log, &seqs(3), "dx", 3),
+            vec![false, false, false]
+        );
+        assert!(!creates_ancestor(&mkdir("d"), &ins("dx/f")));
+        assert!(creates_ancestor(&mkdir("d"), &ins("d/e/f")));
+        assert!(!creates_ancestor(&ins("d"), &ins("d/f")));
     }
 
     #[test]

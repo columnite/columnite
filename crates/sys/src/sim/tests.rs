@@ -1112,3 +1112,181 @@ fn strict_dir_sync_commits_only_that_directory() {
         assert!(pages.is_empty() || pages == vec!["main".to_owned()]);
     }
 }
+
+#[test]
+fn strict_cross_directory_rename_survives_both_syncs() {
+    for seed in 0..100 {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                strict_dir_sync: true,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            d.create_dir("a").await.unwrap();
+            d.create_dir("b").await.unwrap();
+            d.sync_dir("").await.unwrap();
+            let f = d.create("a/tmp").await.unwrap();
+            d.close(f).await.unwrap();
+            d.rename("a/tmp", "b/final").await.unwrap();
+            d.sync_dir("b").await.unwrap();
+            d.sync_dir("a").await.unwrap();
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let (a, b) = e
+            .block_on(async move {
+                let d = e2.disk();
+                (d.list("a").await.unwrap(), d.list("b").await.unwrap())
+            })
+            .unwrap();
+        assert!(a.is_empty(), "seed {seed}: {a:?}");
+        assert_eq!(b, vec!["final".to_owned()], "seed {seed}");
+    }
+}
+
+#[test]
+fn strict_sync_does_not_orphan_entries_of_unsynced_directories() {
+    for seed in 0..100 {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                strict_dir_sync: true,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            d.create_dir("d").await.unwrap();
+            let f = d.create("d/f").await.unwrap();
+            d.close(f).await.unwrap();
+            d.sync_dir("d").await.unwrap(); // the parent "" is never synced
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let root = d.list("").await.unwrap();
+            if d.open("d/f").await.is_ok() {
+                assert_eq!(root, vec!["d".to_owned()], "seed {seed}");
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn removed_files_free_space_and_in_flight_writes_hold_it() {
+    let faults = DiskFaults {
+        capacity: Some(2 * ALIGN as u64),
+        ..DiskFaults::default()
+    };
+    let e = env_with(6, faults.clone());
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let a = d.create("a").await.unwrap();
+        let (r, _) = d.write_at(a, 0, AlignedBuf::zeroed(2 * ALIGN)).await;
+        r.unwrap();
+        d.close(a).await.unwrap();
+        d.remove("a").await.unwrap();
+        let b = d.create("b").await.unwrap();
+        let (r, _) = d.write_at(b, 0, sector(1)).await;
+        r.unwrap();
+    })
+    .unwrap();
+    // Two concurrent writes that each fit alone cannot both succeed.
+    for seed in 0..20 {
+        let e = env_with(seed, faults.clone());
+        let e2 = e.clone();
+        let ok = e
+            .block_on(async move {
+                let d = e2.sim_disk().clone();
+                let x = d.create("x").await.unwrap();
+                let y = d.create("y").await.unwrap();
+                let d2 = d.clone();
+                let h = e2.spawn(async move {
+                    d2.write_at(x, 0, AlignedBuf::zeroed(2 * ALIGN))
+                        .await
+                        .0
+                        .is_ok()
+                });
+                let mine = d
+                    .write_at(y, 0, AlignedBuf::zeroed(2 * ALIGN))
+                    .await
+                    .0
+                    .is_ok();
+                usize::from(mine) + usize::from(h.await)
+            })
+            .unwrap();
+        assert_eq!(ok, 1, "seed {seed}");
+    }
+}
+
+#[test]
+fn misdirected_write_keeps_the_intended_length_and_stays_inside_the_file() {
+    for seed in 0..50 {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                misdirected_write_ppm: 1_000_000,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.create("f").await.unwrap();
+            let (r, _) = d.write_at(f, 5 * ALIGN as u64, sector(3)).await;
+            assert_eq!(r.unwrap(), ALIGN);
+            assert_eq!(d.len(f).await.unwrap(), 6 * ALIGN as u64, "seed {seed}");
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn bit_rot_stays_inside_the_file_and_uses_restart_names() {
+    for seed in 0..30 {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                bit_rot_ppm: 1_000_000,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.create("f").await.unwrap();
+            let (r, _) = d.write_at(f, 0, sector(0)).await;
+            r.unwrap();
+            d.set_len(f, 100).await.unwrap();
+            d.fsync(f).await.unwrap();
+            d.sync_dir("").await.unwrap();
+            d.rename("f", "g").await.unwrap(); // never synced
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let (name, tail) = e
+            .block_on(async move {
+                let d = e2.disk();
+                // The unsynced rename may or may not have survived.
+                let name = d.list("").await.unwrap().remove(0);
+                let f = d.open(&name).await.unwrap();
+                d.set_len(f, ALIGN as u64).await.unwrap();
+                (name, read_sector(d, f, 0).await.1)
+            })
+            .unwrap();
+        assert!(tail[100..].iter().all(|&b| b == 0), "seed {seed}");
+        assert_eq!(tail[..100].iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+        assert_eq!(e.sim_disk().injected()[0].path, Some(name));
+    }
+}
