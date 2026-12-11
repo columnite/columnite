@@ -67,8 +67,13 @@ Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundn
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, second follow-up | `ede23d9` (diff since `af4ce0b`) | `af4ce0b` | no, the session of the first follow-up | yes | 0 | `reject` | [lens B follow-up 2](2026-12-12-claude-opus-5.5-crc32c-lens-b-followup-2.md) | No defect in the arithmetic, byte-identical after the move. F1 to F3 are lens A's G1 to G3: fixed in `cdf47be` |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, third follow-up | `cdf47be` (diff since `ede23d9`) | `af4ce0b` | no, the session of the first follow-up | yes | 0 | `reject` | [lens A follow-up 3](2026-12-12-claude-opus-5.5-crc32c-lens-a-followup-3.md) | G1 to G6 resolved; the purpose statement is honest. H1 (a package with its own workspace was not checked) and H2 (symbolic link named `target`) fixed in `f70ec6f` |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, third follow-up | `cdf47be` (diff since `ede23d9`) | `af4ce0b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 3](2026-12-12-claude-opus-5.5-crc32c-lens-b-followup-3.md) | F1 to F3 resolved. N1 is lens A's H1. N2 (code behind a `cfg` that CI does not build) and the wording on the canary: named in ADR 0019, `fa0fe97`. N3: fixed for `target`; any other symbolic link to a directory still stops the check, on purpose, because the check would not look behind it |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, fourth follow-up | `fa0fe97` (diff since `cdf47be`) | `af4ce0b` | no, the session of the first follow-up | yes | 0 | `approve` | [lens A follow-up 4](2026-12-12-claude-opus-5.5-crc32c-lens-a-followup-4.md) | No findings |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, fourth follow-up | `fa0fe97` (diff since `cdf47be`) | `af4ce0b` | no, the session of the first follow-up | yes | 0 | `approve` | [lens B follow-up 4](2026-12-12-claude-opus-5.5-crc32c-lens-b-followup-4.md) | No findings |
 
-**S4 status:** not met. Pending: a follow-up review by each lens of `fa0fe97`.
+**S4 status:** the conditions of ADR 0015 are met for `fa0fe97`: both lenses approve, lens B
+was first reviewed by another model family (Gemini), and every finding is handled. Nothing but
+review records has changed since. Awaiting the maintainer's sign-off, which includes the risk
+accepted in ADR 0019, decision 3.
 
 ## Maintainer checklist, per report
 
