@@ -221,6 +221,23 @@ pub fn coverage_args() -> Vec<String> {
     .collect()
 }
 
+/// Arguments for a second report over the same coverage data, without the
+/// Linux-only `uring` backend: on Linux its well-tested code must not hide
+/// a shortfall in portable code (decision D8: the gate holds per platform).
+pub fn portable_coverage_args() -> Vec<String> {
+    [
+        "llvm-cov",
+        "report",
+        "--ignore-filename-regex",
+        r"(^|/)main\.rs$|/uring/",
+        "--fail-under-lines",
+    ]
+    .iter()
+    .map(|s| (*s).to_owned())
+    .chain([COVERAGE_MIN_LINES.to_string()])
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +349,9 @@ mod tests {
         let a = coverage_args();
         assert_eq!(a.last().unwrap(), "95");
         assert!(a.contains(&"--fail-under-lines".to_owned()));
+        let p = portable_coverage_args();
+        assert_eq!(p[..2], ["llvm-cov", "report"]);
+        assert!(p[3].contains("/uring/"));
+        assert_eq!(p.last().unwrap(), "95");
     }
 }

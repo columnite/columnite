@@ -268,3 +268,5 @@ shutdown).
 | A4 | 8 shrinking failing seeds | Failing seeds are recorded with full parameters; no shrinking | Phase 1 |
 | A5 | 6 fault injection | Phase 0 faults as listed in D5; lost writes, bit rot, disk full and latency deferred | Phase 1 item 10 |
 | A6 | (new) hardware CRC32C | Added | Phase 1 |
+| A7 | (Phase 1 item 9) `karsctl` | Skeleton pulled forward with one command, `check-config`; the rest stays in Phase 1 | Phase 1 |
+| A8 | 3 CI | Cross-architecture trace equality is checked by a pinned 1000-seed digest on every machine; P2's regression gate waits for the A1 machines (ADR 0014) | — |

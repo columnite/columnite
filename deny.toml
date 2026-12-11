@@ -22,10 +22,17 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+# The fuzz harness (testing/fuzz) bundles LLVM's libFuzzer under the
+# permissive NCSA license; it is a test tool and never ships (ADR 0014).
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace path dependencies carry no version; none is published.
+allow-wildcard-paths = true
 deny = [
     # M9: the core has its own runtime (K5).
     { name = "tokio", reason = "rule M9: no async runtimes in Kars" },

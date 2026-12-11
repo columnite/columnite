@@ -131,4 +131,18 @@ mod tests {
     }
 
     const GOLDEN_SEED_1: (u64, u64) = (3_708_611_976_079_396_788, 181);
+
+    /// Seeds 0..1000 folded into one value. Every CI runner (x86-64 and
+    /// aarch64 Linux) and every developer machine checks it, which turns
+    /// the cross-architecture requirement of D4 into a per-machine test.
+    #[test]
+    fn golden_digest_of_a_thousand_seeds() {
+        let digest = (0..1000u64).fold(0u64, |acc, seed| {
+            let (hash, events) = trace(seed);
+            (acc ^ hash ^ events).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        assert_eq!(digest, GOLDEN_DIGEST_1000);
+    }
+
+    const GOLDEN_DIGEST_1000: u64 = 10_622_259_769_630_972_048;
 }

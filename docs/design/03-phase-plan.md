@@ -101,6 +101,8 @@ Goal: establish the rules, the simulation infrastructure and the comparison base
 
 **Out of scope.** Any code related to storage, SQL or the protocol.
 
+**Amendments.** Scope changes made while implementing Phase 0 are listed in [Phase 0 decisions](04-phase-0-decisions.md) (A1–A8); gate evidence is in the [Phase 0 gate report](../gates/phase-0.md).
+
 ## Phase 1 · Storage core (Feb 1 – Mar 31, 2027)
 
 Goal: a crash-safe page store, B+tree and hot row store that do not yet have transactions.

@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Pull request pipeline (Phase 0 item 3). `cargo xtask ci` runs the lockfile
+# check, fmt, clippy, doctests, the fuzz workspace build, the 10k-seed
+# simulation gates, the layer and SPDX checks and the 95% coverage gates
+# (all code, then portable code alone). It runs natively on Linux, so the
+# io_uring backend is built, tested and counted; its tests fail (never
+# skip) if the runner blocks io_uring. A macOS job runs the portable tests,
+# including the 1000-seed golden trace digest that every machine must
+# reproduce (D4).
+#
+# The branch ruleset requires the `required` and `cla` checks (ADR 0014).
+# Actions are pinned to commit SHAs; the comment names the release.
+
+name: pr
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.ref }}
+  # Never cancel runs on main: every merged commit gets a verdict.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  ci:
+    name: ci (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache; pull requests read it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.4
+      - name: Kernel and io_uring
+        run: |
+          uname -r
+          sysctl kernel.io_uring_disabled || true
+      - name: cargo xtask ci
+        env:
+          KARS_TEST_DIR: ${{ runner.temp }}/kars-test
+        run: |
+          mkdir -p "$KARS_TEST_DIR"
+          cargo xtask ci
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: cargo nextest run --workspace --locked
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Advisories change without any commit; they are checked nightly so a
+      # new advisory does not block unrelated pull requests.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check bans licenses sources
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: testing/fuzz/Cargo.toml
+          command: check bans licenses sources
+
+  # The single check the branch ruleset requires, so renaming a matrix
+  # entry cannot silently drop a requirement.
+  required:
+    if: always()
+    needs: [ci, macos, deny]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: All jobs passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do [ "$r" = success ] || exit 1; done

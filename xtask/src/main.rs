@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use xtask::{
-    Violation, check_layers, check_spdx, coverage_args, packages_from_metadata, rust_files,
+    Violation, check_layers, check_spdx, coverage_args, packages_from_metadata,
+    portable_coverage_args, rust_files,
 };
 
 const USAGE: &str = "usage: cargo xtask <check-layers|check-spdx|coverage|ci|docker-test>";
@@ -101,7 +102,9 @@ fn cargo(root: &Path, args: &[String]) -> bool {
 }
 
 fn ci(root: &Path) -> bool {
-    let steps: [&[&str]; 5] = [
+    let steps: [&[&str]; 7] = [
+        // Fails if Cargo.lock is stale, so CI never re-resolves silently.
+        &["fetch", "--locked"],
         &["fmt", "--all", "--check"],
         &[
             "clippy",
@@ -112,7 +115,15 @@ fn ci(root: &Path) -> bool {
             "warnings",
         ],
         &["test", "--workspace", "--doc"],
-        // Simulation gate (rule T2): 10k seeds per scenario on every PR.
+        // The fuzz workspace is outside the main one; keep it building.
+        &[
+            "check",
+            "--locked",
+            "--manifest-path",
+            "testing/fuzz/Cargo.toml",
+        ],
+        // Simulation gates (Phase 0 exit gate items 1 and 2): 10k seeds per
+        // scenario on every PR; one million nightly.
         &[
             "run",
             "-q",
@@ -146,7 +157,10 @@ fn ci(root: &Path) -> bool {
             return false;
         }
     }
-    layers(root) && spdx(root) && cargo(root, &coverage_args())
+    layers(root)
+        && spdx(root)
+        && cargo(root, &coverage_args())
+        && cargo(root, &portable_coverage_args())
 }
 
 fn docker_test(root: &Path) -> bool {

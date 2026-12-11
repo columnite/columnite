@@ -1,0 +1,12 @@
+# Keeps the SHA-pinned actions and the Cargo lockfiles current; every
+# update still passes the full pull request pipeline.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directories: [/, /testing/fuzz]
+    schedule:
+      interval: weekly
