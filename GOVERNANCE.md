@@ -40,7 +40,14 @@ gh api -X POST repos/columnite/columnite/rulesets --input .github/rulesets/cla-s
 gh api -X POST repos/columnite/columnite/rulesets --input .github/rulesets/tags.json
 ```
 
-(`PUT repos/columnite/columnite/rulesets/<id>` updates an existing one.)
+(`PUT repos/columnite/columnite/rulesets/<id>` updates an existing one.) The Actions policy
+that lets the CLA workflow use `pull_request_target` ([ADR 0017](docs/adr/0017-cla-check-on-public-repository.md))
+is stored next to them and applied the same way:
+
+```sh
+gh api -X POST repos/columnite/columnite/actions/policies \
+  --input .github/actions-policies/cla-pull-request-target.json
+```
 
 **Break glass.** If the rules block an urgent change (an Actions outage, a broken runner, an
 embargoed security fix), the maintainer disables the `main` ruleset, makes the change,
