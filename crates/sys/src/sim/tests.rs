@@ -1290,3 +1290,51 @@ fn bit_rot_stays_inside_the_file_and_uses_restart_names() {
         assert_eq!(e.sim_disk().injected()[0].path, Some(name));
     }
 }
+
+#[test]
+fn journal_sequence_numbers_follow_non_strict_syncs() {
+    let e = env(8);
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.sim_disk().clone();
+        for i in 0..5 {
+            let f = d.create(&format!("f{i}")).await.unwrap();
+            d.close(f).await.unwrap();
+            d.sync_dir("").await.unwrap();
+        }
+        // Switching to strict mode without a crash: a change made after the
+        // sync is submitted must not be committed by it.
+        d.set_faults(DiskFaults {
+            strict_dir_sync: true,
+            ..DiskFaults::default()
+        });
+        let late = d.clone();
+        let h = e2.spawn(async move { late.sync_dir("").await });
+        let f = d.create("late").await.unwrap();
+        d.close(f).await.unwrap();
+        // The journal invariant is a debug assertion in every change; the
+        // creations above would trip it if a sync left stale numbers.
+        h.await.unwrap();
+    })
+    .unwrap();
+}
+
+#[test]
+fn zero_length_writes_are_never_misdirected() {
+    let e = env_with(
+        9,
+        DiskFaults {
+            misdirected_write_ppm: 1_000_000,
+            ..DiskFaults::default()
+        },
+    );
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let f = d.create("f").await.unwrap();
+        let (r, _) = d.write_at(f, 0, AlignedBuf::zeroed(0)).await;
+        assert_eq!(r.unwrap(), 0);
+    })
+    .unwrap();
+    assert!(e.sim_disk().injected().is_empty());
+}

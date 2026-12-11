@@ -113,8 +113,12 @@ impl History {
     /// # Errors
     /// A [`Mismatch`] if no prefix produces `observed`.
     pub fn check_any_prefix(&mut self, observed: &BTreeMap<Key, Value>) -> Result<(), Mismatch> {
-        self.must = 0;
-        self.check(observed)
+        let must = std::mem::take(&mut self.must);
+        let result = self.check(observed);
+        if result.is_err() {
+            self.must = must;
+        }
+        result
     }
 
     /// Checks a recovered state and, when it is correct, rebases the history
@@ -338,6 +342,8 @@ mod tests {
         h.check_any_prefix(&map(&[])).unwrap();
         let mut h = history(&OPS, Some(3));
         assert!(h.check_any_prefix(&map(&[(1, 10), (2, 21)])).is_err());
+        // A failed relaxed check keeps the acknowledgements.
+        assert_eq!(h.acknowledged(), 4);
     }
 
     #[test]

@@ -446,6 +446,7 @@ impl SimDisk {
         let seq = st.meta_next;
         st.meta_seqs.push(seq);
         st.meta_next += 1;
+        debug_assert_eq!(st.meta_log.len(), st.meta_seqs.len());
     }
 
     fn lookup(&self, path: &str) -> Option<Entry> {
@@ -855,7 +856,7 @@ impl Disk for SimDisk {
         let st = &mut *guard;
         let lost = roll(&self.core.faults, st.faults.lost_write_ppm);
         let mut target = first;
-        if roll(&self.core.faults, st.faults.misdirected_write_ppm) {
+        if sectors > 0 && roll(&self.core.faults, st.faults.misdirected_write_ppm) {
             // Anywhere inside the file (as it is, or as this write extends
             // it) other than the intended place.
             let span = (st.inodes[ino].current_len / SECTOR_U64).max(first + sectors);
@@ -1037,6 +1038,7 @@ impl Disk for SimDisk {
         let n = committed.saturating_sub(st.meta_retired) as usize;
         st.meta_retired += n as u64;
         let ops: Vec<MetaOp> = st.meta_log.drain(..n).collect();
+        st.meta_seqs.drain(..n);
         for op in &ops {
             apply_meta(&mut st.durable_names, op);
         }
