@@ -68,6 +68,9 @@ Rule text says a rule is never bypassed silently, so both limits are recorded he
    one shared runner are a trend that no one gates on. A Phase 1 item decides whether to gate on
    instruction counts (for example a Callgrind-based harness, which needs its own dependency
    ADR).
+   *Amended by [ADR 0018](0018-measurement-rig.md):* Phase 0 item 9 uses short-lived cloud
+   VMs, not fixed machines. The machine and method for P2's nightly gate are decided by a
+   Phase 2 ADR, starting from paired runs on one VM and the noise the baseline rounds measure.
 6. **Toolchains.** Stable is pinned in `rust-toolchain.toml`. Nightly (Miri, cargo-fuzz) is
    pinned to a dated release in `nightly.yml`, and cargo-nextest, cargo-llvm-cov and cargo-fuzz
    to exact versions. The Docker test image is pinned by digest and SHA-256.
