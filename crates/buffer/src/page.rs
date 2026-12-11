@@ -12,21 +12,24 @@
 //! ```
 //! use columnite_base::id::{Lsn, PageId};
 //! use columnite_buffer::page::{
-//!     Owner, PAGE_SIZE, PageHeader, PageType, seal, verify,
+//!     Owner, PAGE_SIZE, PageCodec, PageHeader, PageType,
 //! };
 //!
+//! let codec = PageCodec::new([0x5A; 16]);
 //! let mut page = vec![0u8; PAGE_SIZE];
 //! let h = PageHeader::new(PageType::BtreeLeaf, PageId::new(7), Owner::SYSTEM);
 //! h.write_to(&mut page);
-//! seal(&mut page);
-//! assert_eq!(verify(&page, PageId::new(7)).unwrap(), h);
+//! codec.seal(3, &mut page); // logical page 7 lives in slot 3
+//! assert_eq!(codec.verify(3, &page, PageId::new(7)).unwrap(), h);
+//! assert!(codec.verify(4, &page, PageId::new(7)).is_err()); // another slot
+//! assert!(PageCodec::new([0; 16]).verify(3, &page, PageId::new(7)).is_err());
 //! page[100] ^= 1; // a flipped bit
-//! assert!(verify(&page, PageId::new(7)).is_err());
+//! assert!(codec.verify(3, &page, PageId::new(7)).is_err());
 //! ```
 
 use std::fmt;
 
-use columnite_base::crc32c::crc32c;
+use columnite_base::crc32c::{crc32c, crc32c_append};
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{IndexId, Lsn, PageId, TableId};
 
@@ -264,57 +267,110 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// Writes the checksum of a page whose other bytes are final.
+/// Seals and verifies pages for one database (P1-D2).
 ///
-/// # Panics
-/// If `page` is shorter than 4 bytes.
+/// A page's checksum is the CRC32C of the database's 16-byte cluster ID, the
+/// slot number (`u64`, little-endian) and bytes `4..PAGE_SIZE` of the page,
+/// in that order. A correctly sealed page therefore fails verification in
+/// another database (probability of a miss 2^-32 per pair of databases) and
+/// in any other slot of the same file (always caught: two slot numbers below
+/// 2^32 differ in a burst of at most 32 bits, which CRC32C always detects).
 ///
-/// # Complexity
-/// O(page size): one CRC32C pass (about 1.4 µs for 16 KiB, ADR 0019).
-pub fn seal(page: &mut [u8]) {
-    let crc = crc32c(&page[4..]);
-    page[..4].copy_from_slice(&crc.to_le_bytes());
+/// Build one per open database and pass the slot the page is read from or
+/// written to; a page moved to another slot must be sealed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageCodec {
+    cluster_id: [u8; 16],
+    /// CRC32C of the cluster ID, the start of every page checksum.
+    seed: u32,
 }
 
-/// Checks a page's checksum only.
-///
-/// # Errors
-/// [`PageError::WrongSize`], [`PageError::NeverWritten`] (all zero) or
-/// [`PageError::Checksum`].
-pub fn verify_checksum(page: &[u8]) -> Result<(), PageError> {
-    if page.len() != PAGE_SIZE {
-        return Err(PageError::WrongSize(page.len()));
+impl PageCodec {
+    /// A codec for the database with this cluster ID.
+    ///
+    /// # Complexity
+    /// O(1).
+    #[must_use]
+    pub fn new(cluster_id: [u8; 16]) -> Self {
+        Self {
+            cluster_id,
+            seed: crc32c(&cluster_id),
+        }
     }
-    let stored = u32_at(page, 0);
-    let computed = crc32c(&page[4..]);
-    if stored == computed {
-        return Ok(());
-    }
-    if page.iter().all(|&b| b == 0) {
-        return Err(PageError::NeverWritten);
-    }
-    Err(PageError::Checksum { stored, computed })
-}
 
-/// Verifies a page read from disk for logical page `expected` (P1-D2): the
-/// checksum, the type, the format and the page ID (which catches a write
-/// that landed in the wrong slot).
-///
-/// # Errors
-/// The first check that fails, as a [`PageError`] (SQLSTATE `XX001`).
-///
-/// # Complexity
-/// O(page size).
-pub fn verify(page: &[u8], expected: PageId) -> Result<PageHeader, PageError> {
-    verify_checksum(page)?;
-    let h = PageHeader::read_from(page)?;
-    if h.page_id != expected {
-        return Err(PageError::WrongPage {
-            expected,
-            found: h.page_id,
-        });
+    /// The cluster ID the codec seals with.
+    #[must_use]
+    pub const fn cluster_id(&self) -> [u8; 16] {
+        self.cluster_id
     }
-    Ok(h)
+
+    /// The checksum of `page` in `slot`.
+    fn checksum(&self, slot: u64, page: &[u8]) -> u32 {
+        crc32c_append(crc32c_append(self.seed, &slot.to_le_bytes()), &page[4..])
+    }
+
+    /// Writes the checksum of a page whose other bytes are final.
+    ///
+    /// # Arguments
+    /// * `slot` - the slot the page will be written to.
+    /// * `page` - the page; bytes `0..4` are overwritten.
+    ///
+    /// # Panics
+    /// If `page` is shorter than 4 bytes.
+    ///
+    /// # Complexity
+    /// O(page size): one CRC32C pass (about 1.4 µs for 16 KiB, ADR 0019).
+    pub fn seal(&self, slot: u64, page: &mut [u8]) {
+        let crc = self.checksum(slot, page);
+        page[..4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Checks a page's checksum only.
+    ///
+    /// # Errors
+    /// [`PageError::WrongSize`], [`PageError::NeverWritten`] (all zero) or
+    /// [`PageError::Checksum`] (damaged, or sealed by another database or for
+    /// another slot).
+    pub fn verify_checksum(&self, slot: u64, page: &[u8]) -> Result<(), PageError> {
+        if page.len() != PAGE_SIZE {
+            return Err(PageError::WrongSize(page.len()));
+        }
+        let stored = u32_at(page, 0);
+        let computed = self.checksum(slot, page);
+        if stored == computed {
+            return Ok(());
+        }
+        if page.iter().all(|&b| b == 0) {
+            return Err(PageError::NeverWritten);
+        }
+        Err(PageError::Checksum { stored, computed })
+    }
+
+    /// Verifies a page read from `slot` for logical page `expected` (P1-D2):
+    /// the checksum, the type, the format and the page ID (which catches a
+    /// mapping that points at the wrong page).
+    ///
+    /// # Errors
+    /// The first check that fails, as a [`PageError`] (SQLSTATE `XX001`).
+    ///
+    /// # Complexity
+    /// O(page size).
+    pub fn verify(
+        &self,
+        slot: u64,
+        page: &[u8],
+        expected: PageId,
+    ) -> Result<PageHeader, PageError> {
+        self.verify_checksum(slot, page)?;
+        let h = PageHeader::read_from(page)?;
+        if h.page_id != expected {
+            return Err(PageError::WrongPage {
+                expected,
+                found: h.page_id,
+            });
+        }
+        Ok(h)
+    }
 }
 
 /// Magic number at the start of `pages/main.db`.
@@ -478,6 +534,13 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    const CLUSTER: [u8; 16] = *b"columnite-test-1";
+    const SLOT: u64 = 9;
+
+    fn codec() -> PageCodec {
+        PageCodec::new(CLUSTER)
+    }
+
     fn sample() -> PageHeader {
         PageHeader {
             page_type: PageType::HotRow,
@@ -500,7 +563,7 @@ mod tests {
                 *b = i as u8;
             }
         });
-        seal(&mut p);
+        codec().seal(SLOT, &mut p);
         p
     }
 
@@ -518,7 +581,11 @@ mod tests {
         assert_eq!(&p[24..28], &[42, 0, 0, 0]);
         assert_eq!(&p[28..30], &[1, 2]);
         assert_eq!(&p[30..32], &16_000u16.to_le_bytes());
-        assert_eq!(u32_at(&p, 0), crc32c(&p[4..]));
+        // The checksum covers the cluster ID, the slot and bytes 4.. in order.
+        let mut msg = CLUSTER.to_vec();
+        msg.extend_from_slice(&SLOT.to_le_bytes());
+        msg.extend_from_slice(&p[4..]);
+        assert_eq!(u32_at(&p, 0), crc32c(&msg));
     }
 
     #[test]
@@ -526,9 +593,9 @@ mod tests {
         let h = sample();
         let p = sealed(&h);
         assert_eq!(PageHeader::read_from(&p).unwrap(), h);
-        assert_eq!(verify(&p, h.page_id).unwrap(), h);
+        assert_eq!(codec().verify(SLOT, &p, h.page_id).unwrap(), h);
         assert_eq!(
-            verify(&p, PageId::new(1)),
+            codec().verify(SLOT, &p, PageId::new(1)),
             Err(PageError::WrongPage {
                 expected: PageId::new(1),
                 found: h.page_id
@@ -539,7 +606,7 @@ mod tests {
     #[test]
     fn rejections() {
         assert_eq!(
-            verify(&[0u8; 10], PageId::new(1)),
+            codec().verify(SLOT, &[0u8; 10], PageId::new(1)),
             Err(PageError::WrongSize(10))
         );
         assert_eq!(
@@ -547,21 +614,24 @@ mod tests {
             Err(PageError::WrongSize(10))
         );
         assert_eq!(
-            verify(&vec![0u8; PAGE_SIZE], PageId::new(1)),
+            codec().verify(SLOT, &vec![0u8; PAGE_SIZE], PageId::new(1)),
             Err(PageError::NeverWritten)
         );
         // Type 0, reserved types and an unknown format, each correctly sealed.
         for t in [0u8, 2, 6, 8, 255] {
             let mut p = sealed(&sample());
             p[4] = t;
-            seal(&mut p);
-            assert_eq!(verify(&p, sample().page_id), Err(PageError::BadType(t)));
+            codec().seal(SLOT, &mut p);
+            assert_eq!(
+                codec().verify(SLOT, &p, sample().page_id),
+                Err(PageError::BadType(t))
+            );
         }
         let mut p = sealed(&sample());
         p[6] = 2;
-        seal(&mut p);
+        codec().seal(SLOT, &mut p);
         assert_eq!(
-            verify(&p, sample().page_id),
+            codec().verify(SLOT, &p, sample().page_id),
             Err(PageError::UnknownFormat {
                 page_type: PageType::HotRow,
                 format: 2
@@ -598,9 +668,9 @@ mod tests {
         assert_eq!(Owner(INDEX_BIT).kind(), OwnerKind::Index(IndexId::new(0)));
         let mut p = sealed(&sample());
         p[24..28].copy_from_slice(&INDEX_BIT.to_le_bytes());
-        seal(&mut p);
+        codec().seal(SLOT, &mut p);
         assert_eq!(
-            verify(&p, sample().page_id),
+            codec().verify(SLOT, &p, sample().page_id),
             Err(PageError::BadOwner(INDEX_BIT))
         );
     }
@@ -610,6 +680,38 @@ mod tests {
         assert_eq!(slot_offset(0), Some(0));
         assert_eq!(slot_offset(3), Some(3 * PAGE_SIZE as u64));
         assert_eq!(slot_offset(u64::MAX), None);
+    }
+
+    #[test]
+    fn checksum_binds_the_cluster_and_the_slot() {
+        let p = sealed(&sample());
+        assert_eq!(codec().cluster_id(), CLUSTER);
+        let other = PageCodec::new(*b"columnite-test-2");
+        assert!(matches!(
+            other.verify(SLOT, &p, sample().page_id),
+            Err(PageError::Checksum { .. })
+        ));
+        // Every other slot below 2^32 is refused (burst of at most 32 bits);
+        // a sample is checked here, the burst argument covers the rest.
+        for slot in (0..4096).chain([SLOT ^ 1 << 31, u64::from(u32::MAX)]) {
+            if slot != SLOT {
+                assert!(codec().verify_checksum(slot, &p).is_err(), "slot {slot}");
+            }
+        }
+        // A never-written slot is still told apart from a damaged one.
+        assert_eq!(
+            other.verify_checksum(1, &vec![0u8; PAGE_SIZE]),
+            Err(PageError::NeverWritten)
+        );
+    }
+
+    #[test]
+    fn checksum_test_vector() {
+        // Pinned in docs/format/page.md: changing it changes the format.
+        let mut p = vec![0u8; PAGE_SIZE];
+        PageHeader::new(PageType::BtreeLeaf, PageId::new(7), Owner::SYSTEM).write_to(&mut p);
+        PageCodec::new([0x5A; 16]).seal(3, &mut p);
+        assert_eq!(u32_at(&p, 0), TEST_VECTOR);
     }
 
     #[test]
@@ -691,14 +793,37 @@ mod tests {
         }
     }
 
+    /// See `checksum_test_vector`.
+    const TEST_VECTOR: u32 = 0x2C4C_B751;
+
     proptest! {
+        #[test]
+        fn pages_of_other_databases_are_refused(a in any::<[u8; 16]>(), b in any::<[u8; 16]>()) {
+            prop_assume!(a != b);
+            let mut p = vec![0u8; PAGE_SIZE];
+            sample().write_to(&mut p);
+            PageCodec::new(a).seal(SLOT, &mut p);
+            // CRC32C is affine: a pair of IDs collides on every page or none,
+            // with probability 2^-32; any found collision would be news.
+            prop_assert!(PageCodec::new(b).verify_checksum(SLOT, &p).is_err());
+        }
+
+        #[test]
+        fn pages_of_other_slots_are_refused(s in 0..u64::from(u32::MAX), t in 0..u64::from(u32::MAX)) {
+            prop_assume!(s != t);
+            let mut p = vec![0u8; PAGE_SIZE];
+            sample().write_to(&mut p);
+            codec().seal(s, &mut p);
+            prop_assert!(codec().verify_checksum(t, &p).is_err());
+        }
+
         /// Any single-bit flip anywhere in a sealed page is detected
         /// (gate item 2 at the page level).
         #[test]
         fn every_bit_flip_is_detected(bit in 0usize..PAGE_SIZE * 8) {
             let mut p = sealed(&sample());
             p[bit / 8] ^= 1 << (bit % 8);
-            prop_assert!(verify(&p, sample().page_id).is_err());
+            prop_assert!(codec().verify(SLOT, &p, sample().page_id).is_err());
         }
 
         #[test]
@@ -716,7 +841,7 @@ mod tests {
                 count,
                 free,
             };
-            prop_assert_eq!(verify(&sealed(&h), PageId::new(id)), Ok(h));
+            prop_assert_eq!(codec().verify(SLOT, &sealed(&h), PageId::new(id)), Ok(h));
         }
     }
 }

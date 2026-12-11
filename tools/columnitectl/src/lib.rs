@@ -18,7 +18,7 @@
 use std::process::ExitCode;
 
 use columnite_base::config::Config;
-use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageHeader, slot_offset, verify_checksum};
+use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageHeader, slot_offset};
 
 /// Text printed by `help`.
 pub const USAGE: &str = "\
@@ -31,10 +31,12 @@ COMMANDS:
     check-config <FILE> [--set KEY=VALUE]...
                      Validate a configuration file and print the effective
                      settings; --set applies overrides as the server would
-    dump-page <FILE> <SLOT>
+    dump-page <FILE> <SLOT> [--cluster-id HEX]
                      Decode one slot of a page file (pages/main.db): the file
                      header for slot 0, otherwise the page header and whether
-                     its checksum holds; never modifies the file
+                     its checksum holds, checked with the cluster ID from the
+                     file header unless --cluster-id (32 hex digits) is given;
+                     never modifies the file
     help             Print this help (also -h, --help)
     version          Print the version (also -V, --version)
 ";
@@ -59,7 +61,30 @@ pub enum Command {
         path: String,
         /// Slot number.
         slot: u64,
+        /// Cluster ID to check with instead of the file header's.
+        cluster_id: Option<[u8; 16]>,
     },
+}
+
+/// Parses 32 hexadecimal digits.
+fn parse_cluster_id(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 || !hex.is_ascii() {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
+/// Lower-case hexadecimal.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 /// Parses the arguments.
@@ -102,7 +127,21 @@ where
             })
         }
         "dump-page" => {
-            let rest: Vec<String> = args.collect();
+            let mut rest = Vec::new();
+            let mut cluster_id = None;
+            while let Some(a) = args.next() {
+                if a == "--cluster-id" {
+                    let v = args.next().ok_or("--cluster-id needs a value")?;
+                    cluster_id =
+                        Some(parse_cluster_id(&v).ok_or_else(|| {
+                            format!("dump-page: `{v}` is not 32 hexadecimal digits")
+                        })?);
+                } else if a.starts_with('-') {
+                    return Err(format!("unknown option `{a}`"));
+                } else {
+                    rest.push(a);
+                }
+            }
             let [path, slot] = rest.as_slice() else {
                 return Err("dump-page needs FILE and SLOT".to_owned());
             };
@@ -112,6 +151,7 @@ where
             Ok(Command::DumpPage {
                 path: path.clone(),
                 slot,
+                cluster_id,
             })
         }
         other => Err(format!("unknown command `{other}`")),
@@ -124,6 +164,8 @@ where
 /// * `slot` - the slot number.
 /// * `bytes` - the slot's bytes; shorter than a page if the file ends inside
 ///   it.
+/// * `codec` - the codec of the page's database (unused for slot 0), or why
+///   there is none; without it the checksum cannot be checked.
 ///
 /// # Returns
 /// One `key: value` line per field. A slot that fails verification is still
@@ -132,10 +174,10 @@ where
 ///
 /// # Examples
 /// ```
-/// let out = columnitectl::dump_page(3, &[]);
+/// let out = columnitectl::dump_page(3, &[], &Err("unused".into()));
 /// assert_eq!(out, "slot: 3\nstatus: past the end of the file\n");
 /// ```
-pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
+pub fn dump_page(slot: u64, bytes: &[u8], codec: &Result<PageCodec, String>) -> String {
     use std::fmt::Write as _;
     let mut out = format!("slot: {slot}\n");
     if bytes.len() != PAGE_SIZE {
@@ -150,10 +192,7 @@ pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
     if slot == 0 {
         match FileHeader::decode(bytes) {
             Ok(h) => {
-                let id = h.cluster_id.iter().fold(String::new(), |mut s, b| {
-                    let _ = write!(s, "{b:02x}");
-                    s
-                });
+                let id = hex(&h.cluster_id);
                 let _ = writeln!(out, "kind: file header\ncluster_id: {id}\nstatus: ok");
             }
             Err(e) => {
@@ -162,7 +201,18 @@ pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
         }
         return out;
     }
-    let checksum = verify_checksum(bytes);
+    let checksum = match codec {
+        Ok(c) => {
+            let _ = writeln!(out, "cluster_id: {}", hex(&c.cluster_id()));
+            c.verify_checksum(slot, bytes).map_err(|e| match e {
+                columnite_buffer::page::PageError::Checksum { .. } => {
+                    format!("{e} (damaged, or written by another database or to another slot)")
+                }
+                e => e.to_string(),
+            })
+        }
+        Err(why) => Err(format!("checksum not checked: {why}")),
+    };
     let header = PageHeader::read_from(bytes);
     match &header {
         Ok(h) => {
@@ -181,7 +231,7 @@ pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
                 h.free
             );
         }
-        Err(e) if checksum.is_ok() => {
+        Err(e) if checksum.is_ok() || codec.is_err() => {
             let _ = writeln!(out, "header: {e}");
         }
         Err(_) => {}
@@ -190,7 +240,8 @@ pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
     // which only the mapping knows.
     let status = match (checksum, header) {
         (Ok(()), Ok(_)) => "ok".to_owned(),
-        (Err(e), _) | (Ok(()), Err(e)) => e.to_string(),
+        (Err(e), _) => e,
+        (Ok(()), Err(e)) => e.to_string(),
     };
     let _ = writeln!(out, "status: {status}");
     out
@@ -272,16 +323,29 @@ where
                 }
             }
         }
-        Ok(Command::DumpPage { path, slot }) => {
+        Ok(Command::DumpPage {
+            path,
+            slot,
+            cluster_id,
+        }) => {
             let bytes = slot_offset(slot)
                 .ok_or_else(|| format!("slot {slot} is beyond any file"))
                 .and_then(|off| {
                     read(&path, Some((off, PAGE_SIZE)))
                         .map_err(|e| format!("cannot read {path}: {e}"))
                 });
+            let codec = || match cluster_id {
+                Some(id) => Ok(PageCodec::new(id)),
+                None if slot == 0 => Err("slot 0".to_owned()),
+                None => read(&path, Some((0, PAGE_SIZE)))
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| FileHeader::decode(&b).map_err(|e| e.to_string()))
+                    .map(|h| PageCodec::new(h.cluster_id))
+                    .map_err(|e| format!("file header unusable ({e}); pass --cluster-id")),
+            };
             match bytes {
                 Ok(b) => {
-                    let _ = out.write_all(dump_page(slot, &b).as_bytes());
+                    let _ = out.write_all(dump_page(slot, &b, &codec()).as_bytes());
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -422,7 +486,13 @@ mod tests {
 mod dump_tests {
     use super::*;
     use columnite_base::id::{Lsn, PageId, TableId};
-    use columnite_buffer::page::{Owner, PageType, seal};
+    use columnite_buffer::page::{Owner, PageType};
+
+    const ID: [u8; 16] = [0xAB; 16];
+
+    fn seal(page: &mut [u8]) {
+        PageCodec::new(ID).seal(1, page);
+    }
 
     fn exec_bytes(args: &[&str], file: &[u8]) -> (String, String, ExitCode) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -440,10 +510,7 @@ mod dump_tests {
     }
 
     fn file() -> Vec<u8> {
-        let mut f = FileHeader {
-            cluster_id: [0xAB; 16],
-        }
-        .encode();
+        let mut f = FileHeader { cluster_id: ID }.encode();
         let mut page = vec![0u8; PAGE_SIZE];
         let mut h = PageHeader::new(
             PageType::BtreeLeaf,
@@ -481,6 +548,44 @@ mod dump_tests {
         ] {
             assert!(out.contains(line), "{line} missing in {out}");
         }
+        // The same page checked as another database's, or with the right
+        // ID given explicitly.
+        let other = "cd".repeat(16);
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1", "--cluster-id", &other], &f);
+        assert!(out.contains("type: btree-leaf"), "{out}");
+        assert!(out.contains("another database or to another slot"), "{out}");
+        let mine = "AB".repeat(16);
+        let (out, _, _) = exec_bytes(&["dump-page", "--cluster-id", &mine, "main.db", "1"], &f);
+        assert!(out.ends_with("status: ok\n"), "{out}");
+    }
+
+    #[test]
+    fn a_damaged_file_header_leaves_the_checksum_unchecked() {
+        let mut f = file();
+        f[0] = 0;
+        let (out, _, code) = exec_bytes(&["dump-page", "main.db", "1"], &f);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.contains("type: btree-leaf"), "{out}");
+        assert!(
+            out.contains("status: checksum not checked: file header unusable"),
+            "{out}"
+        );
+        // A header error is still shown when the checksum is unchecked.
+        f[PAGE_SIZE + 4] = 2;
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f);
+        assert!(out.contains("header: invalid page type 2"), "{out}");
+        // A file that cannot be read at slot 0 at all.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let read = |_: &str, range: Option<(u64, usize)>| match range {
+            Some((0, _)) => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            _ => Ok(file()[PAGE_SIZE..].to_vec()),
+        };
+        run_with(["dump-page", "f", "1"], &read, &mut out, &mut err);
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.contains("file header unusable (permission denied"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -530,6 +635,32 @@ mod dump_tests {
                 "dump-page needs FILE and SLOT",
             ),
             (&["dump-page", "main.db", "x"], "`x` is not a slot number"),
+            (
+                &["dump-page", "main.db", "1", "--cluster-id"],
+                "--cluster-id needs a value",
+            ),
+            (
+                &["dump-page", "main.db", "1", "--cluster-id", "abc"],
+                "not 32 hexadecimal",
+            ),
+            (
+                &[
+                    "dump-page",
+                    "main.db",
+                    "1",
+                    "--cluster-id",
+                    &"zz".repeat(16),
+                ],
+                "not 32 hexadecimal",
+            ),
+            (
+                &["dump-page", "main.db", "1", "--cluster-id", &"é".repeat(16)],
+                "not 32 hexadecimal",
+            ),
+            (
+                &["dump-page", "main.db", "1", "--bogus"],
+                "unknown option `--bogus`",
+            ),
         ] {
             let (_, err, code) = exec_bytes(args, &f);
             assert!(err.contains(msg), "{err}");
