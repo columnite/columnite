@@ -215,6 +215,11 @@ pub(crate) struct Ring {
     slots: Vec<Slot>,
     free: Vec<u32>,
     in_flight: usize,
+    /// Keys whose `ASYNC_CANCEL` did not fit the submission queue. Cancels
+    /// come from dropped futures, which must not enter the kernel (that
+    /// reaps completions and runs wakers inside a destructor); these are
+    /// queued by the next poll, blocking wait or drain.
+    cancels: Vec<u64>,
 }
 
 fn is_busy(e: &std::io::Error) -> bool {
@@ -229,6 +234,7 @@ impl Ring {
             slots: Vec::new(),
             free: Vec::new(),
             in_flight: 0,
+            cancels: Vec::new(),
         }
     }
 
@@ -295,19 +301,20 @@ impl Ring {
     /// the ring does not use; adding it, or `DEFER_TASKRUN`, must also pass
     /// `GETEVENTS` here.)
     ///
+    /// Completions are reaped before entering: the kernel can move its
+    /// overflow list only into free completion queue entries. Deferred
+    /// cancels are queued after the reap, for the same reason.
+    ///
     /// # Errors
     /// See [`Ring::enter`].
     pub(crate) fn poll(&mut self) -> Result<(), SysError> {
+        self.process_completions();
+        self.flush_cancels();
         let idle = {
             let sq = self.uring.submission();
             sq.is_empty() && !sq.cq_overflow()
         };
-        if idle {
-            self.process_completions();
-            Ok(())
-        } else {
-            self.enter(0, None)
-        }
+        if idle { Ok(()) } else { self.enter(0, None) }
     }
 
     /// Processes every completion in the queue. Reads shared memory only;
@@ -318,6 +325,7 @@ impl Ring {
             slots,
             free,
             in_flight,
+            cancels: _,
         } = self;
         let cq = uring.completion();
         if cq.overflow() != 0 {
@@ -485,13 +493,36 @@ impl Ring {
         }
     }
 
-    /// Queues an `ASYNC_CANCEL` for `key`.
+    /// Queues an `ASYNC_CANCEL` for `key` without entering the kernel; if
+    /// the submission queue is full, defers it (see `Ring::cancels`).
     fn cancel(&mut self, key: u64) {
         let entry = opcode::AsyncCancel::new(key).build().user_data(CANCEL);
-        // SAFETY: a cancel entry holds no pointers. `push` only fails when
-        // the ring itself is broken; then the operation completes or the
-        // runtime fails, and its slot keeps the memory alive either way.
-        let _ = unsafe { self.push(&entry) };
+        // SAFETY: a cancel entry holds no pointers.
+        if unsafe { self.uring.submission().push(&entry) }.is_err() {
+            self.cancels.push(key);
+        }
+    }
+
+    /// Queues the deferred `ASYNC_CANCEL`s (see `Ring::cancels`). Unlike
+    /// [`Ring::cancel`], this may enter the kernel to make room, so it
+    /// runs only where wakers may run.
+    ///
+    /// A key leaves the list only once its entry is queued, so a waker
+    /// that panics while `push` reaps completions loses no cancel. A
+    /// cancel whose operation completed meanwhile is harmless: the key's
+    /// generation no longer matches, and the kernel answers `ENOENT`.
+    pub(crate) fn flush_cancels(&mut self) {
+        while let Some(&key) = self.cancels.last() {
+            let entry = opcode::AsyncCancel::new(key).build().user_data(CANCEL);
+            // SAFETY: a cancel entry holds no pointers. `push` only fails
+            // when the ring itself is broken; then the operation completes
+            // or the runtime fails, and its slot keeps the memory alive
+            // either way.
+            if unsafe { self.push(&entry) }.is_err() {
+                return;
+            }
+            self.cancels.pop();
+        }
     }
 
     /// Startup check: cancels a nonexistent operation and waits for the
@@ -525,10 +556,13 @@ impl Ring {
             .filter(|(_, s)| matches!(s.state, State::Pending(_) | State::Abandoned))
             .map(|(i, s)| pack(slot_index(i), s.generation))
             .collect();
+        // `keys` covers every key still deferred.
+        self.cancels.clear();
         for key in keys {
             self.cancel(key);
         }
         while self.in_flight > 0 {
+            self.flush_cancels();
             if self.enter(1, None).is_err() {
                 // The ring is unusable; keep the memory alive forever rather
                 // than free buffers the kernel might still write.

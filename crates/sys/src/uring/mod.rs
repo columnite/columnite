@@ -451,10 +451,12 @@ pub(crate) fn check(res: i32) -> Result<u32> {
 /// The runtime owner: drives the ring, the tasks and the timers.
 ///
 /// Dropping it cancels and drains in-flight operations, closes the ring,
-/// then destroys every task. A waker or destructor that panics during the
-/// drain does not stop it; the panic propagates once the tasks are gone
-/// (unless the thread is already unwinding). If the ring fails, the memory and descriptors of the remaining
-/// operations are leaked rather than freed under the kernel.
+/// then destroys every task and timer. A waker or destructor that panics
+/// during the drain does not stop it, and each task and timer destructor
+/// runs on its own; the first panic propagates at the end (unless the
+/// thread is already unwinding), later ones are leaked. If the ring fails,
+/// the memory and descriptors of the remaining operations are leaked
+/// rather than freed under the kernel.
 ///
 /// A future of an operation passed to `mem::forget` keeps its buffer and
 /// descriptor until the runtime drops. For a stream, it also keeps the
@@ -578,6 +580,7 @@ impl UringRuntime {
             if ring.in_flight() == 0 && timeout.is_none() {
                 return Err(SysError::Deadlock);
             }
+            ring.flush_cancels();
             ring.enter(1, timeout)?;
         }
     }
@@ -597,17 +600,38 @@ impl Drop for UringRuntime {
     /// Drains and closes the ring first, then destroys the tasks. With the
     /// ring gone, dropping a task pushes no cancel and runs no waker, so no
     /// panic there can skip the drain; the drain itself treats operations
-    /// of live tasks as abandoned. A panic from the drain is re-raised
-    /// after the tasks are destroyed.
+    /// of live tasks as abandoned. Each task and timer is dropped under
+    /// `catch_unwind`; the first panic (the drain's included) is re-raised
+    /// at the end, later ones are leaked.
     fn drop(&mut self) {
         self.rt.closed.set(true);
         let ring = self.rt.ring.borrow_mut().take();
         // `Ring::drop` cancels and drains in-flight operations.
-        let drained = std::panic::catch_unwind(AssertUnwindSafe(|| drop(ring)));
+        let mut first_panic = std::panic::catch_unwind(AssertUnwindSafe(|| drop(ring))).err();
+        // Each destructor runs on its own: a second panic escaping the
+        // `Vec` drop (or dropping a payload while unwinding) would abort.
+        let mut keep = |r: std::thread::Result<()>| {
+            if let Err(panic) = r {
+                if first_panic.is_none() {
+                    first_panic = Some(panic);
+                } else {
+                    std::mem::forget(panic);
+                }
+            }
+        };
         let tasks: Vec<LocalTask> = self.rt.tasks.borrow_mut().take_all();
-        drop(tasks);
-        self.rt.timers.borrow_mut().clear();
-        if let Err(panic) = drained {
+        for task in tasks {
+            keep(std::panic::catch_unwind(AssertUnwindSafe(move || {
+                drop(task);
+            })));
+        }
+        let timers = std::mem::take(&mut *self.rt.timers.borrow_mut());
+        for timer in timers.into_vec() {
+            keep(std::panic::catch_unwind(AssertUnwindSafe(move || {
+                drop(timer);
+            })));
+        }
+        if let Some(panic) = first_panic {
             ring::resume_unless_panicking(panic);
         }
     }

@@ -1610,3 +1610,296 @@ fn kernel_pointers_survive_moves_into_the_slab() {
         _ => unreachable!(),
     }
 }
+
+// ---- S4 follow-up adversarial review (lens B) -------------------------------
+
+/// Drops an in-flight `UringStream::read` while the 256-entry submission queue
+/// is full and an already-completed operation's waker panics. The drop used
+/// to enter the kernel to make room for its `ASYNC_CANCEL`, ran that waker,
+/// and lost the cancel to its panic. Now the drop runs no waker and defers
+/// the cancel; the next poll queues it, so dropping `UringStream` closes its
+/// TCP socket and delivers `FIN` (EOF) to the peer.
+#[test]
+fn waker_panic_during_full_sq_cancel_on_drop_does_not_lose_async_cancel() {
+    use std::io::Read as _;
+
+    let (rt, _d) = runtime();
+    let env = rt.env();
+    let e2 = env.clone();
+    let (s_victim, mut peer_victim, s_panic, mut peer_panic, idle) = rt
+        .block_on(async move {
+            let (sv, pv) = pair(&e2).await;
+            let (sp, pp) = pair(&e2).await;
+            let idle = e2.net().listen("127.0.0.1:0").await.unwrap();
+            (sv, pv, sp, pp, idle)
+        })
+        .unwrap();
+
+    let mut victim_read = Box::pin(s_victim.read(vec![0; 8]));
+    assert!(poll_once(victim_read.as_mut()).is_pending());
+
+    let wake = std::sync::Arc::new(PanicWake(AtomicU32::new(0)));
+    let panic_waker = Waker::from(std::sync::Arc::clone(&wake));
+    let mut panic_read = Box::pin(s_panic.read(vec![0; 8]));
+    assert!(
+        panic_read
+            .as_mut()
+            .poll(&mut Context::from_waker(&panic_waker))
+            .is_pending()
+    );
+
+    // Submit both `Recv` SQEs to the kernel, leaving the user-space SQ empty.
+    rt.block_on(async {}).unwrap();
+    peer_panic.write_all(b"!").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    // Fill all 256 user-space SQ slots without entering the kernel.
+    let mut filler: Vec<_> = (0..(ENTRIES as usize))
+        .map(|_| Box::pin(idle.accept()))
+        .collect();
+    for f in &mut filler {
+        assert!(poll_once(f.as_mut()).is_pending());
+    }
+
+    // Dropping `victim_read` marks `s_victim` abandoned and finds the SQ
+    // full: the cancel is deferred, and no waker runs inside the drop.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(victim_read);
+    }));
+    assert!(r.is_ok(), "dropping a future must not run a waker");
+
+    // Clean up the filler accepts and let the runtime process all SQEs/CQEs.
+    drop(filler);
+    drop(panic_read);
+    let e3 = env.clone();
+    rt.block_on(async move { e3.sleep(Duration::from_millis(20)).await })
+        .unwrap();
+
+    // Drop the victim stream handle. If `AsyncCancel` was delivered, the slot
+    // released its `Rc<Fd>` and `s_victim` closes the socket, sending FIN.
+    drop(s_victim);
+    peer_victim
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let eof = peer_victim.read(&mut byte);
+    assert!(
+        matches!(eof, Ok(0)),
+        "socket stayed open after drop(s_victim) because AsyncCancel was lost: {eof:?}"
+    );
+}
+
+/// Overflows the 2048-entry CQ ring (`2048` in user-space CQ + `64` on the
+/// kernel's `NODROP` overflow list) and queues 1 new SQE, then calls
+/// `Ring::poll()` once. Per `Ring::poll`'s contract, one non-blocking poll must
+/// hand queued SQEs to the kernel and process completions already ready.
+#[test]
+fn single_ring_poll_under_full_cq_overflow_submits_sqes_and_drains_overflow() {
+    let (rt, _d) = runtime();
+    let (eof_fd, eof_peer) = unix_pair();
+    let (ready_fd, mut ready_peer) = unix_pair();
+    ready_peer.write_all(b"ok").unwrap();
+
+    let cq_cap = (ENTRIES * 8) as usize;
+    let total = cq_cap + 64;
+    let mut guard = rt.rt.ring.borrow_mut();
+    let ring = guard.as_mut().unwrap();
+
+    let mut keys = Vec::with_capacity(total);
+    for _ in 0..total {
+        // SAFETY: `recv_sub` points into its owned `Vec` and holds `eof_fd`.
+        let k = unsafe { ring.submit(recv_sub(&eof_fd, Abandon::Free)) }
+            .ok()
+            .unwrap();
+        keys.push(k);
+    }
+    // Flush any remaining SQEs in the final batch so all 2112 Recvs are armed
+    // in the kernel and the user-space SQ is empty.
+    ring.enter(0, None).unwrap();
+    assert_eq!(ring.in_flight(), total);
+
+    // Closing `eof_peer` wakes all 2112 Recvs with EOF: 2048 fill the CQ ring
+    // and 64 spill onto the kernel's `NODROP` overflow list.
+    drop(eof_peer);
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Queue 1 new ready SQE in user space while CQ is full + overflowed.
+    // SAFETY: `recv_sub` points into its owned `Vec` and holds `ready_fd`.
+    let ready_key = unsafe { ring.submit(recv_sub(&ready_fd, Abandon::Free)) }
+        .ok()
+        .unwrap();
+
+    ring.poll().unwrap();
+    assert_eq!(
+        ring.in_flight(),
+        0,
+        "one Ring::poll() left {} ready/queued operations unprocessed under CQ overflow",
+        ring.in_flight()
+    );
+    assert!(matches!(
+        ring.poll_op(ready_key, Waker::noop()),
+        Poll::Ready((2, _))
+    ));
+}
+
+/// Drops `UringRuntime` inside a destructor while the thread is already
+/// unwinding (`std::thread::panicking() == true`), with > `ENTRIES` live tasks,
+/// an already-connected unobserved `accept` (`Abandon::CloseResult`), `statx`
+/// and `connect` (`Vec`-backed `Owned` pointers), a `BombWake` whose panic
+/// payload panics if dropped, and zero-capacity `O_DIRECT` transfers.
+#[test]
+fn runtime_drop_during_unwind_drains_live_tasks_and_leaks_bomb_without_abort() {
+    struct DropRtOnUnwind(Option<UringRuntime>);
+    impl Drop for DropRtOnUnwind {
+        fn drop(&mut self) {
+            drop(self.0.take());
+        }
+    }
+
+    let before = open_fds();
+    let (rt, d) = runtime();
+    let env = rt.env();
+
+    // Check zero-capacity `AlignedBuf::zeroed(0)` (`without_provenance(ALIGN_NZ)`)
+    // through `O_DIRECT` read_at / write_at, including at the last aligned offset
+    // below `i64::MAX`.
+    let e_io = env.clone();
+    rt.block_on(async move {
+        let disk = e_io.disk();
+        let f = disk.create("zero-cap").await.unwrap();
+        let (w0, b0) = disk.write_at(f, 0, AlignedBuf::zeroed(0)).await;
+        assert_eq!((w0, b0.capacity()), (Ok(0), 0));
+        let (r0, b1) = disk.read_at(f, 0x7FFF_FFFF_FFFF_F000, b0).await;
+        assert_eq!((r0, b1.capacity()), (Ok(0), 0));
+        disk.close(f).await.unwrap();
+    })
+    .unwrap();
+
+    let e2 = env.clone();
+    let (s_bomb, mut peer_bomb, accept_client, idle_listener, active_listener) = rt
+        .block_on(async move {
+            let idle = Rc::new(e2.net().listen("127.0.0.1:0").await.unwrap());
+            for _ in 0..=(ENTRIES as usize) {
+                let l = Rc::clone(&idle);
+                e2.spawn(async move {
+                    let _ = l.accept().await;
+                });
+            }
+            let active = Rc::new(e2.net().listen("127.0.0.1:0").await.unwrap());
+            let active_addr = active.local_addr();
+            let l_acc = Rc::clone(&active);
+            e2.spawn(async move {
+                let _ = l_acc.accept().await;
+            });
+            // Exercise `Vec`-backed `connect` and `statx` in concurrent tasks.
+            let e_conn = e2.clone();
+            let addr_copy = active_addr.clone();
+            let s_client = e2.spawn(async move { e_conn.net().connect(&addr_copy).await.unwrap() });
+            e2.disk().create("stat-me").await.unwrap();
+            let f = e2.disk().open("stat-me").await.unwrap();
+            assert_eq!(e2.disk().len(f).await.unwrap(), 0);
+            e2.disk().close(f).await.unwrap();
+            let client_stream = s_client.await;
+
+            // Spawn another `accept` on `active` and connect a raw client so a
+            // live task's `Accept` (`Abandon::CloseResult`) completes with a
+            // real fd >= 0 during `Ring::drain`.
+            let l_late = Rc::clone(&active);
+            e2.spawn(async move {
+                let _ = l_late.accept().await;
+            });
+            e2.sleep(Duration::from_millis(5)).await;
+            let raw_client = std::net::TcpStream::connect(&active_addr).unwrap();
+
+            let (sb, pb) = pair(&e2).await;
+            (sb, pb, (client_stream, raw_client), idle, active)
+        })
+        .unwrap();
+
+    let bomb = Waker::from(std::sync::Arc::new(BombWake));
+    let mut bomb_read = Box::pin(s_bomb.read(vec![0; 8]));
+    assert!(
+        bomb_read
+            .as_mut()
+            .poll(&mut Context::from_waker(&bomb))
+            .is_pending()
+    );
+    rt.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+    peer_bomb.write_all(b"z").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    BOMB_ARMED.store(true, Ordering::SeqCst);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = DropRtOnUnwind(Some(rt));
+        panic!("outer unwind while dropping runtime");
+    }));
+    BOMB_ARMED.store(false, Ordering::SeqCst);
+
+    let err = outcome.expect_err("outer panic must propagate without aborting");
+    assert_eq!(
+        err.downcast_ref::<&str>(),
+        Some(&"outer unwind while dropping runtime")
+    );
+
+    drop(bomb_read);
+    drop((
+        s_bomb,
+        peer_bomb,
+        accept_client,
+        idle_listener,
+        active_listener,
+        env,
+        bomb,
+        d,
+    ));
+    assert_eq!(
+        open_fds(),
+        before,
+        "descriptors leaked after unwind shutdown"
+    );
+}
+
+/// Regression (Gemini S4 follow-up F3): the drain panics with a payload
+/// whose destructor panics, then two task destructors panic. Each must be
+/// caught on its own: a panic escaping the task `Vec` would drop the
+/// drain's payload while unwinding (or panic twice) and abort.
+#[test]
+fn panicking_task_destructors_after_a_drain_panic_do_not_abort() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("task destructor panicked");
+        }
+    }
+
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let e2 = env.clone();
+    let (s, mut peer) = rt.block_on(async move { pair(&e2).await }).unwrap();
+    for _ in 0..2 {
+        let guard = PanicOnDrop;
+        drop(env.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        }));
+    }
+    let bomb = Waker::from(std::sync::Arc::new(BombWake));
+    let mut read = Box::pin(s.read(vec![0; 8]));
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(&bomb))
+            .is_pending()
+    );
+    rt.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+    peer.write_all(b"z").unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+
+    BOMB_ARMED.store(true, Ordering::SeqCst);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(rt)));
+    let err = r.expect_err("the drain's panic propagates");
+    assert!(err.is::<Bomb>(), "the first panic is the drain's");
+    BOMB_ARMED.store(false, Ordering::SeqCst);
+    drop(err);
+    drop(read);
+    drop((s, peer, env, bomb, d));
+}

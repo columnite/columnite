@@ -183,14 +183,16 @@ impl TaskSlab {
         let index = if let Some(i) = self.free.pop() {
             i
         } else {
+            // An index that does not fit saturates to `u32::MAX`, which is
+            // therefore never handed out: a full slab is refused instead of
+            // aliasing a live slot, before the slot exists.
+            let i = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+            assert!(i < u32::MAX, "task slab full");
             self.slots.push(TaskSlot {
                 generation: 0,
                 task: None,
                 waker: None,
             });
-            // Saturating would alias a live slot: refuse instead.
-            let i = u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX);
-            assert!(i < u32::MAX, "task slab full");
             i
         };
         let slot = &mut self.slots[index as usize];

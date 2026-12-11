@@ -178,7 +178,7 @@ catches violations.
   - **Dropping the runtime** takes the ring out first, submits `ASYNC_CANCEL` for every
     operation still in flight (an operation whose task is still alive counts as abandoned),
     waits until none remain, applies the abandon rule of operations that completed unobserved,
-    closes the ring, and only then destroys the tasks. If the ring fails during
+    closes the ring, and only then destroys the tasks and timers. If the ring fails during
     this drain, the slots are leaked rather than freed under the kernel. The drain runs user
     code (stored wakers, destructors of abandoned values); if that code panics, the drain is
     resumed until it finishes and the first panic is re-raised afterwards (later panic payloads are
@@ -186,15 +186,21 @@ catches violations.
     out of it would close the ring and free the slots while the kernel may still write into
     them. Destroying the tasks after the drain means their destructors push no cancels and run
     no wakers, so a panic there cannot skip the drain (S4 Gemini F4: tasks used to go first,
-    and a full submission queue then ran wakers outside the drain's `catch_unwind`). A panic
-    is not re-raised from a destructor that runs while the thread is already unwinding; it is
-    leaked, as a second panic there would abort. Release builds abort on panic (C4), so all of
-    this matters for dev, test and simulation builds. Tasks spawned after shutdown are dropped
-    at once.
+    and a full submission queue then ran wakers outside the drain's `catch_unwind`). Each task
+    and timer is then dropped under its own `catch_unwind`, and the first panic from any of
+    these steps is re-raised at the end. That guards only against an abort (two panicking
+    destructors, or a drain payload dropped during an unwind), not against skipping the drain;
+    the Phase 1 wake queue does not remove it, since task destructors are user code either way.
+    A panic is not re-raised from a destructor that runs while the thread is already
+    unwinding; it is leaked, as a second panic there would abort. Release builds abort on panic
+    (C4), so all of this matters for dev, test and simulation builds. Tasks spawned after
+    shutdown are dropped at once.
   - **Completion overflow.** Under `IORING_FEAT_NODROP`, completions that do not fit the
-    completion queue wait on a kernel list until the next `io_uring_enter`. The non-blocking
-    poll between task batches therefore enters the kernel whenever `IORING_SQ_CQ_OVERFLOW` is
-    set, not only when submissions are queued (`submit_and_wait` adds `GETEVENTS` then). If the
+    completion queue wait on a kernel list until an `io_uring_enter` with `GETEVENTS`, which can
+    move them only into free completion queue entries. The non-blocking poll between task
+    batches therefore reaps the completion queue first, then enters the kernel whenever
+    `IORING_SQ_CQ_OVERFLOW` is set, not only when submissions are queued (`submit_and_wait`
+    adds `GETEVENTS` then). If the
     kernel ever drops a completion (`NODROP` failed to allocate), the slot bookkeeping no longer
     matches the kernel, so the process aborts as for an unknown completion.
   - **Forgotten futures.** An operation whose future is passed to `mem::forget` keeps its slot,
@@ -203,7 +209,9 @@ catches violations.
   weakly, so it does not keep the data-directory descriptor or open files alive after every
   handle is gone.
   - **Dropped futures.** Network operations submit a cancel; disk operations run to completion
-    (D3). An `accept` or `open` that completes anyway has its descriptor closed. A `read` that
+    (D3). Dropping a future never enters the kernel, so it never runs a waker inside a
+    destructor: if the submission queue is full, the cancel waits in a list (`Ring::cancels`)
+    that the next poll, blocking wait or shutdown drain queues (S4 Gemini follow-up F1). An `accept` or `open` that completes anyway has its descriptor closed. A `read` that
     completes anyway keeps its bytes (or its error) in the stream, and the next read returns them
     first: dropping a read never loses data. A dropped `write` poisons the stream, because how
     much was sent is unknown.
@@ -239,7 +247,8 @@ catches violations.
   recorded in `docs/review/reports/`.
 - **Slab limits.** The slot slab stops at `u32::MAX` slots (`ENOMEM` beyond): a larger slab would
   truncate an index into a live slot, and `pack(u32::MAX, u32::MAX)` equals the cancel key. The
-  task slab panics at the same size for the same reason.
+  task slab panics at the same size: an index that does not fit saturates to `u32::MAX`, so
+  that index is never handed out.
 - **C10 status.** No `dyn` and no allocation per operation on the I/O path, except one `Vec` per
   path, per `statx` buffer and per `connect` address (cold paths) and the waker clone when a task
   first waits.
@@ -286,7 +295,8 @@ reviews:
   place the ring wakes or drops a `Waker` must move it out: `process_completions`, `poll_op`
   (the replaced waker), `abandon` (the overwritten waker), `Abandon::Read`, and `release`
   (dropping the stream state). Then the drain runs no user code and `Ring::drop` needs no
-  `catch_unwind` loop.
+  `catch_unwind` loop. `Ring::cancels` can then go too: `cancel` may make room by entering
+  the kernel once doing so runs no waker.
 
 The S4 reviews and their handling are in `docs/review/reports/`.
 

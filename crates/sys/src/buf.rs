@@ -328,4 +328,43 @@ mod tests {
         .join()
         .unwrap();
     }
+
+    /// Exercises the `NonNull::without_provenance(ALIGN_NZ)` empty-buffer
+    /// representation across threads (`Send` + `Sync`) under Miri, and checks
+    /// sizes whose multiple of `ALIGN` fits `usize` (`checked_next_multiple_of`
+    /// succeeds) but exceeds `isize::MAX` (`Layout::from_size_align` must reject).
+    #[test]
+    fn zero_cap_cross_thread_provenance_and_isize_max_boundary() {
+        let z = AlignedBuf::zeroed(0);
+        assert_eq!(z.as_ptr().addr(), ALIGN);
+        let z_ref = &z;
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                assert_eq!(z_ref.as_ptr().addr() % ALIGN, 0);
+                assert_eq!(&**z_ref, &[] as &[u8]);
+            });
+            let h2 = s.spawn(|| assert_eq!(z_ref.clone(), AlignedBuf::from_slice(&[])));
+            h1.join().unwrap();
+            h2.join().unwrap();
+        });
+        let moved = std::thread::spawn(move || {
+            let mut z = z;
+            z.set_len(0);
+            assert_eq!(&mut *z, &mut [] as &mut [u8]);
+            z
+        })
+        .join()
+        .unwrap();
+        drop(moved);
+
+        // `0x8000_..._0000` is already a multiple of `ALIGN` (4096), so
+        // `checked_next_multiple_of(ALIGN)` returns `Some(...)`; `layout` must
+        // still panic rather than pass an invalid size past `isize::MAX`.
+        let past_isize = (isize::MAX as usize) + 1;
+        let round_to_past_isize = (isize::MAX as usize) - ALIGN + 2;
+        for huge in [past_isize, round_to_past_isize] {
+            let r = std::panic::catch_unwind(|| AlignedBuf::zeroed(huge).capacity());
+            assert!(r.is_err(), "zeroed({huge:#x}) did not panic");
+        }
+    }
 }

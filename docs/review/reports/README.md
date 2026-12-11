@@ -17,6 +17,7 @@ discarded runs (ADR 0015, item 6).
 | 2026-12-11 | Claude Opus 5.5, agent (follow-up) | Claude Opus 5.5 | B | `c685a9a..2cc9685` | `2cc9685` | yes | yes | 0 | `approve with findings` | [lens B follow-up](2026-12-11-claude-opus-5.5-lens-b-follow-up.md) | F-B1 fixed in `d7a7138` (checked rounding); F-B2 test kept; F-B3 doc fixed; F-B4 Phase 1 (D6) |
 | 2026-12-11 | Claude Opus 5.5, agent (follow-up) | Claude Opus 5.5 | A | `c685a9a..2cc9685` | `2cc9685` | yes | yes | 0 | `approve with findings` | [lens A follow-up](2026-12-11-claude-opus-5.5-lens-a-follow-up.md) | F-A1 = F-B1; F-A2 Phase 1 (same as lens B F3/F-B4, D6); F-A3 and F-A4 fixed (const pointer; a completion that matches no operation aborts); tests kept; F-A5 known gap |
 | 2026-12-11 | Gemini (version not recorded), run by the maintainer | Claude Opus 5.5 | B | `d7a7138` | `2cc9685` | yes | yes | 0 | `reject` | [Gemini lens B](2026-12-11-gemini-lens-b.md) | All fixed in the commit that adds this row: F1 slab capped below `u32::MAX`; F2 kernel-shared memory moved from `Box`/`CString` to `Vec`, confirmed as UB by a new Miri test (fails with `Box`); F3 poll enters the kernel on CQ overflow; F4 runtime drains the ring before destroying tasks; F5 range check in `check_aligned`; F6 text. All four tests kept |
+| 2026-12-11 | Gemini (version not recorded), run by the maintainer (follow-up) | Claude Opus 5.5 | B | `d7a7138..921f826` | `2cc9685` | yes | yes | 0 | `approve with findings` | [Gemini lens B follow-up](2026-12-11-gemini-lens-b-follow-up.md) | All fixed in the commit that adds this row, after EGM review: F1 dropping a future no longer enters the kernel, a cancel that does not fit is deferred and queued by the next poll, wait or drain; F2 poll reaps before entering; F3 each task and timer destructor dropped under `catch_unwind`; F4 task slab checked before the push. All four tests kept (F1's adjusted: the drop no longer panics); one test added for F3 |
 
 The first two reviews were `reject` for `c685a9a`. Both lenses approved the fixes in follow-ups, and the
 cross-examination settled the only disagreement. Neither Claude reviewer could read
@@ -29,8 +30,15 @@ with failing tests (F3, F4). The fixes went through EGM review (`egm-design`, `e
 `egm-inventive-catalyst`, `egm-codebase-details`), which changed the F4 fix from per-task
 `catch_unwind` to draining the ring before destroying tasks, and added the dropped-completion
 abort, the task slab cap, the descriptor limit in the overflow test and the Miri test.
-**Open for the S4 sign-off:** a follow-up review of these fixes (ADR 0015 item 8), preferably
-by Gemini with the follow-up paragraph of `docs/review/unsafe-review-prompt.md`.
+The Gemini follow-up of those fixes (`d7a7138..921f826`) was `approve with findings`: no
+soundness issue, four robustness findings, all fixed after a second EGM review. That review
+replaced the first F1 fix (retrying a cancel lost to a waker panic) with one that removes the
+cause: dropping a future no longer enters the kernel.
+
+**S4 status:** both lenses have an `approve` or `approve with findings` from the author's model
+family, and lens B also from another model family (ADR 0015 item 4). Every finding is fixed or
+recorded. The conditions of ADR 0015 are met for the `unsafe` code in `kars-sys` as of the
+commit that adds this paragraph; the sign-off itself is the maintainer's to record here.
 
 Verdicts are `approve`, `approve with findings` (both count) or `reject` (soundness issue).
 
