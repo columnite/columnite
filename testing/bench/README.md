@@ -1,12 +1,10 @@
 # testing/bench
 
-Benchmark drivers: TPC-C, ClickBench, CH-benCHmark and YCSB, each measuring a system's memory and
-CPU in its own cgroup.
+The measurement rig for PostgreSQL, ClickHouse and, from Phase 2, Columnite: TPC-C (go-tpc) and
+ClickBench, run on Google Cloud machines with each system's CPU and memory read from its own
+cgroup. Method, machines, metrics and cost controls: [ADR 0018](../../docs/adr/0018-measurement-rig.md).
 
-**Status:** not built yet. Phase 0 item 9 (the measurement harness and the PostgreSQL 19 and
-ClickHouse baselines) needs two fixed measurement machines and is open; see amendment A1 in
-[Phase 0 decisions](../../docs/design/04-phase-0-decisions.md) and the
-[Phase 0 gate report](../../docs/gates/phase-0.md).
+**Status:** being built (Phase 0 item 9).
 
 Micro-benchmarks of individual crates are separate: they live in each crate's `benches/`
 directory and run with `cargo bench`.
