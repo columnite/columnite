@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Page pool, optimistic latches, eviction, read-ahead and the logical-to-physical page map.
+//! Page pool, latches, eviction and the logical-to-physical page map.
 //!
-//! Layer L1. This crate is a placeholder until its phase starts; see
-//! `docs/design/03-phase-plan.md`.
+//! Layer L1. Phase 1 builds it step by step (`docs/design/05-phase-1-decisions.md`):
+//!
+//! | Module | Contents |
+//! | --- | --- |
+//! | [`page`] | The page file format: page header, verification, file header (P1-D2) |
+
+pub mod page;

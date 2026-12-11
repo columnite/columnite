@@ -1,0 +1,695 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The page file format (decision P1-D2; specification in
+//! `docs/format/page.md`).
+//!
+//! `pages/main.db` is an array of [`PAGE_SIZE`] slots. Slot 0 holds the
+//! [`FileHeader`]; every other slot holds a page that starts with a 32-byte
+//! [`PageHeader`]. Everything here is a pure function over bytes, so the
+//! engine and `columnitectl` share one decoder.
+//!
+//! # Examples
+//! ```
+//! use columnite_base::id::{Lsn, PageId};
+//! use columnite_buffer::page::{
+//!     Owner, PAGE_SIZE, PageHeader, PageType, seal, verify,
+//! };
+//!
+//! let mut page = vec![0u8; PAGE_SIZE];
+//! let h = PageHeader::new(PageType::BtreeLeaf, PageId::new(7), Owner::SYSTEM);
+//! h.write_to(&mut page);
+//! seal(&mut page);
+//! assert_eq!(verify(&page, PageId::new(7)).unwrap(), h);
+//! page[100] ^= 1; // a flipped bit
+//! assert!(verify(&page, PageId::new(7)).is_err());
+//! ```
+
+use std::fmt;
+
+use columnite_base::crc32c::crc32c;
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::id::{IndexId, Lsn, PageId, TableId};
+
+/// Size of a page and of a slot in the page file.
+pub const PAGE_SIZE: usize = 16 * 1024;
+/// Size of the common page header.
+pub const HEADER_SIZE: usize = 32;
+/// The page format version every page type has in this release.
+pub const PAGE_FORMAT: u16 = 1;
+
+/// Byte offset of slot `slot` in the page file.
+///
+/// # Returns
+/// `None` if the offset does not fit in 64 bits.
+pub const fn slot_offset(slot: u64) -> Option<u64> {
+    slot.checked_mul(PAGE_SIZE as u64)
+}
+
+/// Page types (header byte 4). Values 2 (free-space) and 6 (overflow) are
+/// reserved for later phases; 0 is never valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum PageType {
+    /// A node of the logical-to-physical mapping tree.
+    Mapping = 1,
+    /// An inner B+tree node.
+    BtreeInner = 3,
+    /// A B+tree leaf.
+    BtreeLeaf = 4,
+    /// A hot row page (PAX).
+    HotRow = 5,
+    /// The system root page (logical page 1).
+    SystemRoot = 7,
+}
+
+impl PageType {
+    /// Decodes a type byte.
+    ///
+    /// # Returns
+    /// `None` for 0, reserved and unknown values.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => Self::Mapping,
+            3 => Self::BtreeInner,
+            4 => Self::BtreeLeaf,
+            5 => Self::HotRow,
+            7 => Self::SystemRoot,
+            _ => return None,
+        })
+    }
+
+    /// Short lower-case name, as `columnitectl` prints it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Mapping => "mapping",
+            Self::BtreeInner => "btree-inner",
+            Self::BtreeLeaf => "btree-leaf",
+            Self::HotRow => "hot-row",
+            Self::SystemRoot => "system-root",
+        }
+    }
+}
+
+/// The table or index a page belongs to: bit 31 clear for a table, set for
+/// an index; 0 for system pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Owner(u32);
+
+/// A decoded [`Owner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerKind {
+    /// A system page (mapping, system root).
+    System,
+    /// A page of this table.
+    Table(TableId),
+    /// A page of this index.
+    Index(IndexId),
+}
+
+const INDEX_BIT: u32 = 1 << 31;
+
+impl Owner {
+    /// System pages.
+    pub const SYSTEM: Self = Self(0);
+
+    /// A table's pages.
+    ///
+    /// # Returns
+    /// `None` if the ID is 0 or uses bit 31.
+    pub const fn table(id: TableId) -> Option<Self> {
+        match id.get() {
+            0 | INDEX_BIT.. => None,
+            v => Some(Self(v)),
+        }
+    }
+
+    /// An index's pages.
+    ///
+    /// # Returns
+    /// `None` if the ID is 0 or uses bit 31.
+    pub const fn index(id: IndexId) -> Option<Self> {
+        match id.get() {
+            0 | INDEX_BIT.. => None,
+            v => Some(Self(v | INDEX_BIT)),
+        }
+    }
+
+    /// The raw header value.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Decodes the raw header value. The value `INDEX_BIT` alone (index 0)
+    /// is reported as index 0, which no index has.
+    pub const fn kind(self) -> OwnerKind {
+        if self.0 == 0 {
+            OwnerKind::System
+        } else if self.0 & INDEX_BIT == 0 {
+            OwnerKind::Table(TableId::new(self.0))
+        } else {
+            OwnerKind::Index(IndexId::new(self.0 & !INDEX_BIT))
+        }
+    }
+}
+
+/// The common 32-byte page header (all fields little-endian).
+///
+/// | Offset | Field | Size |
+/// | --- | --- | --- |
+/// | 0 | checksum: CRC32C of bytes 4..16384 | 4 |
+/// | 4 | type | 1 |
+/// | 5 | flags | 1 |
+/// | 6 | format | 2 |
+/// | 8 | `page_lsn`: end LSN of the last WAL record applied | 8 |
+/// | 16 | `page_id` | 8 |
+/// | 24 | owner | 4 |
+/// | 28 | count | 2 |
+/// | 30 | free | 2 |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageHeader {
+    /// Page type.
+    pub page_type: PageType,
+    /// Type-specific flags.
+    pub flags: u8,
+    /// Format version of this page type.
+    pub format: u16,
+    /// End LSN of the last WAL record applied to the page.
+    pub page_lsn: Lsn,
+    /// The page's logical ID.
+    pub page_id: PageId,
+    /// The table or index the page belongs to.
+    pub owner: Owner,
+    /// Type-specific count (keys, rows).
+    pub count: u16,
+    /// Type-specific start of free space.
+    pub free: u16,
+}
+
+impl PageHeader {
+    /// A header for a new page of the current format, with LSN 0 and empty
+    /// counts.
+    pub const fn new(page_type: PageType, page_id: PageId, owner: Owner) -> Self {
+        Self {
+            page_type,
+            flags: 0,
+            format: PAGE_FORMAT,
+            page_lsn: Lsn::ZERO,
+            page_id,
+            owner,
+            count: 0,
+            free: 0,
+        }
+    }
+
+    /// Writes the header into the first 32 bytes of `page`, leaving the
+    /// checksum field alone ([`seal`] fills it).
+    ///
+    /// # Panics
+    /// If `page` is shorter than [`HEADER_SIZE`].
+    pub fn write_to(&self, page: &mut [u8]) {
+        let h = &mut page[..HEADER_SIZE];
+        h[4] = self.page_type as u8;
+        h[5] = self.flags;
+        h[6..8].copy_from_slice(&self.format.to_le_bytes());
+        h[8..16].copy_from_slice(&self.page_lsn.get().to_le_bytes());
+        h[16..24].copy_from_slice(&self.page_id.get().to_le_bytes());
+        h[24..28].copy_from_slice(&self.owner.0.to_le_bytes());
+        h[28..30].copy_from_slice(&self.count.to_le_bytes());
+        h[30..32].copy_from_slice(&self.free.to_le_bytes());
+    }
+
+    /// Reads the header of `page` without verifying its checksum or ID.
+    ///
+    /// # Errors
+    /// [`PageError::WrongSize`], [`PageError::BadType`] or
+    /// [`PageError::UnknownFormat`].
+    pub fn read_from(page: &[u8]) -> Result<Self, PageError> {
+        if page.len() != PAGE_SIZE {
+            return Err(PageError::WrongSize(page.len()));
+        }
+        let page_type = PageType::from_u8(page[4]).ok_or(PageError::BadType(page[4]))?;
+        let format = u16_at(page, 6);
+        if format != PAGE_FORMAT {
+            return Err(PageError::UnknownFormat { page_type, format });
+        }
+        Ok(Self {
+            page_type,
+            flags: page[5],
+            format,
+            page_lsn: Lsn::new(u64_at(page, 8)),
+            page_id: PageId::new(u64_at(page, 16)),
+            owner: Owner(u32_at(page, 24)),
+            count: u16_at(page, 28),
+            free: u16_at(page, 30),
+        })
+    }
+}
+
+fn u16_at(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
+}
+
+/// Writes the checksum of a page whose other bytes are final.
+///
+/// # Panics
+/// If `page` is shorter than 4 bytes.
+///
+/// # Complexity
+/// O(page size): one CRC32C pass (about 1.4 µs for 16 KiB, ADR 0019).
+pub fn seal(page: &mut [u8]) {
+    let crc = crc32c(&page[4..]);
+    page[..4].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Checks a page's checksum only.
+///
+/// # Errors
+/// [`PageError::WrongSize`], [`PageError::NeverWritten`] (all zero) or
+/// [`PageError::Checksum`].
+pub fn verify_checksum(page: &[u8]) -> Result<(), PageError> {
+    if page.len() != PAGE_SIZE {
+        return Err(PageError::WrongSize(page.len()));
+    }
+    let stored = u32_at(page, 0);
+    let computed = crc32c(&page[4..]);
+    if stored == computed {
+        return Ok(());
+    }
+    if page.iter().all(|&b| b == 0) {
+        return Err(PageError::NeverWritten);
+    }
+    Err(PageError::Checksum { stored, computed })
+}
+
+/// Verifies a page read from disk for logical page `expected` (P1-D2): the
+/// checksum, the type, the format and the page ID (which catches a write
+/// that landed in the wrong slot).
+///
+/// # Errors
+/// The first check that fails, as a [`PageError`] (SQLSTATE `XX001`).
+///
+/// # Complexity
+/// O(page size).
+pub fn verify(page: &[u8], expected: PageId) -> Result<PageHeader, PageError> {
+    verify_checksum(page)?;
+    let h = PageHeader::read_from(page)?;
+    if h.page_id != expected {
+        return Err(PageError::WrongPage {
+            expected,
+            found: h.page_id,
+        });
+    }
+    Ok(h)
+}
+
+/// Magic number at the start of `pages/main.db`.
+pub const FILE_MAGIC: [u8; 8] = *b"CLMNPAGE";
+/// Format version of the page file header.
+pub const FILE_FORMAT: u32 = 1;
+/// Bytes of slot 0 covered by the file header and its checksum.
+const FILE_HEADER_LEN: usize = 36;
+
+/// The page file header in slot 0: magic, format, page size, cluster ID and
+/// a CRC32C of the preceding 32 bytes; the rest of the slot is zero.
+///
+/// | Offset | Field | Size |
+/// | --- | --- | --- |
+/// | 0 | magic `CLMNPAGE` | 8 |
+/// | 8 | format | 4 |
+/// | 12 | page size | 4 |
+/// | 16 | cluster ID | 16 |
+/// | 32 | CRC32C of bytes 0..32 | 4 |
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileHeader {
+    /// The database's cluster ID (also in the manifest and WAL segments).
+    pub cluster_id: [u8; 16],
+}
+
+impl FileHeader {
+    /// Encodes the header as a full slot 0.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut slot = vec![0u8; PAGE_SIZE];
+        slot[..8].copy_from_slice(&FILE_MAGIC);
+        slot[8..12].copy_from_slice(&FILE_FORMAT.to_le_bytes());
+        #[allow(clippy::cast_possible_truncation)] // 16 KiB fits
+        slot[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
+        slot[16..32].copy_from_slice(&self.cluster_id);
+        let crc = crc32c(&slot[..32]);
+        slot[32..FILE_HEADER_LEN].copy_from_slice(&crc.to_le_bytes());
+        slot
+    }
+
+    /// Decodes slot 0.
+    ///
+    /// # Errors
+    /// [`PageError::WrongSize`], [`PageError::NeverWritten`],
+    /// [`PageError::BadMagic`], [`PageError::Checksum`],
+    /// [`PageError::UnknownFileFormat`] or [`PageError::PageSize`].
+    pub fn decode(slot: &[u8]) -> Result<Self, PageError> {
+        if slot.len() != PAGE_SIZE {
+            return Err(PageError::WrongSize(slot.len()));
+        }
+        if slot[..FILE_HEADER_LEN].iter().all(|&b| b == 0) {
+            return Err(PageError::NeverWritten);
+        }
+        if slot[..8] != FILE_MAGIC {
+            return Err(PageError::BadMagic);
+        }
+        let stored = u32_at(slot, 32);
+        let computed = crc32c(&slot[..32]);
+        if stored != computed {
+            return Err(PageError::Checksum { stored, computed });
+        }
+        let format = u32_at(slot, 8);
+        if format != FILE_FORMAT {
+            return Err(PageError::UnknownFileFormat(format));
+        }
+        let size = u32_at(slot, 12);
+        if size as usize != PAGE_SIZE {
+            return Err(PageError::PageSize(size));
+        }
+        let mut cluster_id = [0u8; 16];
+        cluster_id.copy_from_slice(&slot[16..32]);
+        Ok(Self { cluster_id })
+    }
+}
+
+/// Why a page or the file header is rejected. Every variant is a corruption
+/// (SQLSTATE `XX001`) when it occurs in a database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageError {
+    /// The buffer is not one page long.
+    WrongSize(usize),
+    /// The slot holds only zeros: it was never written.
+    NeverWritten,
+    /// The stored checksum does not match the content.
+    Checksum {
+        /// Checksum in the header.
+        stored: u32,
+        /// Checksum of the content.
+        computed: u32,
+    },
+    /// The type byte is 0, reserved or unknown.
+    BadType(u8),
+    /// The page type's format version is not one this release reads.
+    UnknownFormat {
+        /// The page's type.
+        page_type: PageType,
+        /// The format found.
+        format: u16,
+    },
+    /// The slot holds another page (a misdirected or lost write).
+    WrongPage {
+        /// The page that was requested.
+        expected: PageId,
+        /// The page found in its slot.
+        found: PageId,
+    },
+    /// Slot 0 does not start with [`FILE_MAGIC`].
+    BadMagic,
+    /// The file header's format is not one this release reads.
+    UnknownFileFormat(u32),
+    /// The file was created with another page size.
+    PageSize(u32),
+}
+
+impl fmt::Display for PageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongSize(n) => write!(f, "page buffer of {n} bytes, expected {PAGE_SIZE}"),
+            Self::NeverWritten => f.write_str("page was never written (all zero)"),
+            Self::Checksum { stored, computed } => write!(
+                f,
+                "checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
+            ),
+            Self::BadType(t) => write!(f, "invalid page type {t}"),
+            Self::UnknownFormat { page_type, format } => {
+                write!(f, "unknown {} page format {format}", page_type.name())
+            }
+            Self::WrongPage { expected, found } => {
+                write!(f, "slot holds page {found}, expected page {expected}")
+            }
+            Self::BadMagic => f.write_str("not a Columnite page file (bad magic)"),
+            Self::UnknownFileFormat(v) => write!(f, "unknown page file format {v}"),
+            Self::PageSize(n) => write!(f, "page file uses {n}-byte pages, expected {PAGE_SIZE}"),
+        }
+    }
+}
+
+impl std::error::Error for PageError {}
+
+impl SqlError for PageError {
+    fn sqlstate(&self) -> SqlState {
+        SqlState::DATA_CORRUPTED
+    }
+
+    fn hint(&self) -> Option<&str> {
+        Some("restore from a backup; `columnitectl check` lists every damaged page")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn sample() -> PageHeader {
+        PageHeader {
+            page_type: PageType::HotRow,
+            flags: 0xA5,
+            format: PAGE_FORMAT,
+            page_lsn: Lsn::new(0x0102_0304_0506_0708),
+            page_id: PageId::new(0x1122_3344_5566_7788),
+            owner: Owner::table(TableId::new(42)).unwrap(),
+            count: 513,
+            free: 16_000,
+        }
+    }
+
+    fn sealed(h: &PageHeader) -> Vec<u8> {
+        let mut p = vec![0u8; PAGE_SIZE];
+        h.write_to(&mut p);
+        p[HEADER_SIZE..].iter_mut().enumerate().for_each(|(i, b)| {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *b = i as u8;
+            }
+        });
+        seal(&mut p);
+        p
+    }
+
+    #[test]
+    fn header_layout_is_little_endian_at_fixed_offsets() {
+        let p = sealed(&sample());
+        assert_eq!(p[4], 5);
+        assert_eq!(p[5], 0xA5);
+        assert_eq!(&p[6..8], &[1, 0]);
+        assert_eq!(&p[8..16], &[8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(
+            &p[16..24],
+            &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+        );
+        assert_eq!(&p[24..28], &[42, 0, 0, 0]);
+        assert_eq!(&p[28..30], &[1, 2]);
+        assert_eq!(&p[30..32], &16_000u16.to_le_bytes());
+        assert_eq!(u32_at(&p, 0), crc32c(&p[4..]));
+    }
+
+    #[test]
+    fn roundtrip_and_verification() {
+        let h = sample();
+        let p = sealed(&h);
+        assert_eq!(PageHeader::read_from(&p).unwrap(), h);
+        assert_eq!(verify(&p, h.page_id).unwrap(), h);
+        assert_eq!(
+            verify(&p, PageId::new(1)),
+            Err(PageError::WrongPage {
+                expected: PageId::new(1),
+                found: h.page_id
+            })
+        );
+    }
+
+    #[test]
+    fn rejections() {
+        assert_eq!(
+            verify(&[0u8; 10], PageId::new(1)),
+            Err(PageError::WrongSize(10))
+        );
+        assert_eq!(
+            PageHeader::read_from(&[0u8; 10]),
+            Err(PageError::WrongSize(10))
+        );
+        assert_eq!(
+            verify(&vec![0u8; PAGE_SIZE], PageId::new(1)),
+            Err(PageError::NeverWritten)
+        );
+        // Type 0, reserved types and an unknown format, each correctly sealed.
+        for t in [0u8, 2, 6, 8, 255] {
+            let mut p = sealed(&sample());
+            p[4] = t;
+            seal(&mut p);
+            assert_eq!(verify(&p, sample().page_id), Err(PageError::BadType(t)));
+        }
+        let mut p = sealed(&sample());
+        p[6] = 2;
+        seal(&mut p);
+        assert_eq!(
+            verify(&p, sample().page_id),
+            Err(PageError::UnknownFormat {
+                page_type: PageType::HotRow,
+                format: 2
+            })
+        );
+    }
+
+    #[test]
+    fn page_types_roundtrip() {
+        for t in [
+            PageType::Mapping,
+            PageType::BtreeInner,
+            PageType::BtreeLeaf,
+            PageType::HotRow,
+            PageType::SystemRoot,
+        ] {
+            assert_eq!(PageType::from_u8(t as u8), Some(t));
+            assert!(!t.name().is_empty());
+        }
+    }
+
+    #[test]
+    fn owners() {
+        assert_eq!(Owner::SYSTEM.kind(), OwnerKind::System);
+        let t = Owner::table(TableId::new(7)).unwrap();
+        assert_eq!((t.raw(), t.kind()), (7, OwnerKind::Table(TableId::new(7))));
+        let i = Owner::index(IndexId::new(7)).unwrap();
+        assert_eq!(i.raw(), 7 | INDEX_BIT);
+        assert_eq!(i.kind(), OwnerKind::Index(IndexId::new(7)));
+        assert_eq!(Owner::table(TableId::new(0)), None);
+        assert_eq!(Owner::table(TableId::new(INDEX_BIT)), None);
+        assert_eq!(Owner::index(IndexId::new(0)), None);
+        assert_eq!(Owner::index(IndexId::new(u32::MAX)), None);
+        assert_eq!(Owner(INDEX_BIT).kind(), OwnerKind::Index(IndexId::new(0)));
+    }
+
+    #[test]
+    fn slot_offsets() {
+        assert_eq!(slot_offset(0), Some(0));
+        assert_eq!(slot_offset(3), Some(3 * PAGE_SIZE as u64));
+        assert_eq!(slot_offset(u64::MAX), None);
+    }
+
+    #[test]
+    fn file_header() {
+        let h = FileHeader {
+            cluster_id: *b"0123456789abcdef",
+        };
+        let slot = h.encode();
+        assert_eq!(&slot[..8], b"CLMNPAGE");
+        assert!(slot[FILE_HEADER_LEN..].iter().all(|&b| b == 0));
+        assert_eq!(FileHeader::decode(&slot), Ok(h));
+        assert_eq!(
+            FileHeader::decode(&slot[..10]),
+            Err(PageError::WrongSize(10))
+        );
+        assert_eq!(
+            FileHeader::decode(&vec![0u8; PAGE_SIZE]),
+            Err(PageError::NeverWritten)
+        );
+        let mut bad = slot.clone();
+        bad[0] = b'X';
+        assert_eq!(FileHeader::decode(&bad), Err(PageError::BadMagic));
+        let mut bad = slot.clone();
+        bad[20] ^= 1;
+        assert!(matches!(
+            FileHeader::decode(&bad),
+            Err(PageError::Checksum { .. })
+        ));
+        let reseal = |mut s: Vec<u8>| {
+            let crc = crc32c(&s[..32]);
+            s[32..36].copy_from_slice(&crc.to_le_bytes());
+            s
+        };
+        let mut bad = slot.clone();
+        bad[8] = 2;
+        assert_eq!(
+            FileHeader::decode(&reseal(bad)),
+            Err(PageError::UnknownFileFormat(2))
+        );
+        let mut bad = slot;
+        bad[12..16].copy_from_slice(&8192u32.to_le_bytes());
+        assert_eq!(
+            FileHeader::decode(&reseal(bad)),
+            Err(PageError::PageSize(8192))
+        );
+    }
+
+    #[test]
+    fn errors_are_corruption_with_messages() {
+        let all = [
+            PageError::WrongSize(1),
+            PageError::NeverWritten,
+            PageError::Checksum {
+                stored: 1,
+                computed: 2,
+            },
+            PageError::BadType(9),
+            PageError::UnknownFormat {
+                page_type: PageType::Mapping,
+                format: 3,
+            },
+            PageError::WrongPage {
+                expected: PageId::new(1),
+                found: PageId::new(2),
+            },
+            PageError::BadMagic,
+            PageError::UnknownFileFormat(2),
+            PageError::PageSize(1),
+        ];
+        for e in all {
+            assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
+            assert!(e.hint().is_some());
+            assert!(!e.to_string().is_empty());
+        }
+    }
+
+    proptest! {
+        /// Any single-bit flip anywhere in a sealed page is detected
+        /// (gate item 2 at the page level).
+        #[test]
+        fn every_bit_flip_is_detected(bit in 0usize..PAGE_SIZE * 8) {
+            let mut p = sealed(&sample());
+            p[bit / 8] ^= 1 << (bit % 8);
+            prop_assert!(verify(&p, sample().page_id).is_err());
+        }
+
+        #[test]
+        fn headers_roundtrip(
+            t in prop::sample::select(vec![1u8, 3, 4, 5, 7]),
+            flags: u8, lsn: u64, id: u64, owner: u32, count: u16, free: u16,
+        ) {
+            let h = PageHeader {
+                page_type: PageType::from_u8(t).unwrap(),
+                flags,
+                format: PAGE_FORMAT,
+                page_lsn: Lsn::new(lsn),
+                page_id: PageId::new(id),
+                owner: Owner(owner),
+                count,
+                free,
+            };
+            prop_assert_eq!(verify(&sealed(&h), PageId::new(id)), Ok(h));
+        }
+    }
+}

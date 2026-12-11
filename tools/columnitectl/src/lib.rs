@@ -2,11 +2,13 @@
 
 //! `columnitectl`, the Columnite administration tool.
 //!
-//! Phase 0 ships one real command, `check-config`, which validates a
-//! configuration file with the server's own parser
-//! ([`columnite_base::config::Config`]) and prints the effective settings. Data
-//! directory checks, dumps, backups and gem management arrive with the
-//! phases that create those formats (see `docs/design/03-phase-plan.md`).
+//! Commands: `check-config` validates a configuration file with the server's
+//! own parser ([`columnite_base::config::Config`]); `dump-page` decodes one
+//! slot of a page file with the engine's own decoder
+//! ([`columnite_buffer::page`]). Data directory checks, WAL dumps, backups and
+//! gem management arrive with the phases that create those formats (see
+//! `docs/design/05-phase-1-decisions.md`, P1-D12). The dump commands read a
+//! stopped database's files and never modify them.
 //!
 //! The tool is not part of the engine, so it reads files with `std::fs`
 //! directly (rule M2 covers engine crates; see `clippy.toml`).
@@ -16,6 +18,7 @@
 use std::process::ExitCode;
 
 use columnite_base::config::Config;
+use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageHeader, slot_offset, verify_checksum};
 
 /// Text printed by `help`.
 pub const USAGE: &str = "\
@@ -28,6 +31,10 @@ COMMANDS:
     check-config <FILE> [--set KEY=VALUE]...
                      Validate a configuration file and print the effective
                      settings; --set applies overrides as the server would
+    dump-page <FILE> <SLOT>
+                     Decode one slot of a page file (pages/main.db): the file
+                     header for slot 0, otherwise the page header and whether
+                     its checksum holds; never modifies the file
     help             Print this help (also -h, --help)
     version          Print the version (also -V, --version)
 ";
@@ -45,6 +52,13 @@ pub enum Command {
         path: String,
         /// `KEY=VALUE` overrides, applied in order.
         overrides: Vec<String>,
+    },
+    /// Decode one slot of a page file.
+    DumpPage {
+        /// Path of the page file.
+        path: String,
+        /// Slot number.
+        slot: u64,
     },
 }
 
@@ -87,8 +101,96 @@ where
                 overrides,
             })
         }
+        "dump-page" => {
+            let rest: Vec<String> = args.collect();
+            let [path, slot] = rest.as_slice() else {
+                return Err("dump-page needs FILE and SLOT".to_owned());
+            };
+            let slot = slot
+                .parse()
+                .map_err(|_| format!("dump-page: `{slot}` is not a slot number"))?;
+            Ok(Command::DumpPage {
+                path: path.clone(),
+                slot,
+            })
+        }
         other => Err(format!("unknown command `{other}`")),
     }
+}
+
+/// Renders one slot of a page file.
+///
+/// # Arguments
+/// * `slot` - the slot number.
+/// * `bytes` - the slot's bytes; shorter than a page if the file ends inside
+///   it.
+///
+/// # Returns
+/// One `key: value` line per field. A slot that fails verification is still
+/// described as far as its bytes allow, with the failure on the `status`
+/// line; this is a diagnosis tool.
+///
+/// # Examples
+/// ```
+/// let out = columnitectl::dump_page(3, &[]);
+/// assert_eq!(out, "slot: 3\nstatus: past the end of the file\n");
+/// ```
+pub fn dump_page(slot: u64, bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("slot: {slot}\n");
+    if bytes.len() != PAGE_SIZE {
+        let status = if bytes.is_empty() {
+            "past the end of the file".to_owned()
+        } else {
+            format!("truncated: {} of {PAGE_SIZE} bytes", bytes.len())
+        };
+        let _ = writeln!(out, "status: {status}");
+        return out;
+    }
+    if slot == 0 {
+        match FileHeader::decode(bytes) {
+            Ok(h) => {
+                let id = h.cluster_id.iter().fold(String::new(), |mut s, b| {
+                    let _ = write!(s, "{b:02x}");
+                    s
+                });
+                let _ = writeln!(out, "kind: file header\ncluster_id: {id}\nstatus: ok");
+            }
+            Err(e) => {
+                let _ = writeln!(out, "kind: file header\nstatus: {e}");
+            }
+        }
+        return out;
+    }
+    let checksum = verify_checksum(bytes);
+    match PageHeader::read_from(bytes) {
+        Ok(h) => {
+            let _ = write!(
+                out,
+                "type: {} ({})\nflags: {:#04x}\nformat: {}\npage_lsn: {}\npage_id: {}\n\
+                 owner: {:?}\ncount: {}\nfree: {}\n",
+                h.page_type.name(),
+                h.page_type as u8,
+                h.flags,
+                h.format,
+                h.page_lsn,
+                h.page_id,
+                h.owner.kind(),
+                h.count,
+                h.free
+            );
+        }
+        Err(e) if checksum.is_ok() => {
+            let _ = writeln!(out, "header: {e}");
+        }
+        Err(_) => {}
+    }
+    let status = match checksum {
+        Ok(()) => "ok".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    let _ = writeln!(out, "status: {status}");
+    out
 }
 
 /// Validates configuration text and renders the effective settings.
@@ -117,11 +219,15 @@ pub fn check_config(text: &str, overrides: &[String]) -> Result<String, String> 
     Ok(cfg.to_toml())
 }
 
+/// Reads a whole file (`None`) or at most `len` bytes from `offset`.
+pub type ReadFn<'a> = dyn Fn(&str, Option<(u64, usize)>) -> std::io::Result<Vec<u8>> + 'a;
+
 /// Runs a command with the file system and output given explicitly.
 ///
 /// # Arguments
 /// * `args` — the command line without the program name.
-/// * `read` — reads a file to a string.
+/// * `read` — reads a file: all of it for `None`, or at most `len` bytes from
+///   `offset` for `Some((offset, len))` (fewer at the end of the file).
 /// * `out`, `err` — standard output and error.
 ///
 /// # Returns
@@ -129,7 +235,7 @@ pub fn check_config(text: &str, overrides: &[String]) -> Result<String, String> 
 /// on `err`) or the configuration is invalid; 2 for a usage error.
 pub fn run_with<I, S>(
     args: I,
-    read: &dyn Fn(&str) -> std::io::Result<String>,
+    read: &ReadFn<'_>,
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> ExitCode
@@ -148,12 +254,31 @@ where
             ExitCode::SUCCESS
         }
         Ok(Command::CheckConfig { path, overrides }) => {
-            match read(&path)
+            match read(&path, None)
                 .map_err(|e| format!("cannot read {path}: {e}"))
+                .and_then(|b| String::from_utf8(b).map_err(|_| format!("{path} is not UTF-8")))
                 .and_then(|text| check_config(&text, &overrides))
             {
                 Ok(text) => {
                     let _ = out.write_all(text.as_bytes());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Ok(Command::DumpPage { path, slot }) => {
+            let bytes = slot_offset(slot)
+                .ok_or_else(|| format!("slot {slot} is beyond any file"))
+                .and_then(|off| {
+                    read(&path, Some((off, PAGE_SIZE)))
+                        .map_err(|e| format!("cannot read {path}: {e}"))
+                });
+            match bytes {
+                Ok(b) => {
+                    let _ = out.write_all(dump_page(slot, &b).as_bytes());
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -173,10 +298,6 @@ where
 ///
 /// # Returns
 /// The exit code, as [`run_with`].
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a tool, not the engine (rule M2 scope)"
-)]
 pub fn run<I, S>(args: I) -> ExitCode
 where
     I: IntoIterator<Item = S>,
@@ -184,10 +305,27 @@ where
 {
     run_with(
         args,
-        &|p| std::fs::read_to_string(p),
+        &read_file,
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     )
+}
+
+/// Reads a whole file or a range of it (see [`run_with`]).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a tool, not the engine (rule M2 scope)"
+)]
+fn read_file(path: &str, range: Option<(u64, usize)>) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Some((offset, len)) = range else {
+        return std::fs::read(path);
+    };
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(len);
+    f.take(len as u64).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -196,8 +334,8 @@ mod tests {
 
     fn exec(args: &[&str], file: Option<&str>) -> (String, String, ExitCode) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let read = |_: &str| {
-            file.map(str::to_owned)
+        let read = |_: &str, _: Option<(u64, usize)>| {
+            file.map(|f| f.as_bytes().to_vec())
                 .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
         };
         let code = run_with(args.iter().copied(), &read, &mut out, &mut err);
@@ -274,5 +412,143 @@ mod tests {
 
         let (_, err, _) = exec(&["check-config", "k.toml", "--set", "nope=1"], Some(""));
         assert!(err.starts_with("error: --set nope=1:"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::*;
+    use columnite_base::id::{Lsn, PageId, TableId};
+    use columnite_buffer::page::{Owner, PageType, seal};
+
+    fn exec_bytes(args: &[&str], file: &[u8]) -> (String, String, ExitCode) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let read = |_: &str, range: Option<(u64, usize)>| {
+            let (off, len) = range.unwrap_or((0, file.len()));
+            let start = usize::try_from(off).unwrap().min(file.len());
+            Ok(file[start..(start + len).min(file.len())].to_vec())
+        };
+        let code = run_with(args.iter().copied(), &read, &mut out, &mut err);
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+            code,
+        )
+    }
+
+    fn file() -> Vec<u8> {
+        let mut f = FileHeader {
+            cluster_id: [0xAB; 16],
+        }
+        .encode();
+        let mut page = vec![0u8; PAGE_SIZE];
+        let mut h = PageHeader::new(
+            PageType::BtreeLeaf,
+            PageId::new(9),
+            Owner::table(TableId::new(3)).unwrap(),
+        );
+        h.page_lsn = Lsn::new(4096);
+        h.count = 2;
+        h.write_to(&mut page);
+        seal(&mut page);
+        f.extend_from_slice(&page);
+        f
+    }
+
+    #[test]
+    fn dumps_the_file_header_and_a_page() {
+        let f = file();
+        let (out, _, code) = exec_bytes(&["dump-page", "main.db", "0"], &f);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.contains("kind: file header"), "{out}");
+        assert!(
+            out.contains(&format!("cluster_id: {}", "ab".repeat(16))),
+            "{out}"
+        );
+        assert!(out.ends_with("status: ok\n"), "{out}");
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f);
+        for line in [
+            "slot: 1",
+            "type: btree-leaf (4)",
+            "page_lsn: 4096",
+            "page_id: 9",
+            "owner: Table(TableId(3))",
+            "count: 2",
+            "status: ok",
+        ] {
+            assert!(out.contains(line), "{line} missing in {out}");
+        }
+    }
+
+    #[test]
+    fn reports_damage_without_failing() {
+        let mut f = file();
+        f[PAGE_SIZE + 100] ^= 1;
+        let (out, _, code) = exec_bytes(&["dump-page", "main.db", "1"], &f);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(out.contains("type: btree-leaf"), "{out}");
+        assert!(out.contains("status: checksum mismatch"), "{out}");
+        // A damaged type byte with a bad checksum: only the status line.
+        f[PAGE_SIZE + 4] = 0;
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f);
+        assert!(
+            !out.contains("type:") && out.contains("status: checksum"),
+            "{out}"
+        );
+        // A sealed page with a reserved type: the header error is shown.
+        let mut f = file();
+        f[PAGE_SIZE + 4] = 2;
+        seal(&mut f[PAGE_SIZE..]);
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f);
+        assert!(
+            out.contains("header: invalid page type 2\nstatus: ok"),
+            "{out}"
+        );
+        // Damaged file header.
+        let mut f = file();
+        f[0] = 0;
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "0"], &f);
+        assert!(out.contains("status: not a Columnite page file"), "{out}");
+    }
+
+    #[test]
+    fn short_files_and_bad_arguments() {
+        let f = file();
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "5"], &f);
+        assert!(out.ends_with("status: past the end of the file\n"), "{out}");
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f[..PAGE_SIZE + 10]);
+        assert!(out.contains("truncated: 10 of 16384 bytes"), "{out}");
+        let (_, err, code) = exec_bytes(&["dump-page", "main.db", &u64::MAX.to_string()], &f);
+        assert!(err.contains("beyond any file"), "{err}");
+        assert_eq!(code, ExitCode::from(1));
+        for (args, msg) in [
+            (
+                &["dump-page", "main.db"][..],
+                "dump-page needs FILE and SLOT",
+            ),
+            (&["dump-page", "main.db", "x"], "`x` is not a slot number"),
+        ] {
+            let (_, err, code) = exec_bytes(args, &f);
+            assert!(err.contains(msg), "{err}");
+            assert_eq!(code, ExitCode::from(2));
+        }
+        let (_, err, code) = exec_bytes(&["check-config", "c.toml"], &[0xFF]);
+        assert!(err.contains("not UTF-8"), "{err}");
+        assert_eq!(code, ExitCode::from(1));
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "tests of a tool use real files")]
+    fn real_files() {
+        let dir = std::env::temp_dir().join(format!("columnitectl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.db");
+        std::fs::write(&path, file()).unwrap();
+        let p = path.to_str().unwrap();
+        assert_eq!(read_file(p, Some((PAGE_SIZE as u64, 4))).unwrap().len(), 4);
+        assert_eq!(read_file(p, None).unwrap().len(), 2 * PAGE_SIZE);
+        assert_eq!(run(["dump-page", p, "1"]), ExitCode::SUCCESS);
+        assert!(read_file(&dir.join("missing").to_string_lossy(), Some((0, 1))).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

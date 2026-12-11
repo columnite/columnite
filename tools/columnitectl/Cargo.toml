@@ -1,6 +1,6 @@
 [package]
 name = "columnitectl"
-description = "Columnite administration tool: configuration checks now; dump, backup and gem management later."
+description = "Columnite administration tool: configuration checks and page dumps now; checks, backup and gem management later."
 license = "AGPL-3.0-only"
 version.workspace = true
 edition.workspace = true
@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 columnite-base = { workspace = true }
+columnite-buffer = { workspace = true }
