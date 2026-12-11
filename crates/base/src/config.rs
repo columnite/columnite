@@ -57,6 +57,24 @@ pub enum LogLevel {
     Debug,
 }
 
+impl LogLevel {
+    /// The spelling used in configuration files.
+    ///
+    /// # Examples
+    /// ```
+    /// assert_eq!(kars_base::config::LogLevel::Warn.as_str(), "warn");
+    /// ```
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+}
+
 /// Typed server configuration with defaults for every field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -120,6 +138,37 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Writes the configuration in file syntax, every setting explicit.
+    ///
+    /// # Returns
+    /// Text that [`Config::from_toml`] parses back to an equal value.
+    ///
+    /// # Complexity
+    /// O(total length of the string settings).
+    ///
+    /// # Examples
+    /// ```
+    /// use kars_base::config::Config;
+    /// let c = Config::default();
+    /// assert_eq!(Config::from_toml(&c.to_toml()), Ok(c));
+    /// ```
+    #[must_use]
+    pub fn to_toml(&self) -> String {
+        let memory = match self.memory_limit {
+            MemoryLimit::Auto => Cow::Borrowed("auto"),
+            MemoryLimit::Bytes(n) => Cow::Owned(n.to_string()),
+        };
+        format!(
+            "[server]\nlisten = {}\ndata_dir = {}\n\n[memory]\nlimit = {}\n\n\
+             [wal]\nsegment_size = {}\n\n[log]\nlevel = {}\n",
+            quote(&self.listen),
+            quote(&self.data_dir),
+            quote(&memory),
+            self.wal_segment_size,
+            quote(self.log_level.as_str()),
+        )
+    }
+
     /// Applies a command-line override such as `memory.limit=512MiB`. The
     /// value is taken literally (no quotes needed).
     ///
@@ -134,12 +183,10 @@ impl Config {
             0,
             ErrorKind::Syntax("expected `section.key=value`"),
         ))?;
-        let raw = raw.trim();
-        let value = match raw {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            _ => parse_int(raw).map_or(Value::Str(Cow::Borrowed(raw)), Value::Int),
-        };
+        // The key decides the type: strings stay strings, sizes are parsed
+        // by `parse_size`. Surrounding whitespace is trimmed, so a value
+        // with leading or trailing spaces can only be set from a file.
+        let value = Value::Str(Cow::Borrowed(raw.trim()));
         self.apply(section, key, &value, 0)?;
         self.validate()
     }
@@ -183,13 +230,16 @@ impl Config {
                 self.wal_segment_size = value.as_size().ok_or(invalid("a size"))?;
             }
             ("log", "level") => {
-                self.log_level = match value.as_str() {
-                    Some("error") => LogLevel::Error,
-                    Some("warn") => LogLevel::Warn,
-                    Some("info") => LogLevel::Info,
-                    Some("debug") => LogLevel::Debug,
-                    _ => return Err(invalid("one of error, warn, info, debug")),
-                };
+                let text = value.as_str();
+                self.log_level = [
+                    LogLevel::Error,
+                    LogLevel::Warn,
+                    LogLevel::Info,
+                    LogLevel::Debug,
+                ]
+                .into_iter()
+                .find(|l| Some(l.as_str()) == text)
+                .ok_or(invalid("one of error, warn, info, debug"))?;
             }
             _ => {
                 return Err(ConfigError::new(
@@ -227,6 +277,23 @@ impl Config {
     }
 }
 
+/// Quotes a string with the escapes [`parse_string`] understands.
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Parses a size such as `4096`, `16KiB`, `256MiB`, `1GiB`, `2TiB`, `10MB`.
 /// Binary (`KiB`, `MiB`, `GiB`, `TiB`) and decimal (`KB`, `MB`, `GB`, `TB`)
 /// units are accepted; `B` or no unit means bytes.
@@ -247,7 +314,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
         .find(|c: char| !c.is_ascii_digit() && c != '_')
         .unwrap_or(s.len());
     let (num, unit) = s.split_at(split);
-    let n = parse_int(num).and_then(|n| u64::try_from(n).ok())?;
+    let n = parse_digits(num)?;
     let mult: u64 = match unit.trim() {
         "" | "B" => 1,
         "KiB" => 1 << 10,
@@ -263,8 +330,8 @@ pub fn parse_size(s: &str) -> Option<u64> {
     n.checked_mul(mult)
 }
 
-fn parse_int(s: &str) -> Option<i64> {
-    let (neg, digits) = s.strip_prefix('-').map_or((false, s), |d| (true, d));
+/// Parses decimal digits with single `_` separators into a `u64`.
+fn parse_digits(digits: &str) -> Option<u64> {
     if digits.is_empty()
         || digits.starts_with('_')
         || digits.ends_with('_')
@@ -272,14 +339,19 @@ fn parse_int(s: &str) -> Option<i64> {
     {
         return None;
     }
-    let mut v: i64 = 0;
+    let mut v: u64 = 0;
     for c in digits.chars() {
         if c == '_' {
             continue;
         }
-        let d = i64::from(c.to_digit(10)?.cast_signed());
-        v = v.checked_mul(10)?.checked_add(d)?;
+        v = v.checked_mul(10)?.checked_add(u64::from(c.to_digit(10)?))?;
     }
+    Some(v)
+}
+
+fn parse_int(s: &str) -> Option<i64> {
+    let (neg, digits) = s.strip_prefix('-').map_or((false, s), |d| (true, d));
+    let v = i64::try_from(parse_digits(digits)?).ok()?;
     Some(if neg { -v } else { v })
 }
 
@@ -692,5 +764,56 @@ mod tests {
     fn values() {
         assert_eq!(Value::Bool(true).as_size(), None);
         assert_eq!(Value::Int(1).as_str(), None);
+    }
+
+    #[test]
+    fn to_toml_round_trips() {
+        let mut c = Config::default();
+        assert_eq!(Config::from_toml(&c.to_toml()), Ok(c.clone()));
+        c.listen = " a \"b\" \\ c\n\td \r é ".to_owned();
+        c.data_dir = "true".to_owned();
+        c.memory_limit = MemoryLimit::Bytes(u64::MAX);
+        c.log_level = LogLevel::Debug;
+        assert_eq!(Config::from_toml(&c.to_toml()), Ok(c));
+    }
+
+    #[test]
+    fn sizes_use_the_full_u64_range() {
+        assert_eq!(parse_size("18446744073709551615"), Some(u64::MAX));
+        assert_eq!(parse_size("18446744073709551616"), None);
+        assert_eq!(parse_size("16000000TiB"), Some(16_000_000 << 40));
+        assert_eq!(parse_int("9223372036854775808"), None);
+        assert_eq!(parse_int("-12"), Some(-12));
+    }
+
+    #[test]
+    fn set_takes_strings_literally() {
+        let mut c = Config::default();
+        c.set("server.listen=true").unwrap();
+        assert_eq!(c.listen, "true");
+        c.set("server.data_dir= -5 ").unwrap();
+        assert_eq!(c.data_dir, "-5");
+        c.set("memory.limit=18446744073709551615").unwrap();
+        assert_eq!(c.memory_limit, MemoryLimit::Bytes(u64::MAX));
+        assert_eq!(LogLevel::Error.as_str(), "error");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn to_toml_round_trips_any_strings(
+            listen in "\\PC*",
+            data_dir in "[ -~\t\n]*",
+            limit in proptest::option::of(MIN_MEMORY_LIMIT..),
+            level in 0usize..4,
+        ) {
+            let c = Config {
+                listen,
+                data_dir,
+                memory_limit: limit.map_or(MemoryLimit::Auto, MemoryLimit::Bytes),
+                wal_segment_size: 1 << 20,
+                log_level: [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug][level],
+            };
+            proptest::prop_assert_eq!(Config::from_toml(&c.to_toml()), Ok(c));
+        }
     }
 }
