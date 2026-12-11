@@ -8,7 +8,7 @@ Phase 1 format; this version covers the page file.
 ## Scope
 
 - Specification: `docs/format/page.md`.
-- Code: `crates/buffer/src/page.rs` (the decoder and encoder), and `dump-page` in
+- Code: `crates/buffer/src/page.rs` (`PageCodec`, the decoder and encoder), and `dump-page` in
   `tools/columnitectl/src/lib.rs`.
 - Documents you may read: `docs/design/05-phase-1-decisions.md`, P1-D1, P1-D2, P1-D12 and
   P1-D14 (the author's claims); `docs/format/README.md`.
@@ -25,7 +25,8 @@ against corruption: a bug here either loses data or returns damaged data as vali
 3. Does verification reject every damaged page the specification says it rejects, in the stated
    order, and accept every valid one? Can any input make it panic?
 4. Is a single-bit flip anywhere in a sealed page always rejected? Is a page written to the
-   wrong slot always rejected?
+   wrong slot always rejected, including a copy of the same logical page from another slot
+   (the slot is part of the checksum)?
 5. Can an all-zero slot, a slot of another database (other cluster ID) or a file with another
    page size be mistaken for valid data?
 6. Is the LSN convention (`page_lsn` = end LSN; apply if `record.start >= page_lsn`;
@@ -34,10 +35,13 @@ against corruption: a bug here either loses data or returns damaged data as vali
 7. Are version numbers checked so that a future format is refused rather than misread?
 8. Do the fields reserved for later phases (P1-D14) that belong to this format exist, and are
    reserved type values refused today?
-9. Does `dump-page` read only the requested slot, never write, and report damage without
-   misreporting it as valid?
+9. Does `dump-page` read only the requested slot and slot 0, never write, and report damage
+   without misreporting it as valid?
+10. Is the checksum (cluster ID, slot, bytes 4..) specified precisely enough to reproduce the
+    test vector in `page.md` from the specification alone, and do the detection guarantees it
+    states hold?
 
-**Blocking:** a "no" to 1, 3, 4, 5 or 7, or a "no" to 2 for any byte a reader interprets.
+**Blocking:** a "no" to 1, 3, 4, 5, 7 or 10, or a "no" to 2 for any byte a reader interprets.
 
 ## How to try to break it
 
