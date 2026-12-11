@@ -314,8 +314,10 @@ impl Ring {
                 .get_mut(index as usize)
                 .filter(|s| s.generation == generation)
             else {
-                debug_assert!(false, "completion for an unknown operation {key:#x}");
-                continue;
+                // The slot bookkeeping no longer matches the kernel: memory
+                // the kernel uses may already be freed or reused. Nothing
+                // safe can follow (and a drain would wait forever).
+                completion_mismatch(key)
             };
             match &mut slot.state {
                 State::Pending(waker) => {
@@ -330,9 +332,7 @@ impl Ring {
                     *in_flight -= 1;
                     release(slot, free, index, cqe.result());
                 }
-                State::Free | State::Done(_) => {
-                    debug_assert!(false, "second completion for operation {key:#x}");
-                }
+                State::Free | State::Done(_) => completion_mismatch(key),
             }
         }
     }
@@ -520,6 +520,20 @@ impl Ring {
             }
         }
     }
+}
+
+/// Stops the process on a completion that matches no in-flight operation.
+///
+/// This is an abort, not a panic: unwinding would run destructors over
+/// slots whose memory the kernel may still own.
+#[cold]
+#[expect(
+    clippy::print_stderr,
+    reason = "the process aborts; there is no other channel"
+)]
+fn completion_mismatch(key: u64) -> ! {
+    eprintln!("kars: io_uring completion {key:#x} matches no in-flight operation; aborting");
+    std::process::abort()
 }
 
 /// Frees an abandoned slot after its completion, applying its abandon rule.

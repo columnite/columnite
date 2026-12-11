@@ -13,11 +13,18 @@
 
 use std::alloc::{self, Layout};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
 /// Alignment and size granularity of direct I/O: 4 KiB.
 pub const ALIGN: usize = 4096;
+
+/// [`ALIGN`] as a non-zero value: the address of the empty buffer.
+const ALIGN_NZ: NonZeroUsize = match NonZeroUsize::new(ALIGN) {
+    Some(n) => n,
+    None => panic!("ALIGN is not zero"),
+};
 
 /// Heap buffer aligned to [`ALIGN`] bytes.
 ///
@@ -63,8 +70,7 @@ impl AlignedBuf {
         };
         if cap == 0 {
             // A dangling but aligned pointer: never dereferenced for zero bytes.
-            let ptr = NonNull::new(std::ptr::without_provenance_mut(ALIGN))
-                .unwrap_or(NonNull::dangling());
+            let ptr = NonNull::without_provenance(ALIGN_NZ);
             return Self {
                 ptr,
                 cap: 0,
@@ -265,5 +271,36 @@ mod tests {
         let e = AlignedBuf::from_slice(&[]);
         assert_eq!((e.len(), e.capacity()), (0, 0));
         assert_eq!(e.clone().capacity(), 0);
+    }
+
+    /// the documented contract says `zeroed` panics when the
+    /// rounded size overflows. It must not depend on the build's
+    /// `overflow-checks` setting (a dependent crate may turn them off).
+    #[test]
+    fn zeroed_panics_on_rounding_overflow_in_every_profile() {
+        let r = std::panic::catch_unwind(|| AlignedBuf::zeroed(usize::MAX).capacity());
+        assert!(
+            r.is_err(),
+            "zeroed(usize::MAX) returned capacity {:?}",
+            r.ok()
+        );
+    }
+
+    /// a zero-capacity buffer's provenance-free pointer goes
+    /// through every safe path (`deref`, `deref_mut`, `clone`, `from_slice`,
+    /// moves, drop). Run under Miri with `-Zmiri-strict-provenance`.
+    #[test]
+    fn zero_capacity_buffer_on_every_path() {
+        let mut z = AlignedBuf::from_slice(&[]);
+        z.copy_from_slice(&[]);
+        let p = z.as_mut_ptr();
+        assert_eq!(p as usize % ALIGN, 0);
+        let boxed = Box::new(z.clone());
+        let v = vec![z, *boxed];
+        for mut b in v {
+            b.set_len(0);
+            assert!(b.is_empty());
+            assert_eq!(&mut *b, &mut [] as &mut [u8]);
+        }
     }
 }

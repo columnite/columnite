@@ -1086,3 +1086,156 @@ fn a_waker_panic_inside_a_full_queue_push_loses_no_slot() {
     drop(guard);
     drop((rfd, wfd));
 }
+
+// ---- S4 follow-up (lens A) ---------------------------------------
+
+/// A connected Unix socket pair: a ring-owned descriptor and its peer.
+fn unix_pair() -> (Rc<Fd>, std::os::unix::net::UnixStream) {
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    (Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(a))), b)
+}
+
+/// A receive of 8 bytes on `fd` into an owned vector.
+fn recv_sub(fd: &Rc<Fd>, on_abandon: Abandon) -> Submission {
+    let mut buf = vec![0u8; 8];
+    let entry =
+        io_uring::opcode::Recv::new(io_uring::types::Fd(fd.raw()), buf.as_mut_ptr(), 8).build();
+    Submission {
+        entry,
+        owned: Owned::Bytes(buf),
+        fds: [Some(Rc::clone(fd)), None],
+        on_abandon,
+    }
+}
+
+/// a waker panics while `Ring::submit` reaps completions because
+/// the submission queue is full. The index the failed submission chose
+/// must stay on the free list (the fix in `submit`); otherwise its slot
+/// is lost and the next submission grows the slab.
+#[test]
+fn waker_panic_in_a_full_queue_keeps_the_index() {
+    let (rt, _d) = runtime();
+    let (a, mut a_peer) = unix_pair();
+    let (b, _b_peer) = unix_pair();
+    // Data is there before the receive is submitted: it completes inline.
+    a_peer.write_all(b"x").unwrap();
+    let wake = std::sync::Arc::new(PanicWake(AtomicU32::new(0)));
+    let waker = Waker::from(std::sync::Arc::clone(&wake));
+    let mut guard = rt.rt.ring.borrow_mut();
+    let ring = guard.as_mut().unwrap();
+    // SAFETY: the entry points into the owned vector; the slot holds the fd.
+    let k0 = unsafe { ring.submit(recv_sub(&a, Abandon::Free)) }
+        .ok()
+        .unwrap();
+    assert!(ring.poll_op(k0, &waker).is_pending());
+    // Fill the submission queue (256 entries) without entering.
+    for _ in 0..255 {
+        // SAFETY: as above.
+        let _ = unsafe { ring.submit(recv_sub(&b, Abandon::Free)) }
+            .ok()
+            .unwrap();
+    }
+    // The 257th push finds the queue full, enters, reaps k0's completion
+    // and the waker panics.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: as above.
+        let _ = unsafe { ring.submit(recv_sub(&b, Abandon::Free)) };
+    }));
+    assert!(r.is_err(), "the waker did not panic inside submit");
+    assert_eq!(wake.0.load(Ordering::Relaxed), 1);
+    // SAFETY: as above.
+    let next = unsafe { ring.submit(recv_sub(&b, Abandon::Free)) }
+        .ok()
+        .unwrap();
+    assert_eq!(
+        crate::task::unpack(next).0,
+        256,
+        "the index chosen by the panicked submit was lost"
+    );
+    assert!(ring.poll_op(k0, Waker::noop()).is_ready());
+    drop(guard);
+    drop(rt);
+}
+
+/// while `submit` pushes into a full queue, an abandoned
+/// operation completes and its slot goes back on the free list *after*
+/// the index being submitted. `submit` must take its own index, not the
+/// last free one; otherwise the next submission reuses the live slot and
+/// overwrites (frees) memory the kernel still owns.
+#[test]
+fn release_during_push_does_not_hand_out_a_live_slot() {
+    let (rt, _d) = runtime();
+    let (a, mut a_peer) = unix_pair();
+    let (b, _b_peer) = unix_pair();
+    let (c, mut c_peer) = unix_pair();
+    a_peer.write_all(b"x").unwrap();
+    let mut guard = rt.rt.ring.borrow_mut();
+    let ring = guard.as_mut().unwrap();
+    // SAFETY: the entry points into the owned vector; the slot holds the fd.
+    let ka = unsafe { ring.submit(recv_sub(&a, Abandon::Free)) }
+        .ok()
+        .unwrap();
+    ring.abandon(ka, false);
+    for _ in 0..255 {
+        // SAFETY: as above.
+        let _ = unsafe { ring.submit(recv_sub(&b, Abandon::Free)) }
+            .ok()
+            .unwrap();
+    }
+    // Full queue: this push enters; `ka` completes and is released.
+    // SAFETY: as above.
+    let kn = unsafe { ring.submit(recv_sub(&c, Abandon::Free)) }
+        .ok()
+        .unwrap();
+    // SAFETY: as above.
+    let km = unsafe { ring.submit(recv_sub(&b, Abandon::Free)) }
+        .ok()
+        .unwrap();
+    assert_ne!(
+        crate::task::unpack(km).0,
+        crate::task::unpack(kn).0,
+        "a live slot was handed out twice"
+    );
+    assert_eq!(crate::task::unpack(km).0, crate::task::unpack(ka).0);
+    // The live operation still receives into its own buffer.
+    c_peer.write_all(b"abcdefgh").unwrap();
+    let (res, owned) = loop {
+        ring.enter(1, Some(Duration::from_millis(100))).unwrap();
+        if let Poll::Ready(r) = ring.poll_op(kn, Waker::noop()) {
+            break r;
+        }
+    };
+    assert_eq!(res, 8);
+    assert_eq!(owned.into_bytes(), b"abcdefgh");
+    drop(guard);
+    drop(rt);
+}
+
+/// an `Op` that outlives the whole runtime (every strong
+/// reference gone, so its `Weak` dangles) is polled and dropped. It must
+/// resolve as cancelled and touch nothing; its slot was drained with the
+/// ring and its descriptor closed.
+#[test]
+fn an_op_outliving_the_runtime_is_inert() {
+    let before = open_fds();
+    let (rt, d) = runtime();
+    let (a, a_peer) = unix_pair();
+    let weak = Rc::downgrade(&rt.rt);
+    // SAFETY: the entry points into the owned vector; the slot holds the fd.
+    let mut op = unsafe { rt.rt.submit(recv_sub(&a, Abandon::Free), true) }
+        .ok()
+        .unwrap();
+    assert!(
+        std::pin::Pin::new(&mut op)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(a);
+    drop(rt);
+    assert!(weak.upgrade().is_none(), "the op kept the runtime alive");
+    let polled = std::pin::Pin::new(&mut op).poll(&mut Context::from_waker(Waker::noop()));
+    assert!(matches!(polled, Poll::Ready((r, Owned::None)) if r == -libc::ECANCELED));
+    drop(op);
+    drop((a_peer, d));
+    assert_eq!(open_fds(), before, "the drained slot closed its descriptor");
+}
