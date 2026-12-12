@@ -257,11 +257,12 @@ impl Disk for BugDisk {
     }
 }
 
-/// An atomic group: where it ends, and its records' managers and bodies.
+/// An atomic group: where it ends, and where each record ends, with its
+/// manager and body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Group {
     end: Lsn,
-    records: Vec<(u8, Vec<u8>)>,
+    records: Vec<(Lsn, u8, Vec<u8>)>,
 }
 
 /// Collects the groups of a read.
@@ -269,7 +270,7 @@ struct Group {
 struct Reader {
     groups: Vec<Group>,
     /// The group that is being read.
-    open: Vec<(u8, Vec<u8>)>,
+    open: Vec<(Lsn, u8, Vec<u8>)>,
     /// Open records are the log's own: the model does not know them, but
     /// both reads must find the same.
     of_the_log: Vec<(Lsn, Vec<u8>)>,
@@ -282,10 +283,11 @@ impl Reader {
             return;
         }
         let header = r.header();
-        self.open.push((header.rm, r.body().to_vec()));
+        let end = geometry.normalize(r.end());
+        self.open.push((end, header.rm, r.body().to_vec()));
         if header.group_end {
             self.groups.push(Group {
-                end: geometry.normalize(r.end()),
+                end,
                 records: std::mem::take(&mut self.open),
             });
         }
@@ -743,10 +745,14 @@ async fn append(world: &World, wal: &Wal<BugEnv>) -> Outcome<Option<Lsn>> {
         let appended = group.append(&header, body);
         appended.map_err(|e| format!("append failed: {e}"))?;
     }
-    let end = group.finish().last();
+    let ends = group.finish();
+    let end = ends.last();
     world.model.borrow_mut().groups.push(Group {
         end,
-        records: bodies.into_iter().map(|b| (9, padded(b))).collect(),
+        records: (0..)
+            .zip(bodies)
+            .map(|(i, b)| (ends.of(i), 9, padded(b)))
+            .collect(),
     });
     Ok(Ok(Some(end)))
 }
@@ -803,7 +809,7 @@ async fn checkpoint(world: &Rc<World>, wal: &Wal<BugEnv>) -> Outcome<()> {
         let end = end_of(placed.log.geometry, at.insert_position(), len.unwrap_or(0));
         placed.model.borrow_mut().groups.push(Group {
             end,
-            records: vec![(0, padded(body.clone()))],
+            records: vec![(end, 0, padded(body.clone()))],
         });
         body
     });
@@ -813,7 +819,7 @@ async fn checkpoint(world: &Rc<World>, wal: &Wal<BugEnv>) -> Outcome<()> {
     };
     let keep = {
         let m = &mut *world.model.borrow_mut();
-        let there = |g: &Group| g.end == end.end && g.records[0].0 == 0;
+        let there = |g: &Group| g.end == end.end && g.records[0].1 == 0;
         if !m.groups.iter().any(there) {
             return Err(format!("no checkpoint was placed at {:?}", end.end));
         }
@@ -1289,7 +1295,7 @@ mod tests {
         wal.wait_durable(e1).await.unwrap();
         world.model.borrow_mut().groups.push(Group {
             end: e1,
-            records: vec![(9, padded(vec![1; 100]))],
+            records: vec![(e1, 9, padded(vec![1; 100]))],
         });
         world.acknowledge(e1);
 
@@ -1306,7 +1312,7 @@ mod tests {
         wal.wait_durable(e2).await.unwrap();
         world.model.borrow_mut().groups.push(Group {
             end: e2,
-            records: vec![(9, padded(vec![2; 100]))],
+            records: vec![(e2, 9, padded(vec![2; 100]))],
         });
         world.acknowledge(e2);
 

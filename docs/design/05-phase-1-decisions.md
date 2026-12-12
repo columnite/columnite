@@ -673,7 +673,7 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   comes, clears the mark and causes one new attempt first. A removal clears the mark too. Every
   other error stops the log. If no segment number is left (positions are 64 bits), that counts as a
   full disk as well.
-- Removal goes from the lowest number up, closes the file first (an open file keeps its space), and
+- Removal never touches the last existing segment, whatever position it is given. It goes from the lowest number up, closes the file first (an open file keeps its space), and
   ends with one `sync_dir`.
 - **The reserve** pays for what frees space. Segments go only below the *older* manifest copy's
   redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
@@ -732,7 +732,8 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   estimate: with the small segments of the tests the fillers add much.
 - `replay` reads from *R* again, with the open record as the anchor, so it fails if the second read
   differs from the first. It reports the groups up to *E*, the same as the first read: not the open
-  record just written, nor anything that might follow it. Nothing can be appended before `into_wal`.
+  record just written, nor anything that might follow it.
+  Every error ends it for good. Nothing can be appended before `into_wal`.
 - Existing segments after *E* are reused as they are (`wal.md`, Opening).
 - `start` closes its files if it fails; `Opening::close` does so after a failed `replay`.
 - These futures must be awaited to the end, like the disk operations they contain.

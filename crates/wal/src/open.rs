@@ -271,10 +271,11 @@ impl<E: Env> Opening<E> {
         let memory = self.config.budget.try_reserve(fixed);
         Ok(Replay {
             scanner: Some(LogScanner::new(log, anchor).map_err(WalError::Corrupt)?),
+            failed: None,
             memory: memory.map_err(WalError::OutOfMemory)?,
             fixed,
             io: AlignedBuf::zeroed(PIECE),
-            segment: Vec::new(),
+            segment: Vec::with_capacity(log.geometry.segment_size()),
             opening: self,
         })
     }
@@ -456,6 +457,9 @@ pub struct Replay<'a, E: Env> {
     opening: &'a Opening<E>,
     /// `None` after the end.
     scanner: Option<LogScanner>,
+    /// The error that ended the read. What the scanner knows is then
+    /// incomplete, so going on would lose groups.
+    failed: Option<WalError>,
     memory: MemoryReservation,
     /// Bytes reserved besides the copies of records.
     fixed: usize,
@@ -475,7 +479,32 @@ impl<E: Env> Replay<'_, E> {
     /// # Errors
     /// [`WalError::Corrupt`] if the file now has other contents;
     /// [`WalError::OutOfMemory`]; [`WalError::Stopped`] after an I/O error.
+    /// Every error is final: later calls return it again. The log can be
+    /// read again from the start with [`Opening::replay`].
     pub async fn next(&mut self) -> Result<Option<Groups<'_>>, WalError> {
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let start = self.read().await.inspect_err(|error| {
+            self.failed = Some(error.clone());
+        })?;
+        let (Some(start), Some(scanner)) = (start, &self.scanner) else {
+            return Ok(None);
+        };
+        Ok(Some(Groups {
+            geometry: self.opening.config.log.geometry,
+            crossed: scanner.crossed(),
+            segment: &self.segment,
+            from: start.max(self.opening.redo),
+            end: scanner.progress().end.min(self.opening.end),
+        }))
+    }
+
+    /// Reads the next segment into `self`.
+    ///
+    /// # Returns
+    /// Its first position; `None` after the last one.
+    async fn read(&mut self) -> Result<Option<Lsn>, WalError> {
         let Some(number) = self.scanner.as_ref().map(LogScanner::next_segment) else {
             return Ok(None);
         };
@@ -498,13 +527,7 @@ impl<E: Env> Replay<'_, E> {
         let resized = self.memory.try_resize(self.fixed + copies);
         resized.map_err(WalError::OutOfMemory)?;
         scanner.carry(segment);
-        Ok(Some(Groups {
-            geometry: log.geometry,
-            crossed: scanner.crossed(),
-            segment: &self.segment,
-            from: start.max(opening.redo),
-            end: scanner.progress().end.min(opening.end),
-        }))
+        Ok(Some(start))
     }
 }
 
@@ -1251,5 +1274,165 @@ mod tests {
             drop(replay);
             opening.close().await;
         });
+    }
+
+    /// both reads report the same records at the same positions, for
+    /// random groups over several segments, with every kind of segment end,
+    /// also when the redo position lies inside a segment.
+    #[test]
+    fn s4_both_reads_give_the_same_records() {
+        type All = Vec<(Lsn, Lsn, u32, bool, Vec<u8>)>;
+        fn note(all: &mut All, r: &Record<'_>) {
+            let body = r.body().to_vec();
+            all.push((r.start(), r.end(), r.crc(), r.header().group_end, body));
+        }
+        let mut crossings = 0;
+        for seed in 0..150 {
+            let env = new_env(1000 + seed);
+            crossings += run(&env, |e| async move {
+                let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+                let mut anchor = new_log();
+                let mut crossings = 0;
+                for n in 0..6u64 {
+                    let redo = opening.buffer.position();
+                    let count = 1 + e.below(14);
+                    let bodies: Vec<Vec<u8>> = (0..count)
+                        .map(|i| {
+                            let most = (MAX_RECORD - RECORD_HEADER) as u64;
+                            let mut len = usize::try_from(e.below(most) / 8 * 8).unwrap();
+                            if i == 0 {
+                                // Leave 0 to 40 bytes of the segment, if it fits.
+                                let at = SMALL.locate(redo).1;
+                                let left = SMALL.segment_size() - at;
+                                let spare = usize::try_from(e.below(6) * 8).unwrap();
+                                if left > 100 && left <= MAX_RECORD {
+                                    len = left - spare - RECORD_HEADER;
+                                }
+                            }
+                            vec![u8::try_from(n).unwrap() + 1; len]
+                        })
+                        .collect();
+                    write(&e, &mut opening, &[bodies]).await.unwrap();
+                    let end = opening.durable();
+                    crossings += u32::from(SMALL.locate(end).0 > SMALL.locate(redo).0 + 1);
+                    if n == 2 {
+                        opening.buffer.place(Group::checkpoint(&[7; 9]).unwrap());
+                        let mut batch = opening.buffer.cut().unwrap();
+                        let last = opening.segments.keys().max().unwrap() + 1;
+                        let file = create_segment(e.disk(), &LOG, last).await.unwrap();
+                        opening.segments.insert(last, Some(file));
+                        let segments = &opening.segments;
+                        let file = |n| open_file(segments, n);
+                        let mut io = AlignedBuf::zeroed(PIECE);
+                        write_batch(e.disk(), &mut batch, &file, &mut io)
+                            .await
+                            .unwrap();
+                        let c = opening.buffer.complete(batch)[0];
+                        anchor = Anchor {
+                            redo,
+                            end: c.end,
+                            crc: c.crc,
+                        };
+                    }
+                }
+                opening.close().await;
+                let mut first = All::new();
+                let keep = new_log().redo;
+                let cfg = config(1 << 30);
+                let budget = cfg.budget.clone();
+                let mut visit = |r: &Record<'_>| note(&mut first, r);
+                let opening = Opening::start(e, cfg, anchor, keep, &mut visit).await;
+                let opening = opening.unwrap();
+                let before = budget.used();
+                let mut second = All::new();
+                let mut replay = opening.replay().unwrap();
+                while let Some(groups) = replay.next().await.unwrap() {
+                    groups.records().for_each(|r| note(&mut second, &r));
+                }
+                drop(replay);
+                assert!(first.len() > 4 && first == second, "seed {seed}");
+                let in_order = first.windows(2).all(|w| w[0].1 <= w[1].0);
+                assert!(in_order, "seed {seed}: overlapping positions");
+                assert_eq!(budget.used(), before);
+                opening.close().await;
+                crossings
+            });
+        }
+        assert!(crossings > 50, "{crossings}");
+    }
+
+    /// The second read fails for lack of memory, and its caller goes on once
+    /// there is some. It fails again; a new one reports every group.
+    #[test]
+    fn s4_replay_goes_on_after_out_of_memory() {
+        run(&new_env(60), |e| async move {
+            let (opening, groups) = three_segments(&e).await;
+            opening.close().await;
+            let cfg = config(1 << 30);
+            let budget = cfg.budget.clone();
+            let keep = new_log().redo;
+            let opening = Opening::start(e, cfg, new_log(), keep, &mut |_| {}).await;
+            let opening = opening.unwrap();
+            let mut replay = opening.replay().unwrap();
+            budget.set_limit(Limit::Bytes(budget.used()));
+            let refused = replay.next().await.err();
+            assert!(matches!(refused, Some(WalError::OutOfMemory(_))));
+            budget.set_limit(Limit::Bytes(1 << 30));
+            for _ in 0..3 {
+                assert_eq!(replay.next().await.err(), refused);
+            }
+            drop(replay);
+            assert_eq!(second_read(&opening).await.0, groups);
+            opening.close().await;
+        });
+    }
+
+    /// what the second read holds is reserved, with the real segment
+    /// size and a device that sometimes reads less than it was asked to.
+    #[test]
+    fn s4_the_second_read_holds_what_it_reserved() {
+        let geometry = Geometry::new(64 << 20).unwrap();
+        let log = LogId { geometry, ..LOG };
+        let mut worst = (0, 0);
+        for (seed, short) in [
+            (1, 0),
+            (2, 20_000),
+            (3, 20_000),
+            (4, 1_000_000),
+            (5, 1_000_000),
+        ] {
+            let env = SimEnv::new(seed, SimConfig::default());
+            let got = run(&env, |e| async move {
+                e.disk().create_dir(DIR).await.unwrap();
+                let budget = MemoryBudget::root("wal", Limit::Unlimited);
+                create(&e, &log, &budget).await.unwrap();
+                let cfg = Config {
+                    log,
+                    buffer_limit: 16 << 20,
+                    budget,
+                };
+                let anchor = Anchor::new_log(geometry.segment_start(1).unwrap());
+                let opening =
+                    Opening::start(e.clone(), cfg, anchor, anchor.redo, &mut |_| {}).await;
+                let opening = opening.unwrap();
+                e.sim_disk().set_faults(DiskFaults {
+                    short_io_ppm: short,
+                    ..DiskFaults::default()
+                });
+                let mut replay = opening.replay().unwrap();
+                replay.next().await.unwrap().unwrap();
+                let holds = replay.segment.capacity() + replay.io.capacity();
+                (holds, replay.memory.size())
+            });
+            if got.0 > worst.0 {
+                worst = got;
+            }
+        }
+        assert!(
+            worst.0 <= worst.1,
+            "holds {}, reserved {}",
+            worst.0,
+            worst.1
+        );
     }
 }

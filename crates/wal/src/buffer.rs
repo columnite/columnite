@@ -311,7 +311,8 @@ impl LogBuffer {
         batch.checkpoints
     }
 
-    /// Frees the memory. Nothing can be placed or cut any more.
+    /// Frees the memory of a closed log. A group that is placed afterwards,
+    /// against the rules, is never cut.
     pub(crate) fn release(&mut self) {
         (self.bytes, self.spare, self.prefix) = (Vec::new(), Vec::new(), 0);
     }

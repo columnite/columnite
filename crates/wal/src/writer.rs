@@ -319,7 +319,7 @@ impl<E: Env> Wal<E> {
     }
 
     /// Removes the segments wholly below `lsn`, after no manifest needs them
-    /// any more. Dropping the future does not stop the removal.
+    /// any more. The last existing segment always stays. Dropping the future does not stop the removal.
     ///
     /// # Errors
     /// [`WalError::Stopped`] or [`WalError::Closed`].
@@ -1703,5 +1703,53 @@ mod tests {
             }
         });
         assert_eq!(budget.used(), 0);
+    }
+
+    /// the log stops with a batch in flight while every kind of
+    /// caller is there. `close` gives back memory and files, and handles and
+    /// credit that outlive it neither panic nor take memory again.
+    #[test]
+    fn s4_what_outlives_a_stopped_log() {
+        let env = new_env(61);
+        run(&env, |e| async move {
+            let cfg = config(1 << 30);
+            let budget = cfg.budget.clone();
+            let keep = new_log().redo;
+            let opening = Opening::start(e.clone(), cfg, new_log(), keep, &mut |_| {}).await;
+            let wal = opening.unwrap().into_wal();
+            e.sleep(Duration::from_millis(50)).await;
+            append(&wal, 1, 9000).await.unwrap();
+            e.sleep(Duration::from_nanos(1)).await; // in flight
+            let end = append(&wal, 2, 9000).await.unwrap();
+            let held = wal.credit(1000).await.unwrap();
+            let begun = wal.begin(wal.credit(1000).await.unwrap()).unwrap();
+            let files: Vec<FileId> = wal.with(|s| s.segments.values().filter_map(|f| *f).collect());
+            assert!(!files.is_empty());
+            let mut waiting = Box::pin(wal.wait_durable(end));
+            assert!(poll_once(&mut waiting).is_pending());
+            let mut asking = Box::pin(wal.credit(60_000));
+            assert!(poll_once(&mut asking).is_pending());
+            wal.stop("write", "pages/0", SysError::Io);
+            let stopped = failed("write", "pages/0")(SysError::Io);
+            assert_eq!(wal.close().await, Err(stopped.clone()));
+            assert_eq!(budget.used(), 0);
+            for file in files {
+                assert_eq!(e.disk().len(file).await, Err(SysError::BadHandle));
+            }
+            assert_eq!(waiting.await, Err(stopped.clone()));
+            assert!(matches!(asking.await, Err(WalError::Stopped { .. })));
+            assert_eq!(wal.wait_durable(end).await, Err(stopped.clone()));
+            assert!(matches!(wal.begin(held), Err(WalError::Stopped { .. })));
+            let mut begun = begun;
+            begun.append(&HEADER, &[1; 500]).unwrap();
+            let late = begun.finish().last();
+            assert_eq!(wal.wait_durable(late).await, Err(stopped.clone()));
+            assert_eq!(wal.remove_below(late).await, Err(stopped.clone()));
+            assert_eq!(wal.close().await, Err(stopped));
+            assert_eq!(
+                (budget.used(), wal.with(|s| s.credit.outstanding())),
+                (0, 0)
+            );
+        });
     }
 }
