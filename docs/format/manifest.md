@@ -12,8 +12,10 @@ and *C* its checksum. The three together are an *anchor*.
 ## Files
 
 `MANIFEST.a` and `MANIFEST.b` in the data directory, each exactly 4096 bytes, each a whole copy.
-Every update has the next sequence number and goes to the file that the last one did not go to, so
-**the parity of the sequence number names the file**: odd in `.a`, even in `.b`.
+Every new copy has the next sequence number and goes to the file that does not hold the copy in use,
+so the two take turns. **A reader must not conclude anything from the name:** a copy that is found
+in the other file, because the device misdirected a write or somebody copied a file, is as good as
+any.
 
 `MANIFEST.new` is the mark of a creation that has not finished. It is not a copy, whatever it
 contains: the creation ends by renaming it to `MANIFEST.a`.
@@ -48,7 +50,14 @@ tell a newer manifest from a damaged one. Everything else may change with the fo
 length of the file and the meaning of bytes 12..32.
 
 **When the format number is raised.** A release that begins to write anything an older one could
-misread raises it: another timeline, for example, or a field in the zero bytes.
+misread raises it: another timeline, for example, or a field in the zero bytes. The same holds for a
+change in any other file that an older release would not itself refuse.
+
+**Upgrading.** A release that raises the format writes both copies in the new format, one after the
+other, fsyncs each and reads it back, before it writes anything else in the data directory. Until then
+it accepts one copy of each format. One new copy alone would not do: if it is damaged later, an older
+release falls back to the other one and overwrites what it does not understand. Every later format
+keeps the names of the two files.
 
 ## Reading a copy
 
@@ -60,8 +69,7 @@ In this order:
 4. the format;
 5. the length of the file;
 6. the checksum;
-7. the page size, the segment size, the timeline, the sequence, the zero bytes, the anchor;
-8. the parity of the sequence against the name of the file.
+7. the page size, the segment size, the timeline, the sequence, the zero bytes, the anchor.
 
 The result is one of three:
 
@@ -69,7 +77,7 @@ The result is one of three:
 | --- | --- | --- |
 | valid | none | |
 | unusable | 1, 2, 3, 5 or 6 | What a torn, lost or interrupted update leaves, or damage. The other copy decides |
-| refused | 4, 7 or 8 | No crash leaves this. The database is not opened, whatever the other copy says |
+| refused | 4 or 7 | No crash leaves this. The database is not opened, whatever the other copy says |
 
 A refused copy must not be passed over, because the next update would overwrite it: an older release
 would destroy a newer one's manifest.
@@ -77,19 +85,18 @@ would destroy a newer one's manifest.
 A format above 1 and another page or segment size are reported as not supported, SQLSTATE `0A000`.
 Every other failure is corruption, `XX001`, also format 0, which no version writes.
 
-How the two copies are compared, when each may be overwritten and how a database is created is
+Of two valid copies the one with the higher sequence is used. How they are compared, when each may be overwritten and how a database is created is
 described in P1-A18 and will move here with its implementation.
 
 ## Test vector
 
 Cluster ID 16 bytes `0x5A`, sequence 2, *S* = 131072, timeline 1, *R* = 126984, *M* = 127776,
 *C* = `0x12345678`: header checksum `0x8B7BF95C` (bytes `5C F9 7B 8B` at offset 32), checksum
-`0xCFAFD239` (bytes `39 D2 AF CF` at offset 4092). The copy belongs in `MANIFEST.b`.
+`0xCFAFD239` (bytes `39 D2 AF CF` at offset 4092).
 
 ## Inspecting a file
 
-`columnitectl dump-manifest <file>` prints the fields of a valid copy and compares the name of the
-file with the one that the sequence asks for. Of any other copy it prints the first check that
+`columnitectl dump-manifest <file>` prints the fields of a valid copy. Of any other copy it prints the first check that
 failed and whether it is unusable or refused. It looks at one copy only, so it does not say which of
 the two an opening would use. It never modifies the file.
 

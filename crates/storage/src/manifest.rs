@@ -2,8 +2,8 @@
 
 //! The manifest: which database this is, and where its log has to be read from.
 //!
-//! Two files, `MANIFEST.a` and `MANIFEST.b`, hold one copy each; the parity of
-//! the sequence number says which file a copy belongs to. This module is the
+//! Two files, `MANIFEST.a` and `MANIFEST.b`, hold one copy each, and the valid
+//! copy with the higher sequence number counts. This module is the
 //! format only, pure functions over bytes that are shared with `columnitectl`.
 //! It is specified in `docs/format/manifest.md`.
 
@@ -48,7 +48,6 @@ const CRC_AT: usize = MANIFEST_SIZE - 4;
 ///     sequence: 1,
 ///     anchor: Anchor::new_log(geometry.segment_start(1).unwrap()),
 /// };
-/// assert_eq!(new.file_name(), "MANIFEST.a");
 /// assert_eq!(Manifest::decode(&new.encode()), Ok(new));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,16 +61,6 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Name of the file that this copy belongs in.
-    #[must_use]
-    pub const fn file_name(&self) -> &'static str {
-        if self.sequence.is_multiple_of(2) {
-            "MANIFEST.b"
-        } else {
-            "MANIFEST.a"
-        }
-    }
-
     /// Encodes the copy as the whole contents of its file.
     ///
     /// The fields are not checked: [`Manifest::decode`] refuses a copy whose
@@ -100,8 +89,7 @@ impl Manifest {
 
     /// Decodes one copy.
     ///
-    /// The name of the file is not known here, so the caller compares it with
-    /// [`Manifest::file_name`]. Any valid segment size is accepted.
+    /// Any valid segment size is accepted.
     ///
     /// # Arguments
     /// * `file` - the contents of the file. Of a file that is longer than
@@ -282,6 +270,7 @@ impl fmt::Display for CopyError {
                 f,
                 "checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
             ),
+            Self::UnknownFormat(0) => f.write_str("impossible manifest format 0"),
             Self::UnknownFormat(v) => write!(f, "manifest format {v} is not supported"),
             Self::PageSize(n) => write!(f, "page size {n} is not supported"),
             Self::SegmentSize(n) => write!(f, "WAL segment size {n} is not supported"),
@@ -376,16 +365,6 @@ mod tests {
             (u32_at(&b, 32), u32_at(&b, 4092)),
             (0x8B7B_F95C, 0xCFAF_D239)
         );
-    }
-
-    #[test]
-    fn parity_names_the_file() {
-        let mut m = sample();
-        assert_eq!(m.file_name(), "MANIFEST.b");
-        m.sequence = 1;
-        assert_eq!(m.file_name(), "MANIFEST.a");
-        m.sequence = u64::MAX;
-        assert_eq!(m.file_name(), "MANIFEST.a");
     }
 
     #[test]
@@ -497,7 +476,12 @@ mod tests {
                 "checksum mismatch: stored 0x00000001",
                 false,
             ),
-            (CopyError::UnknownFormat(2), "format 2", true),
+            (CopyError::UnknownFormat(2), "format 2 is not", true),
+            (
+                CopyError::UnknownFormat(0),
+                "impossible manifest format 0",
+                false,
+            ),
             (CopyError::PageSize(8192), "page size 8192", true),
             (CopyError::SegmentSize(9), "segment size 9", true),
             (CopyError::Timeline(3), "timeline 3", false),
@@ -511,6 +495,93 @@ mod tests {
         ] {
             assert!(e.to_string().contains(text), "{e}");
             assert_eq!(e.hint().unwrap().contains("version"), version, "{e}");
+        }
+    }
+
+    /// Copies 4, 5 and 6 of one database, the states that a file of either
+    /// name can hold around an update: consecutive updates move the anchor, a
+    /// repair at an opening does not.
+    fn generations() -> [Manifest; 3] {
+        let mut m = sample();
+        m.sequence = 4;
+        let mut next = m;
+        next.sequence = 5; // a repair: the same anchor
+        let mut last = next;
+        last.sequence = 6;
+        last.anchor = Anchor {
+            redo: Lsn::new(START + 8000),
+            end: Lsn::new(START + 2 * START), // the start of segment 3
+            crc: 0,
+        };
+        [m, next, last]
+    }
+
+    /// Whole copies only, or unusable: never refused, never a mixture.
+    fn whole_or_unusable(bytes: &[u8], whole: &[Manifest], what: &str) {
+        match Manifest::decode(bytes) {
+            Ok(m) => {
+                assert!(whole.contains(&m), "{what}: mixture accepted: {m:?}");
+                assert_eq!(m.encode(), bytes, "{what}");
+            }
+            Err(e) => assert!(!e.is_refused(), "{what}: a crash left {e}"),
+        }
+    }
+
+    /// Every choice of the eight sectors among three generations, zeros and
+    /// the bytes of another file.
+    #[test]
+    fn every_mixture_of_sectors() {
+        let whole = generations();
+        let mut sources: Vec<Vec<u8>> = whole.iter().map(Manifest::encode).collect();
+        sources.push(vec![0; MANIFEST_SIZE]);
+        sources.push(vec![0xA5; MANIFEST_SIZE]);
+        let n = sources.len();
+        let mut b = vec![0; MANIFEST_SIZE];
+        for mix in 0..n.pow(8) {
+            let mut rest = mix;
+            for sector in 0..8 {
+                let at = sector * 512..(sector + 1) * 512;
+                b[at.clone()].copy_from_slice(&sources[rest % n][at]);
+                rest /= n;
+            }
+            whole_or_unusable(&b, &whole, &format!("mix {mix}"));
+        }
+    }
+
+    /// A tear at any byte, in both directions, and any shorter file. This is
+    /// finer than a device tears.
+    #[test]
+    fn tear_at_every_byte() {
+        let whole = generations();
+        for old in &whole {
+            for new in &whole {
+                let (o, n) = (old.encode(), new.encode());
+                for cut in 0..=MANIFEST_SIZE {
+                    let torn = [&n[..cut], &o[cut..]].concat();
+                    whole_or_unusable(&torn, &whole, &format!("cut {cut}"));
+                    let mut grown = n[..cut].to_vec();
+                    whole_or_unusable(&grown, &whole, &format!("length {cut}"));
+                    grown.resize(MANIFEST_SIZE, 0);
+                    whole_or_unusable(&grown, &whole, &format!("zeros from {cut}"));
+                }
+            }
+        }
+    }
+
+    /// A copy that lands some sectors away from its place, over an old copy.
+    #[test]
+    fn shifted_copy() {
+        let whole = generations();
+        for old in &whole {
+            for new in &whole {
+                let (o, n) = (old.encode(), new.encode());
+                for shift in (512..MANIFEST_SIZE).step_by(512) {
+                    let late = [&o[..shift], &n[..MANIFEST_SIZE - shift]].concat();
+                    whole_or_unusable(&late, &whole, "late");
+                    let early = [&n[shift..], &o[MANIFEST_SIZE - shift..]].concat();
+                    whole_or_unusable(&early, &whole, "early");
+                }
+            }
         }
     }
 

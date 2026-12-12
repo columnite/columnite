@@ -13,8 +13,6 @@ use crate::hex;
 /// Whether it is the copy that an opening would use depends on the other one.
 ///
 /// # Arguments
-/// * `name` - the file's name without its directory. It is compared with the
-///   name that the sequence number asks for.
 /// * `file` - the contents of the file.
 ///
 /// # Returns
@@ -25,11 +23,11 @@ use crate::hex;
 ///
 /// # Examples
 /// ```
-/// let out = columnitectl::dump_manifest("MANIFEST.a", &[]);
+/// let out = columnitectl::dump_manifest(&[]);
 /// assert_eq!(out, "status: unusable: wrong length: 0 bytes instead of 4096\n");
 /// ```
 #[must_use]
-pub fn dump_manifest(name: &str, file: &[u8]) -> String {
+pub fn dump_manifest(file: &[u8]) -> String {
     let m = match Manifest::decode(file) {
         Ok(m) => m,
         Err(e) => return format!("status: {}: {e}\n", class(&e)),
@@ -51,16 +49,7 @@ pub fn dump_manifest(name: &str, file: &[u8]) -> String {
     let (segment, offset) = m.log.geometry.locate(m.anchor.redo);
     let segment = columnite_wal::segment::file_name(segment);
     let _ = writeln!(out, "note: redo starts in wal/{segment}, offset {offset}");
-    let _ = if name == m.file_name() {
-        writeln!(out, "status: ok")
-    } else {
-        // The engine refuses a copy under the other copy's name.
-        writeln!(
-            out,
-            "status: intact, but this copy belongs in {}, not in {name}",
-            m.file_name()
-        )
-    };
+    out.push_str("status: ok\n");
     out
 }
 
@@ -95,7 +84,7 @@ mod tests {
     #[test]
     fn shows_a_copy() {
         assert_eq!(
-            dump_manifest("MANIFEST.a", &sample(1).encode()),
+            dump_manifest(&sample(1).encode()),
             "cluster_id: abababababababababababababababab\n\
              sequence: 1\n\
              segment_size: 131072\n\
@@ -109,21 +98,18 @@ mod tests {
         );
         let mut m = sample(2);
         m.anchor.end = Lsn::new(127_000);
-        let out = dump_manifest("MANIFEST.a", &m.encode());
-        assert!(!out.contains("no checkpoint"), "{out}");
-        let status = "status: intact, but this copy belongs in MANIFEST.b, not in MANIFEST.a\n";
-        assert!(out.ends_with(status), "{out}");
+        assert!(!dump_manifest(&m.encode()).contains("no checkpoint"));
     }
 
     #[test]
     fn says_whether_a_crash_can_have_left_it() {
         let mut b = sample(1).encode();
         b[50] ^= 1;
-        assert!(dump_manifest("x", &b).starts_with("status: unusable: checksum mismatch"));
+        assert!(dump_manifest(&b).starts_with("status: unusable: checksum mismatch"));
         let mut m = sample(1);
         m.sequence = 0;
         assert_eq!(
-            dump_manifest("x", &m.encode()),
+            dump_manifest(&m.encode()),
             "status: refused: impossible sequence number 0\n"
         );
     }

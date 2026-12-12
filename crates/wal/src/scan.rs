@@ -1062,6 +1062,51 @@ mod tests {
         }
     }
 
+    /// Anchors around the last segment that can exist. The
+    /// scanner takes a possible one and reads without a panic; positions
+    /// beyond it are refused.
+    #[test]
+    fn anchor_at_the_largest_lsn() {
+        for size in [128 << 10, 132 << 10, 64 << 20, 1 << 30] {
+            let g = Geometry::new(size).unwrap();
+            let log = LogId { geometry: g, ..LOG };
+            let mut last = u64::MAX / g.data_len();
+            while g.segment_start(last).is_none() {
+                last -= 1;
+            }
+            let start = g.segment_start(last).unwrap().get();
+            let beyond = start + g.data_len();
+            for end in [start + 8, start + 64, beyond - 32] {
+                for redo in [start - g.data_len(), start - 32, start] {
+                    let anchor = Anchor {
+                        redo: Lsn::new(redo),
+                        end: Lsn::new(end),
+                        crc: 1,
+                    };
+                    let mut s = LogScanner::new(log, anchor).unwrap();
+                    while s.next_segment() <= last && size < 1 << 20 {
+                        let number = s.next_segment();
+                        let mut file = SegmentHeader::new(log, number).unwrap().encode();
+                        file.resize(g.segment_size(), 0);
+                        s.segment(number, &file, &mut |_| {}).unwrap();
+                    }
+                    assert!(s.finish().is_err());
+                }
+            }
+            for at in (beyond..=u64::MAX).step_by(8).take(40_000) {
+                for (redo, end) in [(start, at), (at, at), (at, u64::MAX), (at, start)] {
+                    let anchor = Anchor {
+                        redo: Lsn::new(redo),
+                        end: Lsn::new(end),
+                        crc: 0,
+                    };
+                    assert!(!anchor.is_possible(g), "{size} {anchor:?}");
+                    assert!(LogScanner::new(log, anchor).is_err());
+                }
+            }
+        }
+    }
+
     /// The shortest room for an open record: a group that began there is lost,
     /// and the open record takes exactly the rest of the segment. With one
     /// record less room, a filler that is the same in every opening would come

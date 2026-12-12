@@ -34,8 +34,9 @@ because the other copy would have been good.
    nothing that makes the log's reader panic or read the wrong place? Did taking it out of
    `LogScanner::new` change what the scanner accepts, other than positions in segments that
    cannot exist?
-7. Does the parity of the sequence say which file a copy belongs to, in the specification, in
-   `file_name` and in `dump-manifest`?
+7. The contents alone decide which copy is used, never the name of its file. Is that so in the
+   specification, the code and `dump-manifest`, and is it safe after a misdirected write or when
+   somebody copied, renamed or swapped the files?
 8. Are the SQLSTATEs and hints right for each failure?
 9. Is the specification enough to write an independent reader and writer, and does its test vector
    follow from it? Does it contradict P1-A18, `wal.md` or `page.md`?

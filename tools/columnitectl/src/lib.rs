@@ -436,9 +436,7 @@ where
         // One byte more than a copy, so that a longer file is noticed.
         Ok(Command::DumpManifest { path }) => match read(&path, Some((0, MANIFEST_SIZE + 1))) {
             Ok(b) => {
-                let name = std::path::Path::new(&path).file_name();
-                let name = name.unwrap_or_default().to_string_lossy();
-                let _ = out.write_all(dump_manifest(&name, &b).as_bytes());
+                let _ = out.write_all(dump_manifest(&b).as_bytes());
                 ExitCode::SUCCESS
             }
             Err(e) => {

@@ -374,7 +374,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   | WAL | torn tail | tolerated: unacknowledged records dropped |
   | WAL | bit rot or lost write before a later durable record | detected (`XX001`) |
   | WAL | lost write of the last durable batch | out of scope (an invariant, P1-D4) |
-  | manifest | torn or lost write, read error or bit rot of one copy | tolerated: the other copy (P1-A18). Out of scope: a lost write that reads hide until the power fails, followed by a torn one |
+  | manifest | torn, lost or misdirected write, read error or bit rot of one copy | tolerated: the other copy, or the misdirected one itself (P1-A18). Out of scope: a lost write that reads hide until the power fails, followed by a torn one |
   | any | fsync or write error | engine stops; recovery on restart |
   | any | disk full | writes refused; reads continue |
 
@@ -818,7 +818,7 @@ position below which log segments may be removed. Copy *n* is the one with seque
 | 16 | 16 | cluster ID | random at creation |
 | 32 | 4 | header checksum | CRC32C of bytes 0..32 |
 | 36 | 4 | checkpoint CRC | *C* |
-| 40 | 8 | sequence | 1 at creation; odd in `.a`, even in `.b` |
+| 40 | 8 | sequence | 1 at creation, one more with every write of a new copy |
 | 48 | 8 | segment size | 64 MiB in real databases, smaller in the simulator |
 | 56 | 8 | timeline | 1 |
 | 64 | 8 | redo LSN | *R* |
@@ -828,8 +828,9 @@ position below which log segments may be removed. Copy *n* is the one with seque
 
 - Bytes 0..12 and 32..36 keep their place and meaning in every later format of the manifest, so any
   release can tell a newer manifest from a damaged one.
-- **The parity of the sequence names the file.** The next update always goes to the file with the
-  older or unusable copy, and a copy that was put under the other name is refused.
+- **The name of the file says nothing about the copy in it.** A new copy always goes to the file that
+  does not hold the copy in use. If the device puts it on the other file, it is still an intact copy
+  and the newest one.
 - **Dropped from P1-D5:** mapping root, next logical page ID, high-water mark and the checkpoint
   record's own LSN. The checkpoint record holds the first three, and recovery always reads it,
   because the log reaches at least *M*. Two homes for a value need a rule for when they differ.
@@ -849,15 +850,25 @@ another one. The result is one of three:
   `ENODATA`, `EILSEQ` and `EREMOTEIO`, which the backend reports as `SysError::Io`; every other
   error (`EACCES`, `EMFILE`) ends the opening and says nothing about the copy.
 - **Refused:** the header checksum is right but the format is unknown, or all checksums are right but the
-  page size, segment size, parity, timeline, sequence, padding or anchor is impossible. No crash
+  page size, segment size, timeline, sequence, padding or anchor is impossible. No crash
   leaves this, so opening fails whatever the other copy says. An older release must not fall back and overwrite a newer one's
   manifest.
 
 Two valid copies must agree in cluster ID, segment size and timeline, and the newer one must not
-have the lower *R*; otherwise opening is refused. The newer one is used. **The older one counts as
+have the lower *R*; otherwise opening is refused. The one with the higher sequence is used, in
+whichever file it is. If the sequences are equal, so must be the bytes; either is used, and the other
+counts as unusable. **The older one counts as
 unusable if its sequence is not *n* − 1, or if the segment that holds its *R* does not exist.** The
 device has then lost an update, and the log that the older copy needs is gone. The first condition
 alone is not enough: the loss of the *last* update leaves consecutive numbers.
+
+**The segment that holds the *R* of the copy in use must exist too;** otherwise opening is refused,
+and there is no fallback to the older copy: its log would end early without a sign. The log's opening
+finds the missing segment as well, but only after the other file has been overwritten. The error names
+the copy, the segment and why the other copy was not used.
+
+So a *misdirected* update needs no rule of its own. Copy 5, meant for `.a`, lands on `.b` and destroys
+copy 4; `.a` still holds copy 3. Copy 5 is used, copy 3 is not *n* − 1 and is replaced by copy 6.
 
 A read that fails is tried once more. Otherwise one transient error on the newer copy would replace
 it with the older anchor for good.
@@ -1027,7 +1038,7 @@ finish a write after a process was killed, and it must not land after the next p
 pub struct Manifest { pub log: LogId, pub sequence: u64, pub anchor: Anchor }
 impl Manifest {
     pub fn encode(&self) -> Vec<u8>;
-    pub fn decode(file: &[u8]) -> Result<Self, CopyError>;   // any valid segment size; no parity
+    pub fn decode(file: &[u8]) -> Result<Self, CopyError>;   // any valid segment size
 }
 
 impl<E: Env> Manifests<E> {
@@ -1061,7 +1072,10 @@ pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
 - The simulator gets a second kind of lost write, where reads return the old contents at once.
   Today's kind is visible until the power fails, so reading back would find nothing. For that kind
   the oracle excuses exactly one case: update *n* lost, then *n* + 1 torn.
-- Directed tests: each row of the directory table; a database without manifests is never created
+- The simulator misdirects only inside a file, so it gets a fault that puts a write of one manifest file
+  on the other, for updates and for both writes of the repair.
+- Directed tests: each row of the directory table; a misdirected update after which segments were
+  removed; a misdirected repair; the files swapped, or one copied over the other; a database without manifests is never created
   over and its log stays as it was; a full disk; a newer format with another length; a lost update
   followed by a torn one; the sequence of events that broke the draft.
 - Deliberate bugs, each to be noticed a minimum number of times: no rewrite at opening, *K* = *R*
@@ -1088,6 +1102,9 @@ The configuration keys for checkpoints move to step 6, their first user.
   checkpoint interval of log on disk. Reading back does it with 4 KiB.
 - **Every update by a new file and a rename:** it needs space at the moment when a checkpoint has to
   free some.
+- **The parity of the sequence names the file,** and a copy under the other name is refused, or not
+  used: one misdirected write then discards the newest intact copy. If segments were removed since, the
+  database does not open, although everything it needs is there.
 - **One manifest replaced by rename:** one damaged block would lose the database.
 - **A lock file with the process ID:** it goes stale, and the number can be reused.
 - **Locking every file that is written to:** requests for names hold no such file.
@@ -1112,6 +1129,11 @@ The configuration keys for checkpoints move to step 6, their first user.
 - After the S4 reviews of the lock, three of them (`egm-design`, `egm-inventive-catalyst`,
   `egm-zoom-out`) read the two changes it led to, the lock's own descriptor and the list of file
   systems: the name instead of the number; a shorter list; links and mounts below the root.
+- After the S4 review of the format (lens A: a misdirected update was refused), the same three read a
+  first answer, which ignored the misplaced copy. All three found that the misplaced copy is the best
+  one; two independently proposed to let the contents decide. Also from them: the missing segment is
+  looked for before anything is written, the simulator's fault, and the steps of a format upgrade in
+  `manifest.md`.
 - `egm-design`, second look at the rewritten text: the loss of the last update, the mark that comes
   back, and a simulator that could not have shown a loss found by reading back.
 
