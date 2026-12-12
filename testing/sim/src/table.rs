@@ -12,7 +12,16 @@
 //! 2. after an opening the table holds the map after some prefix of the
 //!    operations, which includes every acknowledged one;
 //! 3. every index holds exactly the entries that follow from the rows, and
-//!    `columnite_storage::check` finds no fault.
+//!    `columnite_storage::check` finds no fault;
+//! 4. on a full disk changes are refused, and rows can still be read.
+//!
+//! # Silent faults
+//!
+//! The scenario `storage` is the same one on a disk that also flips bits,
+//! loses writes or puts them elsewhere. Then the database may be refused as
+//! damaged, if [`expect`] says so; this ends the scenario. After bit rot in
+//! the page file alone, the checker demands more: every answer is still
+//! right, and the error names a slot where a bit was flipped.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -29,6 +38,7 @@ use columnite_hot::page::Column;
 use columnite_storage::check::check;
 use columnite_storage::create::create;
 use columnite_storage::database::{Database, MIN_LOG_BUFFER};
+use columnite_storage::manifests::PAGE_FILE;
 use columnite_storage::store::Config;
 use columnite_storage::table::{
     FIRST_ROW, IndexSchema, MAX_PINS, Row, Schema, Table, TableError, Unconfirmed,
@@ -36,14 +46,13 @@ use columnite_storage::table::{
 use columnite_storage::verify::verify;
 use columnite_sys::Env;
 use columnite_sys::rng::Rng;
-use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimConfig, SimEnv};
 use columnite_types::key::{KeyColumn, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
 
 use crate::Failure;
-
-const SCENARIO: &str = "table";
+use crate::oracle::{FileClass, StateCheck, expect, file_class};
 
 type Rows = BTreeMap<RowId, Row>;
 
@@ -58,6 +67,8 @@ pub struct Params {
     pub tasks: u64,
     /// Most operations of a task in a round.
     pub ops: u32,
+    /// Whether the disk has silent faults.
+    pub silent: bool,
 }
 
 impl Params {
@@ -68,7 +79,19 @@ impl Params {
             rounds: 3,
             tasks: 5,
             ops: 40,
+            silent: false,
         }
+    }
+
+    /// Those of the scenario `storage`.
+    pub const fn silent(seed: u64) -> Self {
+        let mut p = Self::new(seed);
+        p.silent = true;
+        p
+    }
+
+    const fn scenario(&self) -> &'static str {
+        if self.silent { "storage" } else { "table" }
     }
 }
 
@@ -91,6 +114,14 @@ pub struct Coverage {
     pub pages: u32,
     /// Databases whose files were checked after the last round.
     pub verified: u32,
+    /// Operations refused because the disk was full.
+    pub full: u32,
+    /// Databases that were refused as damaged.
+    pub corrupt: u32,
+    /// Those of them where only bits in the page file had been flipped.
+    pub rotten: u32,
+    /// Openings with the right rows although a fault had hit the page file.
+    pub survived: u32,
 }
 
 /// One operation: rows that were written or removed.
@@ -109,13 +140,20 @@ struct World {
     acked: Cell<Lsn>,
     /// Highest ID of a row since the opening, also if it was deleted.
     highest: Cell<RowId>,
+    silent: bool,
+    /// The database is damaged, and rightly refused.
+    corrupt: Cell<bool>,
     coverage: Cell<Coverage>,
 }
 
 /// Why something ended.
 enum Trouble {
-    /// An error that the faults explain.
+    /// An I/O error.
     Fault,
+    /// The disk is full. Nothing has happened.
+    Full,
+    /// The database is refused as damaged.
+    Corrupt(String),
     /// A violation.
     Wrong(String),
 }
@@ -124,6 +162,8 @@ impl From<TableError> for Trouble {
     fn from(e: TableError) -> Self {
         match e.sqlstate() {
             SqlState::IO_ERROR => Self::Fault,
+            SqlState::DISK_FULL => Self::Full,
+            SqlState::DATA_CORRUPTED => Self::Corrupt(e.to_string()),
             _ => Self::Wrong(e.to_string()),
         }
     }
@@ -140,6 +180,12 @@ fn change(rows: &mut Rows, change: &Change) {
             None => rows.remove(id),
         };
     }
+}
+
+/// Whether an opening failed because of the manifest, and a fault has hit it.
+fn manifest(faults: &[InjectedFault], error: &str) -> bool {
+    let hit = |f: &InjectedFault| file_class(f.path.as_deref()) == FileClass::Manifest;
+    error.starts_with("no valid manifest") && faults.iter().any(hit)
 }
 
 fn pick(env: &SimEnv, n: usize) -> usize {
@@ -240,6 +286,68 @@ impl World {
     ) -> bool {
         let (key, unique) = self.key(index, row);
         unique && rows.any(|(other, r)| Some(*other) != id && self.key(index, r).0 == key)
+    }
+
+    /// Decides whether the faults explain why something ended.
+    ///
+    /// # Errors
+    /// The violation.
+    fn explain(&self, trouble: Trouble, may_fail: bool) -> Result<(), String> {
+        let faults = self.env.sim_disk().injected();
+        let expected = expect(&faults);
+        match trouble {
+            Trouble::Fault | Trouble::Full if may_fail => Ok(()),
+            Trouble::Fault => Err("an I/O error without faults".into()),
+            Trouble::Full => Err("a full disk without faults".into()),
+            Trouble::Wrong(_) if expected.state == StateCheck::Skip => {
+                self.corrupt.set(true);
+                Ok(())
+            }
+            Trouble::Wrong(e) => Err(e),
+            Trouble::Corrupt(e) if !expected.may_refuse && !manifest(&faults, &e) => {
+                Err(format!("refused without a reason: {e}"))
+            }
+            Trouble::Corrupt(e) => {
+                // Both copies of the manifest, or the log.
+                let others = faults.iter().any(|f| {
+                    f.kind != FaultKind::DiskFull
+                        && (f.kind, file_class(f.path.as_deref()))
+                            != (FaultKind::BitRot, FileClass::Pages)
+                });
+                // A flipped bit in one copy, and a crash while the other was
+                // written: the scenario `manifest` knows when this is right.
+                let others = others || manifest(&faults, &e);
+                let per_slot = (PAGE_SIZE / SECTOR) as u64;
+                let named = faults.iter().any(|f| {
+                    f.kind == FaultKind::BitRot
+                        && match f.sector / per_slot {
+                            0 => e.starts_with(PAGE_FILE),
+                            slot => e.contains(&format!("slot {slot}")) && e.contains("checksum"),
+                        }
+                });
+                if !others && !named {
+                    return Err(format!("no flipped bit explains this: {e}"));
+                }
+                self.count(|c| {
+                    c.corrupt += 1;
+                    c.rotten += u32::from(!others);
+                });
+                self.corrupt.set(true);
+                Ok(())
+            }
+        }
+    }
+
+    /// Checks that a full disk does not keep anybody from reading.
+    async fn read_when_full(&self, table: &Table<SimEnv>) -> Result<(), Trouble> {
+        self.count(|c| c.full += 1);
+        let some = self.now.borrow().keys().next().copied();
+        let answer = table.get(some.unwrap_or(FIRST_ROW)).await;
+        match answer.map_err(Trouble::from) {
+            Err(Trouble::Full) => wrong("a row cannot be read on a full disk"),
+            Err(e) => Err(e),
+            Ok(_) => Ok(()),
+        }
     }
 
     /// The entries of an index that follow from the rows.
@@ -536,6 +644,11 @@ impl World {
         // The state after each prefix that has all that was acknowledged.
         let mut state = self.base.borrow().clone();
         let since = std::mem::take(&mut *self.since.borrow_mut());
+        let faults = self.env.sim_disk().injected();
+        if expect(&faults).state != StateCheck::Exact {
+            // The end of the log can be gone.
+            self.acked.set(Lsn::ZERO);
+        }
         let acked = since.iter().take_while(|c| c.end <= self.acked.get());
         let acked = acked.count();
         for done in &since[..acked] {
@@ -557,6 +670,9 @@ impl World {
         }
         self.count(|c| {
             c.opened += 1;
+            c.survived += u32::from(faults.iter().any(|f| {
+                f.kind != FaultKind::DiskFull && file_class(f.path.as_deref()) == FileClass::Pages
+            }));
             c.lost += u32::try_from(lost).unwrap_or(0);
             c.pages += u32::try_from(pages.len()).unwrap_or(0);
         });
@@ -574,13 +690,33 @@ impl World {
     /// The faults of one round.
     fn faults(&self) -> DiskFaults {
         let env = &self.env;
+        let chance = |ppm| if env.below(6) == 0 { ppm } else { 0 };
         let crash = (env.below(4) != 0).then(|| env.sim_disk().io_count() + 1 + env.below(500));
-        DiskFaults {
+        let mut faults = DiskFaults {
             crash_after_io: crash,
             torn_ppm: 600_000,
-            io_error_ppm: if env.below(6) == 0 { 3_000 } else { 0 },
+            io_error_ppm: chance(3_000),
+            fsync_error_ppm: chance(20_000),
+            short_io_ppm: chance(100_000),
+            slow_io_ppm: chance(20_000),
+            capacity: (env.below(5) == 0).then(|| env.sim_disk().used() + (env.below(40) << 14)),
+            strict_dir_sync: env.below(2) == 0,
             ..DiskFaults::default()
+        };
+        if self.silent {
+            match env.below(8) {
+                0..=2 => {
+                    faults.bit_rot_ppm = 500_000;
+                    faults.bit_rot_in = PAGE_FILE;
+                }
+                3 => faults.bit_rot_ppm = 100_000,
+                4 => faults.lost_write_ppm = 10_000,
+                5 => faults.dropped_write_ppm = 10_000,
+                6 => faults.misdirected_write_ppm = 10_000,
+                _ => {}
+            }
         }
+        faults
     }
 }
 
@@ -589,20 +725,17 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let env = world.env.clone();
     let may_fail = faults.is_some();
     env.sim_disk().set_faults(faults.unwrap_or_default());
-    let is_fault = |e: &TableError| may_fail && e.sqlstate() == SqlState::IO_ERROR;
+    let explain = |e: Trouble| world.explain(e, may_fail);
     let db = match Database::open(env.clone(), world.config.clone()).await {
         Ok(db) => db,
-        Err(e) if is_fault(&e) => return Ok(()),
-        Err(e) => return Err(format!("did not open: {e}")),
+        Err(e) => return explain(e.into()).map_err(|e| format!("opening: {e}")),
     };
     let table = match world.compare(&db).await {
         Ok(table) => table,
-        Err(Trouble::Fault) if may_fail => {
+        Err(e) => {
             let _ = db.close().await;
-            return Ok(());
+            return explain(e);
         }
-        Err(Trouble::Fault) => return Err("an I/O error without faults".into()),
-        Err(Trouble::Wrong(e)) => return Err(e),
     };
     let mut tasks = Vec::new();
     for _ in 0..p.tasks {
@@ -610,11 +743,12 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
         let ops = world.env.below(u64::from(p.ops) + 1);
         tasks.push(env.spawn(async move {
             for _ in 0..ops {
-                match world.operate(&table).await {
-                    Ok(()) => {}
-                    Err(Trouble::Fault) if may_fail => return Ok(()),
-                    Err(Trouble::Fault) => return Err("an I/O error without faults".into()),
-                    Err(Trouble::Wrong(e)) => return Err(e),
+                let done = match world.operate(&table).await {
+                    Err(Trouble::Full) if may_fail => world.read_when_full(&table).await,
+                    done => done,
+                };
+                if let Err(e) = done {
+                    return world.explain(e, may_fail);
                 }
             }
             Ok(())
@@ -624,27 +758,35 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
         env.sleep(Duration::from_micros(env.below(9000))).await;
         match db.checkpoint().await {
             Ok(()) => world.count(|c| c.checkpoints += 1),
-            Err(e) if is_fault(&e) => break,
-            Err(e) => return Err(format!("checkpoint: {e}")),
+            Err(e) => {
+                explain(e.into()).map_err(|e| format!("checkpoint: {e}"))?;
+                break;
+            }
         }
     }
     for task in tasks {
         task.await?;
     }
-    if may_fail {
+    if may_fail || world.corrupt.get() {
         return match db.close().await {
-            Err(e) if !is_fault(&e) => Err(format!("close: {e}")),
-            _ => Ok(()),
+            Err(e) => explain(e.into()).map_err(|e| format!("close: {e}")),
+            Ok(()) => Ok(()),
         };
     }
     // What `columnitectl check` does.
-    let checkpoint = db.checkpoint().await;
-    checkpoint.map_err(|e| format!("last checkpoint: {e}"))?;
+    let done = db.checkpoint().await;
     let id = db.store().log().cluster_id;
     let end = db.store().wal().insert_position();
-    db.close().await.map_err(|e| format!("close: {e}"))?;
-    let verified = verify(&env, id, end).await;
-    let report = verified.map_err(|e| format!("the closed database: {e}"))?;
+    if let Err(e) = done.and(db.close().await) {
+        return explain(e.into()).map_err(|e| format!("last checkpoint: {e}"));
+    }
+    let report = match verify(&env, id, end).await {
+        Ok(report) => report,
+        Err(e) => {
+            return explain(Trouble::Corrupt(e.to_string()))
+                .map_err(|e| format!("the closed database: {e}"));
+        }
+    };
     if report.tables.rows != world.now.borrow().len() as u64 {
         return Err("the closed database has other rows".into());
     }
@@ -667,7 +809,7 @@ pub fn run(p: &Params) -> Result<(), Failure> {
 pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let env = SimEnv::new(p.seed, SimConfig::default());
     let fail = |message: String| Failure {
-        scenario: SCENARIO,
+        scenario: p.scenario(),
         seed: p.seed,
         ops: p.ops,
         message,
@@ -690,6 +832,8 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         since: RefCell::default(),
         acked: Cell::new(Lsn::ZERO),
         highest: Cell::new(RowId::ZERO),
+        silent: p.silent,
+        corrupt: Cell::new(false),
         coverage: Cell::default(),
     });
     let (e, budget) = (env.clone(), world.config.budget.clone());
@@ -701,6 +845,9 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         ended
             .map_err(stuck)?
             .map_err(|e| fail(format!("round {n}: {e}")))?;
+        if world.corrupt.get() {
+            break;
+        }
         if env.below(3) == 0 {
             env.kill();
         } else {
@@ -715,11 +862,10 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tables_survive_and_every_case_is_reached() {
+    fn sum(params: impl Fn(u64) -> Params) -> Coverage {
         let mut sum = Coverage::default();
         for seed in 0..150 {
-            let c = run_counted(&Params::new(seed)).unwrap_or_else(|f| panic!("{f}"));
+            let c = run_counted(&params(seed)).unwrap_or_else(|f| panic!("{f}"));
             sum.opened += c.opened;
             sum.acked += c.acked;
             sum.lost += c.lost;
@@ -728,8 +874,26 @@ mod tests {
             sum.checkpoints += c.checkpoints;
             sum.pages += c.pages;
             sum.verified += c.verified;
+            sum.full += c.full;
+            sum.corrupt += c.corrupt;
+            sum.rotten += c.rotten;
+            sum.survived += c.survived;
         }
         println!("{sum:?}");
+        sum
+    }
+
+    #[test]
+    fn damage_is_noticed() {
+        let sum = sum(Params::silent);
+        assert!(sum.corrupt > 20 && sum.rotten > 10, "{sum:?}");
+        assert!(sum.survived > 20 && sum.verified > 40, "{sum:?}");
+    }
+
+    #[test]
+    fn tables_survive_and_every_case_is_reached() {
+        let sum = sum(Params::new);
+        assert!(sum.full > 20 && sum.corrupt == 0, "{sum:?}");
         assert!(sum.opened > 400 && sum.acked > 10_000, "{sum:?}");
         assert!(sum.lost > 30 && sum.checkpoints > 100, "{sum:?}");
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");

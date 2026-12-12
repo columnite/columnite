@@ -90,6 +90,8 @@ pub struct DiskFaults {
     /// Probability, per file and crash, that one bit of one durable sector
     /// flips.
     pub bit_rot_ppm: u32,
+    /// Only files whose path starts with this can have bit rot. Empty: all.
+    pub bit_rot_in: &'static str,
     /// Total bytes the device can hold, summed over file lengths. Growing a
     /// file beyond it fails with [`SysError::NoSpace`].
     pub capacity: Option<u64>,
@@ -417,6 +419,15 @@ impl State {
         let Some(cap) = self.faults.capacity else {
             return Ok(());
         };
+        if self.space(Some((ino, new_len))) > cap {
+            self.record(FaultKind::DiskFull, ino, new_len / SECTOR_U64, 0, None);
+            return Err(SysError::NoSpace);
+        }
+        Ok(())
+    }
+
+    /// Bytes in use, also if a file had a certain length.
+    fn space(&self, grown: Option<(usize, u64)>) -> u64 {
         // Space is held by files that have a name or an open handle; a
         // removed and closed file frees its space. In-flight writes count.
         let mut live: BTreeSet<usize> = self
@@ -428,9 +439,8 @@ impl State {
             })
             .collect();
         live.extend(self.handles.iter().flatten().copied());
-        live.insert(ino);
-        let total: u64 = live
-            .into_iter()
+        live.extend(grown.map(|(ino, _)| ino));
+        live.into_iter()
             .map(|i| {
                 let n = &self.inodes[i];
                 let inflight = n
@@ -441,14 +451,12 @@ impl State {
                     .max()
                     .unwrap_or(0);
                 let len = n.current_len.max(inflight);
-                if i == ino { len.max(new_len) } else { len }
+                match grown {
+                    Some((ino, new_len)) if i == ino => len.max(new_len),
+                    _ => len,
+                }
             })
-            .sum();
-        if total > cap {
-            self.record(FaultKind::DiskFull, ino, new_len / SECTOR_U64, 0, None);
-            return Err(SysError::NoSpace);
-        }
-        Ok(())
+            .sum()
     }
 }
 
@@ -569,6 +577,11 @@ impl SimDisk {
             to: to.to_owned(),
             skip,
         });
+    }
+
+    /// Bytes in use, as counted against [`DiskFaults::capacity`].
+    pub fn used(&self) -> u64 {
+        self.st.borrow().space(None)
     }
 
     /// Number of I/O operations issued so far.
@@ -767,8 +780,11 @@ impl SimDisk {
         // Bit rot after the names are settled, so a fault is recorded under
         // the name the file has after the restart; only bytes inside the
         // file can rot.
-        let rot_ppm = st.faults.bit_rot_ppm;
+        let (rot_ppm, rot_in) = (st.faults.bit_rot_ppm, st.faults.bit_rot_in);
         for ino in 0..st.inodes.len() {
+            if !rot_in.is_empty() && !st.path_of(ino).is_some_and(|p| p.starts_with(rot_in)) {
+                continue;
+            }
             let len = st.inodes[ino].durable_len;
             let mut sectors: Vec<u64> = st.inodes[ino]
                 .durable
