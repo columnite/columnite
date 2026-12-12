@@ -12,7 +12,7 @@
 
 use columnite_base::id::Lsn;
 use columnite_wal::record::{MAX_RECORD, RECORD_HEADER, Seed, stamp};
-use columnite_wal::scan::LogScanner;
+use columnite_wal::scan::{Anchor, LogScanner};
 use columnite_wal::segment::{Geometry, LogId, SEGMENT_HEADER, SegmentHeader};
 use libfuzzer_sys::fuzz_target;
 
@@ -48,13 +48,21 @@ fuzz_target!(|data: &[u8]| {
     file.resize(geometry.segment_size(), 0);
 
     let start = header.first_lsn;
-    let scan = |minimum| {
-        let mut s = LogScanner::new(log, start, minimum);
+    let scan = |end, crc| {
+        let anchor = Anchor {
+            redo: start,
+            end,
+            crc,
+        };
+        let mut s = LogScanner::new(log, anchor);
         s.segment(1, &file, &mut |r| assert!(r.check().is_ok()))?;
         s.finish()
     };
-    if let Ok(end) = scan(start) {
+    if let Ok(end) = scan(start, 0) {
         assert!(end.durable <= end.end);
-        assert_eq!(scan(end.end).map(|e| e.end), Ok(end.end));
+        assert_eq!(scan(end.end, end.prev_crc).map(|e| e.end), Ok(end.end));
+        if end.end > start {
+            assert!(scan(end.end, !end.prev_crc).is_err());
+        }
     }
 });

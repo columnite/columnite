@@ -6,7 +6,7 @@
 use columnite_base::id::Lsn;
 
 use crate::record::{MAX_RECORD, RECORD_HEADER, RecordHeader, Seed, append_filler, stamp};
-use crate::scan::{LogEnd, LogError, LogScanner};
+use crate::scan::{Anchor, LogEnd, LogError, LogScanner};
 use crate::segment::{FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER, SegmentHeader};
 
 pub const SMALL: Geometry = match Geometry::new(128 << 10) {
@@ -42,6 +42,8 @@ pub struct TestLog {
     at: Lsn,
     durable: Lsn,
     prev_crc: u32,
+    /// Where each record ended, and its checksum.
+    ends: Vec<(Lsn, u32)>,
 }
 
 impl TestLog {
@@ -52,6 +54,7 @@ impl TestLog {
             at,
             durable: at,
             prev_crc: 0,
+            ends: vec![(at, 0)],
         };
         log.add_segment();
         log
@@ -136,6 +139,7 @@ impl TestLog {
         );
         self.write(self.at.get(), &record);
         self.at = Lsn::new(self.at.get() + record.len() as u64);
+        self.ends.push((SMALL.normalize(self.at), self.prev_crc));
     }
 
     /// Writes a record, closing the segment first if it does not fit.
@@ -200,12 +204,25 @@ impl TestLog {
         self.at = end.end;
         self.durable = end.end;
         self.prev_crc = end.prev_crc;
+        self.ends.retain(|(at, _)| *at <= end.end);
+    }
+
+    /// The anchor that a checkpoint with this redo position and this end of
+    /// its record leaves in the manifest.
+    pub fn anchor(&self, redo: Lsn, end: Lsn) -> Anchor {
+        let at = SMALL.normalize(end);
+        let crc = self.ends.iter().find(|(e, _)| *e == at);
+        Anchor {
+            redo,
+            end,
+            crc: crc.expect("a record ends there").1,
+        }
     }
 }
 
 /// Scans a log and returns its end and the bodies of the records read.
 pub fn scan(log: &TestLog, redo: Lsn, minimum: Lsn) -> Result<(LogEnd, Vec<Vec<u8>>), LogError> {
-    let mut s = LogScanner::new(LOG, redo, minimum);
+    let mut s = LogScanner::new(LOG, log.anchor(redo, minimum));
     let mut bodies = Vec::new();
     while let Some(index) = s
         .next_segment()

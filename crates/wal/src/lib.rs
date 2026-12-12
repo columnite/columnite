@@ -21,6 +21,8 @@ pub mod scan;
 pub mod segment;
 
 #[cfg(test)]
+mod crashsim;
+#[cfg(test)]
 mod testlog;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {

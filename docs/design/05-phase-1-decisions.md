@@ -228,7 +228,8 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
 ## P1-D5. Manifest
 
 - **`MANIFEST.a` and `MANIFEST.b`, 4 KiB each:** magic, format version, cluster ID (128-bit,
-  random at creation), sequence number, page and segment size, checkpoint record LSN, redo LSN,
+  random at creation), sequence number, page and segment size, checkpoint record LSN, its end and
+  its CRC (P1-A15), redo LSN,
   mapping root slot, next logical page ID, file high-water mark, CRC32C.
 - **Update:** overwrite the copy with the lower sequence number with the next sequence number,
   `fsync`. **Open:** use the valid copy with the higher sequence; if its WAL from the redo LSN
@@ -253,7 +254,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   3. Append the checkpoint record (R, next page ID, high-water mark, mapping root; a versioned
      list of per-resource-manager sections, so Phase 2 adds active transactions and Phase 3
      delete bitmaps) and make the WAL durable.
-  4. Write and fsync the manifest.
+  4. Write and fsync the manifest, with the checkpoint record's end and CRC (P1-A15).
   5. Delete segments below the older manifest copy's redo LSN.
 - **Analysis** reads from R (second review M3), not from the checkpoint record, to the end of
   the log; the checkpoint record's fields are those at the moment it is appended. It collects complete
@@ -442,6 +443,14 @@ names of a position near a segment's end. Decided:
 - The segment size is a parameter, stored in every segment header: 64 MiB in real databases, from
   128 KiB in the simulator, which cannot zero 64 MiB per crash in ten million runs. There is no
   configuration key.
+- **The manifest holds the checkpoint record's end and CRC** (S4 lens A, confirmed by
+  `egm-design`). The link of the first record at the redo LSN cannot be checked. If the device lost
+  the write there, an intact block of an earlier run in its place was accepted, and an acknowledged
+  batch after it was dropped silently. Each CRC covers the link before it, so the one at the end
+  verifies everything from the redo LSN on. Storing the link expected at the redo LSN would also
+  have worked, but would not prove that the record at the end is the checkpoint. The writer (3b)
+  must return that record's own CRC; the manifest decoder (step 4) must refuse an end at or below
+  the redo LSN, except in a new database.
 - `durable_back` is exact or the writer stops. P1-D4 said "saturating", which would claim too much
   and make a healthy log look corrupt.
 - Record checksums are seeded with the cluster ID and the timeline (the open question of P1-A13).

@@ -233,8 +233,8 @@ impl<'a> Record<'a> {
     }
 
     /// Like [`Record::decode`], but only if the record's durable claim is
-    /// above `end`. The claim is tested first, so positions that hold no
-    /// such record rarely cost a checksum.
+    /// above `end` and it keeps the format's rules. The checksum comes last,
+    /// so positions that hold no such record rarely cost one.
     pub(crate) fn decode_claiming_above(
         seed: Seed,
         bytes: &'a [u8],
@@ -245,7 +245,8 @@ impl<'a> Record<'a> {
             bytes: framed(bytes)?,
             start,
         };
-        (r.durable_claim() > end).then_some(())?;
+        // Most data that resembles a record breaks a rule, too.
+        (r.durable_claim() > end && r.check().is_ok()).then_some(())?;
         Self::decode(seed, bytes, start)
     }
 

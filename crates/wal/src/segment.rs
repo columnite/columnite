@@ -281,7 +281,7 @@ pub enum SegmentError {
     },
     /// An intact header of a format this version does not read.
     UnknownFormat(u32),
-    /// An intact header with a segment size this log does not have.
+    /// A segment size that is not valid, or not this log's.
     SegmentSize(u32),
     /// Non-zero bytes after the header fields.
     Padding,
@@ -304,7 +304,7 @@ impl SegmentError {
     /// `true` if the file is intact but this version cannot read it.
     #[must_use]
     pub const fn is_unsupported(&self) -> bool {
-        matches!(self, Self::UnknownFormat(_) | Self::SegmentSize(_))
+        matches!(self, Self::UnknownFormat(_))
     }
 }
 
