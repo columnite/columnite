@@ -13,7 +13,8 @@ formats are a critical decision, see CLAUDE.md rule 1). Licensed under Apache-2.
 | [Page mapping](mapping.md) | Version 1, implemented in `columnite_buffer::mapping` | 1 |
 | [B+tree](btree.md) | Version 1, implemented in `columnite_btree::node` | 1 |
 | [Index keys](key.md) | Version 1, implemented in `columnite_types::key` | 1 |
-| Page types (hot row, system root) | Not yet specified | 1 |
+| [Hot rows](hot.md) | Version 1, implemented in `columnite_hot::page` | 1 |
+| [System root](system.md) | Version 1, implemented in `columnite_storage::system` | 1 |
 | Cold column blocks | Not yet specified | 2 |
 | Catalog | Not yet specified | 2 |
 | Simulation regression list (`testing/sim/regressions.txt`) | `<scenario> seed=<u64> ops=<n> rng=<RNG_VERSION>` | 0 |

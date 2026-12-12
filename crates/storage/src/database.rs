@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! An open database with its tables.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use columnite_base::id::{IndexId, Lsn, PageId, TableId};
+use columnite_btree::node;
+use columnite_btree::tree::{INIT_LOG, init_root};
+use columnite_buffer::access::PageMut;
+use columnite_buffer::change::{Change, change_len};
+use columnite_buffer::page::Owner;
+use columnite_buffer::pool::{ALLOCATION_PINS, PoolError};
+use columnite_hot::page as hot;
+use columnite_sys::Env;
+
+use crate::store::{Config, Store};
+use crate::system::{self, RM_SYSTEM, Roots, SYSTEM_ROOT, System};
+use crate::table::{MAX_PINS, Schema, Table, TableError};
+use crate::turn::Turns;
+
+/// Least `log_buffer`: the records of any operation fit into it. The largest
+/// is an update that moves a row of a table with 16 indexes, which changes 34
+/// pages (555 KiB of images).
+pub const MIN_LOG_BUFFER: u64 = 1 << 20;
+
+/// An open database.
+///
+/// It must be closed with [`Database::close`] before it is opened again in the
+/// same process, also after an error.
+pub struct Database<E: Env> {
+    store: Store<E>,
+    /// One object per table, because it knows the next row ID and gives the
+    /// turns of those who change it.
+    tables: RefCell<BTreeMap<TableId, Table<E>>>,
+    /// For creating and opening tables.
+    turns: Turns,
+}
+
+/// Applies the records of all resource managers above the pool.
+fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    match change.rm {
+        node::RM_BTREE => node::apply(change, page),
+        hot::RM_HOT => hot::apply(change, page),
+        RM_SYSTEM => system::apply(change, page),
+        _ => false,
+    }
+}
+
+impl<E: Env + Clone + 'static> Database<E> {
+    /// Opens a database that [`crate::create::create`] has made, see
+    /// [`Store::open`].
+    ///
+    /// # Arguments
+    /// * `config` - its `apply` is replaced.
+    ///
+    /// # Errors
+    /// [`TableError::Limits`] if the log buffer or the pool is too small;
+    /// [`TableError::Store`]; [`TableError::Damaged`]. Everything is closed
+    /// then.
+    pub async fn open(env: E, mut config: Config) -> Result<Self, TableError> {
+        if config.log_buffer < MIN_LOG_BUFFER || config.max_frames < MAX_PINS {
+            return Err(TableError::Limits);
+        }
+        config.apply = apply;
+        let store = Store::open(env, config).await?;
+        match Self::prepare(&store).await {
+            Ok(()) => Ok(Self {
+                store,
+                tables: RefCell::default(),
+                turns: Turns::default(),
+            }),
+            Err(e) => {
+                // The first error counts.
+                let _ = store.close().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Makes the system root in a new database.
+    async fn prepare(store: &Store<E>) -> Result<(), TableError> {
+        let pool = store.pool();
+        let permit = pool.permit(1 + ALLOCATION_PINS).await?;
+        match permit.page(SYSTEM_ROOT).await {
+            Ok(pin) => {
+                let system = pin.read(System::read)?;
+                return system.map(|_| ()).ok_or(TableError::Damaged(SYSTEM_ROOT));
+            }
+            Err(PoolError::Unmapped(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let new = permit.allocate(1).await?;
+        if new.first() != SYSTEM_ROOT {
+            // There are other pages already: it was lost.
+            return Err(TableError::Damaged(SYSTEM_ROOT));
+        }
+        let credit = pool.credit_new(change_len(0).unwrap_or(0), 0, &new);
+        let credit = credit.await?;
+        let done = pool.with_new(&[], new, credit, |w| {
+            w.init(0, RM_SYSTEM, system::INIT, &[]);
+            Ok::<_, TableError>(())
+        })?;
+        let ((), end) = done?;
+        let durable = store.wal().wait_durable(end.unwrap_or_default()).await;
+        Ok(durable.map_err(PoolError::Log)?)
+    }
+
+    /// What is below the tables.
+    pub const fn store(&self) -> &Store<E> {
+        &self.store
+    }
+
+    /// The tables that there are.
+    ///
+    /// # Errors
+    /// [`TableError::Store`], [`TableError::Damaged`].
+    pub async fn tables(&self) -> Result<Vec<Roots>, TableError> {
+        let permit = self.store.pool().permit(1).await?;
+        let root = permit.page(SYSTEM_ROOT).await?;
+        let system = root.read(System::read)?;
+        Ok(system.ok_or(TableError::Damaged(SYSTEM_ROOT))?.tables)
+    }
+
+    /// Creates an empty table.
+    ///
+    /// # Returns
+    /// The table, when it is durable.
+    ///
+    /// # Errors
+    /// [`TableError::Schema`]; [`TableError::TooManyTables`];
+    /// [`TableError::Store`].
+    pub async fn create_table(&self, schema: Schema) -> Result<Table<E>, TableError> {
+        schema.check()?;
+        let _turn = self.turns.take().await;
+        let pool = self.store.pool();
+        let trees = 1 + schema.indexes.len();
+        let permit = pool.permit(1 + trees + ALLOCATION_PINS).await?;
+        let pin = permit.page(SYSTEM_ROOT).await?;
+        let (system, fits) = pin.read(|page| {
+            let fits = system::has_room(page, trees - 1);
+            (System::read(page), fits)
+        })?;
+        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let table = TableId::new(system.next_table);
+        let first = system.next_index;
+        let ids = (0..).take(trees - 1).map(|n| IndexId::new(first + n));
+        let owners = std::iter::once(Owner::table(table)).chain(ids.clone().map(Owner::index));
+        let owners: Option<Vec<Owner>> = owners.collect();
+        let Some(owners) = owners.filter(|_| fits) else {
+            return Err(TableError::TooManyTables);
+        };
+        let new = permit.allocate(trees).await?;
+        let mut pages = (new.first().get()..).map(PageId::new);
+        let roots = Roots {
+            table,
+            rows: pages.next().unwrap_or_default(),
+            indexes: ids.zip(pages).collect(),
+        };
+        let body = roots.encode();
+        let bytes = trees * INIT_LOG + change_len(body.len()).unwrap_or(0);
+        let credit = pool.credit_new(bytes, 1, &new).await?;
+        let done = pool.with_new(&[&pin], new, credit, |w| {
+            for (index, &owner) in owners.iter().enumerate() {
+                init_root(w, 1 + index, owner);
+            }
+            w.change(0, RM_SYSTEM, system::ADD, &body);
+            Ok::<_, TableError>(())
+        })?;
+        let ((), end) = done?;
+        drop((pin, permit));
+        let wal = self.store.wal();
+        let opened = Table::new(pool, wal.clone(), &roots, schema);
+        self.tables.borrow_mut().insert(table, opened.clone());
+        let durable = wal.wait_durable(end.unwrap_or(Lsn::ZERO)).await;
+        durable.map_err(PoolError::Log)?;
+        Ok(opened)
+    }
+
+    /// Opens a table.
+    ///
+    /// # Arguments
+    /// * `schema` - the one that it was created with. The caller has to know
+    ///   it; what the pages tell about it is checked.
+    ///
+    /// # Errors
+    /// [`TableError::NoTable`]; [`TableError::Schema`] if it has another
+    /// schema; [`TableError::Store`]; [`TableError::Damaged`].
+    pub async fn table(&self, id: TableId, schema: &Schema) -> Result<Table<E>, TableError> {
+        schema.check()?;
+        let _turn = self.turns.take().await;
+        let open = self.tables.borrow().get(&id).cloned();
+        if let Some(table) = open {
+            if table.schema() != schema {
+                return Err(TableError::Schema);
+            }
+            return Ok(table);
+        }
+        let tables = self.tables().await?;
+        let roots = tables.into_iter().find(|roots| roots.table == id);
+        let roots = roots.ok_or(TableError::NoTable(id))?;
+        if roots.indexes.len() != schema.indexes.len() {
+            return Err(TableError::Schema);
+        }
+        let (pool, wal) = (self.store.pool(), self.store.wal());
+        let table = Table::new(pool, wal.clone(), &roots, schema.clone());
+        table.find_end().await?;
+        self.tables.borrow_mut().insert(id, table.clone());
+        Ok(table)
+    }
+
+    /// Takes a checkpoint, see [`Store::checkpoint`].
+    ///
+    /// # Errors
+    /// [`TableError::Store`].
+    pub async fn checkpoint(&self) -> Result<(), TableError> {
+        Ok(self.store.checkpoint().await?)
+    }
+
+    /// Closes it, see [`Store::close`]. Tables fail from now on.
+    ///
+    /// # Errors
+    /// [`TableError::Store`].
+    pub async fn close(self) -> Result<(), TableError> {
+        Ok(self.store.close().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests;

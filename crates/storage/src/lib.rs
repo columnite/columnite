@@ -7,14 +7,23 @@
 //!
 //! | Module | Contents |
 //! | --- | --- |
+//! | [`check`] | Checks a whole database |
 //! | [`create`] | Creating a database |
+//! | [`database`] | The open database: its tables |
 //! | [`manifest`] | The format of the manifest's copies |
 //! | [`manifests`] | The two files: opening, repair, update |
-//! | [`store`] | The open database: recovery, checkpoints |
+//! | [`store`] | Below the tables: recovery, checkpoints |
+//! | [`system`] | The system root: where the tables are |
+//! | [`table`] | A table: rows and indexes |
 
 #![forbid(unsafe_code)]
 
+pub mod check;
 pub mod create;
+pub mod database;
 pub mod manifest;
 pub mod manifests;
 pub mod store;
+pub mod system;
+pub mod table;
+mod turn;

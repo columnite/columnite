@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The system root, page 1: where the trees of the tables are (P1-A22,
+//! `docs/format/system.md`).
+//!
+//! It knows no names and no columns. Those are in the catalog, whose own
+//! tables are found here.
+
+use columnite_base::id::{IndexId, PageId, TableId};
+use columnite_buffer::access::{Page, PageMut};
+use columnite_buffer::change::Change;
+use columnite_buffer::page::{BODY, Owner, PageType};
+
+/// The page.
+pub const SYSTEM_ROOT: PageId = PageId::new(1);
+/// The resource manager of its records.
+pub const RM_SYSTEM: u8 = 4;
+/// The most indexes of a table.
+pub const MAX_INDEXES: usize = 16;
+
+/// Record: an empty system root.
+pub(crate) const INIT: u8 = 1;
+/// Record: one more table.
+pub(crate) const ADD: u8 = 2;
+
+const NEXT_TABLE: usize = 32;
+const NEXT_INDEX: usize = 36;
+const TABLES: usize = 64;
+
+/// Where the trees of a table are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Roots {
+    /// The table.
+    pub table: TableId,
+    /// Root of its row ID tree.
+    pub rows: PageId,
+    /// Its indexes and their roots.
+    pub indexes: Vec<(IndexId, PageId)>,
+}
+
+impl Roots {
+    const fn len(indexes: usize) -> usize {
+        16 + 16 * indexes
+    }
+
+    /// As it is in the page, and the body of an [`ADD`] record.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = self.table.get().to_le_bytes().to_vec();
+        let count = u32::try_from(self.indexes.len()).unwrap_or(u32::MAX);
+        out.extend(count.to_le_bytes());
+        out.extend(self.rows.get().to_le_bytes());
+        for (id, root) in &self.indexes {
+            out.extend(u64::from(id.get()).to_le_bytes());
+            out.extend(root.get().to_le_bytes());
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let number = |at: usize, len: usize| {
+            let bytes = bytes.get(at..at + len)?;
+            Some(bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)))
+        };
+        let table = TableId::new(u32::try_from(number(0, 4)?).ok()?);
+        let count = usize::try_from(number(4, 4)?).ok()?;
+        if count > MAX_INDEXES || bytes.len() != Self::len(count) {
+            return None;
+        }
+        let indexes = (1..=count).map(|n| {
+            let id = u32::try_from(number(16 * n, 8)?).ok()?;
+            Some((IndexId::new(id), PageId::new(number(16 * n + 8, 8)?)))
+        });
+        let indexes = indexes.collect::<Option<_>>()?;
+        let rows = PageId::new(number(8, 8)?);
+        Some(Self {
+            table,
+            rows,
+            indexes,
+        })
+    }
+}
+
+/// What the page says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct System {
+    /// The tables, in the order of their IDs.
+    pub tables: Vec<Roots>,
+    /// ID of the next table.
+    pub next_table: u32,
+    /// ID of the next index.
+    pub next_index: u32,
+}
+
+impl System {
+    /// Reads the page.
+    ///
+    /// # Returns
+    /// `None` if it is damaged.
+    #[must_use]
+    pub fn read(page: Page<'_>) -> Option<Self> {
+        let end = usize::from(page.free());
+        if page.page_type() != Some(PageType::SystemRoot) || !(TABLES..=BODY.end).contains(&end) {
+            return None;
+        }
+        let mut this = Self {
+            tables: Vec::new(),
+            next_table: 1,
+            next_index: 1,
+        };
+        let mut at = TABLES;
+        for _ in 0..page.count() {
+            if at + 8 > end {
+                return None;
+            }
+            let count = usize::try_from(page.u32_at(at + 4)).ok()?;
+            let next = at + Roots::len(count.min(MAX_INDEXES));
+            if next > end {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            page.copy_to(at..next, &mut bytes);
+            this.add(Roots::decode(&bytes)?)?;
+            at = next;
+        }
+        let next = (page.u32_at(NEXT_TABLE), page.u32_at(NEXT_INDEX));
+        (at == end && next == (this.next_table, this.next_index)).then_some(this)
+    }
+
+    /// Adds a table. The IDs rise without gaps.
+    fn add(&mut self, roots: Roots) -> Option<()> {
+        if roots.table.get() != self.next_table {
+            return None;
+        }
+        Owner::table(roots.table)?;
+        self.next_table += 1;
+        for (id, _) in &roots.indexes {
+            if id.get() != self.next_index {
+                return None;
+            }
+            Owner::index(*id)?;
+            self.next_index += 1;
+        }
+        self.tables.push(roots);
+        Some(())
+    }
+}
+
+/// `true` if the page has room for a table with so many indexes.
+pub(crate) fn has_room(page: Page<'_>, indexes: usize) -> bool {
+    usize::from(page.free()) + Roots::len(indexes) <= BODY.end
+}
+
+/// Applies a record of this resource manager (`columnite_buffer::change::Apply`).
+///
+/// # Returns
+/// `false` if it does not fit to the page.
+#[must_use]
+pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    match (change.rm, change.kind) {
+        (RM_SYSTEM, INIT) => {
+            page.set_kind(PageType::SystemRoot, Owner::SYSTEM);
+            page.put_u32(NEXT_TABLE, 1);
+            page.put_u32(NEXT_INDEX, 1);
+            page.set_free(64);
+            change.body.is_empty()
+        }
+        (RM_SYSTEM, ADD) => add(change.body, page).is_some(),
+        _ => false,
+    }
+}
+
+fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
+    let mut system = System::read(page.as_page())?;
+    let roots = Roots::decode(body)?;
+    if !has_room(page.as_page(), roots.indexes.len()) {
+        return None;
+    }
+    system.add(roots)?;
+    let (at, count) = (page.as_page().free(), page.as_page().count());
+    page.put(at.into(), body);
+    page.put_u32(NEXT_TABLE, system.next_table);
+    page.put_u32(NEXT_INDEX, system.next_index);
+    page.set_count(count + 1);
+    page.set_free(at + u16::try_from(body.len()).ok()?);
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use columnite_buffer::page::PAGE_SIZE;
+
+    use super::*;
+
+    const fn change(kind: u8, body: &[u8]) -> Change<'_> {
+        Change {
+            rm: RM_SYSTEM,
+            kind,
+            body,
+        }
+    }
+
+    fn roots(table: u32, first_index: u32, indexes: u32) -> Roots {
+        Roots {
+            table: TableId::new(table),
+            rows: PageId::new(u64::from(table) + 100),
+            indexes: (first_index..first_index + indexes)
+                .map(|n| (IndexId::new(n), PageId::new(u64::from(n) + 200)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn tables_are_added_until_the_page_is_full() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert_eq!(System::read(page.as_page()), None);
+        assert!(apply(change(INIT, &[]), &mut page));
+        let mut expected = Vec::new();
+        // Wrong IDs, a wrong length, too many indexes.
+        for wrong in [roots(2, 1, 0), roots(1, 2, 1), roots(1, 1, 17)] {
+            assert!(!apply(change(ADD, &wrong.encode()), &mut page));
+        }
+        assert!(!apply(
+            change(ADD, &roots(1, 1, 1).encode()[1..]),
+            &mut page
+        ));
+        assert!(!apply(change(9, &[]), &mut page));
+        let mut index = 1;
+        for table in 1.. {
+            let next = roots(table, index, table % 17);
+            let added = apply(change(ADD, &next.encode()), &mut page);
+            if !added {
+                assert!(!has_room(page.as_page(), next.indexes.len()));
+                break;
+            }
+            index += table % 17;
+            expected.push(next);
+        }
+        assert!(expected.len() > 100, "{}", expected.len());
+        let system = System::read(page.as_page()).unwrap();
+        assert_eq!(system.next_index, index);
+        assert_eq!(system.tables, expected);
+    }
+
+    #[test]
+    fn damage_is_noticed() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut page));
+        assert!(apply(change(ADD, &roots(1, 1, 2).encode()), &mut page));
+        assert_eq!(page.as_page().free(), 64 + 48);
+        // Type, count, end, next IDs, table ID, number of indexes, index ID.
+        for at in [4, 28, 30, 31, 32, 36, 64, 68, 71, 80, 84] {
+            let mut bytes = bytes.clone();
+            bytes[at] ^= 0x41;
+            assert_eq!(
+                System::read(Page::from_bytes(&bytes).unwrap()),
+                None,
+                "{at}"
+            );
+        }
+    }
+}
