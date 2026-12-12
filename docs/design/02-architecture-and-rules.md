@@ -73,7 +73,7 @@ The highlighted bottom layer carries the project's testability: everything that 
 | `columnite-types` | L0 | SQL types, `Datum`, `Vector`, schema, sortable key encoding | base |
 | `columnite-buffer` | L1 | Page pool, optimistic latch, eviction, read-ahead, logical-to-physical page mapping | base, sys |
 | `columnite-wal` | L1 | Log record format, group commit, segments, checkpoint record | base, sys |
-| `columnite-btree` | L1 | B+tree, optimistic lock coupling, range scan | buffer, wal, types |
+| `columnite-btree` | L1 | B+tree, range scan, optimistic latches (Phase 3) | buffer |
 | `columnite-encoding` | L1 | Column encodings and SIMD decoders | types |
 | `columnite-hot` | L1 | PAX-layout hot row pages, overflow pages | buffer, wal, types |
 | `columnite-cold` | L1 | Immutable column blocks, zone map, delete bitmap | sys, encoding, types |

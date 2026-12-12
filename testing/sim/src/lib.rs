@@ -6,6 +6,7 @@
 //! * [`wal`] — the write-ahead log under crashes, kills and disk errors.
 //! * [`manifest`] — the two files of the manifest, also with one silent fault.
 //! * [`pages`] — pages, log and manifest: concurrent changes, checkpoints, recovery.
+//! * [`tree`] — a B+tree: concurrent operations, splits, crashes, recovery.
 //! * [`determinism`] — the same seed must yield the same trace.
 //! * [`oracle`] — the storage checker's reference model and fault oracle
 //!   (Phase 1, P1-D12).
@@ -24,6 +25,7 @@ pub mod manifest;
 pub mod oracle;
 pub mod pages;
 pub mod shrink;
+pub mod tree;
 pub mod wal;
 
 use std::fmt;
@@ -187,6 +189,7 @@ pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
         "wal" => wal::run(&wal::Params::new(seed)),
         "manifest" => manifest::run(&manifest::Params::new(seed)),
         "pages" => pages::run(&pages::Params::new(seed)),
+        "tree" => tree::run(&tree::Params::new(seed)),
         _ => Err(Failure {
             scenario: "unknown",
             seed,

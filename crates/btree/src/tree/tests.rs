@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Directed tests. The scenario `tree` of `testing/sim` covers concurrent
+//! operations, crashes and recovery.
+
+use std::future::Future;
+
+use columnite_base::id::TableId;
+use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_buffer::mapping;
+use columnite_buffer::page::{PAGE_SIZE, PageCodec};
+use columnite_buffer::pool;
+use columnite_sys::Disk;
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::io::write_all;
+use columnite_sys::sim::{SimConfig, SimEnv};
+use columnite_wal::error::WalError;
+use columnite_wal::open::{self, Opening};
+use columnite_wal::record::Record;
+use columnite_wal::scan::Anchor;
+use columnite_wal::segment::{Geometry, LogId};
+use columnite_wal::writer::Wal;
+
+use super::*;
+use crate::check::{Fault, Stopped, Summary, check};
+
+const OWNER: Owner = match Owner::table(TableId::new(3)) {
+    Some(owner) => owner,
+    None => panic!(),
+};
+
+fn run<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv) -> F) {
+    let env = SimEnv::new(1, SimConfig::default());
+    env.block_on(f(env.clone())).unwrap();
+}
+
+async fn start(e: &SimEnv, max_frames: usize) -> (Tree<SimEnv>, Wal<SimEnv>) {
+    let geometry = Geometry::new(1 << 20).unwrap();
+    let log = LogId {
+        cluster_id: [3; 16],
+        timeline: 1,
+        geometry,
+    };
+    let budget = MemoryBudget::root("test", Limit::Unlimited);
+    e.disk().create_dir("wal").await.unwrap();
+    open::create(e, &log, &budget).await.unwrap();
+    let anchor = Anchor::new_log(geometry.segment_start(1).unwrap());
+    let config = open::Config {
+        log,
+        buffer_limit: 1 << 20,
+        budget: budget.clone(),
+    };
+    let mut visit = |_: &Record<'_>| {};
+    let opening = Opening::start(e.clone(), config, anchor, anchor.redo, &mut visit);
+    let opening = opening.await.unwrap();
+    let file = e.disk().create("main.db").await.unwrap();
+    let codec = PageCodec::new([3; 16]);
+    let buf = AlignedBuf::from_slice(&mapping::initial(&codec, 1));
+    let written = write_all(e.disk(), &|| Ok(file), &|e| e, PAGE_SIZE as u64, buf).await;
+    written.0.unwrap();
+    let config = pool::Config {
+        file,
+        codec,
+        budget,
+        max_frames,
+        grow_by: 1 << 20,
+        apply: |change, page| change.rm == RM_BTREE && crate::node::apply(change, page),
+    };
+    let pool = Pool::start(e, config, anchor.redo, opening.end());
+    let wal = opening.into_wal();
+    pool.attach(wal.clone());
+    let root = create(&pool).await;
+    (Tree::new(pool, root, OWNER), wal)
+}
+
+async fn create(pool: &Pool<SimEnv>) -> PageId {
+    let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
+    let new = permit.allocate(1).await.unwrap();
+    let root = new.first();
+    let credit = pool.credit_new(INIT_LOG, 0, &new).await.unwrap();
+    let made = pool.with_new(&[], new, credit, |w| {
+        init_root(w, 0, OWNER);
+        Ok::<_, ()>(())
+    });
+    made.unwrap().unwrap();
+    root
+}
+
+async fn close(tree: Tree<SimEnv>, wal: Wal<SimEnv>) {
+    tree.pool.close().await.unwrap();
+    wal.close().await.unwrap();
+}
+
+async fn page(tree: &Tree<SimEnv>, id: PageId) -> Result<Vec<u8>, PoolError> {
+    let permit = tree.pool.permit(1).await?;
+    permit.page(id).await?.read(|page| {
+        let mut bytes = Vec::new();
+        page.copy_to(0..PAGE_SIZE, &mut bytes);
+        bytes
+    })
+}
+
+async fn checked(tree: &Tree<SimEnv>) -> Summary {
+    let read = async |id| page(tree, id).await;
+    check(tree.root, OWNER, read, |_| {}).await.unwrap()
+}
+
+/// All entries, by scanning.
+async fn all(tree: &Tree<SimEnv>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let permit = tree.pool.permit(1).await.unwrap();
+    let (mut found, mut from) = (Vec::new(), Some(Vec::new()));
+    while let Some(key) = from {
+        let batch = tree.scan(&permit, &key).await.unwrap();
+        found.extend(batch.entries);
+        from = batch.next;
+    }
+    found
+}
+
+/// Loading in key order fills the pages.
+#[test]
+fn a_load_in_key_order() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        for n in 0..20_000u64 {
+            tree.put(&permit, &n.to_be_bytes(), b"12345678")
+                .await
+                .unwrap();
+        }
+        assert!(!tree.delete(&permit, b"no").await.unwrap().0);
+        for n in [0u64, 1, 777, 19_999] {
+            let (value, lsn) = tree.get(&permit, &n.to_be_bytes()).await.unwrap();
+            assert_eq!(value.as_deref(), Some(&b"12345678"[..]));
+            assert!(lsn > Lsn::ZERO);
+        }
+        assert_eq!(
+            tree.get(&permit, &20_000u64.to_be_bytes()).await.unwrap().0,
+            None
+        );
+        drop(permit);
+        let summary = checked(&tree).await;
+        assert_eq!((summary.levels, summary.entries), (2, 20_000));
+        // 22 bytes each in 16,256, less a fence.
+        assert_eq!(summary.nodes, 1 + 20_000u64.div_ceil(737));
+        let keys: Vec<_> = all(&tree).await.into_iter().map(|e| e.0).collect();
+        assert!(
+            keys.iter().map(Vec::as_slice).eq((0..20_000u64)
+                .map(u64::to_be_bytes)
+                .collect::<Vec<_>>()
+                .iter()
+                .map(<[u8; 8]>::as_slice))
+        );
+        close(tree, wal).await;
+    });
+}
+
+/// The longest keys, which differ in their last bytes only, in an order that
+/// splits everywhere. So inner nodes hold few and full separators.
+#[test]
+fn the_longest_keys() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, 2 * SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        let key = |n: u64| {
+            [
+                vec![9; MAX_KEY - 8],
+                (n * 7919 % 1000).to_be_bytes().to_vec(),
+            ]
+            .concat()
+        };
+        for n in 0..1000 {
+            let value = vec![1; usize::try_from(n % 9).unwrap()];
+            tree.put(&permit, &key(n), &value).await.unwrap();
+        }
+        for n in (0..1000).step_by(3) {
+            assert!(tree.delete(&permit, &key(n)).await.unwrap().0);
+            assert!(!tree.delete(&permit, &key(n)).await.unwrap().0);
+        }
+        for (key, value) in [
+            (MAX_KEY + 1, 0),
+            (MAX_KEY, MAX_ENTRY - MAX_KEY + 1),
+            (1, MAX_ENTRY),
+        ] {
+            let put = tree.put(&permit, &vec![1; key], &vec![1; value]).await;
+            assert_eq!(put, Err(TreeError::TooLong));
+        }
+        drop(permit);
+        let summary = checked(&tree).await;
+        assert!(summary.levels >= 4 && summary.entries == 666, "{summary:?}");
+        close(tree, wal).await;
+    });
+}
+
+/// A leaf that was found before the root was split is not used any more,
+/// although its fences would allow it.
+#[test]
+fn a_leaf_that_became_an_inner_node() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, 3 * SPLIT_PINS).await;
+        let mine = tree.pool.permit(1).await.unwrap();
+        let old = tree.leaf(&mine, b"k").await.unwrap();
+        let place = |pin: &Pin<SimEnv>, key: &[u8], space| {
+            pin.read(|page| tree.place(page, key, space)).unwrap()
+        };
+        assert!(!place(&old, b"k", 100).unwrap().found());
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        for n in 0..10u8 {
+            tree.put(&permit, &[n], &[n; 2000]).await.unwrap();
+        }
+        assert_eq!(place(&old, b"k", 100), Err(Refused::Restart));
+        // A leaf that has lost the key to the right, and one without room.
+        let leaf = tree.leaf(&permit, &[1]).await.unwrap();
+        assert!(place(&leaf, &[1], 0).unwrap().found());
+        assert_eq!(place(&leaf, &[9], 0), Err(Refused::Restart));
+        assert_eq!(place(&leaf, &[1], 16_000), Err(Refused::Restart));
+        drop((old, mine, leaf, permit));
+        checked(&tree).await;
+        close(tree, wal).await;
+    });
+}
+
+/// A descent that comes to a node which was split in the meantime goes on to
+/// the right, on every level.
+#[test]
+fn a_descent_that_comes_late() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, 4 * SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        for n in 0..100u8 {
+            tree.put(&permit, &[n; MAX_KEY], &[n]).await.unwrap();
+        }
+        let late = tree.pool.permit(2).await.unwrap();
+        for level in [0, 1] {
+            let first = tree.descend(&late, &[0], level).await.unwrap();
+            let found = tree.descend_from(&late, first, &[99; MAX_KEY], 0).await;
+            let value = found.unwrap().read(|page| {
+                let node = Node::open(page).unwrap();
+                let index = node.search(&[99; MAX_KEY]).unwrap().unwrap();
+                node.bytes(node.entry(index).unwrap().value)
+            });
+            assert_eq!(value.unwrap(), [99]);
+        }
+        drop((late, permit));
+        assert!(checked(&tree).await.levels >= 3);
+        close(tree, wal).await;
+    });
+}
+
+/// What is not a node of this tree is reported.
+#[test]
+fn pages_of_others() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, 2 * SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, b"a", b"1").await.unwrap();
+        let other = Tree::new(tree.pool.clone(), tree.root, Owner::SYSTEM);
+        let damaged = TreeError::Damaged(tree.root);
+        assert_eq!(other.get(&permit, b"a").await, Err(damaged.clone()));
+        assert_eq!(other.put(&permit, b"a", b"1").await, Err(damaged.clone()));
+        assert_eq!(other.delete(&permit, b"a").await, Err(damaged.clone()));
+        assert_eq!(other.scan(&permit, b"a").await, Err(damaged));
+        let pin = tree.leaf(&permit, b"a").await.unwrap();
+        let place = pin.read(|page| other.place(page, b"a", 0)).unwrap();
+        assert_eq!(place, Err(Refused::Damaged(tree.root)));
+        drop((pin, permit));
+        close(tree, wal).await;
+    });
+}
+
+/// The checker finds contradictions between pages that are fine alone.
+#[test]
+fn faults_between_pages() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, 3 * SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        for n in 0..40u8 {
+            tree.put(&permit, &[n], &[n; 2000]).await.unwrap();
+        }
+        drop(permit);
+        let mut ids = Vec::new();
+        let read = async |id| page(&tree, id).await;
+        let summary = check(tree.root, OWNER, read, |id| ids.push(id)).await;
+        assert_eq!(summary.unwrap().nodes, ids.len() as u64);
+        // The second leaf in order of the keys.
+        let (leaf, next) = (ids[2], ids[3]);
+        for (at, value, problem) in [
+            (16, 99, "it belongs to something else"),
+            (24, 99, "it belongs to something else"),
+            (4, 5, "not a node"),
+            (60, 1, "unused bytes are not zero"),
+            (32, 99, "the node before it has another sibling"),
+        ] {
+            let read = async |id| {
+                let mut bytes = page(&tree, id).await?;
+                if id == leaf {
+                    bytes[at] = value;
+                }
+                Ok::<_, PoolError>(bytes)
+            };
+            let error = check(tree.root, OWNER, read, |_| {}).await.unwrap_err();
+            let at_next = problem.contains("sibling");
+            let page = if at_next { next } else { leaf };
+            assert_eq!(error, Stopped::Fault(Fault { page, problem }));
+        }
+        // Two leaves exchanged, and a leaf instead of the root.
+        for (wrong, instead) in [(leaf, next), (tree.root, leaf)] {
+            let read = async |id| {
+                let mut bytes = page(&tree, if id == wrong { instead } else { id }).await?;
+                bytes[16..24].copy_from_slice(&id.get().to_le_bytes());
+                Ok::<_, PoolError>(bytes)
+            };
+            let error = check(tree.root, OWNER, read, |_| {}).await.unwrap_err();
+            let problem = "its fences are not those of its parent";
+            let fault = Fault {
+                page: wrong,
+                problem,
+            };
+            assert!(fault.to_string().contains(problem));
+            assert_eq!(error, Stopped::Fault(fault));
+        }
+        let read = async |_| Err(PoolError::Closed);
+        let error = check(tree.root, OWNER, read, |_| {}).await;
+        assert_eq!(error, Err(Stopped::Read(PoolError::Closed)));
+        let read = async |_| Ok::<_, ()>(vec![0; 9]);
+        let error = check(tree.root, OWNER, read, |_| {}).await;
+        assert!(matches!(error, Err(Stopped::Fault(_))));
+        close(tree, wal).await;
+    });
+}
+
+#[test]
+fn errors_speak_for_their_source() {
+    use std::error::Error as _;
+    for (error, text, state, source) in [
+        (
+            TreeError::Pool(PoolError::Log(WalError::DiskFull)),
+            "space",
+            SqlState::DISK_FULL,
+            true,
+        ),
+        (
+            TreeError::Damaged(PageId::new(8)),
+            "page 8 is damaged",
+            SqlState::DATA_CORRUPTED,
+            false,
+        ),
+        (
+            TreeError::TooLong,
+            "longer than 2048 bytes",
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            false,
+        ),
+    ] {
+        assert!(error.to_string().contains(text), "{error}");
+        assert_eq!(error.sqlstate(), state);
+        assert_eq!(error.source().is_some(), source);
+        assert!(error.hint().is_some());
+    }
+}

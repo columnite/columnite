@@ -24,6 +24,19 @@ impl<'a> Page<'a> {
         Self(bytes)
     }
 
+    /// A page from a file, for tools. It should have been verified.
+    ///
+    /// # Returns
+    /// `None` if it has not the size of a page.
+    #[must_use]
+    pub const fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.len() == PAGE_SIZE {
+            Some(Self(bytes))
+        } else {
+            None
+        }
+    }
+
     /// The byte at `at`.
     #[must_use]
     pub const fn u8_at(&self, at: usize) -> u8 {
@@ -103,14 +116,27 @@ impl<'a> Page<'a> {
     }
 }
 
-/// A page that can be changed. Only the function that applies records gets
-/// one ([`crate::change::Apply`]).
+/// A page that can be changed. In the pool only the function that applies
+/// records gets one ([`crate::change::Apply`]).
 pub struct PageMut<'a>(&'a mut [u8]);
 
 impl<'a> PageMut<'a> {
     pub(crate) fn new(bytes: &'a mut [u8]) -> Self {
         debug_assert_eq!(bytes.len(), PAGE_SIZE);
         Self(bytes)
+    }
+
+    /// An empty page outside of the pool, for tests and tools.
+    ///
+    /// # Returns
+    /// `None` if `bytes` has not the size of a page.
+    #[must_use]
+    pub fn empty(bytes: &'a mut [u8], id: PageId) -> Option<Self> {
+        (bytes.len() == PAGE_SIZE).then(|| {
+            let mut page = Self::new(bytes);
+            page.clear(id);
+            page
+        })
     }
 
     /// Makes it an empty page with this ID.

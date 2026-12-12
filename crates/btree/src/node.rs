@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! One node of a tree (`docs/format/btree.md`).
+//!
+//! Everything here is a pure function of a page. [`Node`] checks what it
+//! reads, so a damaged page is noticed and never causes a panic.
+
+use std::cmp::Ordering;
+use std::ops::Range;
+
+use columnite_base::id::{IndexId, PageId, TableId};
+use columnite_buffer::access::{Page, PageMut};
+use columnite_buffer::change::Change;
+use columnite_buffer::page::{BODY, Owner, PageType};
+
+/// The resource manager of the records of trees.
+pub const RM_BTREE: u8 = 2;
+/// Record: the page becomes the node in the body.
+pub(crate) const REBUILD: u8 = 1;
+/// Record: a new entry.
+pub(crate) const INSERT: u8 = 2;
+/// Record: an entry goes.
+pub(crate) const REMOVE: u8 = 3;
+/// Record: only the first entries stay.
+pub(crate) const CUT: u8 = 4;
+
+/// The longest key.
+pub const MAX_KEY: usize = 2040;
+/// The longest key and value together.
+pub const MAX_ENTRY: usize = 2048;
+
+const SIBLING: usize = 32;
+const LEVEL: usize = 40;
+const GARBAGE: usize = 42;
+const LOW: usize = 44;
+const HIGH: usize = 48;
+const SLOTS: usize = 64;
+const END: usize = BODY.end;
+/// Bytes before the key of an entry.
+const ENTRY: usize = 4;
+
+/// Space that an entry takes in a node.
+#[must_use]
+pub const fn entry_space(key: usize, value: usize) -> usize {
+    2 + ENTRY + key + value
+}
+
+/// Where an entry is in its page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// Its key.
+    pub key: Range<usize>,
+    /// Its value.
+    pub value: Range<usize>,
+}
+
+impl Entry {
+    const fn all(&self) -> Range<usize> {
+        self.key.start - ENTRY..self.value.end
+    }
+}
+
+/// Where a key belongs, seen from a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Before its range.
+    Left,
+    /// Into this node.
+    Here,
+    /// Into a node to the right.
+    Right,
+}
+
+/// A node that can be read. Its methods return `None` if it is damaged.
+#[derive(Clone)]
+pub struct Node<'a> {
+    page: Page<'a>,
+    count: usize,
+    heap: usize,
+    low: Range<usize>,
+    high: Range<usize>,
+}
+
+impl<'a> Node<'a> {
+    /// Looks at the header of a node.
+    ///
+    /// # Returns
+    /// `None` if the page is no node or its header is damaged.
+    #[must_use]
+    pub fn open(page: Page<'a>) -> Option<Self> {
+        let leaf = match page.page_type()? {
+            PageType::BtreeLeaf => true,
+            PageType::BtreeInner => false,
+            _ => return None,
+        };
+        let (count, heap) = (usize::from(page.count()), usize::from(page.free()));
+        let valid = leaf == (page.u16_at(LEVEL) == 0)
+            && SLOTS + 2 * count <= heap
+            && heap <= END
+            && usize::from(page.u16_at(GARBAGE)) <= END - heap;
+        let fence = |at: usize| {
+            let (start, len) = (page.u16_at(at).into(), usize::from(page.u16_at(at + 2)));
+            let inside = if len == 0 {
+                start == 0
+            } else {
+                start >= heap && start + len <= END
+            };
+            inside.then_some(start..start + len)
+        };
+        let (low, high) = (fence(LOW)?, fence(HIGH)?);
+        // A high fence is greater than some key, so it is not empty.
+        (valid && high.is_empty() == (page.u64_at(SIBLING) == 0)).then_some(Self {
+            page,
+            count,
+            heap,
+            low,
+            high,
+        })
+    }
+
+    /// Number of entries.
+    #[must_use]
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Its level; leaves have 0.
+    #[must_use]
+    pub const fn level(&self) -> u16 {
+        self.page.u16_at(LEVEL)
+    }
+
+    /// The next node on its level.
+    #[must_use]
+    pub const fn sibling(&self) -> Option<PageId> {
+        match self.page.u64_at(SIBLING) {
+            0 => None,
+            id => Some(PageId::new(id)),
+        }
+    }
+
+    /// The smallest key that may be in it.
+    #[must_use]
+    pub fn low(&self) -> Vec<u8> {
+        self.bytes(self.low.clone())
+    }
+
+    /// The smallest key that is too great for it; `None` in the last node.
+    #[must_use]
+    pub fn high(&self) -> Option<Vec<u8>> {
+        (!self.high.is_empty()).then(|| self.bytes(self.high.clone()))
+    }
+
+    /// Copies a part of the page.
+    #[must_use]
+    pub fn bytes(&self, at: Range<usize>) -> Vec<u8> {
+        let mut out = Vec::with_capacity(at.len());
+        self.page.copy_to(at, &mut out);
+        out
+    }
+
+    /// Where a key belongs.
+    #[must_use]
+    pub fn side(&self, key: &[u8]) -> Side {
+        if self.page.compare(self.low.clone(), key) == Ordering::Greater {
+            Side::Left
+        } else if !self.high.is_empty()
+            && self.page.compare(self.high.clone(), key) != Ordering::Greater
+        {
+            Side::Right
+        } else {
+            Side::Here
+        }
+    }
+
+    /// The entry at `index`.
+    #[must_use]
+    pub fn entry(&self, index: usize) -> Option<Entry> {
+        if index >= self.count {
+            return None;
+        }
+        let at = usize::from(self.page.u16_at(SLOTS + 2 * index));
+        if at < self.heap || at + ENTRY > END {
+            return None;
+        }
+        let key = at + ENTRY..at + ENTRY + usize::from(self.page.u16_at(at));
+        let value = key.end..key.end + usize::from(self.page.u16_at(at + 2));
+        (value.end <= END).then_some(Entry { key, value })
+    }
+
+    /// Looks for a key.
+    ///
+    /// # Returns
+    /// `Ok` with its index, or `Err` with the index that it would get.
+    ///
+    /// # Complexity
+    /// O(log n) comparisons.
+    #[must_use]
+    pub fn search(&self, key: &[u8]) -> Option<Result<usize, usize>> {
+        let (mut from, mut to) = (0, self.count);
+        while from < to {
+            let middle = usize::midpoint(from, to);
+            match self.page.compare(self.entry(middle)?.key, key) {
+                Ordering::Less => from = middle + 1,
+                Ordering::Equal => return Some(Ok(middle)),
+                Ordering::Greater => to = middle,
+            }
+        }
+        Some(Err(from))
+    }
+
+    /// Index of the last entry whose key is not greater; `Some(None)` if there
+    /// is none.
+    #[must_use]
+    pub fn floor(&self, key: &[u8]) -> Option<Option<usize>> {
+        Some(match self.search(key)? {
+            Ok(index) => Some(index),
+            Err(index) => index.checked_sub(1),
+        })
+    }
+
+    /// The child at `index` of an inner node.
+    #[must_use]
+    pub fn child(&self, index: usize) -> Option<PageId> {
+        let value = self.entry(index)?.value;
+        (self.level() > 0 && value.len() == 8).then(|| PageId::new(self.page.u64_at(value.start)))
+    }
+
+    /// Space for more entries, see [`entry_space`].
+    #[must_use]
+    pub fn room(&self) -> usize {
+        self.gap() + usize::from(self.page.u16_at(GARBAGE))
+    }
+
+    const fn gap(&self) -> usize {
+        self.heap - (SLOTS + 2 * self.count)
+    }
+
+    /// Where to split a full node.
+    ///
+    /// # Arguments
+    /// * `key` - the one that needs room.
+    ///
+    /// # Returns
+    /// Index of the first entry of the right half, at least 1.
+    #[must_use]
+    pub(crate) fn split_point(&self, key: &[u8]) -> Option<usize> {
+        let last = self.count.checked_sub(1).filter(|&n| n > 0)?;
+        if self.sibling().is_none() && self.search(key)? == Err(self.count) {
+            // Keys arrive in order: the left half stays full. One entry must
+            // go, to make room for the new fence.
+            return Some(last);
+        }
+        let mut sizes = Vec::with_capacity(self.count);
+        for index in 0..self.count {
+            sizes.push(2 + self.entry(index)?.all().len());
+        }
+        let half = sizes.iter().sum::<usize>() / 2;
+        let mut left = 0;
+        let point = sizes.iter().position(|size| {
+            left += size;
+            left > half
+        });
+        Some(point.unwrap_or(last).clamp(1, last))
+    }
+
+    /// Checks everything that concerns this page alone.
+    ///
+    /// # Returns
+    /// What is wrong, if anything.
+    #[must_use]
+    pub fn problem(&self) -> Option<&'static str> {
+        let mut used = self.low.len() + self.high.len();
+        let mut last: Option<Vec<u8>> = None;
+        for index in 0..self.count {
+            let Some(entry) = self.entry(index) else {
+                return Some("an entry lies outside of the node");
+            };
+            if self.level() > 0 && self.child(index).is_none() {
+                return Some("an entry has no child");
+            }
+            used += entry.all().len();
+            let key = self.bytes(entry.key);
+            if last.is_some_and(|last| last >= key) {
+                return Some("the keys are not in order");
+            }
+            if self.side(&key) != Side::Here {
+                return Some("a key is outside of the fences");
+            }
+            last = Some(key);
+        }
+        if self.level() > 0 && (self.count == 0 || self.search(&self.low())? != Ok(0)) {
+            return Some("the first child does not begin at the low fence");
+        }
+        if used + usize::from(self.page.u16_at(GARBAGE)) != END - self.heap {
+            return Some("the sizes do not add up");
+        }
+        let gap = self.bytes(SLOTS + 2 * self.count..self.heap);
+        (self.page.u64_at(52) != 0 || self.page.u32_at(60) != 0 || gap.iter().any(|&b| b != 0))
+            .then_some("unused bytes are not zero")
+    }
+}
+
+fn short(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}
+
+fn push(out: &mut Vec<u8>, n: usize) {
+    out.extend(short(n).to_le_bytes());
+}
+
+/// What a new node contains.
+pub(crate) struct Contents<'a> {
+    pub owner: Owner,
+    pub level: u16,
+    pub sibling: Option<PageId>,
+    pub low: &'a [u8],
+    pub high: &'a [u8],
+    /// Encoded entries.
+    pub entries: Vec<Vec<u8>>,
+}
+
+impl Contents<'_> {
+    /// The body of the [`REBUILD`] record.
+    pub(crate) fn body(&self) -> Vec<u8> {
+        let mut out = self.owner.raw().to_le_bytes().to_vec();
+        out.extend(self.level.to_le_bytes());
+        push(&mut out, self.entries.len());
+        out.extend(self.sibling.map_or(0, PageId::get).to_le_bytes());
+        push(&mut out, self.low.len());
+        push(&mut out, self.high.len());
+        out.extend([0; 4]);
+        out.extend(self.low);
+        out.extend(self.high);
+        self.entries.iter().for_each(|entry| out.extend(entry));
+        out
+    }
+}
+
+/// An entry as it is in nodes and records.
+pub(crate) fn encode_entry(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ENTRY + key.len() + value.len());
+    push(&mut out, key.len());
+    push(&mut out, value.len());
+    out.extend(key);
+    out.extend(value);
+    out
+}
+
+/// Copies the encoded entries from `range`.
+pub(crate) fn entries(node: &Node<'_>, range: Range<usize>) -> Option<Vec<Vec<u8>>> {
+    range
+        .map(|index| node.entry(index).map(|entry| node.bytes(entry.all())))
+        .collect()
+}
+
+pub(crate) fn insert_body(index: usize, key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + key.len() + value.len());
+    push(&mut out, index);
+    push(&mut out, 0);
+    out.extend(encode_entry(key, value));
+    out
+}
+
+pub(crate) fn remove_body(index: usize) -> [u8; 8] {
+    (index as u64).to_le_bytes()
+}
+
+pub(crate) fn cut_body(count: usize, sibling: PageId, high: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + high.len());
+    push(&mut out, count);
+    push(&mut out, high.len());
+    out.extend([0; 4]);
+    out.extend(sibling.get().to_le_bytes());
+    out.extend(high);
+    out
+}
+
+/// Takes the body of a record apart.
+struct Body<'a>(&'a [u8]);
+
+impl<'a> Body<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn u16(&mut self) -> Option<usize> {
+        let b = self.take(2)?;
+        Some(usize::from(u16::from_le_bytes([b[0], b[1]])))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        let b = self.take(8)?;
+        Some(b.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)))
+    }
+
+    /// The next entry, encoded.
+    fn entry(&mut self) -> Option<&'a [u8]> {
+        let mut lengths = Body(self.0);
+        let len = ENTRY + lengths.u16()? + lengths.u16()?;
+        self.take(len)
+    }
+
+    fn zeros(&mut self, len: usize) -> Option<()> {
+        self.take(len)?.iter().all(|&b| b == 0).then_some(())
+    }
+
+    /// Nothing may be left but the padding of the log.
+    fn end(mut self) -> Option<()> {
+        let len = self.0.len();
+        if len < 8 { self.zeros(len) } else { None }
+    }
+}
+
+/// Applies the records of trees ([`columnite_buffer::change::Apply`]).
+#[must_use]
+pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    let body = Body(change.body);
+    let applied = match change.kind {
+        REBUILD => rebuild(body, page),
+        INSERT => insert(body, page),
+        REMOVE => remove(body, page),
+        CUT => cut(body, page),
+        _ => None,
+    };
+    applied.is_some()
+}
+
+fn rebuild(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
+    let first = body.u64()?;
+    let owner = u32::try_from(first & 0xFFFF_FFFF).ok()?;
+    let index = owner & !(1 << 31);
+    let owner = match owner {
+        0 => Owner::SYSTEM,
+        _ if index == owner => Owner::table(TableId::new(owner))?,
+        _ => Owner::index(IndexId::new(index))?,
+    };
+    let level = short(usize::try_from(first >> 32 & 0xFFFF).ok()?);
+    let count = first >> 48;
+    let sibling = body.u64()?;
+    let (low, high) = (body.u16()?, body.u16()?);
+    body.zeros(4)?;
+    let (low, high) = (body.take(low)?, body.take(high)?);
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        entries.push(body.entry()?);
+    }
+    body.end()?;
+    let found = page.as_page();
+    // A new page, or the root when it is split.
+    if found.page_type().is_some() && (Node::open(found).is_none() || found.owner() != owner.raw())
+    {
+        return None;
+    }
+    let kind = if level == 0 {
+        PageType::BtreeLeaf
+    } else {
+        PageType::BtreeInner
+    };
+    page.set_kind(kind, owner);
+    lay(page, level, sibling, (low, high), entries.into_iter())?;
+    Node::open(page.as_page())?
+        .problem()
+        .is_none()
+        .then_some(())
+}
+
+fn insert(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
+    let index = body.u16()?;
+    body.zeros(2)?;
+    let entry = body.entry()?;
+    body.end()?;
+    let node = Node::open(page.as_page())?;
+    let key = &entry[ENTRY..ENTRY + Body(entry).u16()?];
+    // A misplaced entry would be durable damage.
+    if node.search(key)? != Err(index)
+        || node.side(key) != Side::Here
+        || node.room() < 2 + entry.len()
+        || node.level() > 0 && entry.len() != ENTRY + key.len() + 8
+    {
+        return None;
+    }
+    if node.gap() < 2 + entry.len() {
+        compact(page)?;
+    }
+    let node = Node::open(page.as_page())?;
+    let (count, at) = (node.count, node.heap - entry.len());
+    page.put(at, entry);
+    let slots = SLOTS + 2 * index..SLOTS + 2 * count;
+    page.copy_within(slots.clone(), slots.start + 2);
+    page.put_u16(slots.start, short(at));
+    page.set_count(short(count + 1));
+    page.set_free(short(at));
+    Some(())
+}
+
+fn remove(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
+    let index = body.u16()?;
+    body.zeros(6)?;
+    body.end()?;
+    let node = Node::open(page.as_page())?;
+    let (count, entry) = (node.count, node.entry(index)?.all());
+    let garbage = usize::from(page.as_page().u16_at(GARBAGE)) + entry.len();
+    if node.level() > 0 {
+        return None;
+    }
+    page.fill(entry, 0);
+    page.copy_within(
+        SLOTS + 2 * (index + 1)..SLOTS + 2 * count,
+        SLOTS + 2 * index,
+    );
+    page.put_u16(SLOTS + 2 * (count - 1), 0);
+    page.set_count(short(count - 1));
+    page.put_u16(GARBAGE, short(garbage));
+    Some(())
+}
+
+fn cut(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
+    let (count, high) = (body.u16()?, body.u16()?);
+    body.zeros(4)?;
+    let sibling = body.u64()?;
+    let high = body.take(high)?;
+    body.end()?;
+    let node = Node::open(page.as_page())?;
+    let first = node.entry(count)?.key;
+    if count == 0 || node.page.compare(first, high) != Ordering::Equal {
+        return None;
+    }
+    relay(page, count, sibling, Some(high))
+}
+
+/// Puts the free space together.
+fn compact(page: &mut PageMut<'_>) -> Option<()> {
+    let node = Node::open(page.as_page())?;
+    let (count, sibling) = (node.count, node.sibling().map_or(0, PageId::get));
+    relay(page, count, sibling, None)
+}
+
+/// Lays out the first `count` entries again.
+///
+/// # Arguments
+/// * `high` - a new high fence.
+fn relay(page: &mut PageMut<'_>, count: usize, sibling: u64, high: Option<&[u8]>) -> Option<()> {
+    let node = Node::open(page.as_page())?;
+    let old = node.bytes(0..END);
+    let (level, low) = (node.level(), &old[node.low.clone()]);
+    let high = high.unwrap_or(&old[node.high.clone()]);
+    let kept: Option<Vec<_>> = (0..count).map(|i| node.entry(i).map(|e| e.all())).collect();
+    let kept = kept?;
+    let entries = kept.into_iter().map(|at| &old[at]);
+    lay(page, level, sibling, (low, high), entries)
+}
+
+/// Writes all of a node but the page header's type and owner.
+fn lay<'a>(
+    page: &mut PageMut<'_>,
+    level: u16,
+    sibling: u64,
+    (low, high): (&[u8], &[u8]),
+    entries: impl Iterator<Item = &'a [u8]>,
+) -> Option<()> {
+    page.fill(BODY, 0);
+    page.put_u64(SIBLING, sibling);
+    page.put_u16(LEVEL, level);
+    let mut heap = END;
+    for (field, fence) in [(LOW, low), (HIGH, high)] {
+        if !fence.is_empty() {
+            heap = heap.checked_sub(fence.len()).filter(|&at| at >= SLOTS)?;
+            page.put(heap, fence);
+            page.put_u16(field, short(heap));
+            page.put_u16(field + 2, short(fence.len()));
+        }
+    }
+    let mut slot = SLOTS;
+    for entry in entries {
+        heap = heap.checked_sub(entry.len()).filter(|&at| at >= slot + 2)?;
+        page.put(heap, entry);
+        page.put_u16(slot, short(heap));
+        slot += 2;
+    }
+    page.set_count(short((slot - SLOTS) / 2));
+    page.set_free(short(heap));
+    Some(())
+}
+
+#[cfg(test)]
+mod tests;

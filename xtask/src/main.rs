@@ -206,73 +206,30 @@ fn ci(root: &Path) -> bool {
             "--manifest-path",
             "testing/fuzz/Cargo.toml",
         ],
-        // Simulation gates (Phase 0 exit gate items 1 and 2): 10k seeds per
-        // scenario on every PR; one million nightly.
-        &[
-            "run",
-            "-q",
-            "-p",
-            "columnite-sim",
-            "--profile",
-            "sim",
-            "--",
-            "crash-durability",
-            "--seeds",
-            "10000",
-        ],
-        &[
-            "run",
-            "-q",
-            "-p",
-            "columnite-sim",
-            "--profile",
-            "sim",
-            "--",
-            "wal",
-            "--seeds",
-            "10000",
-        ],
-        &[
-            "run",
-            "-q",
-            "-p",
-            "columnite-sim",
-            "--profile",
-            "sim",
-            "--",
-            "manifest",
-            "--seeds",
-            "100000",
-        ],
-        &[
-            "run",
-            "-q",
-            "-p",
-            "columnite-sim",
-            "--profile",
-            "sim",
-            "--",
-            "pages",
-            "--seeds",
-            "10000",
-        ],
-        &[
-            "run",
-            "-q",
-            "-p",
-            "columnite-sim",
-            "--profile",
-            "sim",
-            "--",
-            "determinism",
-            "--seeds",
-            "10000",
-            "--cross-process",
-            "100",
-        ],
     ];
     for s in steps {
         let args: Vec<String> = s.iter().map(|a| (*a).to_owned()).collect();
+        if !cargo(root, &args) {
+            return false;
+        }
+    }
+    // Simulation gates (Phase 0 exit gate items 1 and 2): some seeds of every
+    // scenario on every PR; many more nightly.
+    let scenarios = [
+        ("crash-durability", "10000", &[][..]),
+        ("wal", "10000", &[]),
+        ("manifest", "100000", &[]),
+        ("pages", "10000", &[]),
+        ("tree", "5000", &[]),
+        ("determinism", "10000", &["--cross-process", "100"]),
+    ];
+    for (name, seeds, more) in scenarios {
+        let run = "run -q -p columnite-sim --profile sim --".split(' ');
+        let args = run.chain([name, "--seeds", seeds]);
+        let args: Vec<String> = args
+            .chain(more.iter().copied())
+            .map(str::to_owned)
+            .collect();
         if !cargo(root, &args) {
             return false;
         }

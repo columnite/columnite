@@ -1,6 +1,6 @@
 [package]
 name = "columnite-btree"
-description = "B+tree with optimistic lock coupling and range scans."
+description = "B+tree over the page pool."
 license = "AGPL-3.0-only"
 version.workspace = true
 edition.workspace = true
@@ -15,6 +15,10 @@ layer = "L1"
 workspace = true
 
 [dependencies]
+columnite-base = { workspace = true }
 columnite-buffer = { workspace = true }
 columnite-wal = { workspace = true }
-columnite-types = { workspace = true }
+columnite-sys = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Finding, changing and splitting (P1-A21).
+//!
+//! A descent holds one page at a time. While it waits for the next one,
+//! nodes may be split, but a split only moves keys to the right, and no page
+//! is ever freed: it follows the siblings until the key belongs into the
+//! node. The root keeps its page ID for ever.
+//!
+//! A split is an atomic group of its own, made before the insert that needs
+//! the room. So an operation on several trees changes one leaf of each.
+
+use std::fmt;
+
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::id::{Lsn, PageId};
+use columnite_buffer::access::Page;
+use columnite_buffer::change::change_len;
+use columnite_buffer::page::{BODY, Owner};
+use columnite_buffer::pool::{ALLOCATION_PINS, Permit, Pin, Pool, PoolError, Writer};
+use columnite_sys::Env;
+
+use crate::node::{
+    CUT, Contents, INSERT, MAX_ENTRY, MAX_KEY, Node, REBUILD, REMOVE, RM_BTREE, Side, cut_body,
+    encode_entry, entries, entry_space, insert_body, remove_body,
+};
+
+/// Pins that [`Tree::leaf_with_room`] needs at most: a node and its parent or
+/// second half, one more new page, and those of the allocation.
+pub const SPLIT_PINS: usize = 3 + ALLOCATION_PINS;
+
+/// Why an operation on a tree failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeError {
+    /// The pool or the log.
+    Pool(PoolError),
+    /// This page is not the node that it should be.
+    Damaged(PageId),
+    /// The key or the entry is longer than a node can hold.
+    TooLong,
+}
+
+impl fmt::Display for TreeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pool(e) => e.fmt(f),
+            Self::Damaged(id) => write!(f, "B+tree page {} is damaged", id.get()),
+            Self::TooLong => write!(f, "an index entry is longer than {MAX_ENTRY} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for TreeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Pool(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl SqlError for TreeError {
+    fn sqlstate(&self) -> SqlState {
+        match self {
+            Self::Pool(e) => e.sqlstate(),
+            Self::Damaged(_) => SqlState::DATA_CORRUPTED,
+            Self::TooLong => SqlState::PROGRAM_LIMIT_EXCEEDED,
+        }
+    }
+
+    fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Pool(e) => e.hint(),
+            Self::Damaged(_) => Some("restore from a backup"),
+            Self::TooLong => Some("shorten the indexed values"),
+        }
+    }
+}
+
+impl From<PoolError> for TreeError {
+    fn from(e: PoolError) -> Self {
+        Self::Pool(e)
+    }
+}
+
+/// Why a change cannot be made to a page that was found earlier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// The node was split or filled meanwhile: look for it again.
+    Restart,
+    /// The page is damaged.
+    Damaged(PageId),
+}
+
+/// Where an entry is or belongs in a leaf. It is right until the next change
+/// of that leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    index: usize,
+    found: bool,
+}
+
+impl Place {
+    /// `true` if the leaf has the key.
+    #[must_use]
+    pub const fn found(&self) -> bool {
+        self.found
+    }
+}
+
+/// Some entries in key order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Batch {
+    /// Keys and values.
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Where to continue; `None` after the last entry of the tree.
+    pub next: Option<Vec<u8>>,
+    /// What was read is certain once the log is durable up to here.
+    pub lsn: Lsn,
+}
+
+/// A split that did not happen.
+enum Blocked {
+    /// Somebody was faster, or there is room now.
+    Restart,
+    /// The parent has no room for an entry of this size.
+    Parent(usize),
+    Damaged(PageId),
+}
+
+/// A tree.
+pub struct Tree<E: Env> {
+    pool: Pool<E>,
+    root: PageId,
+    owner: Owner,
+}
+
+impl<E: Env> Clone for Tree<E> {
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            ..*self
+        }
+    }
+}
+
+/// Bytes of a [`REBUILD`] record besides the entries and fences.
+const REBUILD_HEAD: usize = 24;
+
+const fn log_len(body: usize) -> usize {
+    match change_len(body) {
+        Some(len) => len,
+        None => 0,
+    }
+}
+
+/// Log space of [`init_root`].
+pub const INIT_LOG: usize = log_len(REBUILD_HEAD);
+
+/// Log space of [`Tree::write`] and [`Tree::erase`] for an entry.
+#[must_use]
+pub const fn write_log(key: usize, value: usize) -> usize {
+    log_len(8) + log_len(8 + key + value)
+}
+
+/// Makes a new page the root of an empty tree.
+///
+/// # Arguments
+/// * `index` - the page's number in `w`.
+pub fn init_root<E: Env>(w: &mut Writer<E>, index: usize, owner: Owner) {
+    let empty = Contents {
+        owner,
+        level: 0,
+        sibling: None,
+        low: &[],
+        high: &[],
+        entries: Vec::new(),
+    };
+    w.init(index, RM_BTREE, REBUILD, &empty.body());
+}
+
+impl<E: Env> Tree<E> {
+    /// A tree whose root [`init_root`] has made.
+    #[must_use]
+    pub const fn new(pool: Pool<E>, root: PageId, owner: Owner) -> Self {
+        Self { pool, root, owner }
+    }
+
+    fn node<'a>(&self, page: Page<'a>) -> Result<Node<'a>, PageId> {
+        let node = Node::open(page).filter(|_| page.owner() == self.owner.raw());
+        node.ok_or(page.page_id())
+    }
+
+    /// Finds the place of a key in a leaf, when it is about to be changed.
+    ///
+    /// All places are found before the first change, because then nothing can
+    /// fail any more.
+    ///
+    /// # Arguments
+    /// * `page` - the page that [`Tree::leaf`] or [`Tree::leaf_with_room`]
+    ///   found. Others may have changed it since.
+    /// * `space` - what is needed, see [`entry_space`]; 0 to remove one.
+    ///
+    /// # Errors
+    /// [`Refused::Restart`] if the page is not the leaf for this key any
+    /// more, or has too little room.
+    pub fn place(&self, page: Page<'_>, key: &[u8], space: usize) -> Result<Place, Refused> {
+        let node = self.node(page).map_err(Refused::Damaged)?;
+        // The root may have got a level more.
+        if node.level() != 0 || node.side(key) != Side::Here || node.room() < space {
+            return Err(Refused::Restart);
+        }
+        let found = node.search(key).ok_or(Refused::Damaged(page.page_id()))?;
+        Ok(match found {
+            Ok(index) => Place { index, found: true },
+            Err(index) => Place {
+                index,
+                found: false,
+            },
+        })
+    }
+
+    /// Writes an entry, instead of one with the same key if there is one.
+    ///
+    /// # Arguments
+    /// * `place` - of this key, with room for the entry, and no change of the
+    ///   leaf since.
+    ///
+    /// # Panics
+    /// If the place is wrong.
+    pub fn write(&self, w: &mut Writer<E>, index: usize, place: Place, key: &[u8], value: &[u8]) {
+        if place.found {
+            self.erase(w, index, place);
+        }
+        let body = insert_body(place.index, key, value);
+        w.change(index, RM_BTREE, INSERT, &body);
+    }
+
+    /// Removes the entry at a place that was found.
+    ///
+    /// # Panics
+    /// If the place is wrong.
+    pub fn erase(&self, w: &mut Writer<E>, index: usize, place: Place) {
+        assert!(place.found, "there is nothing to erase");
+        w.change(index, RM_BTREE, REMOVE, &remove_body(place.index));
+    }
+}
+
+/// What to do next in a descent.
+enum Step {
+    Here,
+    /// To this page on the same level, whose low fence is this.
+    Right(PageId, Vec<u8>),
+    Down(PageId),
+}
+
+impl<E: Env + Clone + 'static> Tree<E> {
+    /// Finds the leaf for a key. Needs one pin.
+    ///
+    /// # Errors
+    /// [`TreeError`], except [`TreeError::TooLong`].
+    pub async fn leaf(&self, permit: &Permit<E>, key: &[u8]) -> Result<Pin<E>, TreeError> {
+        self.descend(permit, key, 0).await
+    }
+
+    /// Finds the node of a level that a key belongs to.
+    async fn descend(
+        &self,
+        permit: &Permit<E>,
+        key: &[u8],
+        target: u16,
+    ) -> Result<Pin<E>, TreeError> {
+        let root = permit.page(self.root).await?;
+        self.descend_from(permit, root, key, target).await
+    }
+
+    /// Like [`Tree::descend`], from a node at or to the left of the path.
+    async fn descend_from(
+        &self,
+        permit: &Permit<E>,
+        mut pin: Pin<E>,
+        key: &[u8],
+        target: u16,
+    ) -> Result<Pin<E>, TreeError> {
+        let mut id = pin.read(|page| page.page_id())?;
+        // Known but for the root: the level, and after a step to the right
+        // the low fence. The fences rise, so a circle is impossible.
+        let (mut level, mut low) = (None, None);
+        loop {
+            let step = pin.read(|page| {
+                let node = self.node(page).ok()?;
+                let here = node.level();
+                if here < target
+                    || level.is_some_and(|level| level != here)
+                    || low.as_ref().is_some_and(|low| *low != node.low())
+                {
+                    return None;
+                }
+                level = Some(here);
+                match node.side(key) {
+                    Side::Left => None,
+                    Side::Right => Some(Step::Right(node.sibling()?, node.high()?)),
+                    Side::Here if here == target => Some(Step::Here),
+                    Side::Here => Some(Step::Down(node.child(node.floor(key)??)?)),
+                }
+            })?;
+            match step.ok_or(TreeError::Damaged(id))? {
+                Step::Here => return Ok(pin),
+                Step::Right(next, fence) => (id, low) = (next, Some(fence)),
+                Step::Down(next) => {
+                    (id, low) = (next, None);
+                    level = level.map(|level| level - 1);
+                }
+            }
+            drop(pin);
+            pin = permit.page(id).await?;
+        }
+    }
+
+    /// Finds the leaf for a key and splits it until it has room. Needs
+    /// [`SPLIT_PINS`].
+    ///
+    /// It allocates pages and takes credit, so the caller must hold neither
+    /// an allocation nor credit. Others may take the room before the caller
+    /// uses it: [`Tree::place`] tells.
+    ///
+    /// # Arguments
+    /// * `key`, `value` - the key and the length of the value.
+    ///
+    /// # Errors
+    /// [`TreeError`].
+    pub async fn leaf_with_room(
+        &self,
+        permit: &Permit<E>,
+        key: &[u8],
+        value: usize,
+    ) -> Result<Pin<E>, TreeError> {
+        if key.len() > MAX_KEY || key.len() + value > MAX_ENTRY {
+            return Err(TreeError::TooLong);
+        }
+        let space = entry_space(key.len(), value);
+        loop {
+            let pin = self.leaf(permit, key).await?;
+            if pin.read(|page| self.place(page, key, space).is_ok())? {
+                return Ok(pin);
+            }
+            drop(pin);
+            // From the leaf up to the lowest parent that has room.
+            let (mut level, mut space) = (0, space);
+            while let Some(more) = self.split(permit, key, level, space).await? {
+                (level, space) = (level + 1, more);
+            }
+        }
+    }
+
+    /// Splits the node of a level that a key belongs to, if it has too little
+    /// room.
+    ///
+    /// # Returns
+    /// The space that the parent needs first, if it is full as well.
+    async fn split(
+        &self,
+        permit: &Permit<E>,
+        key: &[u8],
+        level: u16,
+        space: usize,
+    ) -> Result<Option<usize>, TreeError> {
+        let left = self.descend(permit, key, level).await?;
+        // The root stays the root.
+        let is_root = left.read(|page| page.page_id())? == self.root;
+        let (new, parent, bytes);
+        if is_root {
+            new = permit.allocate(2).await?;
+            parent = None;
+            bytes = 2 * log_len(REBUILD_HEAD + BODY.len())
+                + log_len(REBUILD_HEAD + 2 * entry_space(MAX_KEY, 8));
+        } else {
+            new = permit.allocate(1).await?;
+            // It covers all keys of the left node.
+            parent = Some(self.descend(permit, key, level + 1).await?);
+            bytes = log_len(REBUILD_HEAD + BODY.len())
+                + log_len(16 + MAX_KEY)
+                + log_len(8 + entry_space(MAX_KEY, 8));
+        }
+        let pins: Vec<_> = std::iter::once(&left).chain(&parent).collect();
+        let credit = self.pool.credit_new(bytes, pins.len(), &new).await?;
+        let first = new.first().get();
+        let done = self.pool.with_new(&pins, new, credit, |w| {
+            // Others may have split it meanwhile, so all is decided now.
+            let node = self.node(w.page(0)).map_err(Blocked::Damaged)?;
+            if node.level() != level || node.side(key) != Side::Here || node.room() >= space {
+                return Err(Blocked::Restart);
+            }
+            let damaged = Blocked::Damaged(w.page(0).page_id());
+            let Some(half) = Half::new(&node, key) else {
+                return Err(damaged);
+            };
+            if is_root {
+                let Some(kept) = entries(&node, 0..half.count) else {
+                    return Err(damaged);
+                };
+                self.grow(w, level, &half, kept, first);
+                Ok(())
+            } else {
+                self.split_below(w, level, &half, first)
+            }
+        })?;
+        match done {
+            Ok(_) | Err(Blocked::Restart) => Ok(None),
+            Err(Blocked::Damaged(id)) => Err(TreeError::Damaged(id)),
+            Err(Blocked::Parent(space)) => Ok(Some(space)),
+        }
+    }
+
+    /// Moves the halves of the root into two new pages, and makes it their
+    /// parent.
+    fn grow(&self, w: &mut Writer<E>, level: u16, half: &Half, kept: Vec<Vec<u8>>, first: u64) {
+        let (left, right) = (PageId::new(first), PageId::new(first + 1));
+        let left_node = Contents {
+            owner: self.owner,
+            level,
+            sibling: Some(right),
+            low: &[],
+            high: &half.separator,
+            entries: kept,
+        };
+        let root = Contents {
+            owner: self.owner,
+            level: level + 1,
+            sibling: None,
+            low: &[],
+            high: &[],
+            entries: vec![
+                encode_entry(&[], &left.get().to_le_bytes()),
+                encode_entry(&half.separator, &right.get().to_le_bytes()),
+            ],
+        };
+        w.init(1, RM_BTREE, REBUILD, &left_node.body());
+        w.init(2, RM_BTREE, REBUILD, &half.right(self.owner, level).body());
+        w.change(0, RM_BTREE, REBUILD, &root.body());
+    }
+
+    /// Splits a node that has a parent, page 1 of `w`.
+    fn split_below(
+        &self,
+        w: &mut Writer<E>,
+        level: u16,
+        half: &Half,
+        first: u64,
+    ) -> Result<(), Blocked> {
+        let separator = &half.separator;
+        let left = w.page(0).page_id();
+        let parent = self.node(w.page(1)).map_err(Blocked::Damaged)?;
+        // A precaution: only splits change its range, and they take turns.
+        if parent.level() != level + 1 || parent.side(separator) != Side::Here {
+            return Err(Blocked::Restart);
+        }
+        // The new entry comes right after that of the left node.
+        let at = match parent.search(separator) {
+            Some(Err(at)) if at > 0 && parent.child(at - 1) == Some(left) => at,
+            _ => return Err(Blocked::Damaged(w.page(1).page_id())),
+        };
+        let space = entry_space(separator.len(), 8);
+        if parent.room() < space {
+            return Err(Blocked::Parent(space));
+        }
+        let cut = cut_body(half.count, PageId::new(first), separator);
+        w.init(2, RM_BTREE, REBUILD, &half.right(self.owner, level).body());
+        w.change(0, RM_BTREE, CUT, &cut);
+        let entry = insert_body(at, separator, &first.to_le_bytes());
+        w.change(1, RM_BTREE, INSERT, &entry);
+        Ok(())
+    }
+
+    /// Looks for a key. Needs one pin.
+    ///
+    /// # Returns
+    /// The value, and the position up to which the log must be durable before
+    /// the answer is certain.
+    ///
+    /// # Errors
+    /// [`TreeError`], except [`TreeError::TooLong`].
+    pub async fn get(
+        &self,
+        permit: &Permit<E>,
+        key: &[u8],
+    ) -> Result<(Option<Vec<u8>>, Lsn), TreeError> {
+        let pin = self.leaf(permit, key).await?;
+        let read = pin.read(|page| {
+            let node = Node::open(page)?;
+            let value = match node.search(key)? {
+                Ok(index) => Some(node.bytes(node.entry(index)?.value)),
+                Err(_) => None,
+            };
+            Some((value, page.page_lsn()))
+        })?;
+        read.ok_or_else(|| damaged(&pin))
+    }
+
+    /// Reads a part of the entries from a key on, those of one leaf, in one
+    /// step. Needs one pin.
+    ///
+    /// # Returns
+    /// A batch, which is empty if the leaf is.
+    ///
+    /// # Errors
+    /// [`TreeError`], except [`TreeError::TooLong`].
+    pub async fn scan(&self, permit: &Permit<E>, from: &[u8]) -> Result<Batch, TreeError> {
+        let pin = self.leaf(permit, from).await?;
+        let read = pin.read(|page| {
+            let node = Node::open(page)?;
+            let (Ok(first) | Err(first)) = node.search(from)?;
+            let mut entries = Vec::with_capacity(node.count() - first);
+            for index in first..node.count() {
+                let entry = node.entry(index)?;
+                entries.push((node.bytes(entry.key), node.bytes(entry.value)));
+            }
+            Some(Batch {
+                entries,
+                next: node.high(),
+                lsn: page.page_lsn(),
+            })
+        })?;
+        read.ok_or_else(|| damaged(&pin))
+    }
+
+    /// Writes an entry, instead of one with the same key if there is one.
+    /// Needs [`SPLIT_PINS`].
+    ///
+    /// # Returns
+    /// The end of its records. It is acknowledged when the log is durable up
+    /// to there.
+    ///
+    /// # Errors
+    /// [`TreeError`].
+    pub async fn put(
+        &self,
+        permit: &Permit<E>,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Lsn, TreeError> {
+        let space = entry_space(key.len(), value.len());
+        loop {
+            let pin = self.leaf_with_room(permit, key, value.len()).await?;
+            let bytes = write_log(key.len(), value.len());
+            let credit = self.pool.credit(bytes, 1).await?;
+            let done = self.pool.with_write(&[&pin], credit, |w| {
+                let place = self.place(w.page(0), key, space)?;
+                self.write(w, 0, place, key, value);
+                Ok(())
+            })?;
+            match done {
+                Ok(((), end)) => return Ok(end.unwrap_or_default()),
+                Err(Refused::Restart) => {}
+                Err(Refused::Damaged(id)) => return Err(TreeError::Damaged(id)),
+            }
+        }
+    }
+
+    /// Removes an entry. Needs one pin.
+    ///
+    /// # Returns
+    /// Whether there was one, and the position up to which the log must be
+    /// durable before the answer is certain.
+    ///
+    /// # Errors
+    /// [`TreeError`], except [`TreeError::TooLong`].
+    pub async fn delete(&self, permit: &Permit<E>, key: &[u8]) -> Result<(bool, Lsn), TreeError> {
+        loop {
+            let pin = self.leaf(permit, key).await?;
+            let credit = self.pool.credit(log_len(8), 1).await?;
+            let done = self.pool.with_write(&[&pin], credit, |w| {
+                let place = self.place(w.page(0), key, 0)?;
+                if place.found {
+                    self.erase(w, 0, place);
+                }
+                // Without a change its absence rests on the last one.
+                Ok((place.found, w.page(0).page_lsn()))
+            })?;
+            match done {
+                Ok(((found, lsn), end)) => return Ok((found, end.unwrap_or(lsn))),
+                Err(Refused::Restart) => {}
+                Err(Refused::Damaged(id)) => return Err(TreeError::Damaged(id)),
+            }
+        }
+    }
+}
+
+fn damaged<E: Env>(pin: &Pin<E>) -> TreeError {
+    pin.read(|page| page.page_id())
+        .map_or_else(TreeError::Pool, TreeError::Damaged)
+}
+
+/// The right half of a node.
+struct Half {
+    /// Entries that stay in the left one.
+    count: usize,
+    separator: Vec<u8>,
+    entries: Vec<Vec<u8>>,
+    sibling: Option<PageId>,
+    high: Vec<u8>,
+}
+
+impl Half {
+    /// Decides how to split a node, see [`Node::split_point`].
+    fn new(node: &Node<'_>, key: &[u8]) -> Option<Self> {
+        let count = node.split_point(key)?;
+        Some(Self {
+            count,
+            separator: node.bytes(node.entry(count)?.key),
+            entries: entries(node, count..node.count())?,
+            sibling: node.sibling(),
+            high: node.high().unwrap_or_default(),
+        })
+    }
+
+    fn right(&self, owner: Owner, level: u16) -> Contents<'_> {
+        Contents {
+            owner,
+            level,
+            sibling: self.sibling,
+            low: &self.separator,
+            high: &self.high,
+            entries: self.entries.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
