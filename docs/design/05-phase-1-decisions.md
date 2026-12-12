@@ -1472,6 +1472,51 @@ in the pool. Checked when the database is opened.
 whose page is full, an update that moves a row into its own page, the capacity from one row, and an index lookup that misses a moved
 row. Cut: locks, lookup, schemas in the system root. Not adopted: alignment to 64 bytes, which would waste 4 to 39 % of a page.
 
+### P1-A23. `columnitectl check`, reviewed before implementation
+
+Three EGM reviewers (design, inventive catalyst, zoom-out) read the draft.
+
+**Decision.** `check <DIR>` opens the database with the engine itself, on an overlay that
+reads the real files and keeps every write in memory. Then it takes a checkpoint in the
+overlay, closes the database and reads every page from its slot, without the pool.
+
+| Alternative | Why not |
+| --- | --- |
+| Refuse a database that needs recovery | Useless after a crash, when it is needed most |
+| Recover in place | A check must not change what it checks |
+| Copy the directory first | Needs the space and the time of a second database |
+| A recovery of its own in the tool | Would check the tool, not the engine |
+
+**Rules.**
+
+- The overlay is a `Disk`; tasks, time and file handles come from `SimEnv`. Written blocks of
+  4 KiB are kept per file, not per name, so that they follow a rename. Blocks of zeros take
+  no memory. At 4 GiB of changes the check gives up with a message. A test compares the
+  overlay with `SimDisk` under random operations.
+- `storage::verify` checks the page file: header, space page, the mapping, every checksum,
+  `page_lsn` against the end of the log, and all that `storage::check` finds. Every page ID
+  and every slot that was given out must be used exactly once. An unreachable page is a
+  fault, because nothing of Phase 1 may leave one. The scenario `table` ends with it, so the
+  seeds of the gate test the code of the tool too.
+- Every index entry must belong to a live row, once. Whether its key agrees with the row
+  needs the schema, which the page file does not have in Phase 1; `check` does not claim it.
+- It takes the lock of the server on the directory and refuses links and other file systems.
+- One unusable copy of the manifest is a note, not a fault: a crash can leave it.
+- The first fault ends the check. Exit codes: 0 good, 1 cannot be checked (I/O, lock, memory,
+  another version, no database), 2 usage, 3 damaged.
+- `check` judges the state after recovery. It does not prove that the server can open the
+  database: there may be no space, or no right to write.
+
+**Closing Phase 1.** In this order: the tool, storage faults in the simulation, fuzzing,
+loader and benchmarks; rehearsals; the reviews of ADR 0021 and their fixes; then the commit
+is frozen for the long runs and the gate report. A later change of the engine or of a format
+repeats the runs, a change of documents or tools does not.
+
+- The loader fills an ordinary table with one index through `Table::insert` and takes its own
+  checkpoints, because nothing else does.
+- Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1, as a
+  change of their own.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its

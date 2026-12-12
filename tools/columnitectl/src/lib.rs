@@ -7,8 +7,8 @@
 //! slot of a page file with the engine's own decoder
 //! ([`columnite_buffer::page`]); `dump-wal` lists the records of a WAL segment
 //! ([`columnite_wal`]); `dump-manifest` decodes a copy of the manifest
-//! ([`columnite_storage::manifest`]). Data directory checks, backups and
-//! gem management arrive with the phases that create those formats (see
+//! ([`columnite_storage::manifest`]); `check` opens a stopped database without
+//! changing it and checks every page. Backups and gem management arrive with the phases that create those formats (see
 //! `docs/design/05-phase-1-decisions.md`, P1-D12). The dump commands read a
 //! stopped database's files and never modify them.
 //!
@@ -17,11 +17,13 @@
 
 #![forbid(unsafe_code)]
 
+mod check;
 mod manifest;
 mod wal;
 
 use std::process::ExitCode;
 
+pub use check::{CheckError, check};
 pub use manifest::dump_manifest;
 pub use wal::dump_wal;
 
@@ -41,6 +43,9 @@ USAGE:
     columnitectl <COMMAND>
 
 COMMANDS:
+    check <DIR>      Check a stopped database: recover it in memory as the
+                     server would, then read and check every page; never
+                     modifies a file. Exit code 3 if it is damaged
     check-config <FILE> [--set KEY=VALUE]...
                      Validate a configuration file and print the effective
                      settings; --set applies overrides as the server would
@@ -68,6 +73,11 @@ pub enum Command {
     Help,
     /// Print the version.
     Version,
+    /// Check a data directory.
+    Check {
+        /// Path of the directory.
+        path: String,
+    },
     /// Validate a configuration file.
     CheckConfig {
         /// Path of the file.
@@ -195,6 +205,11 @@ where
                 cluster_id,
             })
         }
+        "check" => match (args.next(), args.next()) {
+            (Some(a), _) if a.starts_with('-') => Err(format!("unknown option `{a}`")),
+            (Some(path), None) => Ok(Command::Check { path }),
+            _ => Err("check needs one DIR".to_owned()),
+        },
         "dump-manifest" | "dump-wal" => match (args.next(), args.next()) {
             (Some(a), _) if a.starts_with('-') => Err(format!("unknown option `{a}`")),
             (Some(path), None) if cmd == "dump-wal" => Ok(Command::DumpWal { path }),
@@ -352,7 +367,9 @@ pub type ReadFn<'a> = dyn Fn(&str, Option<(u64, usize)>) -> std::io::Result<Vec<
 ///
 /// # Returns
 /// Success; 1 when the file cannot be read (the `read` error is reported
-/// on `err`) or the configuration is invalid; 2 for a usage error.
+/// on `err`), the configuration is invalid or a database cannot be checked; 2
+/// for a usage error; 3 if a database is damaged. `check` reads the directory
+/// itself, without `read`.
 pub fn run_with<I, S>(
     args: I,
     read: &ReadFn<'_>,
@@ -373,6 +390,7 @@ where
             let _ = writeln!(out, "columnitectl {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Ok(Command::Check { path }) => run_check(&path, out, err),
         Ok(Command::CheckConfig { path, overrides }) => {
             match read(&path, None)
                 .map_err(|e| format!("cannot read {path}: {e}"))
@@ -476,6 +494,24 @@ where
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     )
+}
+
+/// Runs `check` and tells its result.
+fn run_check(path: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> ExitCode {
+    match check(path) {
+        Ok(text) => {
+            let _ = out.write_all(text.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(CheckError::Unable(e)) => {
+            let _ = writeln!(err, "error: {e}");
+            ExitCode::from(1)
+        }
+        Err(CheckError::Damaged(e)) => {
+            let _ = writeln!(out, "{e}\nstatus: damaged");
+            ExitCode::from(3)
+        }
+    }
 }
 
 /// Reads a whole file or a range of it (see [`run_with`]).
