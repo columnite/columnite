@@ -124,6 +124,12 @@ pub struct InjectedFault {
     pub path: Option<String>,
     /// First sector affected.
     pub sector: u64,
+    /// Number of sectors affected: those of the write, 1 for bit rot, 0 for
+    /// a full disk.
+    pub sectors: u64,
+    /// Where a misdirected write landed instead: the first of `sectors`
+    /// sectors in the same file. `None` for every other fault.
+    pub landed: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +141,15 @@ enum Entry {
 #[derive(Clone, Debug)]
 enum MetaOp {
     Insert(String, Entry),
+    Remove(String),
+    Rename(String, String),
+}
+
+/// A request to change names, checked and applied when it completes.
+#[derive(Clone, Debug)]
+enum NameChange {
+    CreateDir(String),
+    Create(String),
     Remove(String),
     Rename(String, String),
 }
@@ -232,6 +247,8 @@ struct State {
     io_count: u64,
     crashed: bool,
     next_op: u64,
+    /// Name changes submitted and not completed, oldest first.
+    names_inflight: Vec<(u64, NameChange)>,
     faults: DiskFaults,
     injected: Vec<InjectedFault>,
 }
@@ -244,9 +261,102 @@ impl State {
             .map(|(p, _)| p.clone())
     }
 
-    fn record(&mut self, kind: FaultKind, ino: usize, sector: u64) {
+    fn record(
+        &mut self,
+        kind: FaultKind,
+        ino: usize,
+        sector: u64,
+        sectors: u64,
+        landed: Option<u64>,
+    ) {
         let path = self.path_of(ino);
-        self.injected.push(InjectedFault { kind, path, sector });
+        self.injected.push(InjectedFault {
+            kind,
+            path,
+            sector,
+            sectors,
+            landed,
+        });
+    }
+
+    fn require_dir(&self, path: &str) -> Result<()> {
+        match self.names.get(path) {
+            Some(Entry::Dir) => Ok(()),
+            Some(Entry::File(_)) => Err(SysError::InvalidInput("not a directory")),
+            None => Err(SysError::NotFound),
+        }
+    }
+
+    fn require_file(&self, path: &str) -> Result<()> {
+        match self.names.get(path) {
+            Some(Entry::File(_)) => Ok(()),
+            Some(Entry::Dir) => Err(SysError::InvalidInput("is a directory")),
+            None => Err(SysError::NotFound),
+        }
+    }
+
+    /// Applies a name change to the visible names and the journal, if it is
+    /// valid now.
+    fn change_name(&mut self, change: &NameChange) -> Result<Option<usize>> {
+        let mut created = None;
+        let op = match change {
+            NameChange::CreateDir(p) | NameChange::Create(p) => {
+                self.require_dir(parent(p))?;
+                if self.names.contains_key(p) {
+                    return Err(SysError::AlreadyExists);
+                }
+                let entry = if matches!(change, NameChange::Create(_)) {
+                    self.inodes.push(Inode::default());
+                    created = Some(self.inodes.len() - 1);
+                    Entry::File(self.inodes.len() - 1)
+                } else {
+                    Entry::Dir
+                };
+                MetaOp::Insert(p.clone(), entry)
+            }
+            NameChange::Remove(p) => {
+                self.require_file(p)?;
+                MetaOp::Remove(p.clone())
+            }
+            NameChange::Rename(from, to) => {
+                self.require_file(from)?;
+                self.require_dir(parent(to))?;
+                if matches!(self.names.get(to), Some(Entry::Dir)) {
+                    return Err(SysError::InvalidInput("is a directory"));
+                }
+                MetaOp::Rename(from.clone(), to.clone())
+            }
+        };
+        apply_meta(&mut self.names, &op);
+        self.meta_log.push(op);
+        self.meta_seqs.push(self.meta_next);
+        self.meta_next += 1;
+        debug_assert_eq!(self.meta_log.len(), self.meta_seqs.len());
+        Ok(created)
+    }
+
+    /// Decides the fate of the name changes in flight when the process dies:
+    /// each one is applied or not. One that is no longer valid has failed.
+    fn settle_names(&mut self, rng: &impl Rng) {
+        for (_, change) in std::mem::take(&mut self.names_inflight) {
+            if rng.below(2) == 1 {
+                let _ = self.change_name(&change);
+            }
+        }
+    }
+
+    /// What a restart does after a crash and after a kill: no handle is left,
+    /// and a crash point that was reached is used up.
+    fn restart(&mut self) {
+        self.handles.iter_mut().for_each(|h| *h = None);
+        self.crashed = false;
+        if self
+            .faults
+            .crash_after_io
+            .is_some_and(|n| n <= self.io_count)
+        {
+            self.faults.crash_after_io = None;
+        }
     }
 
     /// Fails with `NoSpace` if growing `ino` to `new_len` exceeds capacity.
@@ -282,7 +392,7 @@ impl State {
             })
             .sum();
         if total > cap {
-            self.record(FaultKind::DiskFull, ino, new_len / SECTOR_U64);
+            self.record(FaultKind::DiskFull, ino, new_len / SECTOR_U64, 0, None);
             return Err(SysError::NoSpace);
         }
         Ok(())
@@ -320,6 +430,26 @@ impl Drop for MustComplete<'_> {
     }
 }
 
+/// Forgets a name change when its future ends. If the process is killed or
+/// has crashed instead, the change stays registered for
+/// [`State::settle_names`].
+struct NameInFlight<'a> {
+    disk: &'a SimDisk,
+    id: u64,
+}
+
+impl Drop for NameInFlight<'_> {
+    fn drop(&mut self) {
+        if self.disk.core.tearing_down() {
+            return;
+        }
+        let mut st = self.disk.st.borrow_mut();
+        if !st.crashed {
+            st.names_inflight.retain(|(id, _)| *id != self.id);
+        }
+    }
+}
+
 /// Op codes recorded in the trace.
 mod op {
     pub const READ: u64 = 1;
@@ -348,6 +478,7 @@ impl SimDisk {
                 io_count: 0,
                 crashed: false,
                 next_op: 0,
+                names_inflight: Vec::new(),
                 faults,
                 injected: Vec::new(),
             })),
@@ -439,26 +570,28 @@ impl SimDisk {
         }
     }
 
-    fn meta(&self, op: MetaOp) {
-        let mut st = self.st.borrow_mut();
-        apply_meta(&mut st.names, &op);
-        st.meta_log.push(op);
-        let seq = st.meta_next;
-        st.meta_seqs.push(seq);
-        st.meta_next += 1;
-        debug_assert_eq!(st.meta_log.len(), st.meta_seqs.len());
+    /// Runs a name change: submission, latency, then the change itself.
+    ///
+    /// # Returns
+    /// The inode of a created file.
+    async fn change_name(&self, detail: u64, change: NameChange) -> Result<Option<usize>> {
+        self.begin(op::META, detail, false)?;
+        let id = {
+            let mut st = self.st.borrow_mut();
+            let id = st.next_op;
+            st.next_op += 1;
+            st.names_inflight.push((id, change.clone()));
+            id
+        };
+        let in_flight = NameInFlight { disk: self, id };
+        self.latency().await;
+        self.after_crash_check()?;
+        drop(in_flight);
+        self.st.borrow_mut().change_name(&change)
     }
 
     fn lookup(&self, path: &str) -> Option<Entry> {
         self.st.borrow().names.get(path).cloned()
-    }
-
-    fn require_dir(&self, path: &str) -> Result<()> {
-        match self.lookup(path) {
-            Some(Entry::Dir) => Ok(()),
-            Some(Entry::File(_)) => Err(SysError::InvalidInput("not a directory")),
-            None => Err(SysError::NotFound),
-        }
     }
 
     fn open_handle(&self, ino: usize) -> FileId {
@@ -496,6 +629,7 @@ impl SimDisk {
         let st = &mut *guard;
         let rng = &self.core.faults;
         let torn_ppm = st.faults.torn_ppm;
+        st.settle_names(rng);
         for inode in &mut st.inodes {
             // Must be computed before pending and in-flight data are consumed.
             let dirty_end = inode.dirty_end();
@@ -587,14 +721,38 @@ impl SimDisk {
                 }
             }
             self.core.trace.record(Tag::Fault, 8, s);
-            st.record(FaultKind::BitRot, ino, s);
+            st.record(FaultKind::BitRot, ino, s, 1, None);
         }
-        st.handles.iter_mut().for_each(|h| *h = None);
-        st.crashed = false;
-        if st.faults.crash_after_io.is_some_and(|n| n <= st.io_count) {
-            st.faults.crash_after_io = None;
-        }
+        st.restart();
         self.core.trace.record(Tag::Crash, st.io_count, keep as u64);
+    }
+
+    /// Applies the death of the process to the device (called by the
+    /// simulator after all tasks are destroyed). The operating system lives
+    /// on: names and completed writes stay, and what is not synced stays
+    /// pending, so that a later [`SimDisk::crash`] can still lose it. Each
+    /// sector of a write in flight, and each name change in flight, is
+    /// applied or not.
+    ///
+    /// All I/O of the dead process is over when this returns.
+    pub(crate) fn kill(&self) {
+        let mut guard = self.st.borrow_mut();
+        let st = &mut *guard;
+        let rng = &self.core.faults;
+        st.settle_names(rng);
+        for inode in &mut st.inodes {
+            for f in std::mem::take(&mut inode.inflight) {
+                for (s, sec) in (f.first..).zip(f.data.into_iter().flatten()) {
+                    if rng.below(2) == 1 {
+                        inode.current.insert(s, Rc::clone(&sec));
+                        inode.pending.entry(s).or_default().push(sec);
+                        inode.current_len = inode.current_len.max((s + 1) * SECTOR_U64);
+                    }
+                }
+            }
+        }
+        st.restart();
+        self.core.trace.record(Tag::Kill, st.io_count, 0);
     }
 
     /// Flips one bit of the durable and current content at `offset` of
@@ -721,32 +879,17 @@ fn strict_commit_set(log: &[MetaOp], seqs: &[u64], dir: &str, cutoff: u64) -> Ve
 impl Disk for SimDisk {
     async fn create_dir(&self, path: &str) -> Result<()> {
         check_path(path)?;
-        self.begin(op::META, 1, false)?;
-        self.latency().await;
-        self.after_crash_check()?;
-        self.require_dir(parent(path))?;
-        if self.lookup(path).is_some() {
-            return Err(SysError::AlreadyExists);
-        }
-        self.meta(MetaOp::Insert(path.to_owned(), Entry::Dir));
+        self.change_name(1, NameChange::CreateDir(path.to_owned()))
+            .await?;
         Ok(())
     }
 
     async fn create(&self, path: &str) -> Result<FileId> {
         check_path(path)?;
-        self.begin(op::META, 2, false)?;
-        self.latency().await;
-        self.after_crash_check()?;
-        self.require_dir(parent(path))?;
-        if self.lookup(path).is_some() {
-            return Err(SysError::AlreadyExists);
-        }
-        let ino = {
-            let mut st = self.st.borrow_mut();
-            st.inodes.push(Inode::default());
-            st.inodes.len() - 1
-        };
-        self.meta(MetaOp::Insert(path.to_owned(), Entry::File(ino)));
+        let ino = self
+            .change_name(2, NameChange::Create(path.to_owned()))
+            .await?
+            .ok_or(SysError::Io)?;
         Ok(self.open_handle(ino))
     }
 
@@ -863,12 +1006,18 @@ impl Disk for SimDisk {
             let other = self.core.faults.below(span - sectors + 1);
             if other != first {
                 target = other;
-                st.record(FaultKind::MisdirectedWrite, ino, first);
+                st.record(
+                    FaultKind::MisdirectedWrite,
+                    ino,
+                    first,
+                    sectors,
+                    Some(target),
+                );
                 self.core.trace.record(Tag::Fault, 9, first);
             }
         }
         if lost {
-            st.record(FaultKind::LostWrite, ino, first);
+            st.record(FaultKind::LostWrite, ino, first, sectors, None);
             self.core.trace.record(Tag::Fault, 6, first);
         }
         let inode = &mut st.inodes[ino];
@@ -967,41 +1116,22 @@ impl Disk for SimDisk {
 
     async fn remove(&self, path: &str) -> Result<()> {
         check_path(path)?;
-        self.begin(op::META, 3, false)?;
-        self.latency().await;
-        self.after_crash_check()?;
-        match self.lookup(path) {
-            Some(Entry::File(_)) => {
-                self.meta(MetaOp::Remove(path.to_owned()));
-                Ok(())
-            }
-            Some(Entry::Dir) => Err(SysError::InvalidInput("is a directory")),
-            None => Err(SysError::NotFound),
-        }
+        self.change_name(3, NameChange::Remove(path.to_owned()))
+            .await?;
+        Ok(())
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         check_path(from)?;
         check_path(to)?;
-        self.begin(op::META, 4, false)?;
-        self.latency().await;
-        self.after_crash_check()?;
-        match self.lookup(from) {
-            Some(Entry::File(_)) => {}
-            Some(Entry::Dir) => return Err(SysError::InvalidInput("is a directory")),
-            None => return Err(SysError::NotFound),
-        }
-        self.require_dir(parent(to))?;
-        if matches!(self.lookup(to), Some(Entry::Dir)) {
-            return Err(SysError::InvalidInput("is a directory"));
-        }
-        self.meta(MetaOp::Rename(from.to_owned(), to.to_owned()));
+        self.change_name(4, NameChange::Rename(from.to_owned(), to.to_owned()))
+            .await?;
         Ok(())
     }
 
     async fn list(&self, dir: &str) -> Result<Vec<String>> {
         check_dir(dir)?;
-        self.require_dir(dir)?;
+        self.st.borrow().require_dir(dir)?;
         let st = self.st.borrow();
         let set: BTreeSet<String> = st
             .names
@@ -1014,7 +1144,7 @@ impl Disk for SimDisk {
 
     async fn sync_dir(&self, dir: &str) -> Result<()> {
         check_dir(dir)?;
-        self.require_dir(dir)?;
+        self.st.borrow().require_dir(dir)?;
         self.begin(op::SYNC_DIR, 0, false)?;
         if self.st.borrow().faults.strict_dir_sync {
             return self.sync_one_dir(dir).await;

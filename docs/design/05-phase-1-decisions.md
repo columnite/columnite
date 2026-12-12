@@ -177,7 +177,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   phase from the current height of every tree the operation touches (a split cascade changes
   at most two pages per level plus a new root and its mapping pages, each possibly imaged) and
   re-checked in the apply phase; if a tree grew in between, the operation restarts. The WAL
-  buffer grows, through its memory reservation, to hold the largest outstanding credit.
+  buffer has a fixed limit (P1-A17).
 - **The flusher stamps records** (second review B2a): `durable_back`, `prev_crc` and `crc` are
   filled in when the flusher writes a batch, not at append. It writes batch N+1 only after
   batch N is durable, so every record in N+1 claims at least the end of N.
@@ -469,7 +469,8 @@ names of a position near a segment's end. Decided:
 - An intact record that breaks a rule of the format is corruption, not the end of the log.
 - The look-ahead tries every 8-byte position; it does not follow `len`.
 
-**Writing and opening (step 3b):**
+**Writing and opening (step 3b;** the rules for credit, the buffer limit and the reserve are
+replaced by P1-A17, which keeps their reasons**):**
 
 - **Credit counts log space as well as buffer space:** a request of *n* bytes is charged *n* +
   4,112 (the worst padding of one flush), and a segment counts as its size − 4 KiB − 32 KiB (the
@@ -493,7 +494,7 @@ names of a position near a segment's end. Decided:
   undetectable loss of the last batch is limited to a database that is being written to. An extra
   log record for this was considered and rejected: it would only move the gap to itself.
 
-Step 3 becomes two pull requests, 3a and 3b, each with its S4 reviews.
+Step 3 becomes several pull requests: 3a, and the three of 3b listed in P1-A17.
 
 ### P1-A16. 64 reserved bytes at the end of every page
 
@@ -535,6 +536,240 @@ So the defect has to be stopped before it is logged. Duties of later steps:
   still needs protection against a torn write. Whether a decrypted frame has zeros in the reserve
   is decided there.
 
+### P1-A17. The WAL writer (step 3b)
+
+P1-D4, P1-A15 and `docs/format/wal.md` fix what the writer must guarantee. This note fixes how.
+Reviewed before any code by `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and
+`egm-implementation-readiness`; the first draft lacked a checkpoint record kind, the creation of a
+log and a sound rule for a full disk, and all their major findings are folded in.
+
+The log runs on one worker in Phase 1 (P1-A1): its state is an `Rc<RefCell<…>>`, and no borrow is
+held across an `.await`.
+
+```mermaid
+flowchart LR
+    OP["operation"] -- "1 credit(n).await" --> C["credit"]
+    OP -- "2 build a group, finish (synchronous)" --> B["log buffer"]
+    B -- "3 cut" --> F["flusher task"]
+    F -- "4 stamp, write, fsync" --> S["segment files"]
+    F -- "5 publish the durable LSN" --> W["wait_durable(lsn)"]
+    M["segment task"] -- "creates and removes segments" --> S
+    M -- "headroom" --> C
+```
+
+| Module | I/O | Contents |
+| --- | --- | --- |
+| `buffer` | no | positions, placing a group, segment-end fillers, cutting a batch, stamping |
+| `credit` | no | the space rules and the queue of requests |
+| `files` | yes | create a segment, write all of a buffer, list, remove |
+| `open` | yes | create a log, opening steps 1 to 7, the second read |
+| `writer` | yes | `Wal<E>`: the flusher task, the segment task, waiting, stopping |
+
+#### Interface
+
+```rust
+create(&env, log_id).await?;                     // segment 1; `wal/` exists (step 4 makes it)
+let opening = Opening::start(&env, config, anchor, k, &mut analysis).await?; // steps 1 to 7
+opening.end();                                   // E, for "page_lsn above the end of the log"
+opening.durable();                               // for page writes during redo
+let mut replay = opening.replay();               // the second read
+while let Some(groups) = replay.next().await? {} // one segment's groups; redo awaits in between
+let wal = opening.into_wal();                    // only now can anything be appended
+
+let credit = wal.credit(max_bytes).await?;
+let mut group = wal.begin(credit)?;              // an error here has changed nothing
+let first = group.append(header, &body)?;        // index of the record in the group
+let ends = group.finish();                       // ends[first]: normal end, the `page_lsn`
+wal.wait_durable(ends.last()).await?;            // acknowledged
+
+let r = wal.insert_position();                   // R
+let m = wal.checkpoint(|| body).await?;          // durable: its end M and its own checksum C
+wal.remove_below(k).await?;                      // after the manifest is durable
+wal.durable(); wal.space_short().await; wal.stop(error); wal.close().await;
+```
+
+`config` holds the log's identity, *L* and the memory budget. `max_bytes` counts the records with
+their headers. `create` is called only while no manifest exists; it first removes a `.tmp` file or
+a segment 1 left over from an interrupted creation.
+
+`WalError` is cloneable: stopped (operation, file, cause), closed, disk full (`53100`), out of
+memory (`53200`), request too large, corrupt log (`LogError`).
+
+#### Groups
+
+- **A group is built apart from the log and placed by `finish`**, in one synchronous step that
+  assigns the positions, adds segment-end fillers and sets the group-end flag on the last record.
+  An unfinished group is never in the log buffer, so the flusher cannot see one (the duty from
+  P1-A16), and a group dropped before `finish` leaves no trace there. With several workers (Phase
+  3) the log is locked only while a group is placed, not while page images are copied.
+- Page code does not see LSNs. The buffer manager calls `finish` after its `with_write` closure has
+  returned and sets each `page_lsn` before it releases the latches (amends P1-D4, "Appending").
+  With several workers the decision to log a full image must hold until the group is placed: if a
+  checkpoint took *R* in between, the group is built again. One worker rules this out.
+- There is no `.await` between `begin` and `finish`; otherwise `close` could end the flusher in
+  between, and the group would never become durable.
+- A group without records, or with more bytes than its credit, stops the process (rule C4). A
+  record above 32 KiB is an error of `append`.
+
+#### Flusher
+
+It writes as soon as the buffer holds a group and no batch is in flight. What arrives during a
+write forms the next batch; there is no commit delay and no size threshold.
+
+1. *Cut* (synchronous): add the padding and take the bytes. The batch starts at a block boundary.
+2. For each piece of at most 1 MiB: stamp the records that start in it, each as a whole, copy the
+   piece into an aligned buffer, write. The durable LSN cannot change while the batch is in flight,
+   so every record gets the same one. Stamping by the piece keeps the worker free: 16 MiB at once
+   would hold it for about 1.5 ms.
+3. Fsync every segment touched, publish the durable LSN, wake the waiters up to it.
+
+A short write continues from the last whole 4 KiB block; a write of 0 bytes is an I/O error.
+
+#### Space
+
+*L* is the buffer limit (16 MiB; a parameter, at least 64 KiB). *V* is the reserve, 128 KiB. A
+request for *n* bytes is charged *n* + 4,112 until its group is placed.
+
+*cut_end* is the position at which the log would continue if a batch were cut now. The **headroom**
+*H* is the log space that surely can be used from there: *S* − 4 KiB − 32 KiB for each segment
+ready after the current one, plus what is left of the current one less 32 KiB (not below 0). If the
+segment at *cut_end* does not exist, *H* is 0.
+
+- **Ordinary request:** granted if *H* ≥ *L* + *V*, and its charge, the other outstanding charges
+  and the bytes not yet durable up to *cut_end* are together at most *L*. A charge above *L* is
+  refused as too large (amends P1-A15, "granted alone"); step 8 derives the largest group and sets
+  *L*.
+- **Checkpoint record:** one at a time, outside the queue, granted if *H* less all outstanding
+  charges covers its charge. If it does not fit, it waits for the charges to be placed and causes
+  one attempt to create a segment; if *H* alone does not cover it after that attempt failed for
+  lack of space, it fails with `53100`, and a shutdown goes on without a checkpoint. Its body is at
+  most 8 KiB, and the closure builds it at the moment it is placed, so that its fields are current
+  (P1-D6).
+- **Why it holds:** placing a group moves *cut_end* by at most its charge, besides the fillers that
+  *H* already leaves out; cutting does not move it. Ordinary charges are at most *L*, so *H* less
+  all charges never falls below what the reserve still owes to checkpoints. A property test
+  compares this with a model that really places and cuts.
+- *L* bounds the buffer softly: segment-end fillers are not charged.
+- The queue is first in, first out, so a large request is not overtaken. It is looked at again
+  after every publication, return, new segment, removal and failure. Dropping a waiting future,
+  also one already granted but not polled, returns everything.
+- **Rule for callers:** credit is the last thing taken before the synchronous part (P1-D7). Nobody
+  awaits `credit` or `checkpoint` while holding credit; that could deadlock.
+- The memory for the group and for its place in the log buffer is reserved from the budget at the
+  grant, up to the highest need so far. If that fails, the request fails with `53200`.
+
+#### Segments
+
+One task does all creations and removals, one at a time, so that a dropped `remove_below` or
+`credit` future never drops an operation that must complete.
+
+- It keeps *H* ≥ *L* + *V* after the current segment is full: ⌈(*L* + *V*) / usable size⌉ spare
+  segments, one in real databases. The segment at *cut_end* comes first if it is missing.
+- **Disk full** (`NoSpace` before the rename): the `.tmp` file is closed and removed, the log is
+  marked full, and every ordinary request that waits for log space fails with `53100`. The mark is
+  cleared by a removal, or by the next request, which causes one new attempt. Every other error
+  stops the log.
+- Removal goes from the lowest number up, closes the file first (an open file keeps its space), and
+  ends with one `sync_dir`.
+- **The reserve** pays for what frees space. Segments go only below the *older* manifest copy's
+  redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
+  credit.
+- `space_short()` resolves, also right after opening, when the log is marked full *and* a whole
+  segment lies below the one at *cut_end*. Step 6 then takes checkpoints until none is left. If the
+  log has nothing to free, because something else filled the disk, no checkpoint is taken for space
+  and the reserve is kept.
+- A process that crashes in every round between its checkpoint record and the manifest uses up to
+  16 KiB a round, so the reserve covers 8 such rounds, or about 30 openings alone. After that,
+  opening fails with `53100` until space is freed on the disk.
+
+#### Stopping and closing
+
+- The first error is kept, from the log itself or from `stop` (a page-file error, P1-D4). After it
+  no I/O is started, operations in flight are awaited, and nothing more is published. All calls
+  return it, except `wait_durable` for a position that is already durable.
+- `close` refuses new credit and `begin`, fails waiting requests, writes what is in the buffer
+  (unless stopped), waits for both tasks and closes the files. **A log may be opened again only
+  after `close` has returned**, also after an error: an old write that lands later would destroy
+  new data.
+- Across processes the same holds for I/O that the kernel finishes after a process was killed. The
+  opener requires that it is over. Step 4 has to ensure it, for the page file too. Candidate: an
+  `flock`ed file registered in every ring, so that the lock lives as long as the ring's requests.
+  It must be proven with `kill -9` over a delayed block device.
+
+#### Opening
+
+1. Remove `.tmp` files, sync `wal/`, read from *R* on and call `analysis` for each complete group.
+   It may only collect: a later segment can still prove corruption.
+2. After the reader's `finish`: rewrite and fsync (step 6 of `wal.md`).
+3. Remove the segments below *K*. Not earlier, to keep the files if the log is corrupt; not later,
+   because the next step may need their space.
+4. Create the segment that *E* starts, if it does not exist.
+5. Write and fsync the open record.
+
+- Steps 2 and 5 write the bytes that were verified, not bytes read a second time, which could
+  differ. So the reader gets `progress() -> LogEnd`: the end and the claim that `finish` would use
+  if the log ended here, so without claims of an incomplete group, and the opener keeps everything
+  from the block of the larger of claim and *M* on.
+- The memory is reserved from the budget: one segment, plus the bytes kept, plus the reader's copy
+  of an open group. The last two are each about one batch, at most *L* in a healthy log.
+- `replay` reads from *R* again, with the open record as the anchor, so it fails if the second read
+  differs from the first. Nothing can be appended before `into_wal`.
+- Existing segments after *E* are reused as they are (`wal.md`, Opening).
+- `start` closes its files if it fails; `Opening::close` does so after a failed `replay`.
+- These futures must be awaited to the end, like the disk operations they contain.
+
+#### Format additions
+
+There is no data yet, so the version stays 1. `rm` 0 gets `kind` 2, *checkpoint*: a group of its
+own (`flags` exactly 1), with a body of at most 8 KiB that step 6 specifies. Anything else, or a
+checkpoint inside a group, is corruption; `append` refuses `rm` 0. Format 0 becomes corruption
+(P1-A16).
+
+#### Verification
+
+- **`SimEnv::kill`:** like `crash`, but names, completed writes and whatever is pending stay. Each
+  sector of a write in flight, and each name change in flight, is applied or not. It clears a crash
+  point that was reached, so a process can die in the middle of an I/O. A later `crash` can still
+  lose what was pending. Name changes are therefore registered while in flight. The operation that
+  reaches a crash point is itself never in flight, so scenarios also kill and crash at a random
+  virtual time.
+- **Scenario `wal`:** several tasks append groups of random sizes to 128 KiB segments with a small
+  *L*, wait, take checkpoints and remove segments; the manifest is a value of the model. Rounds end
+  in a crash, a kill, an error or `close`, some with several openings in a row or with a capacity
+  limit. The groups found must be a prefix of those appended, byte for byte, with every
+  acknowledged one; after a successful opening all groups found count as acknowledged. On a disk
+  that was full, writes must work again after the model frees space through checkpoints.
+- **Fault oracle:** accepting *any* prefix after a fault in the WAL, as P1-D12's table does now,
+  could hide a broken look-ahead. The scenario keeps the bytes of every batch, open records
+  included, and judges by what the disk holds before each opening. Let *d* be the first sector from
+  *M* on whose acknowledged bytes differ.
+  - Every group wholly below *d* must be found.
+  - Groups from *d* on may be missing silently only if no later batch, that is, one whose claim is
+    above the end found, has an intact record on disk. Otherwise opening must fail with `XX001`.
+  - Every difference must be explained by an injected fault (lost write, bit rot, misdirected
+    write). So `InjectedFault` gets the number of sectors and the place where a misdirected write
+    landed; a fault on a `.tmp` file counts for the `.wal` file.
+- **Deliberate bugs** prove the checker. They are made outside the writer, by an `Env` that
+  swallows chosen fsyncs or rewrites; a false claim is a unit test of `buffer`.
+- **Unit and property tests:** batches that end 0 to 32 bytes before a segment's end, with the next
+  segment missing; groups over three segments; futures dropped before and after the grant; `close`
+  during a write and during a creation; an error while every kind of waiter waits; `buffer` output
+  equal to `testlog`'s.
+
+#### Pull requests
+
+P1-A15's step 3b becomes three: **3b-1** the simulator (kill, where writes land) and the removal of
+the key `wal.segment_size`, without a format or `unsafe`, so without S4; **3b-2** the format
+additions, the reader's accessor, `WalError`, `buffer` and `credit` (S4); **3b-3** `files`, `open`,
+`writer`, the scenario and the oracle (S4).
+
+#### Left for measurement at the gate
+
+- `fsync` against `fdatasync` and `RWF_DSYNC`: segments are zeroed so that a commit changes no
+  metadata, but `fsync` may still write the changed modification time (reopens C 1).
+- Commit latency while a segment is zeroed. Reusing old segments instead needs its own analysis of
+  stale records first.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its
@@ -546,8 +781,8 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
    reference-model checker, the fault oracle and shrinking.
 2. **Page format:** header, verification, file header; `dump-page`; `docs/format/page.md`.
 3. **WAL** (P1-A15): a. the format and its reader: segments, records, atomic groups, chained CRCs,
-   the corruption look-ahead; `dump-wal`; `docs/format/wal.md`. b. the writer: group commit,
-   credit, segment creation, opening; the simulator's process kill.
+   the corruption look-ahead; `dump-wal`; `docs/format/wal.md`. b. the writer, in three pull
+   requests (P1-A17): group commit, credit, segment creation, opening; the simulator's process kill.
 4. **Manifest and creation;** `docs/format/manifest.md`; config keys for checkpoints.
 5. **Buffer manager** (`unsafe`, S4): `Sync` core, latches, closure API, I/O part.
 6. **Recovery and checkpoints** over a test resource manager (fixed-slot key-value pages),

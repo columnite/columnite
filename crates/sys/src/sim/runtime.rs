@@ -57,6 +57,8 @@ pub enum Tag {
     Crash = 7,
     /// Network operation: (op code, bytes).
     Net = 8,
+    /// Simulated process kill: (io count, 0).
+    Kill = 9,
 }
 
 /// One recorded event: tag and two operands.
@@ -290,7 +292,7 @@ impl Core {
     pub(crate) fn kill_all_tasks(&self) {
         assert!(
             !self.running.get(),
-            "crash() must be called outside the simulation loop"
+            "crash() and kill() must be called outside the simulation loop"
         );
         self.tearing_down.set(true);
         let tasks: Vec<LocalTask> = self.tasks.borrow_mut().take_all();

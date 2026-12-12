@@ -927,9 +927,16 @@ fn lost_write_survives_fsync_but_not_a_crash() {
     assert_eq!(after, vec![0; ALIGN]);
     let inj = e.sim_disk().injected();
     assert_eq!(inj.len(), 1);
-    assert_eq!(inj[0].kind, FaultKind::LostWrite);
-    assert_eq!(inj[0].path.as_deref(), Some("f"));
-    assert_eq!(inj[0].sector, 0);
+    assert_eq!(
+        inj[0],
+        InjectedFault {
+            kind: FaultKind::LostWrite,
+            path: Some("f".into()),
+            sector: 0,
+            sectors: 1,
+            landed: None,
+        }
+    );
 }
 
 #[test]
@@ -971,8 +978,14 @@ fn misdirected_write_lands_elsewhere() {
             assert_ne!(s, 2);
             assert_ne!(intended, vec![9; ALIGN]);
             assert_eq!(
-                e.sim_disk().injected().last().map(|f| (f.kind, f.sector)),
-                Some((FaultKind::MisdirectedWrite, 2))
+                e.sim_disk().injected().pop(),
+                Some(InjectedFault {
+                    kind: FaultKind::MisdirectedWrite,
+                    path: Some("f".into()),
+                    sector: 2,
+                    sectors: 1,
+                    landed: Some(s),
+                })
             );
             seen = true;
         }
@@ -1337,4 +1350,254 @@ fn zero_length_writes_are_never_misdirected() {
     })
     .unwrap();
     assert!(e.sim_disk().injected().is_empty());
+}
+
+// ---- process kill -------------------------------------------------------------
+
+/// Completed but unsynced data and names survive a kill; a later crash may
+/// still lose them.
+#[test]
+fn kill_keeps_the_page_cache() {
+    let mut lost = (false, false);
+    for seed in 0..60 {
+        let e = env(seed);
+        let e2 = e.clone();
+        let old = e
+            .block_on(async move {
+                let d = e2.disk();
+                let f = d.create("f").await.unwrap();
+                d.sync_dir("").await.unwrap();
+                d.write_at(f, 0, sector(1)).await.0.unwrap();
+                d.fsync(f).await.unwrap();
+                d.write_at(f, 0, sector(2)).await.0.unwrap();
+                d.create("g").await.unwrap();
+                f
+            })
+            .unwrap();
+        e.kill();
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            assert_eq!(d.len(old).await, Err(SysError::BadHandle));
+            assert_eq!(d.list("").await.unwrap(), ["f", "g"]);
+            let f = d.open("f").await.unwrap();
+            assert_eq!(read_sector(d, f, 0).await.1, vec![2; ALIGN]);
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let (data, names) = e
+            .block_on(async move {
+                let d = e2.disk();
+                let f = d.open("f").await.unwrap();
+                (
+                    read_sector(d, f, 0).await.1[0],
+                    d.list("").await.unwrap().len(),
+                )
+            })
+            .unwrap();
+        assert!(data == 1 || data == 2);
+        lost.0 |= data == 1;
+        lost.1 |= names == 1;
+    }
+    assert_eq!(lost, (true, true));
+}
+
+/// A fsync after the kill makes the surviving data durable: what the
+/// opening of the log relies on.
+#[test]
+fn fsync_after_a_kill_covers_the_dead_process_writes() {
+    for seed in 0..60 {
+        let e = env(seed);
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.create("f").await.unwrap();
+            d.write_at(f, 0, sector(3)).await.0.unwrap();
+        })
+        .unwrap();
+        e.kill();
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.open("f").await.unwrap();
+            d.fsync(f).await.unwrap();
+            d.sync_dir("").await.unwrap();
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.open("f").await.unwrap();
+            assert_eq!(read_sector(d, f, 0).await.1, vec![3; ALIGN]);
+        })
+        .unwrap();
+    }
+}
+
+/// Runs `op` in its own task, stops the machine while it is in flight, and
+/// applies `end`.
+fn cut_off<F, Fut>(e: &SimEnv, end: fn(&SimEnv), op: F)
+where
+    F: FnOnce(SimEnv) -> Fut + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    let e2 = e.clone();
+    e.block_on(async move {
+        let before = e2.sim_disk().io_count();
+        let op = e2.spawn(op(e2.clone()));
+        while e2.sim_disk().io_count() == before {
+            e2.sleep(Duration::from_nanos(1)).await;
+        }
+        assert!(!op.is_finished(), "the operation must still be in flight");
+        std::mem::forget(op);
+    })
+    .unwrap();
+    end(e);
+}
+
+#[test]
+fn kill_applies_any_part_of_a_write_in_flight() {
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..200 {
+        let e = env(seed);
+        let e2 = e.clone();
+        e.block_on(async move {
+            e2.disk().create("f").await.unwrap();
+        })
+        .unwrap();
+        cut_off(&e, SimEnv::kill, |e| async move {
+            let f = e.disk().open("f").await.unwrap();
+            let buf = AlignedBuf::from_slice(&[5; 2 * ALIGN]);
+            let _ = e.disk().write_at(f, 0, buf).await;
+        });
+        let e2 = e.clone();
+        let state = e
+            .block_on(async move {
+                let d = e2.disk();
+                let f = d.open("f").await.unwrap();
+                let len = d.len(f).await.unwrap();
+                let first = |b: Vec<u8>| b.first().copied();
+                // No operation is in flight any more: this must not panic
+                // for an overlap.
+                let state = (
+                    first(read_sector(d, f, 0).await.1),
+                    first(read_sector(d, f, 1).await.1),
+                );
+                assert_eq!(
+                    len,
+                    ALIGN as u64 * (u64::from(state.0.is_some()) + u64::from(state.1.is_some()))
+                );
+                d.write_at(f, 0, sector(6)).await.0.unwrap();
+                state
+            })
+            .unwrap();
+        seen.insert(state);
+    }
+    // Nothing, the first sector, the second (the first is then a hole), both.
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        [
+            (None, None),
+            (Some(0), Some(5)),
+            (Some(5), None),
+            (Some(5), Some(5))
+        ]
+    );
+}
+
+#[test]
+fn name_changes_in_flight_are_applied_or_not() {
+    for end in [SimEnv::kill, SimEnv::crash] {
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..300 {
+            let e = env(seed);
+            let e2 = e.clone();
+            e.block_on(async move {
+                let d = e2.disk();
+                d.create("a").await.unwrap();
+                d.create("b").await.unwrap();
+                d.sync_dir("").await.unwrap();
+            })
+            .unwrap();
+            cut_off(&e, end, move |e| async move {
+                let _ = match seed % 3 {
+                    0 => e.disk().create("c").await.map(|_| ()),
+                    1 => e.disk().remove("a").await,
+                    _ => e.disk().rename("a", "b").await,
+                };
+            });
+            let e2 = e.clone();
+            let names = e
+                .block_on(async move { e2.disk().list("").await.unwrap().concat() })
+                .unwrap();
+            seen.insert((seed % 3, names));
+        }
+        let seen: Vec<_> = seen.iter().map(|(k, n)| (*k, n.as_str())).collect();
+        assert_eq!(
+            seen,
+            [
+                (0, "ab"),
+                (0, "abc"),
+                (1, "ab"),
+                (1, "b"),
+                (2, "ab"),
+                (2, "b")
+            ]
+        );
+    }
+}
+
+/// A name change whose future was dropped, or that has completed, is not
+/// applied again by a kill.
+#[test]
+fn finished_and_cancelled_name_changes_are_settled() {
+    for seed in 0..50 {
+        let e = env(seed);
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            d.create("a").await.unwrap();
+            d.rename("a", "b").await.unwrap();
+            d.create("a").await.unwrap();
+            let mut cancelled = Box::pin(d.remove("a"));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        })
+        .unwrap();
+        e.kill();
+        let e2 = e.clone();
+        e.block_on(async move {
+            assert_eq!(e2.disk().list("").await.unwrap(), ["a", "b"]);
+        })
+        .unwrap();
+    }
+}
+
+/// A kill uses up a crash point that was reached, and keeps one that was not.
+#[test]
+fn kill_clears_only_a_reached_crash_point() {
+    let faults = DiskFaults {
+        crash_after_io: Some(2),
+        ..DiskFaults::default()
+    };
+    let e = env_with(1, faults.clone());
+    e.kill();
+    assert_eq!(e.sim_disk().faults(), faults);
+    let e2 = e.clone();
+    e.block_on(async move {
+        e2.disk().create("a").await.unwrap();
+        assert_eq!(e2.disk().create("b").await, Err(SysError::Crashed));
+    })
+    .unwrap();
+    assert!(e.sim_disk().has_crashed());
+    e.kill();
+    assert!(!e.sim_disk().has_crashed());
+    let e2 = e.clone();
+    e.block_on(async move {
+        assert_eq!(e2.disk().list("").await.unwrap(), ["a"]);
+        e2.disk().create("b").await.unwrap();
+    })
+    .unwrap();
 }
