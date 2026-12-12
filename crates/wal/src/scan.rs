@@ -1426,4 +1426,34 @@ mod tests {
             kept.peak
         );
     }
+
+    /// The same two batches, of records that leave long fillers at the
+    /// segment ends. The bytes kept are two batches and those fillers.
+    #[test]
+    fn s4_bytes_kept_with_long_fillers() {
+        let limit = 1usize << 20;
+        let start = SMALL.segment_start(1).unwrap();
+        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+        let mut files = Vec::new();
+        for _ in 0..2 {
+            let most = limit - crate::buffer::MAX_PADDING;
+            let mut group = crate::buffer::Group::new(most);
+            for _ in 0..most / MAX_RECORD {
+                group
+                    .append(&S4_HEADER, &vec![7; MAX_RECORD - RECORD_HEADER])
+                    .unwrap();
+            }
+            buf.place(group);
+            let mut b = buf.cut().unwrap();
+            s4_write(&mut files, LOG, &mut b);
+            buf.complete(b);
+        }
+        let fillers = (files.len() * MAX_RECORD) as u64;
+        let (_, kept) = s4_open(LOG, Anchor::new_log(start), &files);
+        assert!(
+            (limit as u64 * 2..=limit as u64 * 2 + fillers).contains(&kept.peak),
+            "kept {} of L = {limit}",
+            kept.peak
+        );
+    }
 }

@@ -686,9 +686,9 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   log has nothing to free, because something else filled the disk, no checkpoint is taken for space
   and the reserve is kept.
 - A process that crashes in every round between its checkpoint record and the manifest uses up to
-  16 KiB a round, so the reserve covers 7 such rounds, or 29 openings, before the two checkpoints
-  that free space. Once the log space is used up, opening fails with `53100` until space is freed on
-  the disk.
+  16 KiB a round, so the reserve covers at least 7 such rounds, or 29 openings, before the two
+  checkpoints that free space (6 or 26 if a checkpoint beside the last ordinary request used it
+  too). Once the log space is used up, opening fails with `53100` until space is freed on the disk.
 
 #### Stopping and closing
 
@@ -721,8 +721,10 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   read while the chain of records goes on, otherwise the end of the log. So a group that crosses
   segments stays whole, and spare segments after the end cost no memory.
 - The memory is reserved from the budget: one segment, plus the bytes kept, plus the reader's copy
-  of an open group. In a healthy log the bytes kept are up to 2 *L*, because the claim of the last
-  batch counts only once its first group is complete, and the reader's copy is up to *L*.
+  of an open group. In a healthy log the bytes kept are up to 2 *L* plus the segment-end fillers,
+  because the claim of the last batch counts only once its first group is complete, and the
+  reader's copy is up to *L*. The opener reserves for the bytes that it really keeps, not by this
+  estimate: with the small segments of the tests the fillers add much.
 - `replay` reads from *R* again, with the open record as the anchor, so it fails if the second read
   differs from the first. Nothing can be appended before `into_wal`.
 - Existing segments after *E* are reused as they are (`wal.md`, Opening).

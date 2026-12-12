@@ -1662,31 +1662,164 @@ mod tests {
         );
     }
 
-    /// P1-A17: with exactly the reserve left, 7 rounds of a checkpoint that
-    /// frees nothing and an opening fit before the two that free space, or
-    /// 29 openings.
-    #[test]
-    fn s4_what_the_reserve_covers() {
-        let g = Geometry::new(1 << 20).unwrap();
-        let data = g.data_len();
-        let at = 2 * data - MAX_RECORD as u64 - RESERVE;
-        let fits = |blocks: u64| {
-            let mut at = at + blocks * 4096;
-            (0..2).all(|_| {
-                let mut c = Credit::new(g, MIN_LIMIT);
-                let t = c.request_checkpoint();
-                c.creation_failed();
-                let space = Space {
-                    headroom: headroom(g, Lsn::new(at), 1),
-                    undurable: 0,
-                };
-                settle(&mut c, space);
-                at += 3 * 4096;
-                matches!(poll(&mut c, t), Poll::Ready(Ok(_)))
-            })
+    /// Writes a checkpoint or an open record as a batch, if all its
+    /// segments exist.
+    fn s4_batch(buf: &mut LogBuffer, checkpoint: bool, ready: u64) {
+        let group = if checkpoint {
+            Group::checkpoint(&[1; MAX_CHECKPOINT]).unwrap()
+        } else {
+            let mut g = Group::new(32);
+            let header = RecordHeader {
+                rm: 1,
+                ..RecordHeader::OPEN
+            };
+            g.append(&header, &[0; 8]).unwrap();
+            g
         };
-        assert_eq!(headroom(g, Lsn::new(at), 1), RESERVE);
-        assert!(fits(7 * 4) && !fits(8 * 4));
-        assert!(fits(29) && !fits(30));
+        buf.place(group);
+        let mut b = buf.cut().unwrap();
+        while let Some(p) = b.next_piece() {
+            assert!(p.segment <= ready, "segment {} is missing", p.segment);
+        }
+        buf.complete(b);
+    }
+
+    /// The numbers of P1-A17 with the real buffer: from exactly the reserve,
+    /// `beside` checkpoints that free nothing, crash rounds, openings, then
+    /// the two checkpoints.
+    fn s4_covers(kib: u32, beside: usize, rounds: usize, openings: usize) -> bool {
+        let g = s4_geometry(kib);
+        let log = crate::segment::LogId { geometry: g, ..LOG };
+        // The last position with exactly the reserve, if there is one.
+        let ready = 1 + RESERVE.div_ceil(usable(g));
+        let mut at = g.segment_start(1).unwrap();
+        while headroom(g, at, ready) > RESERVE {
+            at = g.normalize(Lsn::new(at.get() + 4096));
+        }
+        assert_eq!(headroom(g, at, ready), RESERVE);
+        let mut buf = LogBuffer::new(&log, at, 0);
+        let checkpoint = |buf: &mut LogBuffer| {
+            let mut c = Credit::new(g, MIN_LIMIT);
+            let t = c.request_checkpoint();
+            c.creation_failed();
+            let space = Space {
+                headroom: headroom(g, buf.cut_end(), ready),
+                undurable: 0,
+            };
+            settle(&mut c, space);
+            let ok = matches!(poll(&mut c, t), Poll::Ready(Ok(_)));
+            if ok {
+                s4_batch(buf, true, ready);
+            }
+            ok
+        };
+        (0..beside).all(|_| checkpoint(&mut buf))
+            && (0..rounds).all(|_| {
+                s4_batch(&mut buf, false, ready);
+                checkpoint(&mut buf)
+            })
+            && {
+                (0..openings).for_each(|_| s4_batch(&mut buf, false, ready));
+                (0..2).all(|_| checkpoint(&mut buf))
+            }
+    }
+
+    #[test]
+    fn s4_the_reserve_in_rounds() {
+        for kib in [128, 132, 160, 224, 1024, 64 << 10] {
+            // After the last crash the log is opened once more.
+            assert!(s4_covers(kib, 0, 7, 1), "{kib}: 7 rounds");
+            assert!(s4_covers(kib, 0, 0, 29), "{kib}: 29 openings");
+            // In one segment that is all. With several, openings can also use
+            // the 32 KiB at each end that the headroom leaves out.
+            if usable(s4_geometry(kib)) >= RESERVE {
+                assert!(!s4_covers(kib, 0, 8, 1) && !s4_covers(kib, 0, 0, 30));
+            }
+            // With a checkpoint beside the last ordinary request.
+            assert!(s4_covers(kib, 1, 6, 1) && s4_covers(kib, 1, 0, 26), "{kib}");
+        }
+    }
+
+    /// The reserve with limits up to the largest. The ordinary group is only
+    /// computed, with records that waste as much as possible.
+    #[test]
+    fn s4_the_reserve_with_large_limits() {
+        for kib in [128, 132, 224, 1024, 64 << 10, 1 << 20] {
+            for limit in [64 << 20, (256 << 20) + 5, MAX_LIMIT] {
+                for len in [MAX_RECORD as u64, MAX_RECORD as u64 - 8, 24_576, 16_392] {
+                    let g = s4_geometry(kib);
+                    let mut c = Credit::new(g, limit);
+                    let start = g.segment_start(1).unwrap();
+                    let ready = 1 + c.floor().div_ceil(usable(g));
+                    assert!(!c.wants_segment(start, ready) && c.wants_segment(start, ready - 1));
+                    let mut at = start;
+                    loop {
+                        let next = g.normalize(Lsn::new(at.get() + 4096));
+                        if headroom(g, next, ready) < c.floor() {
+                            break;
+                        }
+                        at = next;
+                    }
+                    let most = usize::try_from(limit).unwrap() - MAX_PADDING;
+                    let t = c.request(most).unwrap();
+                    let space = Space {
+                        headroom: headroom(g, at, ready),
+                        undurable: 0,
+                    };
+                    settle(&mut c, space);
+                    assert_eq!(poll(&mut c, t), Poll::Ready(Ok(limit)));
+                    let mut left = most as u64 / 8 * 8;
+                    while left >= 24 {
+                        let n = if left < len + 24 && left > MAX_RECORD as u64 {
+                            left / 16 * 8
+                        } else {
+                            left.min(len)
+                        };
+                        let room = g.data_len() - at.get() % g.data_len();
+                        let skip = if n > room { room } else { 0 };
+                        at = g.normalize(Lsn::new(at.get() + skip + n));
+                        left -= n;
+                    }
+                    let used = at.get() % g.data_len() % 4096;
+                    if used > 0 {
+                        let pad = 4096 - used;
+                        let pad = if pad < 24 { pad + 4096 } else { pad };
+                        at = g.normalize(Lsn::new(at.get() + pad));
+                    }
+                    let h = headroom(g, at, ready);
+                    assert!(h >= RESERVE, "{kib} KiB, limit {limit}, records {len}: {h}");
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        /// Any limit and size, a disk with any room: once ordinary requests
+        /// are refused, 25 openings and then two checkpoints fit, except in
+        /// a log below 168 KiB that has only its first segment.
+        #[test]
+        fn s4_the_one_exception(
+            blocks in 32u32..300,
+            limit in prop_oneof![MIN_LIMIT..(400 << 10), Just(4u64 << 20), Just(MAX_LIMIT)],
+            room in 0u64..9,
+            sizes in proptest::collection::vec(0usize..61_425, 1..6),
+            before in 0usize..26,
+        ) {
+            let mut m = S4Model::new(Geometry::new(blocks * 4096).unwrap(), limit, room);
+            prop_assert!(m.reopen());
+            for n in sizes.iter().cycle() {
+                if m.refused > 0 { break; }
+                if *n != CHECKPOINT_BYTES { m.request(*n); m.drain(); }
+            }
+            let only_first = m.ready == 1 && blocks < 42;
+            if only_first && before > usize::try_from(blocks).unwrap() - 17 { return Ok(()); }
+            m.refused = 0;
+            for _ in 0..before { prop_assert!(m.reopen()); }
+            for _ in 0..2 { m.request(CHECKPOINT_BYTES); m.drain(); }
+            prop_assert_eq!(m.refused, 0);
+            if !only_first { for _ in before..25 { prop_assert!(m.reopen()); } }
+        }
     }
 }
