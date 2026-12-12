@@ -568,24 +568,24 @@ flowchart LR
 #### Interface
 
 ```rust
-create(&env, log_id).await?;                     // segment 1; `wal/` exists (step 4 makes it)
-let opening = Opening::start(&env, config, anchor, k, &mut analysis).await?; // steps 1 to 7
+create(&env, log_id, &budget).await?;            // segment 1; `wal/` exists (step 4 makes it)
+let opening = Opening::start(env, config, anchor, k, &mut analysis).await?; // steps 1 to 7
 opening.end();                                   // E, for "page_lsn above the end of the log"
 opening.durable();                               // for page writes during redo
-let mut replay = opening.replay();               // the second read
+let mut replay = opening.replay()?;              // the second read
 while let Some(groups) = replay.next().await? {} // one segment's groups; redo awaits in between
 let wal = opening.into_wal();                    // only now can anything be appended
 
 let credit = wal.credit(max_bytes).await?;
 let mut group = wal.begin(credit)?;              // an error here has changed nothing
 let first = group.append(header, &body)?;        // index of the record in the group
-let ends = group.finish();                       // ends[first]: normal end, the `page_lsn`
+let ends = group.finish();                       // ends.of(first): normal end, the `page_lsn`
 wal.wait_durable(ends.last()).await?;            // acknowledged
 
 let r = wal.insert_position();                   // R
 let m = wal.checkpoint(|| body).await?;          // durable: its end M and its own checksum C
 wal.remove_below(k).await?;                      // after the manifest is durable
-wal.durable(); wal.space_short().await; wal.stop(error); wal.close().await;
+wal.durable(); wal.space_short().await?; wal.stop(operation, file, cause); wal.close().await?;
 ```
 
 `config` holds the log's identity, *L* and the memory budget. `max_bytes` counts the records with
@@ -655,6 +655,8 @@ segment at *cut_end* does not exist, *H* is 0.
   also one already granted but not polled, returns everything.
 - **Rule for callers:** credit is the last thing taken before the synchronous part (P1-D7). Nobody
   awaits `credit` or `checkpoint` while holding credit; that could deadlock.
+- An open log keeps 2 MiB reserved for its I/O: a piece of a batch, and the zeros of a new segment.
+  `close` gives all memory back.
 - The memory for the group and for its place in the log buffer is reserved from the budget at the
   grant, up to the highest need so far. If that fails, the request fails with `53200`.
 
@@ -671,8 +673,9 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   comes, clears the mark and causes one new attempt first. A removal clears the mark too. Every
   other error stops the log. If no segment number is left (positions are 64 bits), that counts as a
   full disk as well.
-- Removal goes from the lowest number up, closes the file first (an open file keeps its space), and
-  ends with one `sync_dir`.
+- Removal never touches the last existing segment, whatever position it is given. It goes from the
+  lowest number up, closes the file first (an open file keeps its space), and ends with one
+  `sync_dir`.
 - **The reserve** pays for what frees space. Segments go only below the *older* manifest copy's
   redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
   credit. The reserve exists once an ordinary request was granted. Before that, if the disk fills
@@ -693,7 +696,8 @@ One task does all creations and removals, one at a time, so that a dropped `remo
 #### Stopping and closing
 
 - The first error is kept, from the log itself or from `stop` (a page-file error, P1-D4). After it
-  no I/O is started, operations in flight are awaited, and nothing more is published. All calls
+  no I/O of the flusher is started, operations in flight are awaited, and nothing more is
+  published. A creation or removal of segments that has begun is finished. All calls
   return it, except `wait_durable` for a position that is already durable.
 - `close` refuses new credit and `begin`, fails waiting requests, writes what is in the buffer
   (unless stopped), waits for both tasks and closes the files. **A log may be opened again only
@@ -715,18 +719,22 @@ One task does all creations and removals, one at a time, so that a dropped `remo
 5. Write and fsync the open record.
 
 - Steps 2 and 5 write the bytes that were verified, not bytes read a second time, which could
-  differ. So the reader gets `progress() -> LogEnd`: the end and the claim that `finish` would use
+  differ. (Bytes before *R* in the first block kept are not verified; only the older manifest copy
+  needs them, and it would find a wrong read by the checksums.) So the reader gets `progress() -> LogEnd`: the end and the claim that `finish` would use
   if the log ended here, so without claims of an incomplete group. The opener keeps everything
   from the block of the larger of claim and *M* up to `keep_until()`: the end of the segment just
   read while the chain of records goes on, otherwise the end of the log. So a group that crosses
   segments stays whole, and spare segments after the end cost no memory.
 - The memory is reserved from the budget: one segment, plus the bytes kept, plus the reader's copy
-  of an open group. In a healthy log the bytes kept are up to 2 *L* plus the segment-end fillers,
+  of an open group. The reader copies what a group has in a segment only when the group goes on in
+  the next one, in one step whose size is known, so it is reserved first. In a healthy log the bytes kept are up to 2 *L* plus the segment-end fillers,
   because the claim of the last batch counts only once its first group is complete, and the
   reader's copy is up to *L*. The opener reserves for the bytes that it really keeps, not by this
   estimate: with the small segments of the tests the fillers add much.
 - `replay` reads from *R* again, with the open record as the anchor, so it fails if the second read
-  differs from the first. Nothing can be appended before `into_wal`.
+  differs from the first. It reports the groups up to *E*, the same as the first read: not the open
+  record just written, nor anything that might follow it.
+  Every error ends it for good. Nothing can be appended before `into_wal`.
 - Existing segments after *E* are reused as they are (`wal.md`, Opening).
 - `start` closes its files if it fails; `Opening::close` does so after a failed `replay`.
 - These futures must be awaited to the end, like the disk operations they contain.
@@ -752,16 +760,20 @@ checkpoint inside a group, is corruption; `append` refuses `rm` 0. Format 0 beco
   limit. The groups found must be a prefix of those appended, byte for byte, with every
   acknowledged one; after a successful opening all groups found count as acknowledged. On a disk
   that was full, writes must work again after the model frees space through checkpoints.
+  Some openings use the older manifest copy, as if the newer one were unreadable.
 - **Fault oracle:** accepting *any* prefix after a fault in the WAL, as P1-D12's table does now,
   could hide a broken look-ahead. The scenario keeps the bytes of every batch, open records
   included, and judges by what the disk holds before each opening. Let *d* be the first sector from
   *M* on whose acknowledged bytes differ.
   - Every group wholly below *d* must be found.
-  - Groups from *d* on may be missing silently only if no later batch, that is, one whose claim is
-    above the end found, has an intact record on disk. Otherwise opening must fail with `XX001`.
+  - Groups from *d* on may be missing silently only if no intact record on disk, of whatever age,
+    claims more than the end found. Otherwise opening must fail with `XX001`. Without damage below
+    the durable position it may do so only if an earlier loss was silent.
   - Every difference must be explained by an injected fault (lost write, bit rot, misdirected
     write). So `InjectedFault` gets the number of sectors and the place where a misdirected write
     landed; a fault on a `.tmp` file counts for the `.wal` file.
+  - An opening that fails after it has cut the log at *d* may have overwritten what was behind. A
+    silent loss that the rules above allow therefore counts from that opening on.
 - **Deliberate bugs** prove the checker. They are made outside the writer, by an `Env` that
   swallows chosen fsyncs or rewrites; a false claim is a unit test of `buffer`.
 - **Unit and property tests:** batches that end 0 to 32 bytes before a segment's end, with the next

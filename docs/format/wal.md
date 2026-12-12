@@ -1,7 +1,6 @@
 # Write-ahead log format, version 1
 
-Status: the format, its reader and the writer's log buffer are implemented in `columnite_wal`; the
-writer's I/O is not yet. Decided in [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1,
+Status: the format, its reader and the writer are implemented in `columnite_wal`. Decided in [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1,
 P1-D4, P1-D6, P1-A15 and P1-A17. Every integer is
 little-endian; checksums are CRC32C (see the [README](README.md)).
 
@@ -215,6 +214,8 @@ and the open record of an earlier, interrupted opening could follow it.
 | a segment of another database, or in the wrong place | corruption |
 | damage after *M* in the last durable batch, or loss of the newest segment files after *M* | **not told apart from a torn tail**: acknowledged operations are lost silently |
 
-The last row is the known limit of the design. A checkpoint at clean shutdown, and one when the
+The last row is the known limit of the design. Such a loss may still show later: a crash can bring
+back older sectors with records that claim more, and from then on the log is refused as corrupt.
+A checkpoint at clean shutdown, and one when the
 database becomes idle, keep *M* at the end of the log, so that the gap exists only while the
 database is being written to (P1-D6).

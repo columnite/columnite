@@ -1,0 +1,1976 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Appending to a log (P1-A17, Flusher, Segments, Stopping and closing).
+//!
+//! Two tasks do all I/O: the flusher writes batches one at a time, the
+//! segment task creates and removes segments. Everything else changes the
+//! shared state in synchronous steps. [`State::update`] follows every change
+//! and wakes whoever can go on, so no other place has to know who waits.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::future::poll_fn;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+use columnite_base::id::Lsn;
+use columnite_base::memory::MemoryReservation;
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
+
+pub use crate::buffer::CheckpointEnd;
+use crate::buffer::{Batch, Group, LogBuffer, PIECE};
+use crate::credit::{CHECKPOINT_BYTES, Credit, Space, Ticket, headroom};
+use crate::error::WalError;
+use crate::files::{create_segment, failed, path, remove_segments};
+use crate::open::{Config, Segments, close_all, io_memory, write_batch};
+use crate::record::RecordHeader;
+use crate::segment::Geometry;
+
+/// How far the log is closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    Open,
+    /// Nothing can be appended any more.
+    Closing,
+    /// The flusher has ended, after [`Wal::close`] or an error: nothing
+    /// becomes durable any more.
+    Flushed,
+    /// The files are closed.
+    Closed,
+}
+
+struct State {
+    geometry: Geometry,
+    buffer: LogBuffer,
+    credit: Credit,
+    segments: Segments,
+    /// For the transfers, and for the records up to the highest need so far.
+    memory: MemoryReservation,
+    /// Why the log stopped.
+    error: Option<WalError>,
+    phase: Phase,
+    /// Segments below this number are to be removed.
+    remove_to: u64,
+    /// Waiters for a durable position, by that position.
+    durable: BTreeMap<(Lsn, u64), Waker>,
+    next_waiter: u64,
+    /// The last checkpoint record that became durable.
+    checkpoint: Option<CheckpointEnd>,
+    /// A call of [`Wal::checkpoint`] is under way.
+    checkpointing: bool,
+    flusher: Option<Waker>,
+    segment_task: Option<Waker>,
+    /// Waiters for a removal.
+    removal: Vec<Waker>,
+    /// Waiters for [`State::space_short`].
+    space: Vec<Waker>,
+    /// Waiters for a [`Wal::close`] under way.
+    closers: Vec<Waker>,
+    /// To be woken when the borrow ends.
+    wake: Vec<Waker>,
+}
+
+impl State {
+    /// The last segment that exists.
+    fn ready(&self) -> u64 {
+        self.segments.last_key_value().map_or(0, |(&n, _)| n)
+    }
+
+    fn oldest(&self) -> u64 {
+        self.segments.first_key_value().map_or(0, |(&n, _)| n)
+    }
+
+    /// Why nothing can be appended, if so.
+    fn refusal(&self) -> Option<WalError> {
+        let closing = (self.phase > Phase::Open).then_some(WalError::Closed);
+        self.error.clone().or(closing)
+    }
+
+    fn check(&self) -> Result<(), WalError> {
+        self.refusal().map_or(Ok(()), Err)
+    }
+
+    fn wants_segment(&self) -> bool {
+        let cut_end = self.buffer.cut_end();
+        self.credit.wants_segment(cut_end, self.ready())
+    }
+
+    fn wants_removal(&self) -> bool {
+        self.oldest() < self.remove_to
+    }
+
+    fn space_short(&self) -> bool {
+        let cut_end = self.buffer.cut_end();
+        self.credit.space_short(cut_end, self.oldest())
+    }
+
+    /// Decides requests and finds out who can go on. To be called after
+    /// every change.
+    fn update(&mut self) {
+        let ending = self.refusal();
+        if let Some(error) = &ending {
+            self.wake.extend(self.credit.refuse_all(error));
+        } else {
+            let space = Space {
+                headroom: headroom(self.geometry, self.buffer.cut_end(), self.ready()),
+                undurable: self.buffer.undurable(),
+            };
+            let memory = &mut self.memory;
+            let io = io_memory(self.geometry);
+            let mut reserve = |bytes: u64| {
+                let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+                let needed = bytes.saturating_add(io);
+                memory.try_grow(needed.saturating_sub(memory.size()))
+            };
+            self.wake.extend(self.credit.settle(space, &mut reserve));
+        }
+        let ending = ending.is_some();
+        if ending || self.buffer.can_cut() {
+            self.wake.extend(self.flusher.take());
+        }
+        if ending || self.wants_segment() || self.wants_removal() {
+            self.wake.extend(self.segment_task.take());
+        }
+        let durable = self.buffer.durable();
+        if self.error.is_some() || self.phase >= Phase::Flushed {
+            self.wake
+                .extend(std::mem::take(&mut self.durable).into_values());
+        } else {
+            let later = self.durable.split_off(&(durable, u64::MAX));
+            let reached = std::mem::replace(&mut self.durable, later);
+            self.wake.extend(reached.into_values());
+        }
+        if ending || !self.wants_removal() {
+            self.wake.append(&mut self.removal);
+        }
+        if ending || self.space_short() {
+            self.wake.append(&mut self.space);
+        }
+    }
+
+    /// Keeps the first error; the log does nothing more.
+    fn stop(&mut self, error: WalError) {
+        self.error.get_or_insert(error);
+    }
+}
+
+struct Inner<E: Env> {
+    env: E,
+    config: Config,
+    state: RefCell<State>,
+    tasks: RefCell<Vec<JoinHandle<()>>>,
+}
+
+/// An open log. Clones are handles of the same log.
+///
+/// It must be closed with [`Wal::close`] before it is opened again: until
+/// then its tasks run, also when the last handle is gone.
+pub struct Wal<E: Env>(Rc<Inner<E>>);
+
+impl<E: Env> Clone for Wal<E> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<E: Env> Wal<E> {
+    /// Looks at the state or changes it in one step. Wakes others only after
+    /// the borrow has ended, because a waker may run anything.
+    fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        let (result, wake) = {
+            let mut state = self.0.state.borrow_mut();
+            let result = f(&mut state);
+            (result, std::mem::take(&mut state.wake))
+        };
+        wake.into_iter().for_each(Waker::wake);
+        result
+    }
+
+    /// Changes the state and lets everyone go on who now can.
+    fn change<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        self.with(|state| {
+            let result = f(state);
+            state.update();
+            result
+        })
+    }
+
+    /// Asks for space for an operation's records, before it changes
+    /// anything. Requests are served in order.
+    ///
+    /// Nobody may wait for anything that another operation must do while
+    /// holding credit, above all not for more credit.
+    ///
+    /// # Arguments
+    /// * `max_bytes` - the most that the records take: the sum of
+    ///   [`RecordHeader::record_len`].
+    ///
+    /// # Errors
+    /// [`WalError::TooLarge`], [`WalError::DiskFull`],
+    /// [`WalError::OutOfMemory`]; [`WalError::Stopped`] or
+    /// [`WalError::Closed`] if nothing can be appended any more.
+    pub async fn credit(&self, max_bytes: usize) -> Result<WalCredit<E>, WalError> {
+        let ticket = self.change(|state| {
+            state.check()?;
+            state.credit.request(max_bytes)
+        })?;
+        let charge = Request::new(self, ticket).await?;
+        Ok(WalCredit {
+            wal: self.clone(),
+            charge,
+            max_bytes,
+        })
+    }
+
+    /// Starts an atomic group of records. There must be no `.await` between
+    /// this and [`WalGroup::finish`].
+    ///
+    /// # Errors
+    /// [`WalError::Stopped`] or [`WalError::Closed`]; nothing has changed.
+    pub fn begin(&self, credit: WalCredit<E>) -> Result<WalGroup<E>, WalError> {
+        self.with(|state| state.check())?;
+        Ok(WalGroup {
+            group: Group::new(credit.max_bytes),
+            credit,
+        })
+    }
+
+    /// Waits until everything below `lsn` is durable.
+    ///
+    /// # Errors
+    /// [`WalError::Stopped`] or [`WalError::Closed`] if it never will be, as
+    /// far as this process knows: after a restart the records may be found.
+    ///
+    /// # Panics
+    /// If nothing was placed there yet.
+    pub async fn wait_durable(&self, lsn: Lsn) -> Result<(), WalError> {
+        let waiter = DurableWaiter {
+            wal: self,
+            key: self.with(|state| {
+                assert!(
+                    lsn <= state.buffer.cut_end(),
+                    "{lsn:?} is not in the WAL yet"
+                );
+                state.next_waiter += 1;
+                (lsn, state.next_waiter)
+            }),
+        };
+        poll_fn(|cx| waiter.poll(cx)).await
+    }
+
+    /// Everything below this position is durable.
+    pub fn durable(&self) -> Lsn {
+        self.with(|state| state.buffer.durable())
+    }
+
+    /// Position of the next group. A checkpoint that starts now takes it as
+    /// its redo LSN.
+    ///
+    /// Whether a group needs full page images depends on the redo LSN. Who
+    /// decides that must finish the group before anybody can call this.
+    pub fn insert_position(&self) -> Lsn {
+        self.with(|state| state.buffer.position())
+    }
+
+    /// Appends a checkpoint record and waits until it is durable.
+    ///
+    /// # Arguments
+    /// * `body` - makes the record's contents, at most
+    ///   [`crate::record::MAX_CHECKPOINT`] bytes, at the moment at which the
+    ///   record gets its position.
+    ///
+    /// # Returns
+    /// Where the record ended, for the manifest.
+    ///
+    /// # Errors
+    /// [`WalError::DiskFull`] if even the reserve is used up, and those of
+    /// [`Wal::credit`].
+    ///
+    /// # Panics
+    /// If another call is under way.
+    pub async fn checkpoint(
+        &self,
+        body: impl FnOnce() -> Vec<u8>,
+    ) -> Result<CheckpointEnd, WalError> {
+        let ticket = self.change(|state| {
+            state.check()?;
+            assert!(!state.checkpointing, "two checkpoints at a time");
+            state.checkpointing = true;
+            Ok(state.credit.request_checkpoint())
+        })?;
+        let _running = Checkpointing(self);
+        let charge = Request::new(self, ticket).await?;
+        let credit = WalCredit {
+            wal: self.clone(),
+            charge,
+            max_bytes: CHECKPOINT_BYTES,
+        };
+        // The log may have stopped since the grant.
+        self.with(|state| state.check())?;
+        let group = Group::checkpoint(&body())?;
+        let end = credit.place(group).last();
+        self.wait_durable(end).await?;
+        let found = self.with(|state| state.checkpoint);
+        match found.filter(|c| c.end == end) {
+            Some(checkpoint) => Ok(checkpoint),
+            None => panic!("the checkpoint record at {end:?} was not reported"),
+        }
+    }
+
+    /// Removes the segments wholly below `lsn`, after no manifest needs them
+    /// any more. The last existing segment always stays. Dropping the future
+    /// does not stop the removal.
+    ///
+    /// # Errors
+    /// [`WalError::Stopped`] or [`WalError::Closed`].
+    pub async fn remove_below(&self, lsn: Lsn) -> Result<(), WalError> {
+        self.change(|state| {
+            state.check()?;
+            // Never the segments that are being written, nor the last one:
+            // the log may go on in a segment that does not exist yet.
+            let lsn = lsn.min(state.buffer.durable());
+            let number = state.geometry.locate(lsn).0.min(state.ready());
+            state.remove_to = state.remove_to.max(number);
+            Ok(())
+        })?;
+        self.wait_until(|state| !state.wants_removal(), |state| &mut state.removal)
+            .await
+    }
+
+    /// Waits until a checkpoint should be taken to free space: the disk is
+    /// full, and there are segments that a checkpoint makes unnecessary.
+    ///
+    /// # Errors
+    /// [`WalError::Stopped`] or [`WalError::Closed`].
+    pub async fn space_short(&self) -> Result<(), WalError> {
+        self.wait_until(State::space_short, |state| &mut state.space)
+            .await
+    }
+
+    /// Waits in `list`, which [`State::update`] wakes when `done` is true.
+    async fn wait_until(
+        &self,
+        done: impl Fn(&State) -> bool,
+        list: impl Fn(&mut State) -> &mut Vec<Waker>,
+    ) -> Result<(), WalError> {
+        poll_fn(|cx| {
+            self.with(|state| {
+                if done(state) {
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(error) = state.refusal() {
+                    return Poll::Ready(Err(error));
+                }
+                enlist(list(state), cx);
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
+    /// Stops the log because the database cannot go on, for example after an
+    /// error of the page file. Nothing more is written or acknowledged; only a
+    /// creation or removal of segments that has begun is finished. Only the
+    /// first error counts.
+    pub fn stop(&self, operation: &'static str, file: &str, cause: SysError) {
+        self.change(|state| state.stop(failed(operation, file)(cause)));
+    }
+
+    /// Writes what was appended, unless the log has stopped, ends the tasks
+    /// and closes the files. Must be awaited to the end. Only afterwards may
+    /// the log be opened again, also after an error.
+    ///
+    /// # Errors
+    /// Why the log stopped. The files are closed nevertheless.
+    pub async fn close(&self) -> Result<(), WalError> {
+        self.change(|state| state.phase = state.phase.max(Phase::Closing));
+        let tasks = std::mem::take(&mut *self.0.tasks.borrow_mut());
+        if tasks.is_empty() {
+            // Another call is at it.
+            poll_fn(|cx| {
+                self.with(|state| {
+                    if state.phase == Phase::Closed {
+                        return Poll::Ready(());
+                    }
+                    enlist(&mut state.closers, cx);
+                    Poll::Pending
+                })
+            })
+            .await;
+        } else {
+            for task in tasks {
+                task.await;
+            }
+            let mut segments = self.with(|state| std::mem::take(&mut state.segments));
+            close_all(self.0.env.disk(), &mut segments).await;
+            self.with(|state| {
+                state.phase = Phase::Closed;
+                state.buffer.release();
+                state.memory.shrink(state.memory.size());
+                state.wake.append(&mut state.closers);
+            });
+        }
+        self.with(|state| state.error.clone().map_or(Ok(()), Err))
+    }
+
+    /// The open file of a segment, if I/O may still be started.
+    fn file(&self, number: u64) -> Result<FileId, WalError> {
+        self.with(|state| {
+            if let Some(error) = &state.error {
+                return Err(error.clone());
+            }
+            match state.segments.get(&number) {
+                Some(Some(file)) => Ok(*file),
+                // Credit is granted only for segments that exist.
+                _ => panic!("WAL segment {number} is not open"),
+            }
+        })
+    }
+
+    /// The next batch, or `None` when the flusher is to end.
+    fn poll_batch(&self, cx: &Context<'_>) -> Poll<Option<Batch>> {
+        self.with(|state| {
+            if state.error.is_some() {
+                return Poll::Ready(None);
+            }
+            if let Some(batch) = state.buffer.cut() {
+                return Poll::Ready(Some(batch));
+            }
+            if state.phase > Phase::Open {
+                return Poll::Ready(None);
+            }
+            state.flusher = Some(cx.waker().clone());
+            Poll::Pending
+        })
+    }
+
+    async fn flush(self) {
+        let disk = self.0.env.disk();
+        let mut io = AlignedBuf::zeroed(PIECE);
+        while let Some(mut batch) = poll_fn(|cx| self.poll_batch(cx)).await {
+            let file = |number| self.file(number);
+            let written = write_batch(disk, &mut batch, &file, &mut io).await;
+            self.change(|state| match written {
+                // After a stop nothing more is acknowledged, even if it is
+                // durable.
+                Ok(()) if state.error.is_none() => {
+                    let checkpoints = state.buffer.complete(batch);
+                    state.checkpoint = checkpoints.last().copied().or(state.checkpoint);
+                }
+                Ok(()) => {}
+                Err(error) => state.stop(error),
+            });
+        }
+        self.change(|state| state.phase = Phase::Flushed);
+    }
+
+    fn poll_segment_work(&self, cx: &Context<'_>) -> Poll<Option<Work>> {
+        self.with(|state| {
+            if state.refusal().is_some() {
+                Poll::Ready(None)
+            } else if state.wants_removal() {
+                let below = state.segments.range_mut(..state.remove_to);
+                Poll::Ready(Some(Work::Remove(
+                    below.map(|(&n, file)| (n, file.take())).collect(),
+                )))
+            } else if state.wants_segment() {
+                Poll::Ready(Some(Work::Create(state.ready() + 1)))
+            } else {
+                state.segment_task = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+    }
+
+    async fn manage_segments(self) {
+        let disk = self.0.env.disk();
+        while let Some(work) = poll_fn(|cx| self.poll_segment_work(cx)).await {
+            match work {
+                Work::Create(number) => {
+                    let created = create_segment(disk, &self.0.config.log, number).await;
+                    self.change(|state| match created {
+                        Ok(file) => {
+                            state.segments.insert(number, Some(file));
+                        }
+                        Err(WalError::DiskFull) => state.credit.creation_failed(),
+                        Err(error) => state.stop(error),
+                    });
+                }
+                Work::Remove(old) => {
+                    let removed = remove(disk, &old).await;
+                    self.change(|state| match removed {
+                        Ok(()) => {
+                            for (number, _) in old {
+                                state.segments.remove(&number);
+                            }
+                            state.credit.space_freed();
+                        }
+                        Err(error) => state.stop(error),
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl<E: Env + Clone + 'static> Wal<E> {
+    /// Starts the two tasks on a log that was opened.
+    pub(crate) fn spawn(
+        env: &E,
+        config: &Config,
+        segments: Segments,
+        buffer: LogBuffer,
+        memory: MemoryReservation,
+    ) -> Self {
+        let geometry = config.log.geometry;
+        let wal = Self(Rc::new(Inner {
+            env: env.clone(),
+            config: config.clone(),
+            state: RefCell::new(State {
+                geometry,
+                buffer,
+                credit: Credit::new(geometry, config.buffer_limit),
+                segments,
+                memory,
+                error: None,
+                phase: Phase::Open,
+                remove_to: 0,
+                durable: BTreeMap::new(),
+                next_waiter: 0,
+                checkpoint: None,
+                checkpointing: false,
+                flusher: None,
+                segment_task: None,
+                removal: Vec::new(),
+                space: Vec::new(),
+                closers: Vec::new(),
+                wake: Vec::new(),
+            }),
+            tasks: RefCell::default(),
+        }));
+        let tasks = vec![
+            env.spawn(wal.clone().flush()),
+            env.spawn(wal.clone().manage_segments()),
+        ];
+        *wal.0.tasks.borrow_mut() = tasks;
+        wal
+    }
+}
+
+/// Adds the task to a list of waiters, once.
+fn enlist(list: &mut Vec<Waker>, cx: &Context<'_>) {
+    if !list.iter().any(|w| w.will_wake(cx.waker())) {
+        list.push(cx.waker().clone());
+    }
+}
+
+/// What the segment task does next.
+enum Work {
+    Create(u64),
+    /// Numbers, ascending, with the files that are open.
+    Remove(Vec<(u64, Option<FileId>)>),
+}
+
+/// Closes and removes segments. Every file is closed, also after an error:
+/// nobody else knows them any more.
+async fn remove<D: Disk>(disk: &D, old: &[(u64, Option<FileId>)]) -> Result<(), WalError> {
+    let mut outcome = Ok(());
+    for &(number, file) in old {
+        if let Some(file) = file {
+            let closed = disk.close(file).await;
+            outcome = outcome.and(closed.map_err(failed("close", &path(number))));
+        }
+    }
+    outcome?;
+    let numbers: Vec<u64> = old.iter().map(|&(number, _)| number).collect();
+    remove_segments(disk, &numbers).await
+}
+
+/// Waits for the outcome of a request; withdraws it when dropped before.
+struct Request<'a, E: Env> {
+    wal: &'a Wal<E>,
+    ticket: Option<Ticket>,
+}
+
+impl<'a, E: Env> Request<'a, E> {
+    const fn new(wal: &'a Wal<E>, ticket: Ticket) -> Self {
+        Self {
+            wal,
+            ticket: Some(ticket),
+        }
+    }
+}
+
+impl<E: Env> Future for Request<'_, E> {
+    type Output = Result<u64, WalError>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(ticket) = self.ticket else {
+            panic!("the request was decided before");
+        };
+        let poll = self.wal.with(|state| state.credit.poll(ticket, cx.waker()));
+        if poll.is_ready() {
+            self.ticket = None;
+        }
+        poll
+    }
+}
+
+impl<E: Env> Drop for Request<'_, E> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket {
+            self.wal.change(|state| state.credit.cancel(ticket));
+        }
+    }
+}
+
+struct DurableWaiter<'a, E: Env> {
+    wal: &'a Wal<E>,
+    key: (Lsn, u64),
+}
+
+impl<E: Env> DurableWaiter<'_, E> {
+    fn poll(&self, cx: &Context<'_>) -> Poll<Result<(), WalError>> {
+        self.wal.with(|state| {
+            if self.key.0 <= state.buffer.durable() {
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(error) = &state.error {
+                return Poll::Ready(Err(error.clone()));
+            }
+            if state.phase >= Phase::Flushed {
+                return Poll::Ready(Err(WalError::Closed));
+            }
+            state.durable.insert(self.key, cx.waker().clone());
+            Poll::Pending
+        })
+    }
+}
+
+impl<E: Env> Drop for DurableWaiter<'_, E> {
+    fn drop(&mut self) {
+        self.wal.with(|state| state.durable.remove(&self.key));
+    }
+}
+
+/// Ends a call of [`Wal::checkpoint`], also one that is dropped.
+struct Checkpointing<'a, E: Env>(&'a Wal<E>);
+
+impl<E: Env> Drop for Checkpointing<'_, E> {
+    fn drop(&mut self) {
+        self.0.with(|state| state.checkpointing = false);
+    }
+}
+
+/// Space for the records of one group. Dropping it returns the space.
+#[must_use = "dropping credit returns the space"]
+pub struct WalCredit<E: Env> {
+    wal: Wal<E>,
+    charge: u64,
+    max_bytes: usize,
+}
+
+impl<E: Env> WalCredit<E> {
+    /// Gives a group its place in the log; the space is returned after that.
+    fn place(self, group: Group) -> GroupEnds {
+        GroupEnds(self.wal.with(|state| state.buffer.place(group)))
+    }
+}
+
+impl<E: Env> Drop for WalCredit<E> {
+    fn drop(&mut self) {
+        self.wal.change(|state| state.credit.release(self.charge));
+    }
+}
+
+/// An atomic group of records that is being built. Dropping it leaves no
+/// trace in the log.
+pub struct WalGroup<E: Env> {
+    group: Group,
+    credit: WalCredit<E>,
+}
+
+impl<E: Env> WalGroup<E> {
+    /// Adds a record.
+    ///
+    /// # Arguments
+    /// * `header` - its fields; `group_end` is ignored.
+    ///
+    /// # Returns
+    /// The record's index in the group, for [`GroupEnds::of`].
+    ///
+    /// # Errors
+    /// [`WalError::RecordTooLong`], [`WalError::InvalidRecord`] or
+    /// [`WalError::ReservedManager`]; the group is unchanged.
+    ///
+    /// # Panics
+    /// If the records exceed the credit: the caller has changed pages for
+    /// which there may be no log space.
+    pub fn append(&mut self, header: &RecordHeader, body: &[u8]) -> Result<usize, WalError> {
+        self.group.append(header, body)
+    }
+
+    /// Puts the group into the log. It becomes durable without further
+    /// calls; [`Wal::wait_durable`] waits for that.
+    ///
+    /// # Panics
+    /// If the group has no records.
+    pub fn finish(self) -> GroupEnds {
+        self.credit.place(self.group)
+    }
+}
+
+/// Where the records of a group ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupEnds(Vec<Lsn>);
+
+impl GroupEnds {
+    /// The end of the record with this index, the `page_lsn` of the page it
+    /// describes.
+    ///
+    /// # Panics
+    /// If the group has no such record.
+    #[must_use]
+    pub fn of(&self, index: usize) -> Lsn {
+        self.0[index]
+    }
+
+    /// The end of the group.
+    #[must_use]
+    pub fn last(&self) -> Lsn {
+        self.0[self.0.len() - 1]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::DIR;
+    use crate::open::{Opening, create};
+    use crate::record::{MAX_CHECKPOINT, Record};
+    use crate::scan::Anchor;
+    use crate::testlog::{LOG, SMALL};
+    use columnite_base::memory::{Limit, MemoryBudget};
+    use columnite_sys::rng::Rng;
+    use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+    use std::time::Duration;
+
+    const HEADER: RecordHeader = RecordHeader {
+        rm: 9,
+        kind: 1,
+        ..RecordHeader::OPEN
+    };
+    const LIMIT: u64 = 64 << 10;
+
+    fn config(budget: usize) -> Config {
+        Config {
+            log: LOG,
+            buffer_limit: LIMIT,
+            budget: MemoryBudget::root("wal", Limit::Bytes(budget)),
+        }
+    }
+
+    fn new_env(seed: u64) -> SimEnv {
+        let env = SimEnv::new(seed, SimConfig::default());
+        run(&env, |e| async move {
+            e.disk().create_dir(DIR).await.unwrap();
+            e.disk().sync_dir("").await.unwrap();
+            create(&e, &LOG, &MemoryBudget::root("wal", Limit::Unlimited))
+                .await
+                .unwrap();
+        });
+        env
+    }
+
+    fn run<F: Future<Output = T> + 'static, T: 'static>(
+        env: &SimEnv,
+        f: impl FnOnce(SimEnv) -> F,
+    ) -> T {
+        env.block_on(f(env.clone())).unwrap()
+    }
+
+    fn new_log() -> Anchor {
+        Anchor::new_log(SMALL.segment_start(1).unwrap())
+    }
+
+    /// Opens the log; also returns the groups found, by their first word.
+    async fn open(
+        e: &SimEnv,
+        anchor: Anchor,
+        keep: Lsn,
+    ) -> Result<(Wal<SimEnv>, Vec<u64>), WalError> {
+        let mut found = Vec::new();
+        let mut visit = |r: &Record<'_>| {
+            if r.header().rm == 9 && r.header().group_end {
+                found.push(u64::from_le_bytes(r.body()[..8].try_into().unwrap()));
+            }
+        };
+        let opening = Opening::start(e.clone(), config(1 << 30), anchor, keep, &mut visit).await?;
+        Ok((opening.into_wal(), found))
+    }
+
+    async fn open_new(e: &SimEnv) -> Wal<SimEnv> {
+        open(e, new_log(), new_log().redo).await.unwrap().0
+    }
+
+    /// Appends a group of one record with `len` bytes of contents.
+    async fn append(wal: &Wal<SimEnv>, id: u64, len: usize) -> Result<Lsn, WalError> {
+        let credit = wal.credit(HEADER.record_len(len).unwrap()).await?;
+        let mut group = wal.begin(credit)?;
+        let mut body = vec![0; len];
+        body[..8].copy_from_slice(&id.to_le_bytes());
+        assert_eq!(group.append(&HEADER, &body)?, 0);
+        let ends = group.finish();
+        assert_eq!(ends.of(0), ends.last());
+        Ok(ends.last())
+    }
+
+    fn poll_once<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
+        std::pin::Pin::new(f).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn what_is_acknowledged_survives_a_crash() {
+        for seed in 0..60 {
+            let env = new_env(seed);
+            env.sim_disk().set_faults(DiskFaults {
+                short_io_ppm: 100_000,
+                torn_ppm: 300_000,
+                ..DiskFaults::default()
+            });
+            let acknowledged = run(&env, |e| async move {
+                let wal = open_new(&e).await;
+                let acknowledged = Rc::new(RefCell::new(Vec::new()));
+                for task in 0..4u64 {
+                    let (wal, e2, acks) = (wal.clone(), e.clone(), Rc::clone(&acknowledged));
+                    e.spawn(async move {
+                        for n in 0..20 {
+                            let id = task << 32 | n;
+                            let len = 8 + usize::try_from(e2.below(4000)).unwrap() * 8;
+                            let end = append(&wal, id, len).await.unwrap();
+                            wal.wait_durable(end).await.unwrap();
+                            assert!(wal.durable() >= end);
+                            acks.borrow_mut().push(id);
+                        }
+                    });
+                }
+                e.sleep(Duration::from_micros(e.below(30_000))).await;
+                acknowledged
+            });
+            env.crash();
+            let acknowledged = acknowledged.take();
+            run(&env, |e| async move {
+                let (_, found) = open(&e, new_log(), new_log().redo).await.unwrap();
+                for id in &acknowledged {
+                    assert!(found.contains(id), "seed {seed}: {id:x}");
+                }
+                // Each task's groups are there in order, without a gap.
+                for task in 0..4 {
+                    let of_task = found.iter().filter(|&&id| id >> 32 == task);
+                    let numbers: Vec<u64> = of_task.map(|id| id & 0xFFFF_FFFF).collect();
+                    assert!(numbers.iter().copied().eq(0..numbers.len() as u64));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn close_writes_what_was_appended() {
+        run(&new_env(1), |e| async move {
+            let wal = open_new(&e).await;
+            let waiting = {
+                let end = append(&wal, 1, 5000).await.unwrap();
+                let wal = wal.clone();
+                e.spawn(async move { wal.wait_durable(end).await })
+            };
+            let other = wal.clone();
+            let second = e.spawn(async move { other.close().await });
+            assert_eq!(wal.close().await, Ok(()));
+            assert_eq!(second.await, Ok(()));
+            assert_eq!(waiting.await, Ok(()));
+            assert_eq!(wal.close().await, Ok(()));
+            assert_eq!(append(&wal, 2, 8).await, Err(WalError::Closed));
+            assert_eq!(wal.checkpoint(Vec::new).await, Err(WalError::Closed));
+            assert_eq!(wal.space_short().await, Err(WalError::Closed));
+            assert_eq!(wal.remove_below(Lsn::ZERO).await, Err(WalError::Closed));
+            assert_eq!(wal.wait_durable(wal.durable()).await, Ok(()));
+            let (wal, found) = open(&e, new_log(), new_log().redo).await.unwrap();
+            assert_eq!(found, [1]);
+            assert_eq!(wal.close().await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn close_refuses_credit_granted_before() {
+        run(&new_env(2), |e| async move {
+            let wal = open_new(&e).await;
+            let credit = wal.credit(100).await.unwrap();
+            assert_eq!(wal.close().await, Ok(()));
+            assert_eq!(wal.begin(credit).err(), Some(WalError::Closed));
+            assert_eq!(wal.with(|s| s.credit.outstanding()), 0);
+        });
+    }
+
+    /// Every kind of waiter gets the first error.
+    #[test]
+    fn a_stop_reaches_everyone() {
+        run(&new_env(3), |e| async move {
+            let wal = open_new(&e).await;
+            let first = append(&wal, 1, 8).await.unwrap();
+            wal.wait_durable(first).await.unwrap();
+            let held = wal.credit(60_000).await.unwrap();
+            let end = append_now(&wal, held);
+            let held = wal.credit(1).await;
+            let mut waiters = Vec::new();
+            let w = wal.clone();
+            waiters.push(e.spawn(async move { w.wait_durable(end).await }));
+            for bytes in [50_000, 60_000] {
+                let w = wal.clone();
+                waiters.push(e.spawn(async move { w.credit(bytes).await.map(drop) }));
+            }
+            let w = wal.clone();
+            waiters.push(e.spawn(async move { w.space_short().await }));
+            e.sleep(Duration::from_nanos(1)).await;
+            wal.stop("write", "data", SysError::Io);
+            wal.stop("write", "other", SysError::NoSpace);
+            let error = failed("write", "data")(SysError::Io);
+            for waiter in waiters {
+                assert_eq!(waiter.await, Err(error.clone()));
+            }
+            if let Ok(credit) = held {
+                assert_eq!(wal.begin(credit).err(), Some(error.clone()));
+            }
+            assert_eq!(wal.wait_durable(first).await, Ok(()));
+            assert_eq!(wal.close().await, Err(error.clone()));
+            assert_eq!(wal.close().await, Err(error));
+            // The group may be there or not; the log is intact.
+            let (_, found) = open(&e, new_log(), new_log().redo).await.unwrap();
+            assert_eq!(found[0], 1);
+        });
+    }
+
+    fn append_now(wal: &Wal<SimEnv>, credit: WalCredit<SimEnv>) -> Lsn {
+        let mut group = wal.begin(credit).unwrap();
+        group.append(&HEADER, &vec![2; 30_000]).unwrap();
+        group.finish().last()
+    }
+
+    #[test]
+    fn a_failed_fsync_stops_the_log() {
+        run(&new_env(4), |e| async move {
+            let wal = open_new(&e).await;
+            let faults = DiskFaults {
+                fsync_error_ppm: 1_000_000,
+                ..DiskFaults::default()
+            };
+            // The spare segments are there by now.
+            e.sleep(Duration::from_millis(50)).await;
+            e.sim_disk().set_faults(faults);
+            let before = wal.durable();
+            let end = append(&wal, 1, 100).await.unwrap();
+            let error = failed("fsync", &path(1))(SysError::Io);
+            assert_eq!(wal.wait_durable(end).await, Err(error.clone()));
+            assert_eq!(wal.durable(), before);
+            assert_eq!(append(&wal, 2, 100).await, Err(error.clone()));
+            assert_eq!(wal.close().await, Err(error));
+        });
+    }
+
+    #[test]
+    fn dropped_futures_return_everything() {
+        run(&new_env(5), |e| async move {
+            let wal = open_new(&e).await;
+            e.sleep(Duration::from_millis(50)).await;
+            let held = wal.credit(60_000).await.unwrap();
+            // Waiting, and then granted but never polled again.
+            for grant in [false, true] {
+                let mut second = Box::pin(wal.credit(50_000));
+                assert!(poll_once(&mut second).is_pending());
+                let mut third = Box::pin(wal.credit(40_000));
+                assert!(poll_once(&mut third).is_pending());
+                if grant {
+                    drop(held);
+                    drop(second);
+                    let third = third.await.unwrap();
+                    drop(third);
+                    break;
+                }
+            }
+            assert_eq!(wal.with(|s| s.credit.outstanding()), 0);
+            // A group that is given up leaves nothing.
+            let before = wal.insert_position();
+            let mut group = wal.begin(wal.credit(100).await.unwrap()).unwrap();
+            group.append(&HEADER, &[1; 8]).unwrap();
+            drop(group);
+            assert_eq!(wal.insert_position(), before);
+            assert_eq!(wal.with(|s| s.credit.outstanding()), 0);
+            // Waiters for a position, and a checkpoint.
+            let end = append(&wal, 1, 8).await.unwrap();
+            let mut waiter = Box::pin(wal.wait_durable(end));
+            assert!(poll_once(&mut waiter).is_pending());
+            drop(waiter);
+            assert!(wal.with(|s| s.durable.is_empty()));
+            let mut checkpoint = Box::pin(wal.checkpoint(|| vec![1; 8]));
+            assert!(poll_once(&mut checkpoint).is_pending());
+            drop(checkpoint);
+            assert!(wal.checkpoint(|| vec![2; 8]).await.is_ok());
+            assert_eq!(wal.close().await, Ok(()));
+        });
+    }
+
+    #[test]
+    fn refused_requests_change_nothing() {
+        run(&new_env(6), |e| async move {
+            let wal = open_new(&e).await;
+            let too_large = wal.credit(1 << 20).await.err();
+            assert!(matches!(too_large, Some(WalError::TooLarge { .. })));
+            let long = wal.checkpoint(|| vec![0; MAX_CHECKPOINT + 1]).await;
+            assert!(matches!(long, Err(WalError::InvalidRecord(_))), "{long:?}");
+            assert_eq!(wal.with(|s| s.credit.outstanding()), 0);
+            wal.0.config.budget.set_limit(Limit::Bytes(1));
+            let memory = wal.credit(60_000).await.err();
+            assert!(matches!(memory, Some(WalError::OutOfMemory(_))));
+            wal.0.config.budget.set_limit(Limit::Bytes(1 << 30));
+            assert!(append(&wal, 1, 60_000 / 2).await.is_ok());
+        });
+    }
+
+    /// Redo from the last checkpoint, without the segments before it.
+    #[test]
+    fn checkpoints_make_segments_unnecessary() {
+        run(&new_env(7), |e| async move {
+            let wal = open_new(&e).await;
+            for id in 0..20 {
+                append(&wal, id, 30_000).await.unwrap();
+            }
+            let redo = wal.insert_position();
+            let at = wal.clone();
+            let body = move || at.insert_position().get().to_le_bytes().to_vec();
+            append(&wal, 20, 8).await.unwrap();
+            let c = wal.checkpoint(body).await.unwrap();
+            assert!(wal.durable() >= c.end);
+            wal.remove_below(redo).await.unwrap();
+            let first = SMALL.locate(redo).0;
+            assert!(first > 3);
+            let names = e.disk().list(DIR).await.unwrap();
+            assert_eq!(names[0], crate::segment::file_name(first));
+            // Nothing is left to do, and never the segment in use.
+            wal.remove_below(new_log().redo).await.unwrap();
+            wal.remove_below(Lsn::new(u64::MAX)).await.unwrap();
+            append(&wal, 21, 8).await.unwrap();
+            wal.close().await.unwrap();
+            let anchor = Anchor {
+                redo,
+                end: c.end,
+                crc: c.crc,
+            };
+            let (wal, found) = open(&e, anchor, redo).await.unwrap();
+            assert_eq!(found, [20, 21]);
+            wal.close().await.unwrap();
+        });
+    }
+
+    /// The disk fills; the database frees space with checkpoints and goes on.
+    #[test]
+    fn a_full_disk_recovers_through_checkpoints() {
+        for seed in 0..30 {
+            let env = new_env(seed);
+            env.sim_disk().set_faults(DiskFaults {
+                capacity: Some(6 * SMALL.segment_size() as u64),
+                ..DiskFaults::default()
+            });
+            run(&env, |e| async move {
+                let wal = open_new(&e).await;
+                let checkpointer = {
+                    let wal = wal.clone();
+                    e.spawn(async move {
+                        let mut older = new_log().redo;
+                        let mut rounds = 0;
+                        while wal.space_short().await.is_ok() {
+                            let redo = wal.insert_position();
+                            wal.checkpoint(|| vec![0; MAX_CHECKPOINT]).await.unwrap();
+                            wal.remove_below(older).await.unwrap();
+                            older = redo;
+                            rounds += 1;
+                        }
+                        rounds
+                    })
+                };
+                let mut refused = 0;
+                for id in 0..150 {
+                    while let Err(error) = append(&wal, id, 20_000).await {
+                        assert_eq!(error, WalError::DiskFull, "seed {seed}");
+                        refused += 1;
+                        assert!(refused < 10_000, "seed {seed}: no progress");
+                        e.sleep(Duration::from_micros(100)).await;
+                    }
+                }
+                wal.close().await.unwrap();
+                assert!(refused > 0 && checkpointer.await > 3, "seed {seed}");
+            });
+        }
+    }
+
+    /// A stop while a batch is on its way: the operation under way ends, no
+    /// other one starts, and nothing is acknowledged.
+    #[test]
+    fn a_stop_during_a_write() {
+        let mut reached = [false; 3];
+        for seed in 0..60 {
+            let env = new_env(seed);
+            let started = run(&env, |e| async move {
+                let wal = open_new(&e).await;
+                e.sleep(Duration::from_millis(50)).await;
+                let before = wal.durable();
+                let first = e.sim_disk().io_count();
+                let end = append(&wal, 1, 100).await.unwrap();
+                e.sleep(Duration::from_nanos(e.below(400_000))).await;
+                if wal.durable() > before {
+                    return None;
+                }
+                wal.stop("write", "data", SysError::Io);
+                let started = e.sim_disk().io_count() - first;
+                e.sleep(Duration::from_millis(50)).await;
+                let error = failed("write", "data")(SysError::Io);
+                assert_eq!(wal.wait_durable(end).await, Err(error.clone()));
+                assert_eq!(wal.durable(), before);
+                assert_eq!(wal.close().await, Err(error));
+                assert_eq!(e.sim_disk().io_count() - first, started, "seed {seed}");
+                Some(usize::try_from(started).unwrap())
+            });
+            if let Some(started) = started {
+                reached[started] = true;
+            }
+        }
+        // Stopped during the write and during the fsync.
+        assert!(reached[1] && reached[2], "{reached:?}");
+    }
+
+    /// After a removal the spare segments are created without a request.
+    #[test]
+    fn a_removal_leads_to_a_new_attempt() {
+        run(&new_env(8), |e| async move {
+            let wal = open_new(&e).await;
+            for id in 0..12 {
+                append(&wal, id, 30_000).await.unwrap();
+            }
+            e.sleep(Duration::from_millis(100)).await;
+            let ready = wal.with(|s| s.ready());
+            e.sim_disk().set_faults(DiskFaults {
+                capacity: Some(ready * SMALL.segment_size() as u64),
+                ..DiskFaults::default()
+            });
+            let mut id = 12;
+            while !wal.with(|s| s.space_short()) {
+                append(&wal, id, 30_000).await.unwrap();
+                e.sleep(Duration::from_millis(5)).await;
+                id += 1;
+            }
+            assert_eq!(wal.with(|s| s.ready()), ready);
+            wal.remove_below(SMALL.segment_start(2).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(wal.with(|s| s.oldest()), 2);
+            e.sleep(Duration::from_millis(50)).await;
+            assert_eq!(wal.with(|s| s.ready()), ready + 1);
+        });
+    }
+
+    #[test]
+    fn close_closes_the_files() {
+        run(&new_env(9), |e| async move {
+            let wal = open_new(&e).await;
+            let file = wal.file(1).unwrap();
+            assert!(e.disk().len(file).await.is_ok());
+            wal.close().await.unwrap();
+            assert_eq!(e.disk().len(file).await, Err(SysError::BadHandle));
+        });
+    }
+
+    /// One fixed run with checkpoints and removals, cut off after
+    /// every single I/O. Both manifest copies must still open the log, and
+    /// what was acknowledged is there.
+    #[test]
+    fn s4_the_log_cut_off_at_every_io() {
+        #[derive(Clone)]
+        struct Manifest {
+            /// The newest and the older copy.
+            copies: [Anchor; 2],
+            placed: Vec<(u64, Lsn)>,
+            acknowledged: Vec<u64>,
+            done: bool,
+        }
+        for mode in 0..4u64 {
+            let mut cut = 1;
+            loop {
+                let env = new_env(40);
+                let shared = Rc::new(RefCell::new(Manifest {
+                    copies: [new_log(); 2],
+                    placed: Vec::new(),
+                    acknowledged: Vec::new(),
+                    done: false,
+                }));
+                env.sim_disk().set_faults(DiskFaults {
+                    crash_after_io: Some(env.sim_disk().io_count() + cut),
+                    torn_ppm: 300_000,
+                    strict_dir_sync: mode & 1 == 1,
+                    ..DiskFaults::default()
+                });
+                let m = Rc::clone(&shared);
+                run(&env, |e| async move {
+                    let work = async {
+                        let (wal, _) = open(&e, new_log(), new_log().redo).await?;
+                        for id in 0..28u64 {
+                            let end = append(&wal, id, 8 + usize::try_from(id % 5).unwrap() * 7000)
+                                .await?;
+                            m.borrow_mut().placed.push((id, end));
+                            if id % 3 == 0 {
+                                wal.wait_durable(end).await?;
+                                m.borrow_mut().acknowledged.push(id);
+                            }
+                            if id % 9 == 8 {
+                                let redo = wal.insert_position();
+                                let c = wal.checkpoint(|| vec![1; 5000]).await?;
+                                let new = Anchor {
+                                    redo,
+                                    end: c.end,
+                                    crc: c.crc,
+                                };
+                                let keep = {
+                                    let m = &mut *m.borrow_mut();
+                                    m.copies = [new, m.copies[0]];
+                                    m.copies[1].redo
+                                };
+                                wal.remove_below(keep).await?;
+                            }
+                        }
+                        wal.close().await
+                    };
+                    match work.await {
+                        Ok(()) => m.borrow_mut().done = true,
+                        Err(WalError::Stopped { .. }) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                });
+                let before = env.sim_disk().has_crashed();
+                if mode & 2 == 0 {
+                    env.crash();
+                } else {
+                    env.kill();
+                }
+                env.sim_disk().set_faults(DiskFaults::default());
+                let m = shared.borrow().clone();
+                // An opening from the newer copy must leave what the older one
+                // needs, and the other way round.
+                for which in if cut % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let anchor = m.copies[which];
+                    let keep = m.copies[1].redo;
+                    let m = m.clone();
+                    run(&env, move |e| async move {
+                        let (wal, found) = open(&e, anchor, keep)
+                            .await
+                            .unwrap_or_else(|e| panic!("mode {mode} cut {cut} copy {which}: {e}"));
+                        let end_of = |id: &u64| m.placed.iter().find(|p| p.0 == *id).map(|p| p.1);
+                        for id in &m.acknowledged {
+                            let needed = end_of(id).unwrap() > anchor.redo;
+                            assert!(!needed || found.contains(id), "cut {cut}: {id}");
+                        }
+                        let names = e.disk().list(DIR).await.unwrap();
+                        assert!(
+                            names
+                                .iter()
+                                .all(|n| crate::segment::parse_file_name(n).is_some()),
+                            "{names:?}"
+                        );
+                        wal.close().await.unwrap();
+                    });
+                }
+                if m.done && !before {
+                    break;
+                }
+                cut += 1;
+            }
+        }
+    }
+
+    /// `remove_below` promises never to touch the segment in use.
+    /// Here the log continues at the start of a segment that does not exist
+    /// yet, as after an opening whose open record filled the last block.
+    #[test]
+    fn s4_removal_when_the_next_segment_does_not_exist() {
+        let env = new_env(50);
+        run(&env, |e| async move {
+            // Openings move the end by one block each.
+            loop {
+                let mut ignore = |_: &Record<'_>| {};
+                let o = Opening::start(
+                    e.clone(),
+                    config(1 << 30),
+                    new_log(),
+                    new_log().redo,
+                    &mut ignore,
+                );
+                let o = o.await.unwrap();
+                if o.durable() == SMALL.segment_start(2).unwrap() {
+                    let wal = o.into_wal();
+                    wal.remove_below(Lsn::new(u64::MAX)).await.unwrap();
+                    append(&wal, 1, 8).await.unwrap();
+                    wal.close().await.unwrap();
+                    let names = e.disk().list(DIR).await.unwrap();
+                    assert!(names.contains(&crate::segment::file_name(2)), "{names:?}");
+                    return;
+                }
+                o.close().await;
+            }
+        });
+    }
+
+    /// A closed log holds no memory, even if somebody still has a handle.
+    #[test]
+    fn closing_gives_the_memory_back() {
+        let env = new_env(51);
+        run(&env, |e| async move {
+            let config = config(1 << 30);
+            let budget = config.budget.clone();
+            let keep = new_log().redo;
+            let opening = Opening::start(e.clone(), config, new_log(), keep, &mut |_| {}).await;
+            let wal = opening.unwrap().into_wal();
+            let end = append(&wal, 1, 30_000).await.unwrap();
+            wal.wait_durable(end).await.unwrap();
+            assert!(budget.used() >= io_memory(SMALL) + 30_000);
+            wal.close().await.unwrap();
+            assert_eq!(budget.used(), 0);
+            assert!(wal.insert_position() > end);
+        });
+    }
+
+    #[derive(Clone)]
+    struct FaultEnv {
+        sim: SimEnv,
+        disk: FaultDisk,
+    }
+
+    type Probe = Rc<dyn Fn() -> bool>;
+
+    #[derive(Clone)]
+    struct FaultDisk {
+        sim: SimEnv,
+        fail_next_close: Rc<std::cell::Cell<bool>>,
+        fail_sync_if_empty: Rc<std::cell::Cell<bool>>,
+        fail_sync: Rc<std::cell::Cell<bool>>,
+        stopped: Rc<RefCell<Option<Probe>>>,
+        late: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl FaultDisk {
+        /// Notes an operation that starts although the log has stopped.
+        fn note(&self, what: &'static str) {
+            let probe = self.stopped.borrow().clone();
+            if probe.is_some_and(|stopped| stopped()) {
+                self.late.borrow_mut().push(what);
+            }
+        }
+    }
+
+    impl FaultEnv {
+        fn new(seed: u64) -> Self {
+            let sim = new_env(seed);
+            Self {
+                sim: sim.clone(),
+                disk: FaultDisk {
+                    sim,
+                    fail_next_close: Rc::default(),
+                    fail_sync_if_empty: Rc::default(),
+                    fail_sync: Rc::default(),
+                    stopped: Rc::default(),
+                    late: Rc::default(),
+                },
+            }
+        }
+    }
+
+    impl Rng for FaultEnv {
+        fn next_u64(&self) -> u64 {
+            self.sim.next_u64()
+        }
+    }
+
+    impl Env for FaultEnv {
+        type Disk = FaultDisk;
+        type Net = <SimEnv as Env>::Net;
+
+        fn disk(&self) -> &FaultDisk {
+            &self.disk
+        }
+        fn net(&self) -> &Self::Net {
+            self.sim.net()
+        }
+        fn now(&self) -> columnite_sys::time::Instant {
+            self.sim.now()
+        }
+        fn sleep(&self, d: Duration) -> impl Future<Output = ()> + 'static {
+            self.sim.sleep(d)
+        }
+        fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+        where
+            F: Future + 'static,
+            F::Output: 'static,
+        {
+            self.sim.spawn(fut)
+        }
+    }
+
+    impl Disk for FaultDisk {
+        async fn create_dir(&self, path: &str) -> columnite_sys::Result<()> {
+            self.sim.disk().create_dir(path).await
+        }
+        async fn create(&self, path: &str) -> columnite_sys::Result<FileId> {
+            self.sim.disk().create(path).await
+        }
+        async fn open(&self, path: &str) -> columnite_sys::Result<FileId> {
+            self.sim.disk().open(path).await
+        }
+        async fn close(&self, file: FileId) -> columnite_sys::Result<()> {
+            let res = self.sim.disk().close(file).await;
+            if self.fail_next_close.replace(false) {
+                return Err(SysError::Io);
+            }
+            res
+        }
+        async fn read_at(
+            &self,
+            file: FileId,
+            offset: u64,
+            buf: AlignedBuf,
+        ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+            self.sim.disk().read_at(file, offset, buf).await
+        }
+        async fn write_at(
+            &self,
+            file: FileId,
+            offset: u64,
+            buf: AlignedBuf,
+        ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+            self.note("write");
+            self.sim.disk().write_at(file, offset, buf).await
+        }
+        async fn fsync(&self, file: FileId) -> columnite_sys::Result<()> {
+            self.note("fsync");
+            self.sim.disk().fsync(file).await
+        }
+        async fn set_len(&self, file: FileId, len: u64) -> columnite_sys::Result<()> {
+            self.sim.disk().set_len(file, len).await
+        }
+        async fn allocate(&self, file: FileId, offset: u64, len: u64) -> columnite_sys::Result<()> {
+            self.sim.disk().allocate(file, offset, len).await
+        }
+        async fn len(&self, file: FileId) -> columnite_sys::Result<u64> {
+            self.sim.disk().len(file).await
+        }
+        async fn remove(&self, path: &str) -> columnite_sys::Result<()> {
+            self.sim.disk().remove(path).await
+        }
+        async fn rename(&self, from: &str, to: &str) -> columnite_sys::Result<()> {
+            self.sim.disk().rename(from, to).await
+        }
+        async fn list(&self, dir: &str) -> columnite_sys::Result<Vec<String>> {
+            self.sim.disk().list(dir).await
+        }
+        async fn sync_dir(&self, dir: &str) -> columnite_sys::Result<()> {
+            if self.fail_sync.get() {
+                return Err(SysError::Io);
+            }
+            if self.fail_sync_if_empty.get()
+                && dir == DIR
+                && self.sim.disk().list(DIR).await?.is_empty()
+            {
+                return Err(SysError::Io);
+            }
+            self.sim.disk().sync_dir(dir).await
+        }
+    }
+
+    /// Adversarial test (Q8): when `Disk::close` fails on the first segment
+    /// in a multi-segment removal, the remaining `FileId` handles taken out
+    /// of `state.segments` must still be closed before or during `Wal::close`.
+    #[test]
+    fn s4_failed_close_on_removal_still_closes_remaining_handles() {
+        let fenv = FaultEnv::new(10);
+        let sim = fenv.sim.clone();
+        sim.block_on(async move {
+            let opening = Opening::start(
+                fenv.clone(),
+                config(1 << 30),
+                new_log(),
+                new_log().redo,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+            let wal = opening.into_wal();
+            for id in 0..16u64 {
+                let credit = wal
+                    .credit(HEADER.record_len(30_000).unwrap())
+                    .await
+                    .unwrap();
+                let mut group = wal.begin(credit).unwrap();
+                let mut body = vec![0; 30_000];
+                body[..8].copy_from_slice(&id.to_le_bytes());
+                group.append(&HEADER, &body).unwrap();
+                let end = group.finish().last();
+                wal.wait_durable(end).await.unwrap();
+            }
+            let redo = wal.insert_position();
+            assert!(SMALL.locate(redo).0 >= 4);
+            let handles: Vec<FileId> = (1..=3).map(|n| wal.file(n).unwrap()).collect();
+
+            fenv.disk.fail_next_close.set(true);
+            let err = wal.remove_below(redo).await;
+            assert!(matches!(err, Err(WalError::Stopped { .. })));
+            let _ = wal.close().await;
+
+            for (idx, handle) in handles.into_iter().enumerate() {
+                assert_eq!(
+                    fenv.disk().len(handle).await,
+                    Err(SysError::BadHandle),
+                    "segment {} handle {handle:?} leaked open after Wal::close",
+                    idx + 1
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Adversarial test (Q7, Q9): when `durable()` reaches `segment_start(ready + 1)`
+    /// before segment `ready + 1` exists (e.g. on a full disk after opening in the
+    /// last block of segment `ready`), `remove_below` must not delete segment `ready`
+    /// (leaving `wal/` empty and spinning in `manage_segments` with `oldest() == 0`).
+    #[test]
+    fn s4_remove_below_at_segment_end_keeps_last_existing_segment() {
+        let fenv = FaultEnv::new(11);
+        let sim = fenv.sim.clone();
+        sim.block_on(async move {
+            // Fill segment 1 up to its last 4 KiB block (offset 124 KiB).
+            let wal = open_new(&fenv.sim).await;
+            for id in 0..29u64 {
+                let end = append(&wal, id, 4096 - 24).await.unwrap();
+                wal.wait_durable(end).await.unwrap();
+            }
+            assert_eq!(
+                wal.durable().get(),
+                SMALL.segment_start(2).unwrap().get() - 4096
+            );
+            wal.close().await.unwrap();
+
+            // Remove preallocated spare segments >= 2 and cap disk at 1 segment.
+            let spares: Vec<u64> = fenv
+                .disk()
+                .list(DIR)
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|n| crate::segment::parse_file_name(n))
+                .filter(|&n| n > 1)
+                .collect();
+            crate::files::remove_segments(fenv.disk(), &spares)
+                .await
+                .unwrap();
+            fenv.sim.sim_disk().set_faults(DiskFaults {
+                capacity: Some(SMALL.segment_size() as u64),
+                ..DiskFaults::default()
+            });
+
+            // Reopen: the open record fills the last 4 KiB block of segment 1,
+            // so `durable() == segment_start(2)` while only segment 1 exists.
+            let opening = Opening::start(
+                fenv.clone(),
+                config(1 << 30),
+                new_log(),
+                new_log().redo,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(opening.durable(), SMALL.segment_start(2).unwrap());
+            let wal = opening.into_wal();
+
+            // Abort `sync_dir` if `wal/` becomes empty so the subsequent
+            // synchronous `Work::Remove(vec![])` spin loop cannot hang the test.
+            fenv.disk.fail_sync_if_empty.set(true);
+            let _ = wal.remove_below(Lsn::new(u64::MAX)).await;
+            let _ = wal.close().await;
+
+            let remaining = fenv.disk().list(DIR).await.unwrap();
+            assert_eq!(
+                remaining,
+                vec![crate::segment::file_name(1)],
+                "remove_below deleted the only existing WAL segment"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Adversarial test (Q8, Q9, Q10, Q11): drops every cancellable future at
+    /// each poll stage (including `Wal::checkpoint` at its second `.await`
+    /// while its record is already buffered, followed by another checkpoint in
+    /// the same batch) and recovers a full disk after 25 consecutive openings.
+    #[test]
+    fn s4_drop_at_every_poll_and_recover_full_disk_after_25_openings() {
+        let env = new_env(12);
+        let budget = MemoryBudget::root("wal", Limit::Bytes(1 << 30));
+        let cfg = Config {
+            log: LOG,
+            buffer_limit: LIMIT,
+            budget: budget.clone(),
+        };
+        run(&env, {
+            let cfg = cfg.clone();
+            move |e| async move {
+                let opening =
+                    Opening::start(e.clone(), cfg, new_log(), new_log().redo, &mut |_| {})
+                        .await
+                        .unwrap();
+                let wal = opening.into_wal();
+                e.sleep(Duration::from_millis(50)).await;
+
+                // Put batch 1 in flight so a placed checkpoint waits at await #2.
+                let first = append(&wal, 1, 100).await.unwrap();
+                e.sleep(Duration::from_nanos(1)).await;
+                let mut ck1 = Box::pin(wal.checkpoint(|| vec![1; 16]));
+                assert!(poll_once(&mut ck1).is_pending());
+                // `ck1` already placed its record and is now waiting in `durable`.
+                assert!(!wal.with(|s| s.durable.is_empty()));
+                drop(ck1);
+                assert!(wal.with(|s| !s.checkpointing && s.durable.is_empty()));
+
+                // A second checkpoint placed right away shares the next batch with `ck1`.
+                let ck2 = wal.checkpoint(|| vec![2; 16]).await.unwrap();
+                assert!(ck2.end > first && wal.durable() >= ck2.end);
+
+                // Drop `space_short` and `remove_below` futures after polling.
+                let mut sp = Box::pin(wal.space_short());
+                assert!(poll_once(&mut sp).is_pending());
+                drop(sp);
+                let mut rm = Box::pin(wal.remove_below(Lsn::ZERO));
+                let _ = poll_once(&mut rm);
+                drop(rm);
+                assert_eq!(wal.with(|s| s.credit.outstanding()), 0);
+                wal.close().await.unwrap();
+            }
+        });
+        assert_eq!(budget.used(), 0);
+
+        // Fill a 5-segment disk, reopen 25 times in a row, then free via 2 checkpoints.
+        env.sim_disk().set_faults(DiskFaults {
+            capacity: Some(5 * SMALL.segment_size() as u64),
+            ..DiskFaults::default()
+        });
+        let state = run(&env, {
+            let cfg = cfg.clone();
+            move |e| async move {
+                let opening =
+                    Opening::start(e.clone(), cfg, new_log(), new_log().redo, &mut |_| {})
+                        .await
+                        .unwrap();
+                let wal = opening.into_wal();
+                let mut id = 100u64;
+                loop {
+                    match append(&wal, id, 20_000).await {
+                        Ok(end) => {
+                            wal.wait_durable(end).await.unwrap();
+                            id += 1;
+                        }
+                        Err(WalError::DiskFull) => break,
+                        Err(other) => panic!("unexpected error: {other}"),
+                    }
+                }
+                wal.close().await.unwrap();
+                new_log()
+            }
+        });
+        for round in 0..25 {
+            run(&env, {
+                let cfg = cfg.clone();
+                move |e| async move {
+                    let opening = Opening::start(e, cfg, state, state.redo, &mut |_| {})
+                        .await
+                        .unwrap_or_else(|err| panic!("opening {round} failed: {err}"));
+                    opening.close().await;
+                }
+            });
+            if round % 2 == 0 {
+                env.crash();
+            } else {
+                env.kill();
+            }
+        }
+        run(&env, {
+            let cfg = cfg.clone();
+            move |e| async move {
+                let opening = Opening::start(e, cfg, state, state.redo, &mut |_| {})
+                    .await
+                    .unwrap();
+                let wal = opening.into_wal();
+                // `space_short` must resolve right after opening without new append calls.
+                wal.space_short().await.unwrap();
+                let mut older = state.redo;
+                for _ in 0..2 {
+                    let redo = wal.insert_position();
+                    wal.checkpoint(|| vec![0; MAX_CHECKPOINT]).await.unwrap();
+                    wal.remove_below(older).await.unwrap();
+                    older = redo;
+                }
+                let end = append(&wal, 999, 8000).await.unwrap();
+                wal.wait_durable(end).await.unwrap();
+                wal.close().await.unwrap();
+            }
+        });
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// The log stops with a batch in flight while every kind of
+    /// caller is there. `close` gives back memory and files, and handles and
+    /// credit that outlive it neither panic nor take memory again.
+    #[test]
+    fn s4_what_outlives_a_stopped_log() {
+        let env = new_env(61);
+        run(&env, |e| async move {
+            let cfg = config(1 << 30);
+            let budget = cfg.budget.clone();
+            let keep = new_log().redo;
+            let opening = Opening::start(e.clone(), cfg, new_log(), keep, &mut |_| {}).await;
+            let wal = opening.unwrap().into_wal();
+            e.sleep(Duration::from_millis(50)).await;
+            append(&wal, 1, 9000).await.unwrap();
+            e.sleep(Duration::from_nanos(1)).await; // in flight
+            let end = append(&wal, 2, 9000).await.unwrap();
+            let held = wal.credit(1000).await.unwrap();
+            let begun = wal.begin(wal.credit(1000).await.unwrap()).unwrap();
+            let files: Vec<FileId> = wal.with(|s| s.segments.values().filter_map(|f| *f).collect());
+            assert!(!files.is_empty());
+            let mut waiting = Box::pin(wal.wait_durable(end));
+            assert!(poll_once(&mut waiting).is_pending());
+            let mut asking = Box::pin(wal.credit(60_000));
+            assert!(poll_once(&mut asking).is_pending());
+            wal.stop("write", "pages/0", SysError::Io);
+            let stopped = failed("write", "pages/0")(SysError::Io);
+            assert_eq!(wal.close().await, Err(stopped.clone()));
+            assert_eq!(budget.used(), 0);
+            for file in files {
+                assert_eq!(e.disk().len(file).await, Err(SysError::BadHandle));
+            }
+            assert_eq!(waiting.await, Err(stopped.clone()));
+            assert!(matches!(asking.await, Err(WalError::Stopped { .. })));
+            assert_eq!(wal.wait_durable(end).await, Err(stopped.clone()));
+            assert!(matches!(wal.begin(held), Err(WalError::Stopped { .. })));
+            let mut begun = begun;
+            begun.append(&HEADER, &[1; 500]).unwrap();
+            let late = begun.finish().last();
+            assert_eq!(wal.wait_durable(late).await, Err(stopped.clone()));
+            assert_eq!(wal.remove_below(late).await, Err(stopped.clone()));
+            assert_eq!(wal.close().await, Err(stopped));
+            assert_eq!(
+                (budget.used(), wal.with(|s| s.credit.outstanding())),
+                (0, 0)
+            );
+        });
+    }
+
+    /// Once the log has stopped, because the segment
+    /// task could not sync the directory, the flusher must start no I/O, not
+    /// even the rest of a write that was short.
+    #[test]
+    fn s4_no_flusher_io_after_the_segment_task_failed() {
+        let (mut stops, mut late) = (0, Vec::new());
+        for seed in 0..200 {
+            let fenv = FaultEnv::new(seed);
+            let sim = fenv.sim.clone();
+            let stopped = sim
+                .block_on(async move {
+                    let mut ignore = |_: &Record<'_>| {};
+                    let opening = Opening::start(
+                        fenv.clone(),
+                        config(1 << 30),
+                        new_log(),
+                        new_log().redo,
+                        &mut ignore,
+                    );
+                    let wal = opening.await.unwrap().into_wal();
+                    fenv.sleep(Duration::from_millis(50)).await;
+                    let probe = wal.clone();
+                    *fenv.disk.stopped.borrow_mut() =
+                        Some(Rc::new(move || probe.with(|s| s.error.is_some())));
+                    fenv.disk.fail_sync.set(true);
+                    fenv.sim.sim_disk().set_faults(DiskFaults {
+                        short_io_ppm: 1_000_000,
+                        ..DiskFaults::default()
+                    });
+                    for _ in 0..40 {
+                        let len = HEADER.record_len(29_000).unwrap();
+                        let Ok(credit) = wal.credit(len).await else {
+                            break;
+                        };
+                        let Ok(mut group) = wal.begin(credit) else {
+                            break;
+                        };
+                        group.append(&HEADER, &vec![7; 29_000]).unwrap();
+                        group.finish();
+                    }
+                    let stopped = wal.close().await.is_err();
+                    *fenv.disk.stopped.borrow_mut() = None;
+                    (stopped, fenv.disk.late.take())
+                })
+                .unwrap();
+            stops += usize::from(stopped.0);
+            if !stopped.1.is_empty() {
+                late.push((seed, stopped.1));
+            }
+        }
+        assert!(stops > 100, "{stops}");
+        assert!(
+            late.is_empty(),
+            "{} of {stops} runs wrote after the stop, first {:?}",
+            late.len(),
+            late[0]
+        );
+    }
+
+    /// The log is stopped at any moment of
+    /// batches over several segments, with short writes. The flusher starts
+    /// nothing more, nothing more is published, and what was published is
+    /// found after a crash.
+    #[test]
+    fn s4_a_stop_at_any_moment_ends_the_flusher() {
+        let (mut in_flight, mut partial) = (0, 0);
+        for seed in 0..600u64 {
+            let fenv = FaultEnv::new(seed);
+            let sim = fenv.sim.clone();
+            let (acknowledged, late, busy) = sim
+                .block_on(async move {
+                    let mut ignore = |_: &Record<'_>| {};
+                    let keep = new_log().redo;
+                    let cfg = config(1 << 30);
+                    let opening = Opening::start(fenv.clone(), cfg, new_log(), keep, &mut ignore);
+                    let wal = opening.await.unwrap().into_wal();
+                    fenv.sleep(Duration::from_millis(50)).await;
+                    fenv.sim.sim_disk().set_faults(DiskFaults {
+                        short_io_ppm: 700_000,
+                        ..DiskFaults::default()
+                    });
+                    let mut ends = Vec::new();
+                    for id in 0..8u64 {
+                        let len = HEADER.record_len(28_000).unwrap();
+                        let credit = wal.credit(len).await.unwrap();
+                        let mut group = wal.begin(credit).unwrap();
+                        let mut body = vec![0; 28_000];
+                        body[..8].copy_from_slice(&id.to_le_bytes());
+                        group.append(&HEADER, &body).unwrap();
+                        ends.push(group.finish().last());
+                    }
+                    fenv.sleep(Duration::from_nanos(fenv.sim.below(1_500_000)))
+                        .await;
+                    let busy = wal.with(|s| s.buffer.in_flight());
+                    let probe = wal.clone();
+                    *fenv.disk.stopped.borrow_mut() =
+                        Some(Rc::new(move || probe.with(|s| s.error.is_some())));
+                    wal.stop("fsync", "pages/0", SysError::Io);
+                    let durable = wal.durable();
+                    let stopped = failed("fsync", "pages/0")(SysError::Io);
+                    assert_eq!(wal.close().await, Err(stopped.clone()));
+                    assert_eq!(wal.durable(), durable, "published after the stop");
+                    let mut acknowledged = 0;
+                    for end in ends {
+                        let waited = wal.wait_durable(end).await;
+                        if end <= durable {
+                            assert_eq!(waited, Ok(()));
+                            acknowledged += 1;
+                        } else {
+                            assert_eq!(waited, Err(stopped.clone()));
+                        }
+                    }
+                    *fenv.disk.stopped.borrow_mut() = None;
+                    (acknowledged, fenv.disk.late.take(), busy)
+                })
+                .unwrap();
+            assert!(
+                late.is_empty(),
+                "seed {seed}: started after the stop: {late:?}"
+            );
+            in_flight += u32::from(busy);
+            partial += u32::from(busy && acknowledged > 0);
+            sim.sim_disk().set_faults(DiskFaults::default());
+            sim.crash();
+            run(&sim, move |e| async move {
+                let (wal, found) = open(&e, new_log(), new_log().redo).await.unwrap();
+                assert!(found.len() >= acknowledged, "seed {seed}");
+                assert!((0..).zip(&found).all(|(i, id)| i == *id), "seed {seed}");
+                wal.close().await.unwrap();
+            });
+        }
+        assert!(in_flight > 100 && partial > 30, "{in_flight} {partial}");
+    }
+
+    /// `stop` or `close` at any moment of a batch whose writes are all
+    /// short. After `stop` the flusher starts nothing; after `close` the rest
+    /// of the write is still done. What was acknowledged is found again.
+    #[test]
+    fn s4_stop_or_close_during_short_writes() {
+        let mut unfinished = 0;
+        for seed in 0..300u64 {
+            let fenv = FaultEnv::new(2000 + seed);
+            let sim = fenv.sim.clone();
+            let stop = seed % 2 == 0;
+            let lost = sim
+                .block_on(async move {
+                    let cfg = config(1 << 30);
+                    let budget = cfg.budget.clone();
+                    let keep = new_log().redo;
+                    let opening =
+                        Opening::start(fenv.clone(), cfg, new_log(), keep, &mut |_| {}).await;
+                    let wal = opening.unwrap().into_wal();
+                    fenv.sleep(Duration::from_millis(50)).await;
+                    let probe = wal.clone();
+                    *fenv.disk.stopped.borrow_mut() =
+                        Some(Rc::new(move || probe.with(|s| s.error.is_some())));
+                    fenv.sim.sim_disk().set_faults(DiskFaults {
+                        short_io_ppm: 900_000,
+                        ..DiskFaults::default()
+                    });
+                    let mut ends = Vec::new();
+                    for id in 0..2u64 {
+                        let len = HEADER.record_len(29_000).unwrap();
+                        let mut group = wal.begin(wal.credit(len).await.unwrap()).unwrap();
+                        let mut body = vec![0; 29_000];
+                        body[..8].copy_from_slice(&id.to_le_bytes());
+                        group.append(&HEADER, &body).unwrap();
+                        ends.push(group.finish().last());
+                    }
+                    fenv.sleep(Duration::from_micros(seed * 2)).await;
+                    if stop {
+                        wal.stop("write", "pages/0", SysError::Io);
+                    }
+                    assert_eq!(wal.close().await.is_err(), stop);
+                    let durable = wal.durable();
+                    let late = fenv.disk.late.take();
+                    assert!(late.is_empty(), "seed {seed}: {late:?} after the stop");
+                    *fenv.disk.stopped.borrow_mut() = None;
+                    assert_eq!(budget.used(), 0);
+                    assert!(stop || durable >= ends[1], "seed {seed}");
+
+                    fenv.sim.sim_disk().set_faults(DiskFaults::default());
+                    let mut found = 0;
+                    let mut count = |r: &Record<'_>| found += usize::from(r.header().rm == 9);
+                    let cfg = config(1 << 30);
+                    let again = Opening::start(fenv.clone(), cfg, new_log(), keep, &mut count);
+                    again.await.unwrap().close().await;
+                    let least = ends.iter().filter(|&&end| end <= durable).count();
+                    assert!(found >= least, "seed {seed}: {found} of {least}");
+                    least < 2
+                })
+                .unwrap();
+            unfinished += usize::from(lost);
+        }
+        assert!((20..150).contains(&unfinished), "{unfinished}");
+    }
+}

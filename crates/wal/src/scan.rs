@@ -16,6 +16,7 @@ use crate::record::{RECORD_ALIGN, Record, RuleError, Seed};
 use crate::segment::{
     FIRST_SEGMENT, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name,
 };
+use crate::u32_at;
 
 /// Where the log ends, and what its writer needs to continue it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +61,34 @@ impl Anchor {
     }
 }
 
+/// Consecutive records of one segment.
+#[derive(Debug)]
+pub(crate) struct Piece {
+    start: Lsn,
+    bytes: Vec<u8>,
+}
+
+impl Piece {
+    /// The records, without fillers.
+    pub(crate) fn records(&self) -> impl Iterator<Item = Record<'_>> {
+        records(&self.bytes, self.start)
+    }
+}
+
+/// The records in `bytes`, which were verified before, without fillers.
+fn records(mut bytes: &[u8], mut at: Lsn) -> impl Iterator<Item = Record<'_>> {
+    let all = std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let (record, rest) = bytes.split_at(u32_at(bytes, 0) as usize);
+        let record = Record::from_decoded(record, at);
+        (bytes, at) = (rest, record.end());
+        Some(record)
+    });
+    all.filter(|r| !r.is_filler())
+}
+
 /// Reads the segments of a log from a given position on.
 ///
 /// Feed every existing segment from the one that holds the redo LSN on, in
@@ -80,9 +109,16 @@ pub struct LogScanner {
     /// Checksum that the next record must link to; `None` if not yet known.
     prev_crc: Option<u32>,
     end: LogEnd,
-    /// Records of the group being read: positions and places in `bytes`.
-    group: Vec<(Lsn, Range<usize>)>,
-    bytes: Vec<u8>,
+    /// Where the incomplete group begins in the segment being read.
+    group: Option<usize>,
+    /// The bytes of the incomplete group in that segment, if the log goes on
+    /// in the next one. [`LogScanner::carry`] copies them.
+    pending: Range<usize>,
+    /// The incomplete group's bytes in the segments before, one for each.
+    held: Vec<Piece>,
+    /// The same of the group from before that ended in the segment just
+    /// read.
+    crossed: Vec<Piece>,
     /// The highest durable claim read, and the record that makes it.
     group_claim: (Lsn, Lsn),
 }
@@ -133,8 +169,10 @@ impl LogScanner {
                 prev_crc: anchor.crc,
                 durable: redo,
             },
-            group: Vec::new(),
-            bytes: Vec::new(),
+            group: None,
+            pending: 0..0,
+            held: Vec::new(),
+            crossed: Vec::new(),
             group_claim: (Lsn::ZERO, Lsn::ZERO),
         })
     }
@@ -174,6 +212,23 @@ impl LogScanner {
         }
     }
 
+    /// Bytes that the scanner holds: copies from the segments before.
+    pub(crate) fn held(&self) -> usize {
+        let pieces = self.held.iter().chain(&self.crossed);
+        pieces.map(|piece| piece.bytes.len()).sum()
+    }
+
+    /// Bytes that [`LogScanner::carry`] will copy.
+    pub(crate) fn pending(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// The part from the segments before of the group that began there and
+    /// ended in the segment just read.
+    pub(crate) fn crossed(&self) -> &[Piece] {
+        &self.crossed
+    }
+
     /// Reads one segment.
     ///
     /// # Arguments
@@ -192,14 +247,30 @@ impl LogScanner {
     /// checksum of its length. Contents that look like records everywhere
     /// cost O(segment size · record size): about 0.4 s per MiB.
     ///
-    /// Memory: the records of a group are copied until it ends, so a log
-    /// whose groups never end is held in memory whole.
+    /// Memory: what a group has in a segment is copied if it goes on in the
+    /// next one, so a log whose groups never end is held in memory whole.
     pub fn segment(
         &mut self,
         number: u64,
         file: &[u8],
         visit: &mut dyn FnMut(&Record<'_>),
     ) -> Result<(), LogError> {
+        self.read(number, file, visit)?;
+        self.carry(file);
+        Ok(())
+    }
+
+    /// [`LogScanner::segment`] without the copy, so that the caller can
+    /// reserve [`LogScanner::pending`] bytes before it calls
+    /// [`LogScanner::carry`].
+    pub(crate) fn read(
+        &mut self,
+        number: u64,
+        file: &[u8],
+        visit: &mut dyn FnMut(&Record<'_>),
+    ) -> Result<(), LogError> {
+        debug_assert!(self.pending.is_empty(), "the last segment was not carried");
+        self.crossed = Vec::new();
         if number != self.next_segment {
             return Err(LogError::MissingSegment(self.next_segment));
         }
@@ -216,6 +287,19 @@ impl LogScanner {
         }
     }
 
+    /// Copies what the incomplete group has in `file`, the segment just
+    /// read.
+    pub(crate) fn carry(&mut self, file: &[u8]) {
+        let range = std::mem::replace(&mut self.pending, 0..0);
+        let start = self.log.geometry.segment_start(self.next_segment - 1);
+        if let (Some(start), false) = (start, range.is_empty()) {
+            self.held.push(Piece {
+                start: Lsn::new(start.get() + (range.start - SEGMENT_HEADER) as u64),
+                bytes: file[range].to_vec(),
+            });
+        }
+    }
+
     /// Follows the chain from `at` to the end of the segment.
     ///
     /// # Returns
@@ -229,17 +313,23 @@ impl LogScanner {
         visit: &mut dyn FnMut(&Record<'_>),
     ) -> Result<Option<usize>, LogError> {
         let geometry = self.log.geometry;
+        if self.group.is_some() {
+            self.group = Some(SEGMENT_HEADER);
+        }
+        let mut read_to = SEGMENT_HEADER;
         loop {
             at = geometry.normalize(at);
             let (segment, offset) = geometry.locate(at);
             if segment != number {
                 self.next = Some(at);
+                self.pending = self.group.map_or(0..0, |from| from..read_to);
                 return Ok(None);
             }
             let record = Record::decode(self.seed, &file[offset..], at)
                 .filter(|r| self.prev_crc.is_none_or(|crc| crc == r.prev_crc()));
             let Some(record) = record else {
                 self.next = None;
+                self.held = Vec::new();
                 // Their writer knew that bytes after the end were durable.
                 if self.group_claim.0 > self.end.end {
                     return Err(LogError::Lost {
@@ -250,7 +340,8 @@ impl LogScanner {
                 return Ok(Some(offset));
             };
             at = record.end();
-            self.accept(&record, offset + record.bytes().len() == file.len(), visit)?;
+            read_to = offset + record.bytes().len();
+            self.accept(&record, file, offset, visit)?;
             if !self.anchored && geometry.normalize(at) >= self.anchor.end {
                 if geometry.normalize(at) != self.anchor.end || record.crc() != self.anchor.crc {
                     return Err(LogError::NotTheCheckpoint(self.anchor.end));
@@ -264,7 +355,8 @@ impl LogScanner {
     fn accept(
         &mut self,
         record: &Record<'_>,
-        ends_segment: bool,
+        file: &[u8],
+        offset: usize,
         visit: &mut dyn FnMut(&Record<'_>),
     ) -> Result<(), LogError> {
         let broken = |rule| LogError::Rule {
@@ -279,14 +371,14 @@ impl LogScanner {
             self.group_claim = (claim, record.start());
         }
         if record.is_filler() {
-            if self.group.is_empty() {
+            if self.group.is_none() {
                 self.advance(record);
-            } else if !ends_segment {
+            } else if offset + record.bytes().len() != file.len() {
                 return Err(broken(RuleError::FillerInGroup));
             }
             return Ok(());
         }
-        if !self.group.is_empty() {
+        if self.group.is_some() {
             if record.is_open() {
                 return Err(broken(RuleError::OpenInGroup));
             }
@@ -295,15 +387,20 @@ impl LogScanner {
             }
         }
         if !record.header().group_end {
-            let from = self.bytes.len();
-            self.bytes.extend_from_slice(record.bytes());
-            self.group.push((record.start(), from..self.bytes.len()));
+            self.group.get_or_insert(offset);
             return Ok(());
         }
-        for (start, range) in self.group.drain(..) {
-            visit(&Record::from_decoded(&self.bytes[range], start));
+        if let Some(from) = self.group.take() {
+            self.held
+                .iter()
+                .flat_map(Piece::records)
+                .for_each(|r| visit(&r));
+            let start = Lsn::new(record.start().get() - (offset - from) as u64);
+            records(&file[from..offset], start).for_each(|r| visit(&r));
+            if !self.held.is_empty() {
+                self.crossed = std::mem::take(&mut self.held);
+            }
         }
-        self.bytes.clear();
         visit(record);
         self.advance(record);
         Ok(())
@@ -1210,7 +1307,7 @@ mod tests {
             txn: None,
         };
         let mut files_a = [make_seg(1), make_seg(2)];
-        let mut buf_a = crate::buffer::LogBuffer::new(&log_id, start1, 0);
+        let mut buf_a = crate::buffer::LogBuffer::new(&log_id, start1, 0, &[]);
         let mut g1_a = crate::buffer::Group::new(4096);
         g1_a.append(&hdr, &[0xAA; 4096 - RECORD_HEADER]).unwrap();
         buf_a.place(g1_a);
@@ -1227,7 +1324,7 @@ mod tests {
         // spans `[8,192 .. 1 MiB)` of Segment 1 (ending with a 24,576-byte
         // segment-end filler inside the group) and finishes in Segment 2.
         let mut files_b = [make_seg(1), make_seg(2)];
-        let mut buf_b = crate::buffer::LogBuffer::new(&log_id, start1, 0);
+        let mut buf_b = crate::buffer::LogBuffer::new(&log_id, start1, 0, &[]);
         let mut g1_b = crate::buffer::Group::new(4096);
         g1_b.append(&hdr, &[0xAA; 4096 - RECORD_HEADER]).unwrap();
         buf_b.place(g1_b);
@@ -1346,7 +1443,7 @@ mod tests {
         ) {
             let g = SMALL;
             let start = g.segment_start(1).unwrap();
-            let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+            let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0, &[]);
             let mut files = Vec::new();
             let mut anchor = Anchor::new_log(start);
             let mut last = start;
@@ -1404,7 +1501,7 @@ mod tests {
     fn s4_bytes_kept_are_at_most_two_batches() {
         let limit = 1usize << 20;
         let start = SMALL.segment_start(1).unwrap();
-        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0, &[]);
         let mut files = Vec::new();
         for _ in 0..2 {
             let most = limit - crate::buffer::MAX_PADDING;
@@ -1433,7 +1530,7 @@ mod tests {
     fn s4_bytes_kept_with_long_fillers() {
         let limit = 1usize << 20;
         let start = SMALL.segment_start(1).unwrap();
-        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0, &[]);
         let mut files = Vec::new();
         for _ in 0..2 {
             let most = limit - crate::buffer::MAX_PADDING;
@@ -1455,5 +1552,119 @@ mod tests {
             "kept {} of L = {limit}",
             kept.peak
         );
+    }
+
+    /// A crash leaves an intact record of the run before exactly where the
+    /// log continues after a new open record. Only its link shows that it
+    /// does not belong there.
+    #[test]
+    fn a_stale_record_after_the_open_record() {
+        let mut old = TestLog::new();
+        old.open(1);
+        let next = old.flush();
+        old.group(&[b"of the run before"]);
+        old.flush();
+        let mut log = TestLog::new();
+        log.open(2);
+        assert_eq!(log.flush(), next);
+        let offset = SMALL.locate(next).1;
+        log.write(next.get(), &old.file(0)[offset..offset + 4096]);
+        let mut seen = 0;
+        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+        s.segment(1, log.file(0), &mut |_| seen += 1).unwrap();
+        assert_eq!(seen, 1);
+        assert_eq!(s.finish().unwrap().end, next);
+    }
+
+    /// The complete groups of an undamaged log, read by the tables of
+    /// `docs/format/wal.md` alone: start, resource manager and body of each
+    /// record.
+    fn s4_by_the_specification(log: &TestLog) -> Vec<Vec<(u64, u8, Vec<u8>)>> {
+        let (mut groups, mut open) = (Vec::new(), Vec::new());
+        for index in 0..log.segments() {
+            let file = log.file(index);
+            let mut offset = 4096;
+            while file.len() - offset >= 32 {
+                let len = u32::from_le_bytes(file[offset..offset + 4].try_into().unwrap()) as usize;
+                if len == 0 {
+                    return groups;
+                }
+                let (rm, kind, flags) = (file[offset + 16], file[offset + 17], file[offset + 18]);
+                if (rm, kind) != (0, 0) {
+                    let at = (index as u64 + 1) * DATA + offset as u64 - 4096;
+                    open.push((at, rm, file[offset + 24..offset + len].to_vec()));
+                    if flags & 1 == 1 {
+                        groups.push(std::mem::take(&mut open));
+                    }
+                }
+                offset += len;
+            }
+        }
+        groups
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        /// groups over up to a dozen segments,
+        /// with segments that end 0 to 24 bytes after a record, where bytes
+        /// of an earlier run lie. The first read, the copies for the second
+        /// one and their sizes must follow from the specification.
+        #[test]
+        fn s4_long_groups_are_copied_exactly(
+            groups in proptest::collection::vec(
+                proptest::collection::vec((0usize..=4093, 0u64..6), 1..50), 1..5),
+            stale in any::<u8>(),
+        ) {
+            let mut log = TestLog::new();
+            log.open(1);
+            log.flush();
+            for group in &groups {
+                for (k, &(words, left)) in group.iter().enumerate() {
+                    // Now and then a record ends just before the segment does.
+                    let at = log.position();
+                    let room = SMALL.segment_size() - SMALL.locate(at).1;
+                    let fitted = room.checked_sub(usize::try_from(left * 8).unwrap());
+                    let fitted = fitted.filter(|n| left < 4 && (24..=MAX_RECORD).contains(n));
+                    let len = fitted.map_or(words * 8, |n| n - RECORD_HEADER);
+                    let mut r = rec(&vec![k.to_le_bytes()[0]; len], k + 1 == group.len());
+                    if r.len() > room {
+                        let mut filler = Vec::new();
+                        append_filler(room, &mut filler);
+                        log.raw(filler, None);
+                    }
+                    log.raw(std::mem::take(&mut r), None);
+                    let end = log.position();
+                    if SMALL.locate(end).1 == SEGMENT_HEADER && fitted.is_some() && left > 0 {
+                        let bytes = vec![stale; usize::try_from(left * 8).unwrap()];
+                        log.write(end.get() - left * 8, &bytes);
+                    }
+                }
+            }
+            log.flush();
+            let want = s4_by_the_specification(&log);
+            prop_assert_eq!(want.len(), groups.len() + 1);
+
+            let seen = |r: &Record<'_>| (r.start().get(), r.header().rm, r.body().to_vec());
+            let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+            let (mut first, mut read) = (Vec::new(), 0);
+            for index in 0..log.segments() {
+                let number = index as u64 + 1;
+                let before = first.len();
+                s.read(number, log.file(index), &mut |r| first.push(seen(r))).unwrap();
+                // What came from the segments before, and no more.
+                let start = number * DATA;
+                let crossed: Vec<_> = s.crossed().iter().flat_map(Piece::records).map(|r| seen(&r)).collect();
+                let wanted: Vec<_> = first[before..].iter().filter(|r| r.0 < start).cloned().collect();
+                prop_assert_eq!(crossed, wanted);
+                let size = s.held() + s.pending();
+                s.carry(log.file(index));
+                prop_assert_eq!((s.held(), s.pending()), (size, 0));
+                read = first.len();
+            }
+            prop_assert_eq!(read, first.len());
+            prop_assert_eq!(first, want.concat());
+            prop_assert_eq!(s.finish().unwrap().end, log.position());
+        }
     }
 }

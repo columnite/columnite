@@ -40,6 +40,10 @@ jobs:
         run: >-
           cargo run --locked -q -p columnite-sim --profile sim --
           crash-durability --seeds 1000000 --record failures.txt
+      - name: Write-ahead log, one million seeds
+        run: >-
+          cargo run --locked -q -p columnite-sim --profile sim --
+          wal --seeds 1000000 --record failures.txt
       - name: Determinism, one million seeds (1000 across processes)
         run: >-
           cargo run --locked -q -p columnite-sim --profile sim --

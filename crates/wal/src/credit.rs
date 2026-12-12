@@ -29,6 +29,15 @@ pub(crate) const MAX_LIMIT: u64 = 1 << 30;
 /// Records of a checkpoint.
 pub(crate) const CHECKPOINT_BYTES: usize = RECORD_HEADER + MAX_CHECKPOINT;
 
+/// # Panics
+/// If `limit` is not from [`MIN_LIMIT`] to [`MAX_LIMIT`].
+pub(crate) fn check_limit(limit: u64) {
+    assert!(
+        (MIN_LIMIT..=MAX_LIMIT).contains(&limit),
+        "invalid limit of the WAL buffer: {limit}"
+    );
+}
+
 /// What a request for `bytes` of records is charged: the batch that takes
 /// its group may add padding.
 const fn charge(bytes: usize) -> u64 {
@@ -104,10 +113,7 @@ impl Credit {
     /// # Panics
     /// If `limit` is not from [`MIN_LIMIT`] to [`MAX_LIMIT`].
     pub(crate) fn new(geometry: Geometry, limit: u64) -> Self {
-        assert!(
-            (MIN_LIMIT..=MAX_LIMIT).contains(&limit),
-            "invalid limit of the WAL buffer"
-        );
+        check_limit(limit);
         Self {
             geometry,
             limit,
@@ -306,6 +312,7 @@ impl Credit {
     }
 
     /// Charges granted and not yet released.
+    #[cfg(test)]
     pub(crate) const fn outstanding(&self) -> u64 {
         self.outstanding
     }
@@ -614,7 +621,7 @@ mod tests {
         fn new(capacity: u64) -> Self {
             Self {
                 credit: credit(),
-                buffer: LogBuffer::new(&LOG, TestLog::start(), 0),
+                buffer: LogBuffer::new(&LOG, TestLog::start(), 0, &[]),
                 batch: None,
                 oldest: 1,
                 ready: 1,
@@ -844,7 +851,7 @@ mod tests {
                 g,
                 limit,
                 credit: Credit::new(g, limit),
-                buffer: LogBuffer::new(&log, g.segment_start(1).unwrap(), 0),
+                buffer: LogBuffer::new(&log, g.segment_start(1).unwrap(), 0, &[]),
                 batch: None,
                 ready: 1,
                 room,
@@ -960,7 +967,7 @@ mod tests {
             let end = end + gap + if gap > 0 && gap < 24 { 4096 } else { 0 };
             let start = self.g.segment_start(segment).unwrap().get();
             let at = self.g.normalize(Lsn::new(start + end as u64 - 4096));
-            self.buffer = LogBuffer::new(&log, at, 0);
+            self.buffer = LogBuffer::new(&log, at, 0, &[]);
             self.credit = Credit::new(self.g, self.limit);
             self.batch = None;
             self.waiting.clear();
@@ -1321,7 +1328,7 @@ mod tests {
             ..LOG
         };
         let mut c = Credit::new(geom, MIN_LIMIT);
-        let mut buf = LogBuffer::new(&log_id, geom.segment_start(1).unwrap(), 0);
+        let mut buf = LogBuffer::new(&log_id, geom.segment_start(1).unwrap(), 0, &[]);
         let ready = 2u64;
         // Advance in segment 1 until exactly limit and reserve are left.
         let h_start = headroom(geom, buf.cut_end(), ready);
@@ -1535,7 +1542,7 @@ mod tests {
                 p = g.normalize(Lsn::new(p.get() + 4096));
             }
             let at = Lsn::new(at.get().saturating_sub(skew * 4096).max(start.get()));
-            let mut buf = LogBuffer::new(&log, at, 0);
+            let mut buf = LogBuffer::new(&log, at, 0, &[]);
             let mut c = Credit::new(g, MIN_LIMIT);
             let write = |buf: &mut LogBuffer| {
                 let mut b = buf.cut().unwrap();
@@ -1697,7 +1704,7 @@ mod tests {
             at = g.normalize(Lsn::new(at.get() + 4096));
         }
         assert_eq!(headroom(g, at, ready), RESERVE);
-        let mut buf = LogBuffer::new(&log, at, 0);
+        let mut buf = LogBuffer::new(&log, at, 0, &[]);
         let checkpoint = |buf: &mut LogBuffer| {
             let mut c = Credit::new(g, MIN_LIMIT);
             let t = c.request_checkpoint();

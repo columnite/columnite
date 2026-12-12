@@ -3,6 +3,7 @@
 //! Deterministic simulation runner.
 //!
 //! * [`durability`] — the "write, fsync, crash, read" scenario and checker.
+//! * [`wal`] — the write-ahead log under crashes, kills and disk errors.
 //! * [`determinism`] — the same seed must yield the same trace.
 //! * [`oracle`] — the storage checker's reference model and fault oracle
 //!   (Phase 1, P1-D12).
@@ -19,6 +20,7 @@ pub mod determinism;
 pub mod durability;
 pub mod oracle;
 pub mod shrink;
+pub mod wal;
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -178,6 +180,7 @@ pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
     match scenario {
         "crash-durability" => durability::run(&durability::Params::new(seed)),
         "determinism" => determinism::in_process(seed),
+        "wal" => wal::run(&wal::Params::new(seed)),
         _ => Err(Failure {
             scenario: "unknown",
             seed,
