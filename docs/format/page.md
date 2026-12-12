@@ -1,0 +1,180 @@
+# Page file format, version 1
+
+Status: implemented in `columnite_buffer::page`. Decided in
+[Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1 and P1-D2. Every integer is
+little-endian; checksums are CRC32C (Castagnoli, see the [README](README.md)).
+
+## File
+
+`pages/main.db` is an array of 16,384-byte slots. Slot *n* starts at byte *n* × 16384. The file
+grows in 64 MiB steps; slots past the last written one read as zero.
+
+Page slots are 1 to 2^32 − 1, so a file is at most 64 TiB, shared by everything in it
+(including, from Phase 6, the pages of every branch). A slot number outside that range, in any
+structure that refers to a slot, is corruption. Running out of slots is not: it is handled like
+a full disk (SQLSTATE `53100`, writes refused, reads continue). The file's high-water mark is an
+exclusive end, so it ranges up to 2^32 and is not itself a slot number. The bound is what makes
+the wrong-slot guarantee [below](#checksum) hold; raising it needs a new file format and a new
+argument or a wider checksum.
+
+```mermaid
+flowchart LR
+    S0["slot 0<br/>file header"] --> S1["slot 1<br/>page"] --> S2["slot 2<br/>page"] --> SN["…"]
+```
+
+Logical page IDs are mapped to slots by the mapping tree (P1-D3; its pages are pages of type 1
+in this file). Outside the mapping, only the manifest and the checkpoint record (the slot of the
+mapping's root) and the WAL records of mapping changes hold slot numbers.
+
+## File header (slot 0)
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 8 | magic | ASCII `CLMNPAGE` |
+| 8 | 4 | format | 1 |
+| 12 | 4 | page size | 16384 |
+| 16 | 16 | cluster ID | random at creation; equal in the manifest and every WAL segment |
+| 32 | 4 | checksum | CRC32C of bytes 0..32 |
+| 36 | 16348 | — | zero |
+
+A reader rejects, in this order: an all-zero slot (bytes 0..16384; never written), a wrong
+magic, a checksum mismatch, an unknown format, a page size other than 16384, non-zero bytes
+36..16384. A zeroed header followed by other data is therefore damage (wrong magic), not a file
+that was never written. The file header's checksum is not seeded: it carries the cluster ID that
+seeds every other slot.
+
+**Frozen across all file formats:** the magic at 0..8, the format at 8..12, and at 32..36 the
+CRC32C of bytes 0..32. These let any release tell a newer file ("unknown format") from a damaged
+one. The meaning of bytes 12..32 and 36..16384 belongs to the format version, so a reader
+interprets them only after it has accepted the format, and a later format that uses bytes
+36..16384 gives them their own checksum.
+
+A never-written slot 0 means a new file only when no manifest exists; with a manifest it is
+corruption, and the opener refuses rather than initialising the file. The opener also refuses a
+file header whose cluster ID differs from the manifest's: a file header of another database is
+valid by itself.
+
+## Page header (every other slot)
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| 0 | 4 | checksum | see [Checksum](#checksum) |
+| 4 | 1 | type | see below |
+| 5 | 1 | flags | type-specific |
+| 6 | 2 | format | format version of this page type; 1 for every type in this version |
+| 8 | 8 | `page_lsn` | **end** LSN of the last WAL record applied to the page |
+| 16 | 8 | `page_id` | logical page ID |
+| 24 | 4 | owner | 0: system; bit 31 clear: table ID; bit 31 set: index ID in bits 0..30 (index ID 0, the value `0x8000_0000`, is invalid) |
+| 28 | 2 | count | type-specific (keys, rows) |
+| 30 | 2 | free | type-specific (start of free space) |
+
+Bytes 32..16384 belong to the page type.
+
+| Type | Page |
+| --- | --- |
+| 0 | invalid |
+| 1 | mapping tree node |
+| 2 | reserved (free space) |
+| 3 | B+tree inner node |
+| 4 | B+tree leaf |
+| 5 | hot row page |
+| 6 | reserved (overflow) |
+| 7 | system root (logical page 1) |
+| 8–255 | invalid |
+
+A release that writes a new page type (a reserved or invalid value above) also raises the file
+format. An older release then refuses the file when it opens it, instead of reporting intact
+pages as corrupt. A new layout of an existing type raises that type's format; the checksum rule
+and the common 32-byte header belong to the file format and are the same for every type format.
+
+A release that raises the format of an existing file makes the new slot 0 durable before it
+writes the first page that needs it, and must be able to finish or undo a torn rewrite of
+slot 0. How it does so is specified with the first such format.
+
+The layouts of types 1, 3, 4, 5 and 7 are specified with the steps that implement them.
+
+## Checksum
+
+A page's checksum is the CRC32C of the concatenation of:
+
+1. the 16-byte cluster ID (from the file header);
+2. the slot number, 8 bytes, little-endian (the upper four bytes are zero);
+3. bytes 4..16384 of the page.
+
+An intact page is therefore bound to its database and its slot (a page that is also damaged or
+torn escapes with probability 2^-32, as with any 32-bit checksum):
+
+- **Another database.** A page of another database fails the check unless the slots happen to
+  cancel the difference between the cluster IDs. CRC32C is affine, so each pair of cluster IDs
+  has exactly one 32-bit value *x* such that every page sealed for slot *s* of one database
+  passes in slot *s* XOR *x* of the other, and in no other slot. For random IDs *x* is random:
+  a page that lands in a given slot passes with probability 2^-32, and *x* is 0 (the same slot
+  in both files) for one pair in 2^32.
+- **Another slot.** A page written to the wrong slot of this file always fails: two valid slot
+  numbers are below 2^32, so they differ only in a burst of at most 32 bits, which CRC32C
+  always detects. The bound is tight: slots *s* and *s* XOR `0x105EC76F1` (the CRC polynomial)
+  would give every page the same checksum. With
+  copy-on-write branches (Phase 6) one logical page ID lives in several slots, so the `page_id`
+  check alone could not catch this.
+- **Slot 0.** A page written over the file header fails the magic check: byte 4 of the magic is
+  `0x50`, which is no page type.
+- **One page file per cluster ID.** The guarantee is per file. A second page file would have to
+  add a file identifier to the checksum.
+- **A page that moves** to another slot (relocation, copy-on-write) is sealed again. Every write
+  seals the page anyway, because it changes `page_lsn`. Byte copies of the whole file (backups,
+  physical replicas) keep their slots and their cluster ID: the cluster ID names a lineage, not
+  a copy.
+- **Damage in place.** Every error of one or two bits is detected, and all damage confined to
+  four consecutive bytes, anywhere in the page. Other damage escapes with a probability of about
+  2^-32.
+- **What no checksum catches:** a lost write leaves an older, correctly sealed version of the
+  right page in the right slot. (Once slots are reused it can also leave the slot's previous
+  page, which the `page_id` check catches.) Only the expected `page_lsn` in the mapping can catch that
+  (P1-A7). Nor does it tell apart two copies of a database that share a cluster ID and then
+  diverged: a page of one passes in the same slot of the other.
+
+Test vector: a page of zeros with type 4, format 1 and `page_id` 7 (bytes 4, 6..8 and 16..24
+set), sealed for slot 3 with the cluster ID of 16 bytes `0x5A`, has checksum `0x2C4CB751`
+(bytes `51 B7 4C 2C` at offset 0).
+
+## Verification
+
+A page read for logical page *p* is accepted only if, in this order:
+
+1. it is not all zero ("never written"; tested first, because for one slot value per cluster ID
+   the checksum of an all-zero page is 0), and its checksum matches for this database and the
+   slot it was read from (a mismatch means damage, or a page of another database or
+   another slot);
+2. its type is one of 1, 3, 4, 5, 7;
+3. its format is one this release reads (1);
+4. its owner is not the invalid value `0x8000_0000`;
+5. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
+
+A failure of check 3 means the page is intact but written by a newer release: SQLSTATE `0A000`,
+with the advice to use a release that supports the format. The same holds for an unknown file
+format or page size in slot 0. Any other failure is corruption, SQLSTATE `XX001`. The decoder
+names the check; the reader that called it adds the file, the slot and the page ID. During
+recovery, pages that redo re-initialises or restores from a full image are not read first.
+
+## LSN convention
+
+An LSN is a byte position in the WAL; a record occupies [start, end). `page_lsn` is the end
+of the last record applied, so a record applies to a page if `record.start >= page_lsn`, and
+the page may be written to this file only when the WAL is durable up to `page_lsn`
+(WAL-before-data).
+
+## Inspecting a file
+
+`columnitectl dump-page pages/main.db <slot> [--cluster-id HEX]` (slot 0 to 2^32 − 1) prints
+a slot's header fields and verification status without modifying the file. It checks the
+checksum with the cluster ID from the file's own header, or the one given. It reports the
+checksum as not checked when slot 0 is unusable and no ID is given, and always when slot 0 is
+intact but has an unknown format or another page size: the fields are then read as if the file
+had format 1, which may be wrong. An all-zero slot is reported as never written in every case, with a note if
+slot 0 is unusable. For slot 0 itself, a given ID is compared with the header's.
+
+## Changes
+
+| Version | Change |
+| --- | --- |
+| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. |

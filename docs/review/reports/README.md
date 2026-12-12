@@ -75,6 +75,29 @@ was first reviewed by another model family (Gemini), and every finding is handle
 review records has changed since. The maintainer signed off on 2026-12-12, including the risk
 accepted in ADR 0019, decision 3.
 
+## Persistent formats: page file (`docs/format/page.md`)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-11 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `03c1b20` | `03c1b20` | yes | yes | 2 (Q6, Q8) | `reject` | [lens A](2026-12-11-claude-opus-5.5-formats-lens-a.md) | F1 fixed in `503c8c8` after EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`): the checksum is seeded with the cluster ID and the slot, which also covers copy-on-write branches (one page ID in several slots). F2 documented in `page.md` (lost writes need the mapping's expected LSN, P1-A7). F3 and F5 fixed in `bf5ab85`, with Q2's owner value `0x8000_0000` and the bit range. F4 recorded in `page.md` for the opener (step 4). Q6 needs the writer (step 5); Q8: the decision note was on another branch (PR #8). Tests kept in `b9aa84c` |
+| 2026-12-12 | Gemini (version not recorded), run by the maintainer | Claude Opus 5.5 | B | `9bbc7c1` | `9bbc7c1` | yes | yes | 0 | `reject` | [Gemini lens B](2026-12-12-gemini-formats-lens-b.md) | The three failing tests were reproduced. All fixed in the commit before the one that adds this row, after EGM review (P1-A14). F1: slots bounded to 1..=2^32 − 1 by the type `Slot`, which also refuses slot 0. F2: all-zero is tested before the checksum. F3: slot 0 is never written only if all 16,384 bytes are zero. F4: the frozen part of slot 0 is specified (narrower than suggested: not page size and cluster ID), and version mismatches get their own hint and SQLSTATE. F5: the reader adds file, slot and page ID, enforced by `PageError` not being an `SqlError`. F6: rustdoc and proptest fixed. The six tests are kept, ported |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, follow-up | `b573b3b` (diff since `03c1b20`) | `b573b3b` | yes | yes | 0 | `approve with findings` | [lens A follow-up](2026-12-12-claude-opus-5.5-formats-lens-a-followup.md) | All fixed in `212e921`: the burst limit across the checksum field (F1) and the opener's comparison (F5) are specified; `dump-page` F2 to F4; documentation and the length check in `seal` (F6). Nine tests kept |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, follow-up | `b573b3b` (diff since `9bbc7c1`) | `b573b3b` | yes | yes | 0 | `approve with findings` | [lens B follow-up](2026-12-12-claude-opus-5.5-formats-lens-b-followup.md) | All fixed in `212e921`: `dump-page` F1, F6, F7; how a format is raised (F2) and what a type format may change (F3) are specified; P1-D2 corrected (F4); a test ties page types to `FILE_FORMAT` (F5); text (F8). Its tests are kept where lens A's do not repeat them |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, second follow-up | `212e921` (diff since `b573b3b`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens A follow-up 2](2026-12-12-claude-opus-5.5-formats-lens-a-followup-2.md) | Both fixed in `a65801a`: the damage guarantee is stated in bytes, true in any bit order (N1), with an exhaustive test; an empty slot of a newer file names the format (N2) |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, second follow-up | `212e921` (diff since `b573b3b`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 2](2026-12-12-claude-opus-5.5-formats-lens-b-followup-2.md) | All four (texts) fixed in `a65801a`; a test kept |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, third follow-up | `a65801a` (diff since `212e921`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens A follow-up 3](2026-12-12-claude-opus-5.5-formats-lens-a-followup-3.md) | The one finding (a guarantee stated too weakly) fixed in `abc50ea` with the reviewer's wording; the test covers it |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, third follow-up | `a65801a` (diff since `212e921`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 3](2026-12-12-claude-opus-5.5-formats-lens-b-followup-3.md) | Same finding, and one sentence on empty slots; both fixed in `abc50ea` |
+
+The two reviews cover different commits, so there is no disagreement to cross-examine: lens A saw
+the unseeded checksum, whose value for an all-zero page is a fixed non-zero number (Q3 yes). The
+seed added after it brought in the defects of Gemini's F1 and F2.
+
+**S4 status:** the conditions of ADR 0015 are met for `a65801a`: both lenses approve with
+findings, lens B was first reviewed by another model family (Gemini), and every finding is
+handled. Since `a65801a`, `abc50ea` changes two sentences of `page.md` as both reviewers proposed
+and extends one test; no reviewer has seen that diff. The maintainer signed
+off on 2026-12-12, knowing this.
+
 ## Maintainer checklist, per report
 
 - [ ] Independence is recorded: fresh session, own checkout, the prompt passed verbatim, and the

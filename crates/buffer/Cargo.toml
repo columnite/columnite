@@ -1,6 +1,6 @@
 [package]
 name = "columnite-buffer"
-description = "Page pool, optimistic latches, eviction, read-ahead and the logical-to-physical page map."
+description = "Page file format, page pool, latches, eviction and the logical-to-physical page map."
 license = "AGPL-3.0-only"
 version.workspace = true
 edition.workspace = true
@@ -17,3 +17,6 @@ workspace = true
 [dependencies]
 columnite-base = { workspace = true }
 columnite-sys = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

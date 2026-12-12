@@ -13,6 +13,7 @@
 //! committed?" is therefore one comparison ([`Stamp::is_committed`]).
 
 use core::fmt;
+use core::num::NonZeroU32;
 
 macro_rules! define_id {
     ($(#[$meta:meta])* $name:ident($inner:ty)) => {
@@ -111,6 +112,61 @@ define_id! {
     /// Timestamp issued by the transaction timestamp counter. Always below
     /// [`Stamp::UNCOMMITTED_BIT`].
     Ts(u64)
+}
+
+/// Number of a page slot in the page file (`docs/format/page.md`).
+///
+/// Valid slots are `1..=2^32 - 1`. Slot 0 holds the file header, and the
+/// upper bound makes the wrong-slot guarantee of the page checksum hold: two
+/// slots below 2^32 always give a page different checksums, while `s` and
+/// `s ^ 0x1_05EC_76F1` never do. An exclusive end such as the file's
+/// high-water mark can reach 2^32 and is therefore not a `Slot`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct Slot(NonZeroU32);
+
+impl Slot {
+    /// The first page slot.
+    pub const MIN: Self = Self(NonZeroU32::MIN);
+    /// The last page slot (2^32 - 1).
+    pub const MAX: Self = Self(NonZeroU32::MAX);
+
+    /// Creates a slot number.
+    ///
+    /// # Arguments
+    /// * `raw` - a value in `1..=2^32 - 1`.
+    ///
+    /// # Returns
+    /// `None` if `raw` is 0 or at least 2^32.
+    #[inline]
+    pub const fn new(raw: u64) -> Option<Self> {
+        if raw > u32::MAX as u64 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)] // checked above
+        match NonZeroU32::new(raw as u32) {
+            Some(n) => Some(Self(n)),
+            None => None,
+        }
+    }
+
+    /// Returns the raw value.
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get() as u64
+    }
+}
+
+impl fmt::Debug for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Slot({})", self.0)
+    }
+}
+
+impl fmt::Display for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
 }
 
 /// Identifier of a running transaction.
@@ -259,6 +315,21 @@ mod tests {
         assert_eq!(Lsn::default(), Lsn::ZERO);
         assert_eq!(format!("{:?}", PageId::new(1)), "PageId(1)");
         assert_eq!(format!("{:?}", IndexId::new(2)), "IndexId(2)");
+    }
+
+    #[test]
+    fn slot_bounds() {
+        assert_eq!(Slot::new(0), None);
+        assert_eq!(Slot::new(1), Some(Slot::MIN));
+        assert_eq!(Slot::new(u64::from(u32::MAX)), Some(Slot::MAX));
+        // Not truncated to 32 bits: 2^32 + 1 is not slot 1.
+        for raw in [1 << 32, (1 << 32) + 1, u64::MAX] {
+            assert_eq!(Slot::new(raw), None);
+        }
+        let s = Slot::new(9).unwrap();
+        assert_eq!(s.get(), 9);
+        assert_eq!(format!("{s} {s:?}"), "9 Slot(9)");
+        assert!(Slot::MIN < s && s < Slot::MAX);
     }
 
     #[test]
