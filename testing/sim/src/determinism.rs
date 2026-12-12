@@ -31,6 +31,7 @@ pub fn trace(seed: u64) -> (u64, u64) {
         torn_ppm: 200_000,
         // Phase 1 faults: the same seed must inject them identically too.
         lost_write_ppm: 20_000,
+        dropped_write_ppm: 20_000,
         misdirected_write_ppm: 5_000,
         bit_rot_ppm: 100_000,
         capacity: None,
@@ -137,9 +138,10 @@ mod tests {
         assert_eq!(trace(1), GOLDEN_SEED_1);
     }
 
-    // Updated when the workload gained the Phase 1 faults; with them off the
-    // previous values still hold (checked when they were added).
-    const GOLDEN_SEED_1: (u64, u64) = (12_735_466_442_904_007_396, 183);
+    // Updated when the workload gained the Phase 1 faults, the last of them
+    // the dropped write; with a new fault off the previous values still hold
+    // (checked each time).
+    const GOLDEN_SEED_1: (u64, u64) = (5_077_690_328_891_925_960, 182);
 
     /// Seeds 0..1000 folded into one value. Every CI runner (x86-64 and
     /// aarch64 Linux) and every developer machine checks it, which turns
@@ -154,7 +156,8 @@ mod tests {
     }
 
     // Updated when a crash began to decide the fate of name changes in
-    // flight; without that the previous value still holds (checked), and the
-    // regression list had no entries that could be invalidated.
-    const GOLDEN_DIGEST_1000: u64 = 3_900_750_296_389_696_006;
+    // flight, and with the dropped write; without them the previous value
+    // still holds (checked), and the regression list had no entries that
+    // could be invalidated.
+    const GOLDEN_DIGEST_1000: u64 = 10_545_495_774_754_227_349;
 }

@@ -257,11 +257,11 @@ pub fn expect(faults: &[InjectedFault]) -> Expectation {
                         .map_or(String::new(), |p| p.trim_end_matches(".tmp").to_owned()),
                 );
             }
-            (FileClass::Pages, FaultKind::LostWrite) => {
+            (FileClass::Pages, FaultKind::LostWrite | FaultKind::DroppedWrite) => {
                 e.may_refuse = true;
                 e.state = e.state.max(StateCheck::Skip);
             }
-            (FileClass::Wal, FaultKind::LostWrite) => {
+            (FileClass::Wal, FaultKind::LostWrite | FaultKind::DroppedWrite) => {
                 e.may_refuse = true;
                 e.state = e.state.max(StateCheck::AnyPrefix);
             }
@@ -371,6 +371,7 @@ mod tests {
             sector: 0,
             sectors: 1,
             landed: None,
+            landed_in: None,
         }
     }
 
@@ -427,6 +428,7 @@ mod tests {
                 sector: 3,
                 sectors: 1,
                 landed: None,
+                landed_in: None,
             }]),
             exact
         );
