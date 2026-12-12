@@ -25,7 +25,7 @@ pub const FILES: [&str; 2] = ["MANIFEST.a", "MANIFEST.b"];
 /// The mark of a creation that has not finished.
 pub const MARK: &str = "MANIFEST.new";
 /// Directory of the page file.
-const PAGES: &str = "pages";
+pub(crate) const PAGES: &str = "pages";
 /// The page file.
 pub const PAGE_FILE: &str = "pages/main.db";
 
@@ -275,7 +275,10 @@ impl SqlError for ManifestError {
 }
 
 /// Names the operation and the file of an I/O error.
-fn failed(operation: &'static str, file: &'static str) -> impl Fn(SysError) -> ManifestError {
+pub(crate) fn failed(
+    operation: &'static str,
+    file: &'static str,
+) -> impl Fn(SysError) -> ManifestError {
     move |cause| ManifestError::Io {
         operation,
         file,
@@ -284,6 +287,8 @@ fn failed(operation: &'static str, file: &'static str) -> impl Fn(SysError) -> M
 }
 
 /// The manifest of an open database.
+///
+/// [`crate::create`] makes the first one.
 ///
 /// While it exists, both files hold durable copies: the one in use, and one
 /// that is as good or older. No file stays open.
@@ -391,10 +396,10 @@ impl<E: Env> Manifests<E> {
         // the last write to this one.
         let own = self.current.encode();
         if read_file(disk, FILES[self.at]).await.as_ref() != Ok(&own) {
-            write_file(disk, self.at, &own, false).await?;
-            verify(disk, self.at, &own).await?;
+            write_file(disk, FILES[self.at], &own, false).await?;
+            verify(disk, FILES[self.at], &own).await?;
         }
-        write_file(disk, 1 - self.at, &next.encode(), false).await?;
+        write_file(disk, FILES[1 - self.at], &next.encode(), false).await?;
         self.keep = last.redo;
         self.current = next;
         self.at = 1 - self.at;
@@ -604,14 +609,14 @@ async fn make_good<D: Disk>(disk: &D, choice: &Choice) -> Result<Lsn, ManifestEr
         old.encode()
     } else {
         let create = choice.problem == Some(Problem::Missing);
-        write_file(disk, other, &bytes, create).await?;
+        write_file(disk, FILES[other], &bytes, create).await?;
         bytes.clone()
     };
     // The fsync above proves nothing if an earlier one failed.
-    write_file(disk, own, &bytes, false).await?;
+    write_file(disk, FILES[own], &bytes, false).await?;
     // A precaution: no single fault is known that only this one finds.
-    verify(disk, own, &bytes).await?;
-    verify(disk, other, &beside).await?;
+    verify(disk, FILES[own], &bytes).await?;
+    verify(disk, FILES[other], &beside).await?;
     let oldest = choice.fallback.as_ref().unwrap_or(&choice.current);
     Ok(oldest.anchor.redo)
 }
@@ -620,7 +625,7 @@ async fn open_file<D: Disk>(disk: &D, name: &'static str) -> Result<FileId, Mani
     disk.open(name).await.map_err(failed("open", name))
 }
 
-async fn sync_and_close<D: Disk>(
+pub(crate) async fn sync_and_close<D: Disk>(
     disk: &D,
     name: &'static str,
     file: FileId,
@@ -635,13 +640,12 @@ async fn sync_and_close<D: Disk>(
 ///
 /// # Arguments
 /// * `create` - the file does not exist. Its name is made durable too.
-async fn write_file<D: Disk>(
+pub(crate) async fn write_file<D: Disk>(
     disk: &D,
-    at: usize,
+    name: &'static str,
     copy: &[u8],
     create: bool,
 ) -> Result<(), ManifestError> {
-    let name = FILES[at];
     let file = if create {
         disk.create(name).await.map_err(failed("create", name))?
     } else {
@@ -674,8 +678,11 @@ async fn write_file<D: Disk>(
 ///
 /// # Errors
 /// [`ManifestError::NotWritten`] if it does not hold `copy`.
-async fn verify<D: Disk>(disk: &D, at: usize, copy: &[u8]) -> Result<(), ManifestError> {
-    let name = FILES[at];
+pub(crate) async fn verify<D: Disk>(
+    disk: &D,
+    name: &'static str,
+    copy: &[u8],
+) -> Result<(), ManifestError> {
     let bytes = read_file(disk, name).await.map_err(failed("read", name))?;
     if bytes == copy {
         Ok(())

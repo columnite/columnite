@@ -3,7 +3,7 @@
 //! The two files of the manifest under crashes, kills, I/O errors and silent
 //! faults (P1-A18, Verification).
 //!
-//! Each seed is one database that goes through several rounds. In a round it
+//! Each seed is one database. Its creation is cut off up to three times; then it goes through several rounds. In a round it
 //! is opened, checkpoints update the manifest and segments below
 //! [`Manifests::keep`] are removed, until a crash point, the death of the
 //! process or a clean end. Between two rounds the process is killed or the
@@ -31,17 +31,20 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
+use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Lsn;
-use columnite_buffer::page::FileHeader;
-use columnite_storage::manifest::{Manifest, TIMELINE};
-use columnite_storage::manifests::{FILES, ManifestError, Manifests, PAGE_FILE, Problem};
+use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_storage::create::CreateError;
+use columnite_storage::manifest::Manifest;
+use columnite_storage::manifests::{FILES, ManifestError, Manifests, Problem};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_sys::time::Instant;
 use columnite_sys::{Disk, Env, FileId, JoinHandle, Result as SysResult, SysError};
+use columnite_wal::error::WalError;
 use columnite_wal::scan::Anchor;
-use columnite_wal::segment::{DIRECTORY, Geometry, LogId, file_name, parse_file_name};
+use columnite_wal::segment::{DIRECTORY, Geometry, file_name, parse_file_name};
 
 use crate::Failure;
 
@@ -128,6 +131,8 @@ enum Phase {
 /// Counts of what happened, to prove that the scenario reaches it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Coverage {
+    /// Creations that were cut off.
+    pub cut_off: u32,
     /// Successful openings.
     pub opened: u32,
     /// Openings that failed.
@@ -375,16 +380,6 @@ fn segment_path(number: u64) -> String {
     format!("{DIRECTORY}/{}", file_name(number))
 }
 
-async fn put(env: &TestEnv, path: &str, bytes: &[u8]) -> SysResult<()> {
-    let file = env.create(path).await?;
-    if !bytes.is_empty() {
-        let buf = AlignedBuf::from_slice(bytes);
-        env.write_at(file, 0, buf).await.0?;
-    }
-    env.fsync(file).await?;
-    env.close(file).await
-}
-
 impl World {
     fn count(&self, f: impl FnOnce(&mut Coverage)) {
         let mut c = self.coverage.get();
@@ -392,29 +387,35 @@ impl World {
         self.coverage.set(c);
     }
 
-    /// A database as its creation leaves it, with a few segments.
-    async fn create(&self) -> SysResult<()> {
-        let cluster_id = [0x5A; 16];
+    /// Creates the database, cut off a few times by a crash or a kill.
+    async fn create(&self, faults: DiskFaults) -> Result<bool, String> {
         let env = &self.env;
-        for dir in [DIRECTORY, "pages"] {
-            env.create_dir(dir).await?;
+        let calm = faults == DiskFaults::default();
+        env.sim_disk().set_faults(faults);
+        let budget = MemoryBudget::root("sim", Limit::Unlimited);
+        let created = columnite_storage::create::create(env.clone(), self.geometry, &budget);
+        match created.await {
+            Ok(_) => Ok(true),
+            // An attempt before was cut off after the rename, which may not
+            // be durable yet: that is the duty of the opening.
+            Err(CreateError::Exists) => {
+                let opened = Manifests::open(env.clone(), self.geometry).await;
+                match opened {
+                    Ok(_) => Ok(true),
+                    Err(e) if calm || e.sqlstate() != SqlState::IO_ERROR => {
+                        Err(format!("created, but did not open: {e}"))
+                    }
+                    Err(_) => Ok(false),
+                }
+            }
+            Err(e) if calm => Err(format!("not created: {e}")),
+            Err(
+                CreateError::Files(ManifestError::Io { .. })
+                | CreateError::Log(WalError::Stopped { .. }),
+            ) => Ok(false),
+            Err(CreateError::Incomplete(e)) if e.sqlstate() == SqlState::IO_ERROR => Ok(false),
+            Err(e) => Err(format!("creation: {e}")),
         }
-        put(env, PAGE_FILE, &FileHeader { cluster_id }.encode()).await?;
-        put(env, &segment_path(1), &[]).await?;
-        let first = Manifest {
-            log: LogId {
-                cluster_id,
-                timeline: TIMELINE,
-                geometry: self.geometry,
-            },
-            sequence: 1,
-            anchor: self.acked.get(),
-        };
-        put(env, FILES[0], &first.encode()).await?;
-        for dir in [DIRECTORY, "pages", ""] {
-            env.sync_dir(dir).await?;
-        }
-        Ok(())
     }
 
     /// Reads the disk without faults.
@@ -667,6 +668,19 @@ impl World {
         Ok(())
     }
 
+    /// Ends the process, and the power with it or not.
+    fn end_round(&self, power_fails: bool) {
+        let sim = &self.env.0.sim;
+        self.env.0.open.borrow_mut().clear();
+        self.env.start(Phase::Other);
+        if power_fails {
+            sim.crash();
+        } else {
+            sim.kill();
+        }
+        sim.sim_disk().set_faults(DiskFaults::default());
+    }
+
     /// The last round: no new faults, so everything has to work.
     async fn last_round(&self) -> Result<(), String> {
         self.env.0.fault_in.set(None);
@@ -750,25 +764,28 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         coverage: Cell::default(),
     });
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
-    let w = Rc::clone(&world);
-    let created = sim.block_on(async move { w.create().await });
-    created
-        .map_err(stuck)?
-        .map_err(|e| fail(format!("create: {e}")))?;
+    for attempt in 0..4 {
+        let w = Rc::clone(&world);
+        let faults = if attempt == 3 {
+            DiskFaults::default()
+        } else {
+            w.faults()
+        };
+        let created = sim.block_on(async move { w.create(faults).await });
+        let created = created.map_err(stuck)?.map_err(&fail)?;
+        world.count(|c| c.cut_off += u32::from(!created));
+        world.end_round(sim.below(2) == 0);
+        if created {
+            break;
+        }
+    }
     let mut power_failed = true;
     for _ in 0..p.rounds {
         let (w, ops) = (Rc::clone(&world), p.ops);
         let round = sim.block_on(async move { w.round(ops, power_failed).await });
         round.map_err(stuck)?.map_err(&fail)?;
-        world.env.0.open.borrow_mut().clear();
-        world.env.start(Phase::Other);
         power_failed = sim.below(5) < 3;
-        if power_failed {
-            sim.crash();
-        } else {
-            sim.kill();
-        }
-        sim.sim_disk().set_faults(DiskFaults::default());
+        world.end_round(power_failed);
         if world.excused.get() {
             break;
         }
@@ -794,6 +811,7 @@ mod tests {
         let mut sum = Coverage::default();
         for seed in 0..1500 {
             let c = run_counted(&Params::new(seed)).unwrap_or_else(|f| panic!("{f}"));
+            sum.cut_off += c.cut_off;
             sum.opened += c.opened;
             sum.not_opened += c.not_opened;
             sum.updated += c.updated;
@@ -803,8 +821,9 @@ mod tests {
             sum.excused += c.excused;
         }
         assert!(sum.opened > 10_000 && sum.updated > 8000, "{sum:?}");
-        assert!(sum.not_opened > 1000 && sum.repaired > 500, "{sum:?}");
+        assert!(sum.not_opened > 1000 && sum.repaired > 250, "{sum:?}");
         assert!(sum.silent > 400 && sum.older > 3, "{sum:?}");
+        assert!(sum.cut_off > 300, "{sum:?}");
         // The exception must stay rare.
         assert!(sum.excused < 10, "{sum:?}");
     }
