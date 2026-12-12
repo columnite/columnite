@@ -174,6 +174,11 @@ impl LogScanner {
         }
     }
 
+    /// Bytes that the scanner holds: the records of an incomplete group.
+    pub(crate) const fn held(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Reads one segment.
     ///
     /// # Arguments
@@ -1210,7 +1215,7 @@ mod tests {
             txn: None,
         };
         let mut files_a = [make_seg(1), make_seg(2)];
-        let mut buf_a = crate::buffer::LogBuffer::new(&log_id, start1, 0);
+        let mut buf_a = crate::buffer::LogBuffer::new(&log_id, start1, 0, &[]);
         let mut g1_a = crate::buffer::Group::new(4096);
         g1_a.append(&hdr, &[0xAA; 4096 - RECORD_HEADER]).unwrap();
         buf_a.place(g1_a);
@@ -1227,7 +1232,7 @@ mod tests {
         // spans `[8,192 .. 1 MiB)` of Segment 1 (ending with a 24,576-byte
         // segment-end filler inside the group) and finishes in Segment 2.
         let mut files_b = [make_seg(1), make_seg(2)];
-        let mut buf_b = crate::buffer::LogBuffer::new(&log_id, start1, 0);
+        let mut buf_b = crate::buffer::LogBuffer::new(&log_id, start1, 0, &[]);
         let mut g1_b = crate::buffer::Group::new(4096);
         g1_b.append(&hdr, &[0xAA; 4096 - RECORD_HEADER]).unwrap();
         buf_b.place(g1_b);
@@ -1346,7 +1351,7 @@ mod tests {
         ) {
             let g = SMALL;
             let start = g.segment_start(1).unwrap();
-            let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+            let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0, &[]);
             let mut files = Vec::new();
             let mut anchor = Anchor::new_log(start);
             let mut last = start;
@@ -1404,7 +1409,7 @@ mod tests {
     fn s4_bytes_kept_are_at_most_two_batches() {
         let limit = 1usize << 20;
         let start = SMALL.segment_start(1).unwrap();
-        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0, &[]);
         let mut files = Vec::new();
         for _ in 0..2 {
             let most = limit - crate::buffer::MAX_PADDING;
@@ -1433,7 +1438,7 @@ mod tests {
     fn s4_bytes_kept_with_long_fillers() {
         let limit = 1usize << 20;
         let start = SMALL.segment_start(1).unwrap();
-        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0, &[]);
         let mut files = Vec::new();
         for _ in 0..2 {
             let most = limit - crate::buffer::MAX_PADDING;

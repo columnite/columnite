@@ -65,6 +65,15 @@ impl Group {
         Ok(group)
     }
 
+    /// The group of the open record, with which every opening continues the
+    /// log. The nonce makes it differ from those of earlier openings.
+    pub(crate) fn open(nonce: u64) -> Self {
+        let mut group = Self::new(RECORD_HEADER + 8);
+        let pushed = group.push(&RecordHeader::OPEN, &nonce.to_le_bytes());
+        debug_assert!(pushed.is_ok(), "the open record follows the format");
+        group
+    }
+
     /// Adds a record.
     ///
     /// # Arguments
@@ -117,11 +126,11 @@ impl Group {
 
 /// Where a checkpoint record ended, for the manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CheckpointEnd {
+pub struct CheckpointEnd {
     /// Position after the record.
-    pub(crate) end: Lsn,
+    pub end: Lsn,
     /// The record's own checksum.
-    pub(crate) crc: u32,
+    pub crc: u32,
 }
 
 /// Records that have positions but are not yet written.
@@ -138,6 +147,9 @@ pub(crate) struct LogBuffer {
     /// Position of the next record; normal, and `start` + `bytes.len()`.
     at: Lsn,
     bytes: Vec<u8>,
+    /// Bytes at the front that are durable already: they share the first
+    /// block with the first record. Not 0 only before the first cut.
+    prefix: usize,
     /// Everything below is durable.
     durable: Lsn,
     /// Checksum of the last record before `start`. Not known while a batch
@@ -153,28 +165,39 @@ impl LogBuffer {
     /// # Arguments
     /// * `at` - end of the log; everything below is durable.
     /// * `prev_crc` - checksum of the record before `at`.
+    /// * `prefix` - the bytes from the start of the block to `at`, which the
+    ///   first batch writes again as they are. Not empty only if the last
+    ///   batch of the run before was cut short.
     ///
     /// # Panics
-    /// If `at` is not the normal form of a block boundary, because the next
-    /// batch would write durable bytes again, or lies in no possible segment.
-    pub(crate) fn new(log: &LogId, at: Lsn, prev_crc: u32) -> Self {
+    /// If `at` is not normal or lies in no possible segment, or `prefix` does
+    /// not start at a block boundary: the first batch would write other bytes
+    /// over durable ones.
+    pub(crate) fn new(log: &LogId, at: Lsn, prev_crc: u32, prefix: &[u8]) -> Self {
         let (segment, offset) = log.geometry.locate(at);
         assert!(
             log.geometry.segment_start(segment).is_some()
                 && log.geometry.normalize(at) == at
-                && offset.is_multiple_of(BLOCK),
+                && offset % BLOCK == prefix.len(),
             "a batch cannot start at {at:?}"
         );
         Self {
             geometry: log.geometry,
             seed: Seed::new(log),
-            start: at,
+            start: Lsn::new(at.get() - prefix.len() as u64),
             at,
-            bytes: Vec::new(),
+            bytes: prefix.to_vec(),
+            prefix: prefix.len(),
             durable: at,
             prev_crc: Some(prev_crc),
             spare: Vec::new(),
         }
+    }
+
+    /// Checksum of the last durable record; `None` while a batch is in
+    /// flight.
+    pub(crate) const fn prev_crc(&self) -> Option<u32> {
+        self.prev_crc
     }
 
     /// Position of the next record.
@@ -185,6 +208,11 @@ impl LogBuffer {
     /// Everything below this position is durable.
     pub(crate) const fn durable(&self) -> Lsn {
         self.durable
+    }
+
+    /// `true` if [`LogBuffer::cut`] would return a batch.
+    pub(crate) const fn can_cut(&self) -> bool {
+        self.bytes.len() > self.prefix && !self.in_flight()
     }
 
     /// `true` if a batch was cut and is not complete.
@@ -238,7 +266,7 @@ impl LogBuffer {
     /// `None` if there is nothing to write, or a batch is in flight: the
     /// records of the next one claim that this one is durable.
     pub(crate) fn cut(&mut self) -> Option<Batch> {
-        if self.bytes.is_empty() {
+        if self.bytes.len() == self.prefix {
             return None;
         }
         let prev_crc = self.prev_crc.take()?;
@@ -255,7 +283,7 @@ impl LogBuffer {
             start,
             durable: self.durable,
             bytes,
-            stamped: 0,
+            stamped: std::mem::take(&mut self.prefix),
             taken: 0,
             prev_crc,
             checkpoints: Vec::new(),
@@ -425,7 +453,7 @@ mod tests {
     }
 
     fn new_buffer() -> LogBuffer {
-        LogBuffer::new(&LOG, TestLog::start(), 0)
+        LogBuffer::new(&LOG, TestLog::start(), 0, &[])
     }
 
     /// Writes a whole batch into `log`'s files.
@@ -557,7 +585,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "a batch cannot start at")]
     fn a_log_continues_at_a_block_boundary() {
-        LogBuffer::new(&LOG, Lsn::new(TestLog::start().get() + 8), 0);
+        LogBuffer::new(&LOG, Lsn::new(TestLog::start().get() + 8), 0, &[]);
     }
 
     /// The checksum handed to the manifest is the record's own, not that of
@@ -687,7 +715,7 @@ mod tests {
             ..LOG
         };
         let start = log.geometry.segment_start(1).unwrap();
-        let mut buffer = LogBuffer::new(&log, start, 0);
+        let mut buffer = LogBuffer::new(&log, start, 0, &[]);
         for i in 0..150u8 {
             buffer.place(group(&[&vec![i; 30_000]]));
         }
@@ -867,7 +895,7 @@ mod tests {
             let log = LogId { geometry: Geometry::new(size).unwrap(), ..LOG };
             let first = log.geometry.segment_start(1).unwrap();
             let data = log.geometry.data_len();
-            let mut buffer = LogBuffer::new(&log, first, 0);
+            let mut buffer = LogBuffer::new(&log, first, 0, &[]);
             let mut spec = S4Writer {
                 data, at: first.get(), durable: first.get(), prev: 0, out: Vec::new(), first: first.get(),
             };
@@ -996,11 +1024,12 @@ mod tests {
     /// `u64::MAX / data_len` (where `place` overflows `u64`).
     #[test]
     fn s4_rejects_zero_and_unaddressable_start_lsns() {
-        let zero_ok = std::panic::catch_unwind(|| LogBuffer::new(&LOG, Lsn::ZERO, 0)).is_ok();
+        let zero_ok = std::panic::catch_unwind(|| LogBuffer::new(&LOG, Lsn::ZERO, 0, &[])).is_ok();
         let unaddr_seg = u64::MAX / SMALL.data_len();
         assert!(SMALL.segment_start(unaddr_seg).is_none());
         let near_max = Lsn::new(unaddr_seg * SMALL.data_len());
-        let near_max_ok = std::panic::catch_unwind(|| LogBuffer::new(&LOG, near_max, 0)).is_ok();
+        let near_max_ok =
+            std::panic::catch_unwind(|| LogBuffer::new(&LOG, near_max, 0, &[])).is_ok();
         assert!(
             !zero_ok && !near_max_ok,
             "LogBuffer::new accepted invalid start LSNs: zero_ok={zero_ok}, near_max_ok={near_max_ok}"

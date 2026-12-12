@@ -186,7 +186,7 @@ fn cargo(root: &Path, args: &[String]) -> bool {
 }
 
 fn ci(root: &Path) -> bool {
-    let steps: [&[&str]; 7] = [
+    let steps: &[&[&str]] = &[
         // Fails if Cargo.lock is stale, so CI never re-resolves silently.
         &["fetch", "--locked"],
         &["fmt", "--all", "--check"],
@@ -217,6 +217,18 @@ fn ci(root: &Path) -> bool {
             "sim",
             "--",
             "crash-durability",
+            "--seeds",
+            "10000",
+        ],
+        &[
+            "run",
+            "-q",
+            "-p",
+            "columnite-sim",
+            "--profile",
+            "sim",
+            "--",
+            "wal",
             "--seeds",
             "10000",
         ],

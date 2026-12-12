@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 columnite-base = { workspace = true }
 columnite-sys = { workspace = true }
+columnite-wal = { workspace = true }
