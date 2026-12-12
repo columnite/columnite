@@ -186,5 +186,6 @@ after the follow-ups (`404f6c0`) were checked by tests only. The maintainer sign
 | Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A | `627b247` | `627b247` | yes, but its context showed five commit titles of `main` | yes | 1 (Q4, second half: the upgrade rule did not exist) | `reject` | [Claude lens A](2026-12-12-claude-opus-5.5-manifest-format-lens-a.md) | In `a8ff72d`, after EGM review. F1: the contents decide, not the name of the file. F2: no longer applies. F3: upgrade rule in `manifest.md`. F4: text fixed. Four of the five tests kept; the fifth tested the rule that is gone |
+| 2026-12-12 | Gemini 4 Carbon, high effort, run by the maintainer | Claude Opus 5.5 | B | `627b247` | `627b247` | yes | yes | 1 (Q6, second half: needs the history) | `approve with findings` | [Gemini lens B](2026-12-12-gemini-4-carbon-manifest-format-lens-b.md) | F1: gone with the rule about names (`a8ff72d`). The rest in `06c37ac`. F2: text of format 0 fixed (`a8ff72d`); impossible sizes stay `0A000`, as in the page file, and the specification says so. F3: `encode` asserts. F4, F5: done. Three of the four tests kept, without the parts about names; the fourth repeats one of lens A |
 
-**S4 status:** open. Lens B and the follow-ups are missing.
+**S4 status:** open. The follow-ups are missing.
