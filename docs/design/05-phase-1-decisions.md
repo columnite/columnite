@@ -271,6 +271,8 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
 
 ## P1-D7. Buffer manager (unsafe, S4)
 
+Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
+
 - **Split by thread-safety** (C 2): a `Sync` core (frames, latch words, page table, clock
   hand) with no `Env` inside it, tested by shuttle, loom and Miri; and an I/O part generic over
   `E: Env`, owned by the worker, which does the reads and writes. Phase 1 has one worker; in
@@ -1193,6 +1195,109 @@ The configuration keys for checkpoints move to step 6, their first user.
 - `egm-design`, second look at the rewritten text: the loss of the last update, the mark that comes
   back, and a simulator that could not have shown a loss found by reading back.
 
+### P1-A19. The buffer manager, reviewed before implementation
+
+Replaces P1-D7 where they differ, and changes P1-A1, P1-D12, P1-D13 and steps 5 and 8 of the order of work.
+Code: `columnite-buffer`, modules `pool`, `access` and `change`.
+
+#### One thread, no `unsafe`
+
+P1-D7 asked for a `Sync` core with latch words now. Phase 1 has one worker, access is only possible inside
+synchronous closures, and the log is single-threaded too, so a latch would never be found taken. **The pool of
+Phase 1 is single-threaded and `columnite-buffer` forbids `unsafe`.** Closures, pins, two phases with a
+re-check, versions and typed accessors stay as P1-D7 has them.
+
+**This touches the gate of Phase 1** ("concurrent search and insert are clean under shuttle"), so it needs the
+maintainer's consent: the evidence in Phase 1 is a simulator scenario with concurrent searches and inserts as
+tasks, with page misses and restarts; shuttle, loom and Miri for latches and the B+tree, and the benchmark of latch
+contention, become an exit item of Phase 3 and come before a second worker. For Phase 3: deciding about an
+image, `finish`, setting `page_lsn` and taking *R* are one atomic step now without any effort.
+
+#### Interface
+
+```rust
+let pool = Pool::start(env, config, redo, log_end)?;    // recovery: redo works, with_write does not
+pool.redo(&permit, &record).await?;                     // a page record of the log
+pool.attach(wal);                                       // from now on the other way round
+
+let permit = pool.permit(max_pins).await?;
+let pin = match permit.try_pin(id) { Some(p) => p, None => permit.load(id, slot).await? };
+let fresh = permit.create(id, slot).await?;             // a new page; nothing is read
+pin.read(|page| ..);                                    // Page: typed accessors, version()
+let credit = pool.credit(record_bytes, existing_pages).await?;
+pool.with_write(&[&pin, &fresh], credit, |w| {
+    if w.page(0).version() != seen { return Err(Restart); } // only before the first change
+    w.init(1, rm, kind, &body);                         // logs it, then applies it
+    w.change(0, rm, kind, &body);
+    Ok(..)
+})?;
+let redo = pool.begin_checkpoint();                     // R; synchronous
+pool.flush_before(redo).await?;
+pool.close().await?;                                    // before the log is closed
+```
+
+- **One function applies a record, live and in redo:** `apply(rm, kind, body, &mut PageMut)`, given in
+  `config`. `change` appends the record and then calls it, so a change that the record does not describe is not
+  possible. If it fails on a live change, that is a programming error (rule C4); in redo it is corruption.
+- `try_pin` needs no slot: a hit does not walk the mapping. The mapping is built on the pool.
+- `page_lsn` is the version. Every change is logged, so it always rises, and it survives eviction. Changes that
+  are not logged (hint bits) are therefore not possible.
+- An `Err` from the closure after the first change panics. `Ok` without a change logs nothing. Calls into the
+  pool from inside a closure panic.
+
+#### Page records
+
+Every record of a page starts with its ID, its slot and flags (`docs/format/wal.md`, Page records), so recovery
+needs no knowledge of resource managers to find the page. A record changes one page.
+
+- **Full page image:** the first record of a page with `page_lsn <= R` carries the page as it was before the
+  change. *R* is that of the last checkpoint *begun*; after opening it is **the redo LSN that recovery started from.**
+  Without the latter, no page would be imaged until the first checkpoint, and one torn write would lose it.
+- **`init`** starts from an empty page and needs no image.
+- So the first record of every page after any redo LSN has an image or is an `init`, and **redo never reads a page
+  whose write a crash may have torn:** a record with an image or `init` takes a frame without reading,
+  and later records find a page that this redo has written.
+- `credit` charges an image for every existing page. How many are needed is known only later, because a
+  checkpoint may begin while the operation waits.
+
+#### Frames
+
+- Free, loading, fresh (created, no `init` yet), ready or failed. A fresh page is seen by its creator only, is
+  never written, and is discarded at the last unpin. A second `create` of one ID fails, and the operation restarts.
+- **The pool reads, pinners wait.** A task of the pool runs each read to its end, because a dropped read would
+  take the buffer along. A page that fails verification is not cached, and all who wait get the error. A page
+  with a `page_lsn` above the end of the log is refused as well.
+- **Eviction:** clock over ready, unpinned, clean frames. If there is none, pinners wait in order and the writers
+  work on dirty, unpinned pages.
+- **Permits prevent deadlock.** An operation takes one, for all its pins including those of the mapping, and never
+  waits for a second. All permits together are at most the number of frames. If that is not enough, the pool
+  grows; a permit that can never be granted fails with `53200`. Order: permit, pins, credit; nothing is awaited while
+  credit is held. Writers and checkpoints need neither permit nor credit, and write pinned pages too.
+- The pool grows by 128 frames, each step one reservation. If the budget refuses, it stays as it is.
+
+#### Writing
+
+- **Only the pool's 8 writer tasks write pages and fsync.** Each has one buffer. For a page: copy, seal, wait
+  until its `page_lsn` is durable, write all of it. Pages whose log is durable already go first.
+- **A dirty frame knows the start of its first change that is not in the file.** It stays dirty until a write
+  ends, and then takes the first change *after the copy*. So `flush_before(R)` is done when no frame has a start
+  below *R* and an fsync that began after that has succeeded. A write that was copied before *R* does not count for
+  changes made after the copy. The fsync is needed without dirty frames too.
+- **After any error of a write or an fsync the pool stops, and the log with it.** Nothing is written, and nothing
+  can be read: after a failed fsync the file may hold an older page with a right checksum. It stops as well
+  when the log has stopped.
+- **`close`** ends the tasks after their I/O. Otherwise an old write could land after the next opening.
+  Order: pool, log, file.
+
+#### EGM review
+
+`egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` read a draft. All three agree with the single thread
+and with a writer of its own. Adopted: *R* after opening; completion by the first unwritten change instead of by "was
+written"; no reads after an error; reads and fsync owned by the pool; `close`; fresh pages; redo through the pool; one
+permit per operation; whole-page write loops; one `apply`; `try_pin`; worst-case credit; `page_lsn` instead of a
+version counter. Cut: a second read after a failed check, writing ahead of demand, reads of several pages at once.
+Each defect found is a deliberate bug in the tests.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its
@@ -1208,11 +1313,11 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
    requests (P1-A17): group commit, credit, segment creation, opening; the simulator's process kill.
 4. **Manifest, creation and the directory lock** (P1-A18), in six pull requests;
    `docs/format/manifest.md`.
-5. **Buffer manager** (`unsafe`, S4): `Sync` core, latches, closure API, I/O part.
+5. **Buffer manager** (P1-A19, S4): pool on one thread, closure API, page records, writers.
 6. **Recovery and checkpoints** over a test resource manager (fixed-slot key-value pages),
    checked against the model with crashes at every I/O and the faults of step 1.
 7. **Page mapping** with high-water allocation.
-8. **B+tree** with splits, checked against a `BTreeMap` model, shuttle scenarios.
+8. **B+tree** with splits, checked against a `BTreeMap` model, with concurrent tasks in the simulator (P1-A19).
 9. **`columnite-types` and key encoding** (independent; may run in parallel at any point).
 10. **Hot row page, system root, row ID tree, indexes and the table.**
 11. **`columnitectl check`, micro-benchmarks, the gate report**, then the billion-key and
