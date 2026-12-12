@@ -93,6 +93,9 @@ name = "columnite-fuzz"
 version = "0.0.0"
 dependencies = [
  "columnite-base",
+ "columnite-btree",
+ "columnite-buffer",
+ "columnite-hot",
  "columnite-storage",
  "columnite-wal",
  "libfuzzer-sys",
