@@ -1618,4 +1618,77 @@ mod tests {
             assert!(codec().verify(SLOT, &p, sample().page_id).is_ok());
         }
     }
+
+    // ---- From the S4 lens A follow-up review (reserved bytes) ----
+
+    /// `seal` refuses every single reserved bit, before it touches the page,
+    /// and nothing below the reserve: each body byte may hold any value.
+    #[test]
+    fn seal_refuses_every_reserved_bit_and_leaves_the_page_alone() {
+        let good = sealed(&sample());
+        for bit in 16_320 * 8..PAGE_SIZE * 8 {
+            let mut p = good.clone();
+            p[..4].fill(0xEE);
+            p[bit / 8] ^= 1 << (bit % 8);
+            let before = p.clone();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                codec().seal(SLOT, &mut p);
+            }));
+            assert!(r.is_err(), "bit {bit} sealed");
+            assert!(p == before, "bit {bit}: page changed before the panic");
+        }
+        for at in 32..16_320 {
+            let mut p = good.clone();
+            p[at] ^= 0xFF;
+            codec().seal(SLOT, &mut p);
+            let r = codec().verify(SLOT, &p, sample().page_id);
+            assert_eq!(r, Ok(sample()), "body byte {at}");
+        }
+    }
+
+    /// `page.md`, "Damage in place": all damage confined to four consecutive
+    /// bytes. Windows inside the data are ordinary bursts; those that straddle
+    /// the stored checksum (bytes 1..5, 2..6, 3..7) are not, so every error
+    /// pattern of their data bytes is tried. CRC differences are linear.
+    #[test]
+    fn damage_across_the_checksum_boundary_is_always_detected() {
+        let good = sealed(&sample());
+        let base = codec().checksum(SLOT, &good);
+        for data_bytes in 1..=3usize {
+            let delta: Vec<u32> = (0..8 * data_bytes)
+                .map(|bit| {
+                    let mut p = good.clone();
+                    p[4 + bit / 8] ^= 1 << (bit % 8);
+                    codec().checksum(SLOT, &p) ^ base
+                })
+                .collect();
+            // The window covers the last `4 - data_bytes` stored bytes; a miss
+            // needs a difference confined to them.
+            let outside = (1u32 << (8 * data_bytes)) - 1;
+            let mut d = 0;
+            for i in 1u32..1 << (8 * data_bytes) {
+                d ^= delta[i.trailing_zeros() as usize]; // Gray code order
+                assert_ne!(d & outside, 0, "{data_bytes} data bytes, step {i}");
+            }
+        }
+    }
+
+    /// A write torn at any byte, old over new or new over old, where the tail
+    /// that did not arrive includes the reserve, or a foreign tail (nonzero
+    /// reserve, as an encrypted page of a later format has) replaces it.
+    #[test]
+    fn a_tail_from_another_write_is_refused() {
+        let new = sealed(&sample());
+        let mut foreign = new.clone();
+        foreign[32..].iter_mut().for_each(|b| *b ^= 0xA7);
+        force_seal(&mut foreign);
+        for cut in (512..PAGE_SIZE).step_by(512).chain(16_320..PAGE_SIZE) {
+            for (a, b) in [(&new, &foreign), (&foreign, &new)] {
+                let mut p = a.clone();
+                p[cut..].copy_from_slice(&b[cut..]);
+                let r = codec().verify(SLOT, &p, sample().page_id);
+                assert!(matches!(r, Err(PageError::Checksum { .. })), "{cut}: {r:?}");
+            }
+        }
+    }
 }

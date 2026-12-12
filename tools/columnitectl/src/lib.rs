@@ -284,9 +284,14 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         }
         Err(_) => {}
     }
+    // With a codec, the status line says it.
+    let reserved = check_reserved(bytes);
+    if let (Err(_), Err(e)) = (codec, &reserved) {
+        let _ = writeln!(out, "note: {e}, as page file format 1 requires");
+    }
     // `ok` only for what the engine would accept, apart from the page ID,
     // which only the mapping knows.
-    let status = match (checksum, header.and_then(|_| check_reserved(bytes))) {
+    let status = match (checksum, header.and(reserved)) {
         (Ok(()), Ok(())) => "ok".to_owned(),
         (Err(e), _) => e,
         (Ok(()), Err(e)) => e.to_string(),
@@ -980,5 +985,69 @@ mod dump_tests {
         let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
         assert!(out.contains("file format 2"), "{out}");
         assert!(out.contains("never written"), "{out}");
+    }
+
+    // ---- From the S4 lens A follow-up review (reserved bytes) ----
+
+    /// A page with a checksum that holds, also where `seal` would panic.
+    fn force_seal(page: &mut [u8]) {
+        let mut msg = ID.to_vec();
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.extend_from_slice(&page[4..]);
+        let crc = columnite_base::crc32c::crc32c(&msg);
+        page[..4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// `dump-page` says `ok` exactly when the engine accepts the page, and
+    /// names the same failure, for every combination of single faults.
+    #[test]
+    fn dump_page_agrees_with_the_engine_on_every_fault_combination() {
+        let codec = PageCodec::new(ID);
+        let faults: [fn(&mut [u8]); 6] = [
+            |p| p[4] = 6,
+            |p| p[6] = 2,
+            |p| p[24..28].copy_from_slice(&0x8000_0000u32.to_le_bytes()),
+            |p| p[16_320] = 1,
+            |p| p[16_383] = 0x80,
+            |p| p[16_319] = 1, // the last body byte: not a fault
+        ];
+        for mask in 0u32..1 << faults.len() {
+            for damage in [false, true] {
+                let mut p = file()[PAGE_SIZE..].to_vec();
+                for (i, f) in faults.iter().enumerate() {
+                    if mask >> i & 1 == 1 {
+                        f(&mut p);
+                    }
+                }
+                force_seal(&mut p);
+                if damage {
+                    p[200] ^= 4;
+                }
+                let want = match codec.verify(Slot::MIN, &p, PageId::new(9)) {
+                    Ok(_) => "ok".to_owned(),
+                    Err(e) => e.to_string(),
+                };
+                let out = dump_page(Some(Slot::MIN), &p, &Ok(codec));
+                let status = out.lines().last().unwrap();
+                assert!(
+                    status.starts_with(&format!("status: {want}")),
+                    "mask {mask:#b}, damage {damage}: engine {want}, tool {out}"
+                );
+                assert_eq!(status == "status: ok", want == "ok", "{out}");
+            }
+        }
+    }
+
+    /// Slot 0 damaged, no ID: the checksum cannot be checked, but a set
+    /// reserved byte is reported, as a bad type is.
+    #[test]
+    fn reserved_bytes_are_mentioned_when_the_checksum_is_unchecked() {
+        let mut f = file();
+        f[2 * PAGE_SIZE - 1] = 1;
+        force_seal(&mut f[PAGE_SIZE..]);
+        f[0] = 0;
+        let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+        assert!(out.contains("checksum not checked"), "{out}");
+        assert!(out.contains("reserved bytes"), "{out}");
     }
 }

@@ -103,8 +103,8 @@ can be encrypted in place.
   use them. A release that gives them a meaning raises the file format, so that older releases
   refuse the file.
 - A writer never writes a page in which one of them is set, to this file or as a full page image
-  to the WAL. A reader refuses such a page or image as corrupt: in a file of format 1 it can only
-  come from a defect in the writer.
+  to the WAL. A reader refuses such a page or image as corrupt: in a file of format 1 it
+  comes from a defect in the writer, or from damage that escaped the checksum.
 
 ## Checksum
 
