@@ -129,8 +129,9 @@ signed off on 2026-12-12, on the condition that the reviews are clean.
 | Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `b90e883` | `b90e883` | yes | yes | 0 | `reject` | [lens A](2026-12-12-claude-opus-5.5-wal-buffer-lens-a.md) | All in `1a96744`. F1 fixed as proposed, also for checkpoints: a request made after a failed attempt is refused only after another one. F2: the exception is documented. F3: a checkpoint's group has no room for another record. F4: sizes saturate, and the buffer limit has an upper bound. `cancel` is in the list of events that need `settle`. The tests were kept. The reviewer saw five commit subjects before reading the rule |
+| 2026-12-12 | Gemini 4 Carbon, high effort, run by the maintainer | Claude Opus 5.5 | B | `b90e883` | `b90e883` | yes | yes | 0 | `reject` | [Gemini lens B](2026-12-12-gemini-4-carbon-wal-buffer-lens-b.md) | F1, F5 and the sizes in F2 were fixed before in `1a96744` (lens A found them too). The rest in `d43346b`. F2: a start in no possible segment is refused. F3: `keep_until` instead of more state in `progress`. F4: the reserve is 144 KiB; the log of one 128 KiB segment is the documented exception. F6: only formats above 1 are unsupported; running out of segment numbers is specified for step 3b-3. Four of the seven tests were kept, changed to the new interface. The other three repeat tests of lens A or of these fixes |
 
-**S4 status:** open. Lens B and the follow-ups are missing.
+**S4 status:** open. The follow-ups are missing.
 
 ## Maintainer checklist, per report
 
