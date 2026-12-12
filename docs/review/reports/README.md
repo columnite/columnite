@@ -180,3 +180,11 @@ signed off on 2026-12-12.
 **S4 status:** complete. Both lenses approve; the first review of lens B is by another model family
 (Gemini, `reject`, all findings handled), the follow-ups are by the author's model. The small fixes
 after the follow-ups (`404f6c0`) were checked by tests only. The maintainer signed off on 2026-12-12.
+
+## The manifest format (step 4, second part)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A | `627b247` | `627b247` | yes, but its context showed five commit titles of `main` | yes | 1 (Q4, second half: the upgrade rule did not exist) | `reject` | [Claude lens A](2026-12-12-claude-opus-5.5-manifest-format-lens-a.md) | In `a8ff72d`, after EGM review. F1: the contents decide, not the name of the file. F2: no longer applies. F3: upgrade rule in `manifest.md`. F4: text fixed. Four of the five tests kept; the fifth tested the rule that is gone |
+
+**S4 status:** open. Lens B and the follow-ups are missing.
