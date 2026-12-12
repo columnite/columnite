@@ -68,7 +68,7 @@ valid by itself.
 | 28 | 2 | count | type-specific (keys, rows) |
 | 30 | 2 | free | type-specific (start of free space) |
 
-Bytes 32..16384 belong to the page type.
+Bytes 32..16320 (16,288 bytes) belong to the page type; the rest is [reserved](#reserved-bytes).
 
 | Type | Page |
 | --- | --- |
@@ -92,6 +92,19 @@ writes the first page that needs it, and must be able to finish or undo a torn r
 slot 0. How it does so is specified with the first such format.
 
 The layouts of types 1, 3, 4, 5 and 7 are specified with the steps that implement them.
+
+## Reserved bytes
+
+Bytes 16320..16384 of every page are zero in this file format. They are kept for encryption at
+rest (nonce, tag and key ID, [ADR 0020](../adr/0020-cryptography-policy.md)), so that a full page
+can be encrypted in place.
+
+- They belong to the file format, not to the page type: no type, and no new format of a type, may
+  use them. A release that gives them a meaning raises the file format, so that older releases
+  refuse the file.
+- A writer never writes a page in which one of them is set, to this file or as a full page image
+  to the WAL. A reader refuses such a page or image as corrupt: in a file of format 1 it
+  comes from a defect in the writer, or from damage that escaped the checksum.
 
 ## Checksum
 
@@ -145,16 +158,23 @@ A page read for logical page *p* is accepted only if, in this order:
    the checksum of an all-zero page is 0), and its checksum matches for this database and the
    slot it was read from (a mismatch means damage, or a page of another database or
    another slot);
-2. its type is one of 1, 3, 4, 5, 7;
-3. its format is one this release reads (1);
+2. its [reserved bytes](#reserved-bytes) are zero;
+3. its type is one of 1, 3, 4, 5, 7;
 4. its owner is not the invalid value `0x8000_0000`;
-5. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
+5. its format is one this release reads (1);
+6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
-A failure of check 3 means the page is intact but written by a newer release: SQLSTATE `0A000`,
-with the advice to use a release that supports the format. The same holds for an unknown file
-format or page size in slot 0. Any other failure is corruption, SQLSTATE `XX001`. The decoder
-names the check; the reader that called it adds the file, the slot and the page ID. During
-recovery, pages that redo re-initialises or restores from a full image are not read first.
+Checks 2 to 4 are rules of the file format, so they hold for pages of every type format and come
+first. The page ID is compared last: it tests the mapping, not the page.
+
+A failure of check 5 with a format above 1 means the page is intact but written by a newer
+release: SQLSTATE `0A000`, with the advice to use a release that supports the format. The same
+holds for a file format above 1 in slot 0, and for another page size there: no release has written
+one, but the file is intact, and the size is a field so that a later release can. Any other failure is corruption, SQLSTATE
+`XX001`; that includes format 0, of a page type or of the file, which was never issued.
+
+The decoder names the check; the reader that called it adds the file, the slot and the page ID.
+During recovery, pages that redo re-initialises or restores from a full image are not read first.
 
 ## LSN convention
 
@@ -169,12 +189,14 @@ the page may be written to this file only when the WAL is durable up to `page_ls
 a slot's header fields and verification status without modifying the file. It checks the
 checksum with the cluster ID from the file's own header, or the one given. It reports the
 checksum as not checked when slot 0 is unusable and no ID is given, and always when slot 0 is
-intact but has an unknown format or another page size: the fields are then read as if the file
-had format 1, which may be wrong. An all-zero slot is reported as never written in every case, with a note if
-slot 0 is unusable. For slot 0 itself, a given ID is compared with the header's.
+intact but has a format above 1 or another page size: the fields are then read as if the file
+had format 1, which may be wrong. With a damaged slot 0 (format 0 included) a given ID is used, and
+the status is that of the requested slot only. An all-zero slot is reported as never written in
+every case, with a note if slot 0 is unusable. For slot 0 itself, a given ID is compared with the
+header's.
 
 ## Changes
 
 | Version | Change |
 | --- | --- |
-| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. |
+| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. Bytes 16320..16384 of every page are reserved (ADR 0020), also before any data existed. |

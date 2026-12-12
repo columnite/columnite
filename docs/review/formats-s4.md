@@ -11,8 +11,9 @@ Phase 1 format; this version covers the page file.
 - Code: `crates/buffer/src/page.rs` (`PageCodec`, the decoder and encoder), `Slot` in
   `crates/base/src/id.rs`, and `dump-page` in
   `tools/columnitectl/src/lib.rs`.
-- Documents you may read: `docs/design/05-phase-1-decisions.md`, P1-D1, P1-D2, P1-D12 and
-  P1-D14 (the author's claims); `docs/format/README.md`.
+- Documents you may read: `docs/design/05-phase-1-decisions.md`, P1-D1, P1-D2, P1-D12,
+  P1-D14 and P1-A16 (the author's claims); `docs/adr/0020-cryptography-policy.md`, the section on
+  the 64 reserved bytes; `docs/format/README.md`.
 
 A format is hard to change once data exists, and its decoder is the last line of defence
 against corruption: a bug here either loses data or returns damaged data as valid.
@@ -24,7 +25,8 @@ against corruption: a bug here either loses data or returns damaged data as vali
 2. Is every byte of a page and of slot 0 specified (no byte whose meaning or required value is
    undefined)?
 3. Does verification reject every damaged page the specification says it rejects, in the stated
-   order, and accept every valid one? Can any input make it panic?
+   order, and accept every valid one? Can any input make it panic? Can `seal` produce a page that
+   verification refuses because of its size or its reserved bytes?
 4. Is a single-bit flip anywhere in a sealed page always rejected? Is a page written to the
    wrong slot always rejected, for every pair of slots the types allow, including a copy of the same logical page from another slot
    (the slot is part of the checksum)?

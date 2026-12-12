@@ -87,6 +87,10 @@ accepted in ADR 0019, decision 3.
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, second follow-up | `212e921` (diff since `b573b3b`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 2](2026-12-12-claude-opus-5.5-formats-lens-b-followup-2.md) | All four (texts) fixed in `a65801a`; a test kept |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, third follow-up | `a65801a` (diff since `212e921`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens A follow-up 3](2026-12-12-claude-opus-5.5-formats-lens-a-followup-3.md) | The one finding (a guarantee stated too weakly) fixed in `abc50ea` with the reviewer's wording; the test covers it |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, third follow-up | `a65801a` (diff since `212e921`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 3](2026-12-12-claude-opus-5.5-formats-lens-b-followup-3.md) | Same finding, and one sentence on empty slots; both fixed in `abc50ea` |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, reserved bytes | `fc11a90` (diff since `ce45d03`) | `fc11a90` | yes | yes | 0 | `approve with findings` | [lens A follow-up 4](2026-12-12-claude-opus-5.5-formats-lens-a-followup-4.md) | All in `1779c4c`: `dump-page` reports set reserved bytes when the checksum cannot be checked (F1), the reviewer's tests pin every reserved bit in `seal` (F2), wording (F3). The reviewer saw five commit subjects before reading rule 1 |
+| 2026-12-12 | Gemini 4 Carbon, high effort, run by the maintainer | Claude Opus 5.5 | B, reserved bytes | `fc11a90` (diff since `ce45d03`) | `fc11a90` | yes | yes | 0 | `approve with findings` | [Gemini lens B follow-up](2026-12-12-gemini-formats-lens-b-followup.md) | F1 fixed in `91cc9ec` after a review by `egm-design`: what the file format fixes is checked before the page type's format, and format 0 is corruption. Both tests kept, changed to the new order |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, reserved bytes, second follow-up | `91cc9ec` (diff since `fc11a90`) | `fc11a90` | no, the session of the previous row of this lens | yes | 0 | `approve with findings` | [lens A follow-up 5](2026-12-12-claude-opus-5.5-formats-lens-a-followup-5.md) | F4: wording fixed. F5: another page size stays `0A000`, and `page.md` says why. Tests kept, one with fewer cases |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, reserved bytes, follow-up | `91cc9ec` (diff since `fc11a90`) | `fc11a90` | yes | yes | 0 | `approve with findings` | [lens B follow-up 4](2026-12-12-claude-opus-5.5-formats-lens-b-followup-4.md) | F1, F3, F5: wording fixed; the code keeps format 0 as damage, so the test that expected otherwise is not kept. F2, the common header of a page with a newer type format, existed before: step 11, because no such format exists yet. F4 as lens A's F5. The WAL's format 0: step 3b. Two tests kept, one with fewer cases |
 
 The two reviews cover different commits, so there is no disagreement to cross-examine: lens A saw
 the unseeded checksum, whose value for an all-zero page is a fixed non-zero number (Q3 yes). The
@@ -97,6 +101,11 @@ findings, lens B was first reviewed by another model family (Gemini), and every 
 handled. Since `a65801a`, `abc50ea` changes two sentences of `page.md` as both reviewers proposed
 and extends one test; no reviewer has seen that diff. The maintainer signed
 off on 2026-12-12, knowing this.
+
+**S4 status of the reserved bytes (P1-A16):** both lenses approve with findings at `91cc9ec`, lens B
+was first reviewed by another model family (Gemini), and every finding is handled or has a step. The
+commit after `91cc9ec` changes wording in `page.md` and P1-A16, one code comment and tests; no
+reviewer has seen that diff. The maintainer signed off on 2026-12-12, knowing this.
 
 ## Persistent formats: write-ahead log (`docs/format/wal.md`)
 

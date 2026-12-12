@@ -25,7 +25,8 @@ pub use wal::dump_wal;
 use columnite_base::config::Config;
 use columnite_base::id::Slot;
 use columnite_buffer::page::{
-    FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, slot_offset,
+    FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, check_reserved,
+    slot_offset,
 };
 
 /// Text printed by `help`.
@@ -283,10 +284,15 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         }
         Err(_) => {}
     }
+    // With a codec, the status line says it if the checksum holds.
+    let reserved = check_reserved(bytes);
+    if let (Err(_), Err(e)) = (codec, &reserved) {
+        let _ = writeln!(out, "note: {e}; page file format 1 requires zeros");
+    }
     // `ok` only for what the engine would accept, apart from the page ID,
     // which only the mapping knows.
-    let status = match (checksum, header) {
-        (Ok(()), Ok(_)) => "ok".to_owned(),
+    let status = match (checksum, reserved.and(header.map(|_| ()))) {
+        (Ok(()), Ok(())) => "ok".to_owned(),
         (Err(e), _) => e,
         (Ok(()), Err(e)) => e.to_string(),
     };
@@ -901,6 +907,39 @@ mod dump_tests {
         assert!(out.contains("never written"), "{out}");
     }
 
+    /// A set reserved byte: never `ok`, and the header is shown whether the
+    /// checksum holds, fails or cannot be checked (a newer file, which may use
+    /// the bytes).
+    #[test]
+    fn reserved_bytes_are_reported_with_the_header() {
+        let mut good = file();
+        good[2 * PAGE_SIZE - 64] = 1;
+        let mut msg = ID.to_vec();
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.extend_from_slice(&good[PAGE_SIZE + 4..]);
+        let crc = columnite_base::crc32c::crc32c(&msg);
+        good[PAGE_SIZE..PAGE_SIZE + 4].copy_from_slice(&crc.to_le_bytes());
+        let mut damaged = good.clone();
+        damaged[PAGE_SIZE + 100] ^= 1;
+        let mut newer = good.clone();
+        newer[8] = 2;
+        let crc = columnite_base::crc32c::crc32c(&newer[..32]);
+        newer[32..36].copy_from_slice(&crc.to_le_bytes());
+        for (f, status) in [
+            (
+                good,
+                "status: reserved bytes at the end of the page are not zero\n",
+            ),
+            (damaged, "status: checksum mismatch"),
+            (newer, "status: checksum not checked: "),
+        ] {
+            let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+            assert!(out.contains(status), "{out}");
+            assert!(out.contains("type: btree-leaf (4)\n"), "{out}");
+            assert!(out.contains("page_id: 9\n"), "{out}");
+        }
+    }
+
     /// Slot 0 of another database is not `ok` for the ID the user gave.
     #[test]
     fn slot_zero_is_compared_with_the_given_cluster_id() {
@@ -946,5 +985,214 @@ mod dump_tests {
         let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
         assert!(out.contains("file format 2"), "{out}");
         assert!(out.contains("never written"), "{out}");
+    }
+
+    // ---- From the S4 lens A follow-up review (reserved bytes) ----
+
+    /// A page with a checksum that holds, also where `seal` would panic.
+    fn force_seal(page: &mut [u8]) {
+        let mut msg = ID.to_vec();
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.extend_from_slice(&page[4..]);
+        let crc = columnite_base::crc32c::crc32c(&msg);
+        page[..4].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// `dump-page` says `ok` exactly when the engine accepts the page, and
+    /// names the same failure, for every combination of single faults.
+    #[test]
+    fn dump_page_agrees_with_the_engine_on_every_fault_combination() {
+        let codec = PageCodec::new(ID);
+        let faults: [fn(&mut [u8]); 6] = [
+            |p| p[4] = 6,
+            |p| p[6] = 2,
+            |p| p[24..28].copy_from_slice(&0x8000_0000u32.to_le_bytes()),
+            |p| p[16_320] = 1,
+            |p| p[16_383] = 0x80,
+            |p| p[16_319] = 1, // the last body byte: not a fault
+        ];
+        for mask in 0u32..1 << faults.len() {
+            for damage in [false, true] {
+                let mut p = file()[PAGE_SIZE..].to_vec();
+                for (i, f) in faults.iter().enumerate() {
+                    if mask >> i & 1 == 1 {
+                        f(&mut p);
+                    }
+                }
+                force_seal(&mut p);
+                if damage {
+                    p[200] ^= 4;
+                }
+                let want = match codec.verify(Slot::MIN, &p, PageId::new(9)) {
+                    Ok(_) => "ok".to_owned(),
+                    Err(e) => e.to_string(),
+                };
+                let out = dump_page(Some(Slot::MIN), &p, &Ok(codec));
+                let status = out.lines().last().unwrap();
+                assert!(
+                    status.starts_with(&format!("status: {want}")),
+                    "mask {mask:#b}, damage {damage}: engine {want}, tool {out}"
+                );
+                assert_eq!(status == "status: ok", want == "ok", "{out}");
+            }
+        }
+    }
+
+    /// Slot 0 damaged, no ID: the checksum cannot be checked, but a set
+    /// reserved byte is reported, as a bad type is.
+    #[test]
+    fn reserved_bytes_are_mentioned_when_the_checksum_is_unchecked() {
+        let mut f = file();
+        f[2 * PAGE_SIZE - 1] = 1;
+        force_seal(&mut f[PAGE_SIZE..]);
+        f[0] = 0;
+        let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+        assert!(out.contains("checksum not checked"), "{out}");
+        assert!(out.contains("reserved bytes"), "{out}");
+    }
+
+    // ---- From the S4 lens B follow-up review (Gemini, reserved bytes) ----
+
+    /// Adversarial Lens B check of `ce45d03..fc11a90` in `dump-page`: exact
+    /// 16319/16320/16383 boundary, reserved bytes together with a bad header,
+    /// recovery with `--cluster-id` on a damaged slot 0, and forward
+    /// compatibility when `--cluster-id` is passed on a Format 2 file that uses
+    /// bytes 16320..16384 for encryption metadata.
+    #[test]
+    fn dump_page_reserved_precedence_and_future_encrypted_file() {
+        let raw_seal_slot1 = |f: &mut [u8]| {
+            let mut msg = ID.to_vec();
+            msg.extend_from_slice(&1u64.to_le_bytes());
+            msg.extend_from_slice(&f[PAGE_SIZE + 4..2 * PAGE_SIZE]);
+            let crc = columnite_base::crc32c::crc32c(&msg);
+            f[PAGE_SIZE..PAGE_SIZE + 4].copy_from_slice(&crc.to_le_bytes());
+        };
+        let hex_id = "ab".repeat(16);
+
+        // 1. Last body byte (16319) set to 0xFF is `status: ok`.
+        let mut body_edge = file();
+        body_edge[PAGE_SIZE + 16_319] = 0xFF;
+        seal(&mut body_edge[PAGE_SIZE..]);
+        let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &body_edge);
+        assert!(out.ends_with("status: ok\n"), "{out}");
+
+        // 2. First (16320) and last (16383) reserved bytes: header fields still
+        //    printed, status reports reserved-bytes corruption, including when
+        //    slot 0 is damaged and `--cluster-id` supplies the cluster ID.
+        for (idx, mask) in [(16_320usize, 0x01u8), (PAGE_SIZE - 1, 0x80u8)] {
+            let mut f = file();
+            f[PAGE_SIZE + idx] = mask;
+            raw_seal_slot1(&mut f);
+            let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+            assert!(out.contains("type: btree-leaf (4)\n"), "{out}");
+            assert!(out.contains("free: 0\n"), "{out}");
+            assert!(
+                out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{out}"
+            );
+
+            // Corrupt slot 0, supply `--cluster-id`: still detects reserved byte.
+            f[0] ^= 0xFF;
+            let (out_cid, _, _) = exec_bytes(&["dump-page", "f", "1", "--cluster-id", &hex_id], &f);
+            assert!(out_cid.contains("type: btree-leaf (4)\n"), "{out_cid}");
+            assert!(
+                out_cid.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{out_cid}"
+            );
+        }
+
+        // 3. Future Format 2 file (using 16320..16384 for AEAD nonce/tag/key_id)
+        //    inspected WITH `--cluster-id`: never `ok` and never misreported as
+        //    Format 1 reserved-bytes corruption.
+        let mut v2 = file();
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let fh_crc = columnite_base::crc32c::crc32c(&v2[..32]);
+        v2[32..36].copy_from_slice(&fh_crc.to_le_bytes());
+        v2[PAGE_SIZE + 16_320..2 * PAGE_SIZE].fill(0xEE);
+        raw_seal_slot1(&mut v2);
+        let (out_v2, _, _) = exec_bytes(&["dump-page", "f", "1", "--cluster-id", &hex_id], &v2);
+        assert!(
+            out_v2.contains(
+                "status: checksum not checked: unknown page file format 2; \
+                 fields shown as in page file format 1\n"
+            ),
+            "{out_v2}"
+        );
+        assert!(!out_v2.contains("status: reserved bytes"), "{out_v2}");
+        assert!(!out_v2.ends_with("status: ok\n"), "{out_v2}");
+
+        // 4. Both a set reserved byte and a bad header are reported.
+        for (at, v, expected) in [
+            (4, 6, "invalid page type 6"),
+            (6, 2, "unknown btree-leaf page format 2"),
+            (27, 0x80, "invalid owner 0x80000000"),
+        ] {
+            let mut f = file();
+            f[PAGE_SIZE + 24] = 0;
+            f[PAGE_SIZE + at] = v;
+            f[PAGE_SIZE + 16_320] = 0xFF;
+            raw_seal_slot1(&mut f);
+            let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+            assert!(out.contains(&format!("header: {expected}\n")), "{out}");
+            assert!(
+                out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{out}"
+            );
+        }
+    }
+
+    // ---- From the second S4 lens A follow-up review (format 0) ----
+
+    /// File format 0 is damage, not a newer release: like any damaged slot 0
+    /// it leaves the given cluster ID in force, and without one the page is
+    /// not judged but its reserved bytes are still mentioned, once.
+    #[test]
+    fn file_format_zero_is_treated_as_a_damaged_header() {
+        let id = "ab".repeat(16);
+        let with = ["dump-page", "f", "1", "--cluster-id", &id];
+        for reserved in [0u8, 1] {
+            let mut f = file();
+            f[8..12].fill(0);
+            let crc = columnite_base::crc32c::crc32c(&f[..32]);
+            f[32..36].copy_from_slice(&crc.to_le_bytes());
+            f[PAGE_SIZE + 16_350] = reserved;
+            force_seal(&mut f[PAGE_SIZE..]);
+            let (out, _, _) = exec_bytes(&with, &f);
+            assert!(!out.contains("checksum not checked"), "{out}");
+            assert_eq!(out.ends_with("status: ok\n"), reserved == 0, "{out}");
+            assert_eq!(out.matches("reserved bytes").count(), usize::from(reserved));
+            let (out, _, _) = exec_bytes(&with[..3], &f);
+            assert!(
+                out.contains("file header unusable (unknown page file format 0)"),
+                "{out}"
+            );
+            assert_eq!(out.matches("reserved bytes").count(), usize::from(reserved));
+        }
+    }
+
+    // ---- From the second S4 lens B follow-up review ----
+
+    /// Without a codec the reserve is a note, never a
+    /// verdict; with one it is the status, ahead of every header fault.
+    #[test]
+    fn reserve_is_a_note_without_a_codec_and_the_status_with_one() {
+        for (at, v) in [(4usize, 6u8), (6, 2), (6, 0), (5, 0)] {
+            let mut p = file()[PAGE_SIZE..].to_vec();
+            p[at] = v;
+            p[16_383] = 1;
+            force_seal(&mut p);
+            let with = dump_page(Some(Slot::MIN), &p, &Ok(PageCodec::new(ID)));
+            assert!(
+                with.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{with}"
+            );
+            assert!(!with.contains("note:"), "{with}");
+            let without = dump_page(Some(Slot::MIN), &p, &Err("why".into()));
+            assert!(without.contains("note: reserved bytes"), "{without}");
+            assert!(
+                without.ends_with("status: checksum not checked: why\n"),
+                "{without}"
+            );
+        }
     }
 }
