@@ -163,7 +163,9 @@ impl LogScanner {
     /// the last group is not complete, otherwise `progress().end`.
     ///
     /// Moves down to `progress().end` when an incomplete group turns out to
-    /// be the end of the log. Segments after that add nothing to keep.
+    /// be the end of the log. Segments after that add nothing to keep. If
+    /// there is no next segment, only [`LogScanner::finish`] finds that out,
+    /// so what was kept must be cut at the end that it returns.
     #[must_use]
     pub const fn keep_until(&self) -> Lsn {
         match self.next {

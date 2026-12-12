@@ -310,7 +310,9 @@ impl Credit {
         self.outstanding
     }
 
-    /// The disk was full when a segment was to be created.
+    /// The disk was full when a segment was to be created, or no segment
+    /// number is left. Must be called in both cases: otherwise
+    /// [`Credit::wants_segment`] stays `true` and the attempts never end.
     pub(crate) const fn creation_failed(&mut self) {
         self.full = true;
         self.failed_at = Ticket(self.next);
@@ -1619,5 +1621,72 @@ mod tests {
             bad.is_empty(),
             "(KiB, room, openings, checkpoints refused): {bad:?}"
         );
+    }
+
+    /// Openings come before the checkpoints that free space (P1-A17), in a
+    /// log that never got a second segment.
+    #[test]
+    fn s4_openings_before_the_checkpoints_in_a_new_log() {
+        let mut bad = Vec::new();
+        for kib in (128..=256).step_by(4) {
+            let most = |checkpoints: usize| {
+                (0..=25).rev().find(|&openings| {
+                    let mut m = S4Model::new(s4_geometry(kib), MIN_LIMIT, 0);
+                    assert!(m.reopen());
+                    while m.refused == 0 {
+                        m.request(5000);
+                        m.drain();
+                    }
+                    for _ in 0..openings {
+                        if !m.reopen() {
+                            return false;
+                        }
+                    }
+                    m.refused = 0;
+                    for _ in 0..checkpoints {
+                        m.request(CHECKPOINT_BYTES);
+                        m.drain();
+                    }
+                    m.refused == 0
+                })
+            };
+            let n = most(2);
+            let want = (15 + (kib as usize - 128) / 4).min(25);
+            if n != Some(want) {
+                bad.push((kib, n));
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "(KiB, openings before 2 checkpoints): {bad:?}"
+        );
+    }
+
+    /// P1-A17: with exactly the reserve left, 7 rounds of a checkpoint that
+    /// frees nothing and an opening fit before the two that free space, or
+    /// 29 openings.
+    #[test]
+    fn s4_what_the_reserve_covers() {
+        let g = Geometry::new(1 << 20).unwrap();
+        let data = g.data_len();
+        let at = 2 * data - MAX_RECORD as u64 - RESERVE;
+        let fits = |blocks: u64| {
+            let mut at = at + blocks * 4096;
+            (0..2).all(|_| {
+                let mut c = Credit::new(g, MIN_LIMIT);
+                let t = c.request_checkpoint();
+                c.creation_failed();
+                let space = Space {
+                    headroom: headroom(g, Lsn::new(at), 1),
+                    undurable: 0,
+                };
+                settle(&mut c, space);
+                at += 3 * 4096;
+                matches!(poll(&mut c, t), Poll::Ready(Ok(_)))
+            })
+        };
+        assert_eq!(headroom(g, Lsn::new(at), 1), RESERVE);
+        assert!(fits(7 * 4) && !fits(8 * 4));
+        assert!(fits(29) && !fits(30));
     }
 }

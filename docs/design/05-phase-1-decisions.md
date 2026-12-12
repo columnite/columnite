@@ -627,7 +627,7 @@ A short write continues from the last whole 4 KiB block; a write of 0 bytes is a
 
 #### Space
 
-*L* is the buffer limit (16 MiB; a parameter, at least 64 KiB). *V* is the reserve, 144 KiB. A
+*L* is the buffer limit (16 MiB; a parameter, 64 KiB to 1 GiB). *V* is the reserve, 144 KiB. A
 request for *n* bytes is charged *n* + 4,112 until its group is placed.
 
 *cut_end* is the position at which the log would continue if a batch were cut now. The **headroom**
@@ -640,9 +640,9 @@ segment at *cut_end* does not exist, *H* is 0.
   refused as too large (amends P1-A15, "granted alone"); step 8 derives the largest group and sets
   *L*.
 - **Checkpoint record:** one at a time, outside the queue, granted if *H* less all outstanding
-  charges covers its charge. If it does not fit, it waits for the charges to be placed and causes
-  one attempt to create a segment; if *H* alone does not cover it after that attempt failed for
-  lack of space, it fails with `53100`, and a shutdown goes on without a checkpoint. Its body is at
+  charges covers its charge. If only the outstanding charges are in the way, it waits until they
+  are placed. If *H* alone does not cover it, it causes one attempt to create a segment; if that
+  fails for lack of space, it fails with `53100`, and a shutdown goes on without a checkpoint. Its body is at
   most 8 KiB, and the closure builds it at the moment it is placed, so that its fields are current
   (P1-D6).
 - **Why it holds:** placing a group moves *cut_end* by at most its charge, besides the fillers that
@@ -677,8 +677,8 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
   credit. The reserve exists once an ordinary request was granted. Before that, if the disk fills
   while the log has only its first segment, what is left of that segment serves as the reserve;
-  with segments below 168 KiB (tests only) that can be too little for the two checkpoints after 24
-  or 25 openings. It does no harm, because such a log has nothing to free. A periodic checkpoint
+  with segments below 168 KiB (tests only) the two checkpoints fit only after fewer than 25 openings
+  (15 with 128 KiB, one more for every 4 KiB). It does no harm, because such a log has nothing to free. A periodic checkpoint
   that is granted together with the last ordinary request, with its *R* still in the old segment,
   frees nothing and uses the reserve too; the size allows for one.
 - `space_short()` resolves, also right after opening, when the log is marked full *and* a whole
@@ -686,9 +686,9 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   log has nothing to free, because something else filled the disk, no checkpoint is taken for space
   and the reserve is kept.
 - A process that crashes in every round between its checkpoint record and the manifest uses up to
-  16 KiB a round, so the reserve covers 8 such rounds, or about 30 openings before the two
-  checkpoints that free space. After that,
-  opening fails with `53100` until space is freed on the disk.
+  16 KiB a round, so the reserve covers 7 such rounds, or 29 openings, before the two checkpoints
+  that free space. Once the log space is used up, opening fails with `53100` until space is freed on
+  the disk.
 
 #### Stopping and closing
 
