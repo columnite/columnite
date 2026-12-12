@@ -16,6 +16,7 @@ use columnite_sys::buf::AlignedBuf;
 use columnite_sys::{Disk, Env, FileId, SysError};
 
 use crate::buffer::{BLOCK, Batch, Group, LogBuffer, PIECE};
+use crate::credit::check_limit;
 use crate::error::WalError;
 use crate::files::{
     clean, create_segment, failed, open_segment, path, read_segment, remove_segments, write_all,
@@ -24,6 +25,7 @@ use crate::record::Record;
 use crate::scan::{Anchor, LogEnd, LogError, LogScanner};
 use crate::segment::{FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER};
 use crate::u32_at;
+use crate::writer::Wal;
 
 /// What a log needs to know from its database.
 #[derive(Clone, Debug)]
@@ -168,6 +170,9 @@ pub struct Opening<E: Env> {
     segments: Segments,
     end: Lsn,
     buffer: LogBuffer,
+    /// For the writer's transfers, so that [`Opening::into_wal`] cannot
+    /// fail.
+    memory: MemoryReservation,
 }
 
 impl<E: Env> Opening<E> {
@@ -188,6 +193,9 @@ impl<E: Env> Opening<E> {
     /// another segment for its open record; [`WalError::OutOfMemory`];
     /// [`WalError::Stopped`] after an I/O error. The log can be opened again
     /// after each of them.
+    ///
+    /// # Panics
+    /// If the buffer limit is not one that [`Config`] allows.
     pub async fn start(
         env: E,
         config: Config,
@@ -195,16 +203,18 @@ impl<E: Env> Opening<E> {
         keep: Lsn,
         analysis: &mut dyn FnMut(&Record<'_>),
     ) -> Result<Self, WalError> {
+        check_limit(config.buffer_limit);
         let mut segments = Segments::new();
         let opened = open(&env, &config, anchor, keep, analysis, &mut segments).await;
         match opened {
-            Ok((end, buffer)) => Ok(Self {
+            Ok((end, buffer, memory)) => Ok(Self {
                 env,
                 config,
                 redo: anchor.redo,
                 segments,
                 end,
                 buffer,
+                memory,
             }),
             Err(e) => {
                 close_all(env.disk(), &mut segments).await;
@@ -252,6 +262,21 @@ impl<E: Env> Opening<E> {
         })
     }
 
+    /// Ends the opening: from now on groups can be appended. Redo must be
+    /// over, because the second read is not possible any more.
+    pub fn into_wal(self) -> Wal<E>
+    where
+        E: Clone + 'static,
+    {
+        Wal::spawn(
+            &self.env,
+            &self.config,
+            self.segments,
+            self.buffer,
+            self.memory,
+        )
+    }
+
     /// Gives the log up, for example after a failed [`Opening::replay`].
     /// It can be opened again afterwards.
     pub async fn close(mut self) {
@@ -262,7 +287,8 @@ impl<E: Env> Opening<E> {
 /// Steps 1 to 7. The files it opens are in `segments`, also if it fails.
 ///
 /// # Returns
-/// The end of the log, and the buffer that continues after the open record.
+/// The end of the log, the buffer that continues after the open record, and
+/// a reservation of [`PIECE`] bytes.
 async fn open<E: Env>(
     env: &E,
     config: &Config,
@@ -270,7 +296,7 @@ async fn open<E: Env>(
     keep: Lsn,
     analysis: &mut dyn FnMut(&Record<'_>),
     segments: &mut Segments,
-) -> Result<(Lsn, LogBuffer), WalError> {
+) -> Result<(Lsn, LogBuffer, MemoryReservation), WalError> {
     let (disk, log) = (env.disk(), &config.log);
     let geometry = log.geometry;
     let mut scanner = LogScanner::new(*log, anchor).map_err(WalError::Corrupt)?;
@@ -337,7 +363,8 @@ async fn open<E: Env>(
         missing.insert(Some(create_segment(disk, log, current).await?));
     }
     let buffer = write_open_record(env, log, end, &kept, segments, &mut io).await?;
-    Ok((end.end, buffer))
+    memory.shrink(memory.size() - PIECE);
+    Ok((end.end, buffer, memory))
 }
 
 /// Writes the kept blocks to where they were read, and fsyncs every segment
@@ -387,7 +414,7 @@ async fn write_open_record<E: Env>(
     } else {
         kept.slice(block, end.end)
     };
-    let mut buffer = LogBuffer::resume(log, end.end, end.prev_crc, prefix);
+    let mut buffer = LogBuffer::new(log, end.end, end.prev_crc, prefix);
     buffer.place(Group::open(env.next_u64()));
     if let Some(mut batch) = buffer.cut() {
         let file = |number| open_file(segments, number);
@@ -932,7 +959,7 @@ mod tests {
             let budget = config.budget.clone();
             let keep = new_log().redo;
             let opened = Opening::start(e, config, new_log(), keep, &mut |_| {}).await;
-            assert!(opened.is_ok());
+            drop(opened.unwrap());
             let fixed = SMALL.segment_size() + PIECE;
             assert!(budget.peak() >= fixed + 60_000, "{}", budget.peak());
             assert_eq!(budget.used(), 0);

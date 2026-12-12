@@ -16,14 +16,13 @@
 //! | `files` | Segment files: create, read, list, remove |
 //! | [`open`] | Creating and opening a log, the second read |
 //! | [`scan`] | Reading a log: atomic groups, the end of the log, corruption |
+//! | [`writer`] | Appending: the flusher, the segment task, waiting, stopping |
 //!
 //! The format is specified in `docs/format/wal.md`.
 
 #![forbid(unsafe_code)]
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the writer, step 3b-3"))]
 mod buffer;
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the writer, step 3b-3"))]
 mod credit;
 pub mod error;
 mod files;
@@ -31,6 +30,7 @@ pub mod open;
 pub mod record;
 pub mod scan;
 pub mod segment;
+pub mod writer;
 
 #[cfg(test)]
 mod crashsim;

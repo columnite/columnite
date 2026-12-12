@@ -569,23 +569,23 @@ flowchart LR
 
 ```rust
 create(&env, log_id).await?;                     // segment 1; `wal/` exists (step 4 makes it)
-let opening = Opening::start(&env, config, anchor, k, &mut analysis).await?; // steps 1 to 7
+let opening = Opening::start(env, config, anchor, k, &mut analysis).await?; // steps 1 to 7
 opening.end();                                   // E, for "page_lsn above the end of the log"
 opening.durable();                               // for page writes during redo
-let mut replay = opening.replay();               // the second read
+let mut replay = opening.replay()?;              // the second read
 while let Some(groups) = replay.next().await? {} // one segment's groups; redo awaits in between
 let wal = opening.into_wal();                    // only now can anything be appended
 
 let credit = wal.credit(max_bytes).await?;
 let mut group = wal.begin(credit)?;              // an error here has changed nothing
 let first = group.append(header, &body)?;        // index of the record in the group
-let ends = group.finish();                       // ends[first]: normal end, the `page_lsn`
+let ends = group.finish();                       // ends.of(first): normal end, the `page_lsn`
 wal.wait_durable(ends.last()).await?;            // acknowledged
 
 let r = wal.insert_position();                   // R
 let m = wal.checkpoint(|| body).await?;          // durable: its end M and its own checksum C
 wal.remove_below(k).await?;                      // after the manifest is durable
-wal.durable(); wal.space_short().await; wal.stop(error); wal.close().await;
+wal.durable(); wal.space_short().await?; wal.stop(operation, file, cause); wal.close().await?;
 ```
 
 `config` holds the log's identity, *L* and the memory budget. `max_bytes` counts the records with
@@ -693,7 +693,8 @@ One task does all creations and removals, one at a time, so that a dropped `remo
 #### Stopping and closing
 
 - The first error is kept, from the log itself or from `stop` (a page-file error, P1-D4). After it
-  no I/O is started, operations in flight are awaited, and nothing more is published. All calls
+  no I/O of the flusher is started, operations in flight are awaited, and nothing more is
+  published. A creation or removal of segments that has begun is finished. All calls
   return it, except `wait_durable` for a position that is already durable.
 - `close` refuses new credit and `begin`, fails waiting requests, writes what is in the buffer
   (unless stopped), waits for both tasks and closes the files. **A log may be opened again only
