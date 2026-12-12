@@ -329,6 +329,28 @@ mod tests {
         }
     }
 
+    /// The process dies between the rename and the sync of the directory. A
+    /// segment that `clean` reports must not be lost by a later crash.
+    #[test]
+    fn cleaning_makes_the_names_durable() {
+        for seed in 0..50 {
+            let env = env(seed, DiskFaults::default());
+            run(&env, |e| async move {
+                let file = e.disk().create(&tmp_path(7)).await.unwrap();
+                e.disk().fsync(file).await.unwrap();
+                e.disk().rename(&tmp_path(7), &path(7)).await.unwrap();
+            });
+            env.kill();
+            run(&env, |e| async move {
+                assert_eq!(clean(e.disk()).await, Ok(vec![7]));
+            });
+            env.crash();
+            run(&env, |e| async move {
+                assert_eq!(clean(e.disk()).await, Ok(vec![7]));
+            });
+        }
+    }
+
     /// Larger than one piece, so that the pieces after the first are used.
     #[test]
     fn a_large_segment() {

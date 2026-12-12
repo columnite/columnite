@@ -293,8 +293,8 @@ struct Model {
     /// Groups that end at or below this position must be found.
     durable: Lsn,
     anchor: Anchor,
-    /// Redo LSN of the older manifest copy.
-    keep: Lsn,
+    /// The older manifest copy.
+    older: Anchor,
 }
 
 /// Counts of what happened, to prove that the scenario reaches it.
@@ -320,6 +320,8 @@ pub struct Coverage {
     pub corrupt: u32,
     /// Of these, those in which the last durable batch was lost silently.
     pub lost_silently: u32,
+    /// Openings from the older manifest copy.
+    pub older_copy: u32,
     /// Openings in a row on a full disk.
     pub openings_when_full: u32,
 }
@@ -482,11 +484,12 @@ impl World {
     }
 
     /// Checks that a silent fault hit one of the sectors `from..to` of a
-    /// segment, or what was meant for them.
+    /// segment, or what was meant for them. A fault counts for ever, also
+    /// after its sector was written again.
     fn explain(&self, number: u64, from: usize, to: usize) -> Result<(), String> {
         let name = file_name(number);
         let stem = name.trim_end_matches(".wal");
-        let hits = |first: u64, sectors: u64| first < to as u64 && from as u64 <= first + sectors;
+        let hits = |first: u64, sectors: u64| first < to as u64 && (from as u64) < first + sectors;
         let faults = self.env.sim.sim_disk().injected();
         let explained = faults.iter().any(|f| {
             f.kind != FaultKind::DiskFull
@@ -509,8 +512,13 @@ impl World {
     async fn open(&self, may_fail: bool) -> Result<Opened, String> {
         let geometry = self.log.geometry;
         let (anchor, keep) = {
-            let m = self.model.borrow();
-            (m.anchor, m.keep)
+            let m = &mut *self.model.borrow_mut();
+            if self.env.below(8) == 0 && m.anchor != m.older {
+                // The newer manifest copy cannot be read.
+                m.anchor = m.older;
+                self.count(|c| c.older_copy += 1);
+            }
+            (m.anchor, m.older.redo)
         };
         let verdict = if self.silent {
             self.judge().await?
@@ -538,7 +546,7 @@ impl World {
                 }
                 return Ok(Opened::NotNow);
             }
-            Err(WalError::Corrupt(_)) if verdict.damaged() => {
+            Err(WalError::Corrupt(_)) if verdict.header || verdict.proof => {
                 self.count(|c| c.corrupt += 1);
                 return Ok(Opened::Corrupt);
             }
@@ -587,17 +595,19 @@ impl World {
         verdict: Verdict,
     ) -> Result<(), String> {
         let m = &mut *self.model.borrow_mut();
-        m.groups.retain(|g| g.end > m.anchor.redo);
-        if let Some(i) = (0..found.len()).find(|&i| m.groups.get(i) != Some(&found[i])) {
-            let want = m.groups.get(i).map(|g| g.end);
+        m.groups.retain(|g| g.end > m.older.redo);
+        let before = m.groups.partition_point(|g| g.end <= m.anchor.redo);
+        let groups = &m.groups[before..];
+        if let Some(i) = (0..found.len()).find(|&i| groups.get(i) != Some(&found[i])) {
+            let want = groups.get(i).map(|g| g.end);
             return Err(format!(
                 "group {i} found, ending at {:?}, is not the one appended, ending at {want:?}",
                 found[i].end
             ));
         }
-        let acknowledged = m.groups.partition_point(|g| g.end <= m.durable);
+        let acknowledged = groups.partition_point(|g| g.end <= m.durable);
         let readable = verdict.first.unwrap_or(m.durable).min(m.durable);
-        let must = m.groups.partition_point(|g| g.end <= readable);
+        let must = groups.partition_point(|g| g.end <= readable);
         if found.len() < must {
             return Err(format!(
                 "{} groups found, but {must} were durable ({verdict:?})",
@@ -608,9 +618,9 @@ impl World {
         if opening.end() < end || opening.durable() <= opening.end() {
             return Err(format!("impossible end of the log {:?}", opening.end()));
         }
-        let lost = m.groups.len() - found.len();
+        let lost = groups.len() - found.len();
         let silently = found.len() < acknowledged;
-        m.groups.truncate(found.len());
+        m.groups.truncate(before + found.len());
         m.durable = opening.durable();
         self.count(|c| {
             let extra = found.len().saturating_sub(acknowledged);
@@ -767,13 +777,13 @@ async fn checkpoint(world: &Rc<World>, wal: &Wal<BugEnv>) -> Outcome<()> {
         if !m.groups.iter().any(there) {
             return Err(format!("no checkpoint was placed at {:?}", end.end));
         }
-        m.keep = m.anchor.redo;
+        m.older = m.anchor;
         m.anchor = Anchor {
             redo,
             end: end.end,
             crc: end.crc,
         };
-        m.keep
+        m.older.redo
     };
     world.acknowledge(end.end);
     world.count(|c| c.checkpoints += 1);
@@ -927,7 +937,7 @@ async fn fill_the_disk(world: Rc<World>) -> Result<u64, String> {
         let durable = acknowledged(&world, &wal, end).await?;
         durable.map_err(|e| format!("waiting failed: {e}"))?;
     }
-    let keep = world.model.borrow().keep;
+    let keep = world.model.borrow().older.redo;
     Ok(world.log.geometry.locate(keep).0)
 }
 
@@ -941,7 +951,7 @@ async fn free_the_disk(world: Rc<World>, oldest: u64) -> Result<(), String> {
         let taken = checkpoint(&world, &wal).await?;
         taken.map_err(|e| format!("checkpoint {n} on the full disk failed: {e}"))?;
     }
-    let keep = world.model.borrow().keep;
+    let keep = world.model.borrow().older.redo;
     if world.log.geometry.locate(keep).0 > oldest {
         let appended = append_retrying(&world, &wal).await?;
         appended.map_err(|e| format!("append failed: {e}"))?;
@@ -1030,7 +1040,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             groups: Vec::new(),
             durable: start,
             anchor: Anchor::new_log(start),
-            keep: start,
+            older: Anchor::new_log(start),
         }),
         coverage: Cell::default(),
     });
@@ -1099,7 +1109,7 @@ mod tests {
             sum.lost += c.lost;
             sum.damaged += c.damaged;
             sum.corrupt += c.corrupt;
-            sum.lost_silently += c.lost_silently;
+            sum.older_copy += c.older_copy;
             sum.openings_when_full += c.openings_when_full;
         }
         let reached = [
@@ -1112,10 +1122,21 @@ mod tests {
             sum.lost > 50,
             sum.damaged > 10,
             sum.corrupt > 10,
-            sum.lost_silently > 0,
+            sum.older_copy > 50,
             sum.openings_when_full > 100,
         ];
         assert!(reached.iter().all(|&r| r), "{sum:?}");
+    }
+
+    /// About one seed in 250 loses the last durable batch and nothing that
+    /// would show it.
+    #[test]
+    fn a_loss_that_cannot_be_noticed_happens() {
+        let reached = (0..5000).any(|seed| match run_counted(&Params::new(seed)) {
+            Ok(c) => c.lost_silently > 0,
+            Err(f) => panic!("{f}"),
+        });
+        assert!(reached);
     }
 
     #[test]
@@ -1136,5 +1157,67 @@ mod tests {
                 .count();
             assert!(caught >= least, "{bug:?}: caught {caught}");
         }
+    }
+
+    /// damage right behind the sectors of a recorded fault was not
+    /// caused by it.
+    #[test]
+    fn s4_a_fault_does_not_explain_its_neighbour() {
+        let sim = SimEnv::new(1, SimConfig::default());
+        let bug = Bug::None;
+        let disk = BugDisk {
+            sim: sim.clone(),
+            bug,
+            fsyncs: Rc::default(),
+            written: Rc::default(),
+        };
+        let env = BugEnv {
+            sim: sim.clone(),
+            disk,
+        };
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let log = LogId {
+            cluster_id: [0x5A; 16],
+            timeline: 1,
+            geometry,
+        };
+        let world = Rc::new(World {
+            env: env.clone(),
+            log,
+            silent: true,
+            model: RefCell::new(Model {
+                groups: Vec::new(),
+                durable: start,
+                anchor: Anchor::new_log(start),
+                older: Anchor::new_log(start),
+            }),
+            coverage: Cell::default(),
+        });
+        let w = Rc::clone(&world);
+        sim.block_on(async move {
+            env.sim.disk().create_dir("wal").await.unwrap();
+            create(&env, &log).await.unwrap();
+            let path = format!("wal/{}", file_name(1));
+            let file = env.disk().open(&path).await.unwrap();
+            let lose = DiskFaults {
+                lost_write_ppm: 1_000_000,
+                ..DiskFaults::default()
+            };
+            env.sim.sim_disk().set_faults(lose);
+            // Sectors 5 and 6 are hit, and nothing else.
+            let buf = AlignedBuf::zeroed(2 * SECTOR);
+            env.disk()
+                .write_at(file, 5 * SECTOR as u64, buf)
+                .await
+                .0
+                .unwrap();
+            assert_eq!(env.sim.sim_disk().injected().len(), 1);
+            assert!(w.explain(1, 4, 5).is_err(), "the sector before");
+            assert!(w.explain(1, 5, 6).is_ok() && w.explain(1, 6, 7).is_ok());
+            assert!(w.explain(1, 8, 9).is_err(), "two behind");
+            assert!(w.explain(1, 7, 8).is_err(), "the sector behind");
+        })
+        .unwrap();
     }
 }

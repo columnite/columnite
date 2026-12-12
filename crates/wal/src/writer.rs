@@ -322,9 +322,10 @@ impl<E: Env> Wal<E> {
     pub async fn remove_below(&self, lsn: Lsn) -> Result<(), WalError> {
         self.change(|state| {
             state.check()?;
-            // Never the segments that are being written.
+            // Never the segments that are being written, nor the last one:
+            // the log may go on in a segment that does not exist yet.
             let lsn = lsn.min(state.buffer.durable());
-            let number = state.geometry.locate(lsn).0;
+            let number = state.geometry.locate(lsn).0.min(state.ready());
             state.remove_to = state.remove_to.max(number);
             Ok(())
         })?;
@@ -1171,6 +1172,144 @@ mod tests {
             assert!(e.disk().len(file).await.is_ok());
             wal.close().await.unwrap();
             assert_eq!(e.disk().len(file).await, Err(SysError::BadHandle));
+        });
+    }
+
+    /// one fixed run with checkpoints and removals, cut off after
+    /// every single I/O. Both manifest copies must still open the log, and
+    /// what was acknowledged is there.
+    #[test]
+    fn s4_the_log_cut_off_at_every_io() {
+        #[derive(Clone)]
+        struct Manifest {
+            /// The newest and the older copy.
+            copies: [Anchor; 2],
+            placed: Vec<(u64, Lsn)>,
+            acknowledged: Vec<u64>,
+            done: bool,
+        }
+        for mode in 0..4u64 {
+            let mut cut = 1;
+            loop {
+                let env = new_env(40);
+                let shared = Rc::new(RefCell::new(Manifest {
+                    copies: [new_log(); 2],
+                    placed: Vec::new(),
+                    acknowledged: Vec::new(),
+                    done: false,
+                }));
+                env.sim_disk().set_faults(DiskFaults {
+                    crash_after_io: Some(env.sim_disk().io_count() + cut),
+                    torn_ppm: 300_000,
+                    strict_dir_sync: mode & 1 == 1,
+                    ..DiskFaults::default()
+                });
+                let m = Rc::clone(&shared);
+                run(&env, |e| async move {
+                    let work = async {
+                        let (wal, _) = open(&e, new_log(), new_log().redo).await?;
+                        for id in 0..28u64 {
+                            let end = append(&wal, id, 8 + usize::try_from(id % 5).unwrap() * 7000)
+                                .await?;
+                            m.borrow_mut().placed.push((id, end));
+                            if id % 3 == 0 {
+                                wal.wait_durable(end).await?;
+                                m.borrow_mut().acknowledged.push(id);
+                            }
+                            if id % 9 == 8 {
+                                let redo = wal.insert_position();
+                                let c = wal.checkpoint(|| vec![1; 5000]).await?;
+                                let new = Anchor {
+                                    redo,
+                                    end: c.end,
+                                    crc: c.crc,
+                                };
+                                let keep = {
+                                    let m = &mut *m.borrow_mut();
+                                    m.copies = [new, m.copies[0]];
+                                    m.copies[1].redo
+                                };
+                                wal.remove_below(keep).await?;
+                            }
+                        }
+                        wal.close().await
+                    };
+                    match work.await {
+                        Ok(()) => m.borrow_mut().done = true,
+                        Err(WalError::Stopped { .. }) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                });
+                let before = env.sim_disk().has_crashed();
+                if mode & 2 == 0 {
+                    env.crash();
+                } else {
+                    env.kill();
+                }
+                env.sim_disk().set_faults(DiskFaults::default());
+                let m = shared.borrow().clone();
+                // An opening from the newer copy must leave what the older one
+                // needs, and the other way round.
+                for which in if cut % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let anchor = m.copies[which];
+                    let keep = m.copies[1].redo;
+                    let m = m.clone();
+                    run(&env, move |e| async move {
+                        let (wal, found) = open(&e, anchor, keep)
+                            .await
+                            .unwrap_or_else(|e| panic!("mode {mode} cut {cut} copy {which}: {e}"));
+                        let end_of = |id: &u64| m.placed.iter().find(|p| p.0 == *id).map(|p| p.1);
+                        for id in &m.acknowledged {
+                            let needed = end_of(id).unwrap() > anchor.redo;
+                            assert!(!needed || found.contains(id), "cut {cut}: {id}");
+                        }
+                        let names = e.disk().list(DIR).await.unwrap();
+                        assert!(
+                            names
+                                .iter()
+                                .all(|n| crate::segment::parse_file_name(n).is_some()),
+                            "{names:?}"
+                        );
+                        wal.close().await.unwrap();
+                    });
+                }
+                if m.done && !before {
+                    break;
+                }
+                cut += 1;
+            }
+        }
+    }
+
+    /// `remove_below` promises never to touch the segment in use.
+    /// Here the log continues at the start of a segment that does not exist
+    /// yet, as after an opening whose open record filled the last block.
+    #[test]
+    fn s4_removal_when_the_next_segment_does_not_exist() {
+        let env = new_env(50);
+        run(&env, |e| async move {
+            // Openings move the end by one block each.
+            loop {
+                let mut ignore = |_: &Record<'_>| {};
+                let o = Opening::start(
+                    e.clone(),
+                    config(1 << 30),
+                    new_log(),
+                    new_log().redo,
+                    &mut ignore,
+                );
+                let o = o.await.unwrap();
+                if o.durable() == SMALL.segment_start(2).unwrap() {
+                    let wal = o.into_wal();
+                    wal.remove_below(Lsn::new(u64::MAX)).await.unwrap();
+                    append(&wal, 1, 8).await.unwrap();
+                    wal.close().await.unwrap();
+                    let names = e.disk().list(DIR).await.unwrap();
+                    assert!(names.contains(&crate::segment::file_name(2)), "{names:?}");
+                    return;
+                }
+                o.close().await;
+            }
         });
     }
 }

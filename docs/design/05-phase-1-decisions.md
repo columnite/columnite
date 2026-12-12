@@ -716,7 +716,8 @@ One task does all creations and removals, one at a time, so that a dropped `remo
 5. Write and fsync the open record.
 
 - Steps 2 and 5 write the bytes that were verified, not bytes read a second time, which could
-  differ. So the reader gets `progress() -> LogEnd`: the end and the claim that `finish` would use
+  differ. (Bytes before *R* in the first block kept are not verified; only the older manifest copy
+  needs them, and it would find a wrong read by the checksums.) So the reader gets `progress() -> LogEnd`: the end and the claim that `finish` would use
   if the log ended here, so without claims of an incomplete group. The opener keeps everything
   from the block of the larger of claim and *M* up to `keep_until()`: the end of the segment just
   read while the chain of records goes on, otherwise the end of the log. So a group that crosses
@@ -753,6 +754,7 @@ checkpoint inside a group, is corruption; `append` refuses `rm` 0. Format 0 beco
   limit. The groups found must be a prefix of those appended, byte for byte, with every
   acknowledged one; after a successful opening all groups found count as acknowledged. On a disk
   that was full, writes must work again after the model frees space through checkpoints.
+  Some openings use the older manifest copy, as if the newer one were unreadable.
 - **Fault oracle:** accepting *any* prefix after a fault in the WAL, as P1-D12's table does now,
   could hide a broken look-ahead. The scenario keeps the bytes of every batch, open records
   included, and judges by what the disk holds before each opening. Let *d* be the first sector from

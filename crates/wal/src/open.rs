@@ -125,9 +125,14 @@ const fn span(from: Lsn, to: Lsn) -> usize {
     to.get().saturating_sub(from.get()) as usize
 }
 
-/// Verified bytes that opening will write again: whole blocks, from the
-/// highest durable claim (or the end of the checkpoint) to the end of the
-/// log, as far as it is known.
+/// Bytes that opening will write again: whole blocks, from the highest
+/// durable claim (or the end of the checkpoint) to the end of the log, as
+/// far as it is known.
+///
+/// They are the bytes that were verified, with one exception: if the redo
+/// position lies in the first block, what is before it there was read but not
+/// checked. Only the older manifest copy needs those bytes, and the checksums
+/// of their records would show a wrong read when it is used.
 struct Kept {
     geometry: Geometry,
     /// Position of `bytes[0]`.
@@ -964,5 +969,104 @@ mod tests {
             assert!(budget.peak() >= fixed + 60_000, "{}", budget.peak());
             assert_eq!(budget.used(), 0);
         });
+    }
+
+    /// a batch over three segments is in flight when the process
+    /// dies. The next opening is cut off after its `first`-th I/O, the one
+    /// after that at its `second`-th. What was acknowledged, and what a
+    /// completed opening reported, must be there in the end.
+    #[test]
+    fn s4_openings_cut_off_at_every_io() {
+        let body = |id: u8, len: usize| vec![vec![id; len]; 3];
+        let (mut runs, mut extra) = (0, 0);
+        // The last batch needs two segments (12 I/Os), writes and fsyncs.
+        for seed in 11..20u64 {
+            let mut first = 1;
+            loop {
+                let mut second = 1;
+                let mut first_done = false;
+                loop {
+                    let env = new_env(seed);
+                    let durable = run(&env, move |e| async move {
+                        let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+                        let mut least = 0;
+                        for (n, len) in [(1u8, 20_000), (2, 8), (3, 30_000)] {
+                            write(&e, &mut opening, &[body(n, len)]).await.unwrap();
+                            least += 1;
+                        }
+                        e.sim_disk().set_faults(DiskFaults {
+                            crash_after_io: Some(e.sim_disk().io_count() + seed),
+                            ..DiskFaults::default()
+                        });
+                        let big = [body(4, 32_000), body(5, 8), body(6, 32_000)];
+                        if write(&e, &mut opening, &big).await.is_ok() {
+                            least += 3;
+                        }
+                        least
+                    });
+                    env.kill();
+                    let least = Rc::new(RefCell::new(durable));
+                    let mut completed = [false; 2];
+                    for (k, cut) in [first, second].into_iter().enumerate() {
+                        env.sim_disk().set_faults(DiskFaults {
+                            crash_after_io: Some(env.sim_disk().io_count() + cut),
+                            torn_ppm: 500_000,
+                            ..DiskFaults::default()
+                        });
+                        let l = Rc::clone(&least);
+                        completed[k] = run(&env, move |e| async move {
+                            let mut seen = Seen::default();
+                            let mut visit = |r: &Record<'_>| seen.record(r);
+                            let keep = new_log().redo;
+                            let config = config(1 << 30);
+                            match Opening::start(e, config, new_log(), keep, &mut visit).await {
+                                Ok(o) => {
+                                    assert!(seen.0.len() >= *l.borrow());
+                                    *l.borrow_mut() = seen.0.len();
+                                    o.close().await;
+                                    true
+                                }
+                                Err(WalError::Stopped { .. }) => false,
+                                Err(e) => panic!("seed {seed} {first} {second}: {e}"),
+                            }
+                        });
+                        if (first + second + k as u64).is_multiple_of(2) {
+                            env.crash();
+                        } else {
+                            env.kill();
+                        }
+                    }
+                    // Whatever is only in the cache goes now.
+                    env.crash();
+                    env.sim_disk().set_faults(DiskFaults::default());
+                    let want = *least.borrow();
+                    let found = run(&env, |e| async move {
+                        let (o, seen) = start(&e, new_log(), new_log().redo).await;
+                        assert_eq!(second_read(&o).await, seen);
+                        seen.0
+                    });
+                    assert!(
+                        found.len() >= want,
+                        "seed {seed} {first} {second}: {} of {want}",
+                        found.len()
+                    );
+                    for (i, g) in found.iter().enumerate() {
+                        assert!(g.iter().all(|b| b[0] as usize == i + 1));
+                    }
+                    runs += 1;
+                    extra += usize::from(want > durable);
+                    first_done |= completed[0];
+                    if completed[1] {
+                        break;
+                    }
+                    second += 1;
+                }
+                if first_done {
+                    break;
+                }
+                first += 1;
+            }
+        }
+        assert!(runs > 1000 && extra > 0);
     }
 }
