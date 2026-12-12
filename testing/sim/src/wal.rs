@@ -17,9 +17,26 @@
 //! 3. the second read sees the same as the first.
 //!
 //! Without injected silent faults the log is never corrupt. On a full disk
-//! the tasks must get on after checkpoints have freed space.
+//! the tasks must get on after checkpoints have freed space, also after many
+//! openings in a row.
+//!
+//! # Silent faults
+//! Some seeds also lose writes, misdirect them or flip bits. Before each
+//! opening [`World::judge`] compares the bytes on the disk with those that
+//! were written, so that the checker knows what the log can notice. Let *d*
+//! be the first damaged record below the position that was durable:
+//!
+//! * every group before *d* must be found;
+//! * if *d* lies before the end of the checkpoint, or a segment header is
+//!   damaged, the log must be refused as corrupt;
+//! * likewise if an intact record behind the end claims that more was
+//!   durable. Only without such a record may the groups from *d* on be
+//!   missing silently: the fault hit the last durable batch;
+//! * damage must be explained by an injected fault, and without damage the log
+//!   must not be refused.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
@@ -28,14 +45,14 @@ use columnite_base::id::Lsn;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::rng::Rng;
-use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+use columnite_sys::sim::{DiskFaults, FaultKind, SECTOR, SimConfig, SimEnv};
 use columnite_sys::time::Instant;
 use columnite_sys::{Disk, Env, FileId, JoinHandle, Result as SysResult, SysError};
 use columnite_wal::error::WalError;
 use columnite_wal::open::{Config, Opening, create};
-use columnite_wal::record::{MAX_CHECKPOINT, Record, RecordHeader};
+use columnite_wal::record::{MAX_CHECKPOINT, Record, RecordHeader, Seed};
 use columnite_wal::scan::Anchor;
-use columnite_wal::segment::{Geometry, LogId};
+use columnite_wal::segment::{Geometry, LogId, SEGMENT_HEADER, file_name, parse_file_name};
 use columnite_wal::writer::Wal;
 
 use crate::Failure;
@@ -97,6 +114,29 @@ struct BugDisk {
     sim: SimEnv,
     bug: Bug,
     fsyncs: Rc<Cell<u32>>,
+    written: Rc<RefCell<Written>>,
+}
+
+/// What the files should contain: every byte as it was last written, whether
+/// or not it has reached the disk.
+#[derive(Default)]
+struct Written {
+    open: BTreeMap<FileId, String>,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Written {
+    fn write(&mut self, file: FileId, offset: u64, bytes: &[u8]) {
+        let path = self.open.get(&file);
+        let Some(contents) = path.and_then(|p| self.files.get_mut(p)) else {
+            return;
+        };
+        let (from, to) = (index(offset), index(offset) + bytes.len());
+        if contents.len() < to {
+            contents.resize(to, 0);
+        }
+        contents[from..to].copy_from_slice(bytes);
+    }
 }
 
 impl Rng for BugEnv {
@@ -135,10 +175,16 @@ impl Disk for BugDisk {
         self.sim.disk().create_dir(path).await
     }
     async fn create(&self, path: &str) -> SysResult<FileId> {
-        self.sim.disk().create(path).await
+        let file = self.sim.disk().create(path).await?;
+        let w = &mut *self.written.borrow_mut();
+        w.open.insert(file, path.to_owned());
+        w.files.insert(path.to_owned(), Vec::new());
+        Ok(file)
     }
     async fn open(&self, path: &str) -> SysResult<FileId> {
-        self.sim.disk().open(path).await
+        let file = self.sim.disk().open(path).await?;
+        self.written.borrow_mut().open.insert(file, path.to_owned());
+        Ok(file)
     }
     async fn close(&self, file: FileId) -> SysResult<()> {
         self.sim.disk().close(file).await
@@ -164,6 +210,7 @@ impl Disk for BugDisk {
                 return (read, buf);
             }
         }
+        self.written.borrow_mut().write(file, offset, &buf);
         self.sim.disk().write_at(file, offset, buf).await
     }
     async fn fsync(&self, file: FileId) -> SysResult<()> {
@@ -186,6 +233,16 @@ impl Disk for BugDisk {
         self.sim.disk().remove(path).await
     }
     async fn rename(&self, from: &str, to: &str) -> SysResult<()> {
+        {
+            // Under both names until the next creation: a process that dies
+            // here may have renamed the file or not.
+            let w = &mut *self.written.borrow_mut();
+            if let Some(contents) = w.files.get(from).cloned() {
+                w.files.insert(to.to_owned(), contents);
+            }
+            let names = w.open.values_mut().filter(|name| *name == from);
+            names.for_each(|name| to.clone_into(name));
+        }
         self.sim.disk().rename(from, to).await
     }
     async fn list(&self, dir: &str) -> SysResult<Vec<String>> {
@@ -257,11 +314,71 @@ pub struct Coverage {
     pub found_unacknowledged: u32,
     /// Groups appended and lost, all of them unacknowledged.
     pub lost: u32,
+    /// Openings of a log with damaged durable bytes or headers.
+    pub damaged: u32,
+    /// Of these, those that were refused as corrupt.
+    pub corrupt: u32,
+    /// Of these, those in which the last durable batch was lost silently.
+    pub lost_silently: u32,
+    /// Openings in a row on a full disk.
+    pub openings_when_full: u32,
+}
+
+/// What the faults did to the log, as far as it matters for an opening.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Verdict {
+    /// The header of a segment that is read differs.
+    header: bool,
+    /// Start of the first damaged record that was durable.
+    first: Option<Lsn>,
+    /// With damage: where the log ends for a reader, which is the start of
+    /// the group that the damage hit.
+    end: Lsn,
+    /// An intact record shows that more was durable than can be read.
+    proof: bool,
+}
+
+impl Verdict {
+    const fn damaged(&self) -> bool {
+        self.header || self.first.is_some()
+    }
+}
+
+/// A record as it was written.
+struct WrittenRecord {
+    start: Lsn,
+    end: Lsn,
+    claim: Lsn,
+    ends_group: bool,
+    filler: bool,
+    intact: bool,
+}
+
+/// How an attempt to open the log ended.
+enum Opened {
+    Log(Wal<BugEnv>),
+    /// An I/O error or a full disk: it can be tried again.
+    NotNow,
+    /// Refused as corrupt, rightly. The database is lost.
+    Corrupt,
+}
+
+/// How a round ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// The log is closed and may be opened again in the same process.
+    Closed,
+    /// It is in use.
+    Running,
+    /// See [`Opened::Corrupt`].
+    Corrupt,
 }
 
 struct World {
     env: BugEnv,
     log: LogId,
+    /// Silent faults are injected.
+    silent: bool,
     model: RefCell<Model>,
     coverage: Cell<Coverage>,
 }
@@ -273,16 +390,134 @@ impl World {
         self.coverage.set(c);
     }
 
+    /// Finds out what an opening can know, from the bytes on the disk.
+    ///
+    /// # Errors
+    /// Damage that no injected fault explains.
+    async fn judge(&self) -> Result<Verdict, String> {
+        let disk = self.env.sim.sim_disk();
+        let faults = disk.faults();
+        disk.set_faults(DiskFaults::default());
+        let on_disk = self.read_segments().await;
+        disk.set_faults(faults);
+        let on_disk = on_disk.map_err(|e| format!("reading the files failed: {e}"))?;
+        let geometry = self.log.geometry;
+        let (redo, checkpoint_end, durable) = {
+            let m = self.model.borrow();
+            (m.anchor.redo, m.anchor.end, m.durable)
+        };
+        let written = self.env.disk.written.borrow();
+        let contents = |number: u64| written.files.get(&format!("wal/{}", file_name(number)));
+        let mut verdict = Verdict::default();
+        for (&number, file) in on_disk.range(geometry.locate(redo).0..) {
+            let want = contents(number).map(|w| &w[..SEGMENT_HEADER]);
+            if want != file.get(..SEGMENT_HEADER) {
+                verdict.header = true;
+                self.explain(number, 0, 1)?;
+            }
+        }
+        // The chain of records as it was written.
+        let seed = Seed::new(&self.log);
+        let mut records: Vec<WrittenRecord> = Vec::new();
+        let (mut at, mut prev_crc) = (redo, None);
+        loop {
+            let (number, offset) = geometry.locate(at);
+            let file = contents(number).filter(|f| f.len() == geometry.segment_size());
+            let record = file.and_then(|f| Record::decode(seed, &f[offset..], at));
+            let linked = record.filter(|r| prev_crc.is_none_or(|crc| crc == r.prev_crc()));
+            let Some(r) = linked else { break };
+            let there = on_disk.get(&number);
+            let there = there.and_then(|f| f.get(offset..offset + r.bytes().len()));
+            at = geometry.normalize(r.end());
+            prev_crc = Some(r.crc());
+            records.push(WrittenRecord {
+                start: r.start(),
+                end: at,
+                claim: geometry.normalize(r.durable_claim()),
+                ends_group: r.header().group_end,
+                filler: r.is_filler(),
+                intact: there == Some(r.bytes()),
+            });
+        }
+        // What the log knew to be durable can be more than the model knows.
+        let claims = records.iter().map(|r| r.claim);
+        let durable = claims.fold(durable, Lsn::max);
+        let damaged = records.iter().find(|r| r.start < durable && !r.intact);
+        if let Some(d) = damaged {
+            verdict.first = Some(d.start);
+            let (number, offset) = geometry.locate(d.start);
+            let len = index(d.end.get() - d.start.get());
+            let last = (offset + len - 1).min(geometry.segment_size() - 1) / SECTOR;
+            self.explain(number, offset / SECTOR, last + 1)?;
+            let mut end = redo;
+            let mut in_group = false;
+            for r in records.iter().take_while(|r| r.start < d.start) {
+                in_group = !(r.ends_group || (r.filler && !in_group));
+                if !in_group {
+                    end = r.end;
+                }
+            }
+            verdict.end = end;
+            let mut behind = records.iter().filter(|r| r.start >= end && r.intact);
+            verdict.proof = end < checkpoint_end || behind.any(|r| r.claim > end);
+        }
+        Ok(verdict)
+    }
+
+    /// The segments that exist, as a reader sees them.
+    async fn read_segments(&self) -> SysResult<BTreeMap<u64, Vec<u8>>> {
+        let disk = self.env.sim.disk();
+        let mut files = BTreeMap::new();
+        for name in disk.list("wal").await? {
+            let Some(number) = parse_file_name(&name) else {
+                continue;
+            };
+            let file = disk.open(&format!("wal/{name}")).await?;
+            let len = index(disk.len(file).await?);
+            let (read, buf) = disk.read_at(file, 0, AlignedBuf::zeroed(len)).await;
+            files.insert(number, buf[..read?.min(len)].to_vec());
+            disk.close(file).await?;
+        }
+        Ok(files)
+    }
+
+    /// Checks that a silent fault hit one of the sectors `from..to` of a
+    /// segment, or what was meant for them.
+    fn explain(&self, number: u64, from: usize, to: usize) -> Result<(), String> {
+        let name = file_name(number);
+        let stem = name.trim_end_matches(".wal");
+        let hits = |first: u64, sectors: u64| first < to as u64 && from as u64 <= first + sectors;
+        let faults = self.env.sim.sim_disk().injected();
+        let explained = faults.iter().any(|f| {
+            f.kind != FaultKind::DiskFull
+                && f.path.as_deref().is_some_and(|p| p.contains(stem))
+                && (hits(f.sector, f.sectors) || f.landed.is_some_and(|l| hits(l, f.sectors)))
+        });
+        if explained {
+            Ok(())
+        } else {
+            Err(format!(
+                "sectors {from}..{to} of {name} are damaged, but no fault hit them"
+            ))
+        }
+    }
+
     /// Opens the log and checks what is in it.
     ///
-    /// # Returns
-    /// `None` if it could not be opened for an allowed reason.
-    async fn open(&self, may_fail: bool) -> Result<Option<Wal<BugEnv>>, String> {
+    /// # Arguments
+    /// * `may_fail` - I/O errors and a full disk are possible.
+    async fn open(&self, may_fail: bool) -> Result<Opened, String> {
         let geometry = self.log.geometry;
         let (anchor, keep) = {
             let m = self.model.borrow();
             (m.anchor, m.keep)
         };
+        let verdict = if self.silent {
+            self.judge().await?
+        } else {
+            Verdict::default()
+        };
+        self.count(|c| c.damaged += u32::from(verdict.damaged()));
         let config = Config {
             log: self.log,
             buffer_limit: 64 << 10,
@@ -295,11 +530,26 @@ impl World {
             Ok(opening) => opening,
             Err(WalError::Stopped { .. } | WalError::DiskFull) if may_fail => {
                 self.count(|c| c.not_opened += 1);
-                return Ok(None);
+                // It may have cut the log at the damage and begun to write
+                // there: a loss that could not be noticed has happened now.
+                if verdict.first.is_some() && !verdict.proof {
+                    let m = &mut *self.model.borrow_mut();
+                    m.durable = m.durable.min(verdict.end);
+                }
+                return Ok(Opened::NotNow);
             }
-            Err(e) => return Err(format!("the log does not open: {e}")),
+            Err(WalError::Corrupt(_)) if verdict.damaged() => {
+                self.count(|c| c.corrupt += 1);
+                return Ok(Opened::Corrupt);
+            }
+            Err(e) => return Err(format!("the log does not open: {e} ({verdict:?})")),
         };
-        self.check(&first.groups, &opening)?;
+        if verdict.header || verdict.proof {
+            return Err(format!(
+                "the log opened although it is damaged: {verdict:?}"
+            ));
+        }
+        self.check(&first.groups, &opening, verdict)?;
         let mut second = Reader::default();
         let read = async {
             let mut replay = opening.replay()?;
@@ -315,17 +565,27 @@ impl World {
             Ok(()) => return Err("the second read differs from the first".into()),
             Err(WalError::Stopped { .. }) if may_fail => {
                 opening.close().await;
-                return Ok(None);
+                return Ok(Opened::NotNow);
+            }
+            // A write of the opening itself can have been misdirected.
+            Err(WalError::Corrupt(_)) if self.silent && self.judge().await?.damaged() => {
+                self.count(|c| c.corrupt += 1);
+                return Ok(Opened::Corrupt);
             }
             Err(e) => return Err(format!("the second read failed: {e}")),
         }
         self.count(|c| c.opened += 1);
-        Ok(Some(opening.into_wal()))
+        Ok(Opened::Log(opening.into_wal()))
     }
 
     /// Compares the groups found with the model, which then continues from
     /// them: what was found once must be found again.
-    fn check(&self, found: &[Group], opening: &Opening<BugEnv>) -> Result<(), String> {
+    fn check(
+        &self,
+        found: &[Group],
+        opening: &Opening<BugEnv>,
+        verdict: Verdict,
+    ) -> Result<(), String> {
         let m = &mut *self.model.borrow_mut();
         m.groups.retain(|g| g.end > m.anchor.redo);
         if let Some(i) = (0..found.len()).find(|&i| m.groups.get(i) != Some(&found[i])) {
@@ -335,10 +595,12 @@ impl World {
                 found[i].end
             ));
         }
-        let must = m.groups.partition_point(|g| g.end <= m.durable);
+        let acknowledged = m.groups.partition_point(|g| g.end <= m.durable);
+        let readable = verdict.first.unwrap_or(m.durable).min(m.durable);
+        let must = m.groups.partition_point(|g| g.end <= readable);
         if found.len() < must {
             return Err(format!(
-                "{} groups found, but {must} were durable",
+                "{} groups found, but {must} were durable ({verdict:?})",
                 found.len()
             ));
         }
@@ -347,11 +609,14 @@ impl World {
             return Err(format!("impossible end of the log {:?}", opening.end()));
         }
         let lost = m.groups.len() - found.len();
+        let silently = found.len() < acknowledged;
         m.groups.truncate(found.len());
         m.durable = opening.durable();
         self.count(|c| {
-            c.found_unacknowledged += u32::try_from(found.len() - must).unwrap_or(0);
+            let extra = found.len().saturating_sub(acknowledged);
+            c.found_unacknowledged += u32::try_from(extra).unwrap_or(0);
             c.lost += u32::try_from(lost).unwrap_or(0);
+            c.lost_silently += u32::from(silently);
         });
         Ok(())
     }
@@ -386,118 +651,150 @@ fn random_group(env: &BugEnv) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Appends groups until `ops` are done or the log ends.
-async fn appender(world: Rc<World>, wal: Wal<BugEnv>, ops: u64) -> Result<(), String> {
+/// What an operation on the log came to, or why the scenario failed.
+type Outcome<T> = Result<Result<T, WalError>, String>;
+
+/// Passes on the errors that the scenario expects.
+fn expected<T>(what: &str, result: Result<T, WalError>) -> Outcome<T> {
+    match result {
+        Ok(_) | Err(WalError::Stopped { .. } | WalError::Closed | WalError::DiskFull) => Ok(result),
+        Err(e) => Err(format!("{what} failed: {e}")),
+    }
+}
+
+/// Appends a random group. A few are given up before they are placed.
+///
+/// # Returns
+/// The end of the group, if there is one.
+async fn append(world: &World, wal: &Wal<BugEnv>) -> Outcome<Option<Lsn>> {
     let env = &world.env;
     let header = RecordHeader {
         rm: 9,
         kind: 1,
         ..RecordHeader::OPEN
     };
-    let mut refusals = 0;
-    for _ in 0..ops {
-        let bodies = random_group(env);
-        let lens = bodies.iter().map(|b| header.record_len(b.len()));
-        let Some(bytes) = lens.sum::<Option<usize>>() else {
-            return Err("the scenario made a record that is too long".into());
-        };
-        let credit = loop {
-            match wal.credit(bytes).await {
-                Ok(credit) => break credit,
-                Err(WalError::DiskFull) if refusals < MAX_REFUSALS => {
-                    refusals += 1;
-                    world.count(|c| c.refused += 1);
-                    env.sleep(Duration::from_micros(200)).await;
-                }
-                Err(WalError::DiskFull) => return Err("the full disk was never freed".into()),
-                Err(WalError::Stopped { .. } | WalError::Closed) => return Ok(()),
-                Err(e) => return Err(format!("credit failed: {e}")),
+    let bodies = random_group(env);
+    let lens = bodies.iter().map(|b| header.record_len(b.len()));
+    let Some(bytes) = lens.sum::<Option<usize>>() else {
+        return Err("the scenario made a record that is too long".into());
+    };
+    let credit = match expected("credit", wal.credit(bytes).await)? {
+        Ok(credit) => credit,
+        Err(e) => return Ok(Err(e)),
+    };
+    if env.below(16) == 0 {
+        return Ok(Ok(None));
+    }
+    let mut group = match expected("begin", wal.begin(credit))? {
+        Ok(group) => group,
+        Err(e) => return Ok(Err(e)),
+    };
+    for body in &bodies {
+        let appended = group.append(&header, body);
+        appended.map_err(|e| format!("append failed: {e}"))?;
+    }
+    let end = group.finish().last();
+    world.model.borrow_mut().groups.push(Group {
+        end,
+        records: bodies.into_iter().map(|b| (9, padded(b))).collect(),
+    });
+    Ok(Ok(Some(end)))
+}
+
+/// Waits for a group, and tells the model.
+async fn acknowledged(world: &World, wal: &Wal<BugEnv>, end: Lsn) -> Outcome<()> {
+    let outcome = expected("waiting", wal.wait_durable(end).await)?;
+    if outcome.is_ok() {
+        world.acknowledge(end);
+    }
+    Ok(outcome)
+}
+
+/// Appends until it works: somebody else frees the disk.
+async fn append_retrying(world: &World, wal: &Wal<BugEnv>) -> Outcome<Option<Lsn>> {
+    for _ in 0..MAX_REFUSALS {
+        match append(world, wal).await? {
+            Err(WalError::DiskFull) => {
+                world.count(|c| c.refused += 1);
+                world.env.sleep(Duration::from_micros(200)).await;
             }
-        };
-        if env.below(16) == 0 {
-            continue; // the operation is given up
+            outcome => return Ok(outcome),
         }
-        let Ok(mut group) = wal.begin(credit) else {
+    }
+    Err("the full disk was never freed".into())
+}
+
+/// Appends groups until `ops` are done or the log ends.
+async fn appender(world: Rc<World>, wal: Wal<BugEnv>, ops: u64) -> Result<(), String> {
+    for _ in 0..ops {
+        let Ok(end) = append_retrying(&world, &wal).await? else {
             return Ok(());
         };
-        for body in &bodies {
-            let appended = group.append(&header, body);
-            appended.map_err(|e| format!("append failed: {e}"))?;
-        }
-        let end = group.finish().last();
-        world.model.borrow_mut().groups.push(Group {
-            end,
-            records: bodies.into_iter().map(|b| (9, padded(b))).collect(),
-        });
-        if env.below(4) > 0 {
-            match wal.wait_durable(end).await {
-                Ok(()) => world.acknowledge(end),
-                Err(WalError::Stopped { .. } | WalError::Closed) => return Ok(()),
-                Err(e) => return Err(format!("waiting failed: {e}")),
-            }
+        if let Some(end) = end
+            && world.env.below(4) > 0
+            && acknowledged(&world, &wal, end).await?.is_err()
+        {
+            return Ok(());
         }
     }
     Ok(())
 }
 
-/// Takes checkpoints: now and then, and whenever space is short.
-async fn checkpointer(world: Rc<World>, wal: Wal<BugEnv>, pause: Duration) -> Result<(), String> {
+/// Takes a checkpoint, changes the manifest and removes old segments.
+async fn checkpoint(world: &Rc<World>, wal: &Wal<BugEnv>) -> Outcome<()> {
     let env = &world.env;
-    loop {
-        if pause.is_zero() {
-            if wal.space_short().await.is_err() {
-                return Ok(());
-            }
-        } else {
-            env.sleep(pause).await;
-        }
-        let redo = wal.insert_position();
-        let mut body = vec![0; index(env.below(MAX_CHECKPOINT as u64 + 1))];
-        env.fill(&mut body);
-        let record = body.clone();
-        let placed = Rc::clone(&world);
-        let at = wal.clone();
-        // The record is placed right after this call, so nothing can come
-        // between: its group takes the next place in the model.
-        let slot = Rc::new(Cell::new(usize::MAX));
-        let slot_of_record = Rc::clone(&slot);
-        let taken = wal.checkpoint(move || {
-            let m = &mut *placed.model.borrow_mut();
-            slot_of_record.set(m.groups.len());
-            let len = RecordHeader::CHECKPOINT.record_len(record.len());
-            m.groups.push(Group {
-                end: end_of(placed.log.geometry, at.insert_position(), len.unwrap_or(0)),
-                records: vec![(0, padded(record.clone()))],
-            });
-            record
+    let redo = wal.insert_position();
+    let mut body = vec![0; index(env.below(MAX_CHECKPOINT as u64 + 1))];
+    env.fill(&mut body);
+    let (placed, at) = (Rc::clone(world), wal.clone());
+    let taken = wal.checkpoint(move || {
+        // The record is placed right after this: nothing can come between.
+        let len = RecordHeader::CHECKPOINT.record_len(body.len());
+        let end = end_of(placed.log.geometry, at.insert_position(), len.unwrap_or(0));
+        placed.model.borrow_mut().groups.push(Group {
+            end,
+            records: vec![(0, padded(body.clone()))],
         });
-        let end = match taken.await {
-            Ok(end) => end,
+        body
+    });
+    let end = match expected("checkpoint", taken.await)? {
+        Ok(end) => end,
+        Err(e) => return Ok(Err(e)),
+    };
+    let keep = {
+        let m = &mut *world.model.borrow_mut();
+        let there = |g: &Group| g.end == end.end && g.records[0].0 == 0;
+        if !m.groups.iter().any(there) {
+            return Err(format!("no checkpoint was placed at {:?}", end.end));
+        }
+        m.keep = m.anchor.redo;
+        m.anchor = Anchor {
+            redo,
+            end: end.end,
+            crc: end.crc,
+        };
+        m.keep
+    };
+    world.acknowledge(end.end);
+    world.count(|c| c.checkpoints += 1);
+    expected("removal", wal.remove_below(keep).await)
+}
+
+/// Takes checkpoints whenever space is short, or after every `pause`.
+async fn checkpointer(world: Rc<World>, wal: Wal<BugEnv>, pause: Duration) -> Result<(), String> {
+    loop {
+        if !pause.is_zero() {
+            world.env.sleep(pause).await;
+        } else if wal.space_short().await.is_err() {
+            return Ok(());
+        }
+        match checkpoint(&world, &wal).await? {
+            Ok(()) => {}
             Err(WalError::DiskFull) => {
                 world.count(|c| c.refused += 1);
-                env.sleep(Duration::from_micros(200)).await;
-                continue;
+                world.env.sleep(Duration::from_micros(200)).await;
             }
-            Err(WalError::Stopped { .. } | WalError::Closed) => return Ok(()),
-            Err(e) => return Err(format!("checkpoint failed: {e}")),
-        };
-        let keep = {
-            let m = &mut *world.model.borrow_mut();
-            if m.groups.get(slot.get()).map(|g| g.end) != Some(end.end) {
-                return Err(format!("checkpoint reported at {:?}, not there", end.end));
-            }
-            m.keep = m.anchor.redo;
-            m.anchor = Anchor {
-                redo,
-                end: end.end,
-                crc: end.crc,
-            };
-            m.keep
-        };
-        world.acknowledge(end.end);
-        world.count(|c| c.checkpoints += 1);
-        if wal.remove_below(keep).await.is_err() {
-            return Ok(());
+            Err(_) => return Ok(()),
         }
     }
 }
@@ -514,7 +811,7 @@ fn end_of(geometry: Geometry, at: Lsn, len: usize) -> Lsn {
 }
 
 /// Faults of a round.
-fn round_faults(env: &SimEnv) -> DiskFaults {
+fn round_faults(env: &SimEnv, silent: bool) -> DiskFaults {
     let mut f = DiskFaults {
         torn_ppm: 300_000,
         strict_dir_sync: env.below(2) == 0,
@@ -537,18 +834,25 @@ fn round_faults(env: &SimEnv) -> DiskFaults {
     if env.below(3) == 0 {
         f.crash_after_io = Some(env.sim_disk().io_count() + 1 + env.below(250));
     }
+    if silent {
+        match env.below(4) {
+            0 => f.lost_write_ppm = 60_000,
+            1 => f.misdirected_write_ppm = 60_000,
+            2 => f.bit_rot_ppm = 300_000,
+            _ => {}
+        }
+    }
     f
 }
 
 /// One round up to its end, which the caller makes a crash or a kill.
 ///
-/// # Returns
-/// `true` if the log was closed or never opened, so that it may be opened
-/// again in the same process.
-async fn round(world: Rc<World>, ops: u32, may_fail: bool) -> Result<bool, String> {
+async fn round(world: Rc<World>, ops: u32, may_fail: bool) -> Result<End, String> {
     let env = &world.env;
-    let Some(wal) = world.open(may_fail).await? else {
-        return Ok(true);
+    let wal = match world.open(may_fail).await? {
+        Opened::Log(wal) => wal,
+        Opened::NotNow => return Ok(End::Closed),
+        Opened::Corrupt => return Ok(End::Corrupt),
     };
     let mut tasks = Vec::new();
     // Enough to fill a small disk.
@@ -565,7 +869,7 @@ async fn round(world: Rc<World>, ops: u32, may_fail: bool) -> Result<bool, Strin
         // Cut off at any time.
         0 => {
             env.sleep(Duration::from_micros(env.below(20_000))).await;
-            return Ok(false);
+            return Ok(End::Running);
         }
         1 => {
             env.sleep(Duration::from_micros(env.below(20_000))).await;
@@ -586,7 +890,97 @@ async fn round(world: Rc<World>, ops: u32, may_fail: bool) -> Result<bool, Strin
         Err(WalError::Stopped { .. }) => {}
         Err(e) => return Err(format!("close failed: {e}")),
     }
-    Ok(true)
+    Ok(End::Closed)
+}
+
+/// Fills the disk, after checkpoints have reduced the log to what it needs.
+///
+/// # Returns
+/// The oldest segment then in use.
+async fn fill_the_disk(world: Rc<World>) -> Result<u64, String> {
+    let Opened::Log(wal) = world.open(false).await? else {
+        return Err("the log did not open".into());
+    };
+    for _ in 0..2 {
+        let taken = checkpoint(&world, &wal).await?;
+        taken.map_err(|e| format!("checkpoint failed: {e}"))?;
+    }
+    // The spare segments are created meanwhile.
+    world.env.sleep(Duration::from_millis(100)).await;
+    let names = world.env.disk().list("wal").await;
+    let segments = names.map_err(|e| e.to_string())?.len();
+    let disk = world.env.sim.sim_disk();
+    disk.set_faults(DiskFaults {
+        capacity: Some(segments as u64 * u64::from(SEGMENT)),
+        torn_ppm: 300_000,
+        ..DiskFaults::default()
+    });
+    let mut last = None;
+    loop {
+        match append(&world, &wal).await? {
+            Ok(end) => last = end.or(last),
+            Err(WalError::DiskFull) => break,
+            Err(e) => return Err(format!("append failed: {e}")),
+        }
+    }
+    if let Some(end) = last {
+        let durable = acknowledged(&world, &wal, end).await?;
+        durable.map_err(|e| format!("waiting failed: {e}"))?;
+    }
+    let keep = world.model.borrow().keep;
+    Ok(world.log.geometry.locate(keep).0)
+}
+
+/// After many openings there must still be room for the checkpoints that free
+/// space, and then for appending.
+async fn free_the_disk(world: Rc<World>, oldest: u64) -> Result<(), String> {
+    let Opened::Log(wal) = world.open(false).await? else {
+        return Err("the log did not open".into());
+    };
+    for n in 1..=2 {
+        let taken = checkpoint(&world, &wal).await?;
+        taken.map_err(|e| format!("checkpoint {n} on the full disk failed: {e}"))?;
+    }
+    let keep = world.model.borrow().keep;
+    if world.log.geometry.locate(keep).0 > oldest {
+        let appended = append_retrying(&world, &wal).await?;
+        appended.map_err(|e| format!("append failed: {e}"))?;
+    }
+    let closed = wal.close().await;
+    closed.map_err(|e| format!("close failed: {e}"))
+}
+
+/// Up to 24 openings on a full disk, each cut off, between
+/// [`fill_the_disk`] and [`free_the_disk`], which opens once more.
+fn openings_when_full(sim: &SimEnv, world: &Rc<World>) -> Result<(), String> {
+    let end = |sim: &SimEnv| {
+        if sim.below(2) == 0 {
+            sim.crash();
+        } else {
+            sim.kill();
+        }
+    };
+    let failed = |e| format!("simulation error: {e}");
+    let filled = sim.block_on(fill_the_disk(Rc::clone(world)));
+    let oldest = filled.map_err(failed)??;
+    end(sim);
+    for _ in 0..sim.below(25) {
+        let w = Rc::clone(world);
+        let opened = sim.block_on(async move {
+            let opened = w.open(false).await?;
+            w.env.sleep(Duration::from_micros(w.env.below(500))).await;
+            w.count(|c| c.openings_when_full += 1);
+            Ok::<bool, String>(matches!(opened, Opened::Log(_)))
+        });
+        if !opened.map_err(failed)?? {
+            return Err("the log did not open".into());
+        }
+        end(sim);
+    }
+    let freed = sim.block_on(free_the_disk(Rc::clone(world), oldest));
+    freed.map_err(failed)??;
+    end(sim);
+    Ok(())
 }
 
 /// Runs the scenario for one seed.
@@ -615,6 +1009,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             sim: sim.clone(),
             bug: p.bug,
             fsyncs: Rc::default(),
+            written: Rc::default(),
         },
     };
     let Some(geometry) = Geometry::new(SEGMENT) else {
@@ -626,9 +1021,11 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         geometry,
     };
     let start = geometry.segment_start(1).unwrap_or(Lsn::ZERO);
+    let silent = p.bug == Bug::None && sim.below(3) == 0;
     let world = Rc::new(World {
         env: env.clone(),
         log,
+        silent,
         model: RefCell::new(Model {
             groups: Vec::new(),
             durable: start,
@@ -652,21 +1049,29 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     }
     for number in 0..=p.rounds {
         let last = number == p.rounds;
+        if last && !silent && sim.below(4) == 0 {
+            sim.sim_disk().set_faults(DiskFaults::default());
+            openings_when_full(&sim, &world)
+                .map_err(|e| fail(format!("openings on a full disk: {e}")))?;
+        }
         let faults = if last {
             DiskFaults::default()
         } else {
-            round_faults(&sim)
+            round_faults(&sim, silent)
         };
         sim.sim_disk().set_faults(faults);
         let end = sim
             .block_on(round(Rc::clone(&world), p.ops, !last))
             .map_err(|e| fail(format!("round {number}: simulation error: {e}")))?;
-        let closed = end.map_err(|e| fail(format!("round {number}: {e}")))?;
+        let end = end.map_err(|e| fail(format!("round {number}: {e}")))?;
+        if end == End::Corrupt {
+            break;
+        }
         match sim.below(3) {
             0 => sim.crash(),
             1 => sim.kill(),
             // The same process opens the log again, unless it has died.
-            _ if closed && !sim.sim_disk().has_crashed() => {}
+            _ if end == End::Closed && !sim.sim_disk().has_crashed() => {}
             _ => sim.kill(),
         }
     }
@@ -692,6 +1097,10 @@ mod tests {
             sum.refused += c.refused;
             sum.found_unacknowledged += c.found_unacknowledged;
             sum.lost += c.lost;
+            sum.damaged += c.damaged;
+            sum.corrupt += c.corrupt;
+            sum.lost_silently += c.lost_silently;
+            sum.openings_when_full += c.openings_when_full;
         }
         let reached = [
             sum.opened > 500,
@@ -701,6 +1110,10 @@ mod tests {
             sum.refused > 10,
             sum.found_unacknowledged > 50,
             sum.lost > 50,
+            sum.damaged > 10,
+            sum.corrupt > 10,
+            sum.lost_silently > 0,
+            sum.openings_when_full > 100,
         ];
         assert!(reached.iter().all(|&r| r), "{sum:?}");
     }

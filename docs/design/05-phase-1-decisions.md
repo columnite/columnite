@@ -763,6 +763,8 @@ checkpoint inside a group, is corruption; `append` refuses `rm` 0. Format 0 beco
   - Every difference must be explained by an injected fault (lost write, bit rot, misdirected
     write). So `InjectedFault` gets the number of sectors and the place where a misdirected write
     landed; a fault on a `.tmp` file counts for the `.wal` file.
+  - An opening that fails after it has cut the log at *d* may have overwritten what was behind. A
+    silent loss that the rules above allow therefore counts from that opening on.
 - **Deliberate bugs** prove the checker. They are made outside the writer, by an `Env` that
   swallows chosen fsyncs or rewrites; a false claim is a unit test of `buffer`.
 - **Unit and property tests:** batches that end 0 to 32 bytes before a segment's end, with the next
