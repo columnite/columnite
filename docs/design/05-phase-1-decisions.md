@@ -1352,6 +1352,73 @@ file was trusted. Adopted as well: creation instead of a first group; one fsync 
 initialisation; credit of an allocation; a limit of *n*; no field for the root's slot; no second way to grow on a nearly full
 disk; tests with counters near the edges instead of smaller pages. Not adopted: using fewer pages than allocated (no user yet).
 
+### P1-A21. The B+tree, reviewed before implementation
+
+Replaces P1-D8 where they differ, and the split cascade in P1-D4. Amends P1-D11 (uniqueness, reserved hint) and P1-A20
+(allocating once). Format: `docs/format/btree.md`. Code: `columnite-btree`. Keys are compared as bytes.
+
+**Shape.** A B-link tree: every node has its right sibling and the range of keys it may hold. A split only moves keys to the right,
+and no page is freed. So a descent holds one pin, and follows the sibling if its key has moved while it waited. **The root
+keeps its page ID:** when it is full, its entries move into two new children. Nobody stores a pointer that can get old.
+
+**A split is an atomic group of its own,** made before the insert that needs the room, from the lowest parent with room
+downwards. After each group the tree is complete; a crash in between leaves one split more than needed. P1-D8 had one group for the
+whole cascade, whose images grow with the height and the number of indexes. Now an operation changes one leaf per entry.
+
+**Changing** (several trees in one group):
+
+```rust
+let pin = tree.leaf_with_room(&permit, key, value_len).await?;   // for every tree; may split
+let new = permit.allocate(n).await?;                             // if the operation needs pages of its own
+let credit = ..;
+pool.with_write(&pins, credit, |w| {
+    let place = tree.place(w.page(0), key, space)?;              // for every tree: Err(Restart) is still possible
+    tree.write(w, 0, place, key, value);                         // from here on nothing can fail
+    Ok(())
+})
+```
+
+- `place` checks that the page is still a leaf, then the fences and the room. The first is not implied by the others: a root that was
+  split has no fences and much room, but is an inner node now.
+- All places are found before the first change, because an error after a change panics (P1-A19).
+- Order: permit, splits, own allocation, credit. A split allocates and takes credit itself, so holding either would wait for
+  itself. On a restart both are dropped first.
+- A leaf that takes two changes is passed once; the second place is looked up after the first change, and the room is checked for both
+  before.
+- A split decides everything inside the closure: whether it is still needed, the cut, the separator.
+
+**Where it cuts.** In the middle by size. If the key goes behind the last entry of the last node, only the last entry moves, so that a load
+in key order fills its pages. One has to move: a full last node has no room for the high fence that it gets.
+
+**Separators are whole keys,** the first key on the right. Shortening them would move the boundary away from the entry, and
+"the greatest key not above x", which the row ID tree needs, could then lie in the left neighbour, to which there is no link.
+This holds as long as nobody removes entries of that tree.
+
+**Answers rest on the log.** `get`, `delete` and `scan` return the LSN up to which the log must be durable before the answer is given.
+Otherwise a crash could bring back an entry whose absence was reported.
+
+**Limits.** Key at most 2,040 bytes, key and value at most 2,048 (`54000`), so a key with a child ID fits into an inner node too.
+
+**Damage.** Descents check type, owner, level, fences and every offset, and report `XX001` with the page. `apply` also checks the order of
+the keys, because a misplaced entry would be durable. `check` walks a tree through a function that reads pages, so
+`columnitectl` can use it without a pool.
+
+**For later steps:**
+
+- Step 10, uniqueness: start at the leaf for the bare prefix and pin to the right until a high fence passes the prefix. Empty
+  leaves stay, so two leaves are not always enough. Check in the closure that the fences still meet.
+- Step 10, the reserved 8-byte hint of P1-D11: store the real page ID or nothing. Zeros cost a quarter of a small entry.
+- Step 10: derive the smallest log buffer from the largest operation, an update that moves a row in 16 indexes, and check it at opening.
+- Gate: measure key heads and prefix truncation. Records hold whole keys and no offsets, so another layout needs only a new page format.
+- Before the first release: leave the zero bytes between slots and entries out of page images (about 5 KiB of 16 in random inserts).
+- Phase 3: latches of several trees in one global order. When pages are freed, a descent needs more than one pin or versions.
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` read a draft. Blockers found, each now a test or a
+deliberate bug: the role of the root (all three), an error after a change in a group of several trees (two), no room for the fence of a full
+last node, bodies that could not be told from the log's padding, shortened separators. Cut: a record to replace a value, a
+scan with a closure. Not adopted: separators that never split a unique prefix, because Phase 2 keeps several versions of one
+key.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its

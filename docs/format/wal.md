@@ -109,7 +109,7 @@ next segment, so a filler can stand inside a group there.
 
 ### Page records
 
-Resource manager 1 is the [page mapping](mapping.md).
+Resource manager 1 is the [page mapping](mapping.md), 2 the [B+tree](btree.md).
 
 Every other record changes one page of the space. Its body starts with 16 bytes:
 
