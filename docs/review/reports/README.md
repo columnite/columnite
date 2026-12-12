@@ -177,4 +177,6 @@ signed off on 2026-12-12.
 | 2026-12-12 | Claude Opus 5.5 (agent) | Claude Opus 5.5 | A, follow-up | `604bf89..11abe70` | `11abe70` | yes | yes | 0 | `approve with findings` | [follow-up lens A](2026-12-12-claude-opus-5.5-directory-lock-followup-lens-a.md) | In `404f6c0`. F1: a foreign mount whose path is not UTF-8 no longer stops the start. F2: errors name the file in `/proc`. F3: the comment of the test says what it checks, the part that repeated another test is gone. F4: tighter bound. F5: done. Two tests kept. Saw five commit subjects before reading rule 1 |
 | 2026-12-12 | Claude Opus 5.5 (agent) | Claude Opus 5.5 | B, follow-up | `604bf89..11abe70` | `11abe70` | yes | yes | 0 | `approve with findings` | [follow-up lens B](2026-12-12-claude-opus-5.5-directory-lock-followup-lens-b.md) | In `404f6c0`. F1: ext2 and ext3 are refused. F2: the lock is compared with the end of the process. F3: as lens A, F1. F4: the message and the note name the way out of a `chroot`. F5: as lens A, F2. F6: in the note, not verified. Saw five commit subjects before reading rule 1 |
 
-**S4 status:** both lenses approve. The maintainer's sign-off is missing.
+**S4 status:** complete. Both lenses approve; the first review of lens B is by another model family
+(Gemini, `reject`, all findings handled), the follow-ups are by the author's model. The small fixes
+after the follow-ups (`404f6c0`) were checked by tests only. The maintainer signed off on 2026-12-12.
