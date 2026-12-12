@@ -130,7 +130,8 @@ thread_local! {
 /// reports success. So this is a list of what is known to be local; anything
 /// else is refused, also the network file system that nobody has thought of.
 /// The list is about the lock, not about durability: tmpfs and a container's
-/// overlay are in it for tests and trials (P1-A18).
+/// overlay are in it for tests and trials. ext2 and ext3 are not: they have
+/// no `fallocate`, which the log needs (P1-A18).
 ///
 /// # Arguments
 /// * `name` - the name in the kernel's mount table. Not the number that
@@ -139,16 +140,16 @@ thread_local! {
 /// # Errors
 /// [`std::io::ErrorKind::Unsupported`] if `name` is not in the list.
 fn local_file_system(name: &str) -> std::io::Result<()> {
-    const LOCAL: [&str; 7] = ["ext4", "xfs", "btrfs", "ext3", "ext2", "tmpfs", "overlay"];
+    const LOCAL: [&str; 5] = ["ext4", "xfs", "btrfs", "tmpfs", "overlay"];
     if LOCAL.contains(&name) {
         return Ok(());
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         format!(
-            "its file system ({name}) is not known to be local, so another machine could use \
-             the directory at the same time. Use a directory on ext4, xfs or btrfs; with \
-             Docker, a named volume instead of a bind mount"
+            "its file system ({name}) is not supported: it lacks what the database needs, or \
+             another machine could use the directory at the same time. Use a directory on ext4, \
+             xfs or btrfs; with Docker, a named volume instead of a bind mount"
         ),
     ))
 }
@@ -156,16 +157,24 @@ fn local_file_system(name: &str) -> std::io::Result<()> {
 /// The name of the file system that `file` is on, from the mount table.
 ///
 /// # Errors
-/// [`std::io::ErrorKind::Unsupported`] if `/proc` does not tell; otherwise
-/// the error of reading it.
+/// [`std::io::ErrorKind::Unsupported`] if the mount is not in the table;
+/// otherwise the error of reading `/proc`, which must be mounted.
 fn file_system(file: &Fd) -> std::io::Result<String> {
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.raw()))?;
-    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let read = |path: &str| {
+        std::fs::read(path).map_err(|e| {
+            let text = format!("cannot find out its file system: {path}: {e}");
+            std::io::Error::new(e.kind(), text)
+        })
+    };
+    let info = read(&format!("/proc/self/fdinfo/{}", file.raw()))?;
+    let mounts = read("/proc/self/mountinfo")?;
+    let info = String::from_utf8_lossy(&info);
     let name = mount_id(&info).and_then(|id| mounted_type(&mounts, id));
-    name.map(str::to_owned).ok_or_else(|| {
+    name.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "its mount is not in /proc/self/mountinfo, so its file system is unknown",
+            "its mount is not in /proc/self/mountinfo, so its file system is unknown. In a \
+             chroot, the directory or the new root must be a mount of its own (mount --bind)",
         )
     })
 }
@@ -178,10 +187,14 @@ fn mount_id(fdinfo: &str) -> Option<&str> {
 
 /// The type of the mount `id`, from `/proc/self/mountinfo`: the first field
 /// behind the one that is a single `-`. Spaces in paths are escaped there.
-fn mounted_type<'a>(mountinfo: &'a str, id: &str) -> Option<&'a str> {
-    let mut lines = mountinfo.lines();
-    let line = lines.find(|l| l.split(' ').next() == Some(id))?;
-    line.split(' ').skip_while(|&field| field != "-").nth(1)
+///
+/// The table has the other mounts of the machine too, and a path can be any
+/// bytes, so it need not be UTF-8.
+fn mounted_type(mountinfo: &[u8], id: &str) -> Option<String> {
+    let table = String::from_utf8_lossy(mountinfo);
+    let line = table.lines().find(|l| l.split(' ').next() == Some(id))?;
+    let mut rest = line.split(' ').skip_while(|&field| field != "-");
+    rest.nth(1).map(str::to_owned)
 }
 
 /// Adds the path of the data directory to an error.
@@ -264,12 +277,13 @@ fn require(ok: bool) -> std::io::Result<()> {
     }
 }
 
-/// Creates the ring disabled, registers the lock of the data directory, probes and
-/// restricts the ring, enables it, and makes one round trip through the
-/// kernel.
+/// Creates the ring disabled, registers the lock of the data directory,
+/// probes and restricts the ring, enables it, and makes one round trip
+/// through the kernel.
 ///
-/// The lock is registered because the kernel keeps the registered files of a ring until the last request has completed, also if
-/// the process was killed. A request itself holds only the file it uses.
+/// The lock is registered because the kernel keeps the registered files of a
+/// ring until the last request has completed, also if the process was killed.
+/// A request itself holds only the file it uses.
 ///
 /// # Returns
 /// The ring and whether `ftruncate` can go through it.
@@ -611,12 +625,13 @@ impl UringRuntime {
     /// last write that was in flight. A lock that is held is waited for, for
     /// up to ten seconds, which blocks the thread.
     ///
-    /// Two mistakes keep the lock until the process ends: dropping the
-    /// runtime from a [`Waker`], which must not touch the runtime, and
-    /// forking a child without `exec`.
+    /// Three mistakes keep the lock until the process ends: dropping the
+    /// runtime from a [`Waker`], which must not touch the runtime, passing it
+    /// to `mem::forget`, and forking a child without `exec`.
     ///
     /// The directory must be on a local file system that is known to this
-    /// function. On others two machines could use it at the same time.
+    /// function. On others two machines could use it at the same time. The
+    /// check needs `/proc`.
     ///
     /// Every user who may open the directory can lock it and so keep the
     /// server from starting. Its mode should be 0700.

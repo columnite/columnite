@@ -165,10 +165,13 @@ fn every_setup_step_reports_its_failure() {
             "{text}"
         );
     }
-    FAIL_STEP.with(|f| f.set(Some("getrandom")));
-    let e = UringRuntime::new(&d.0).unwrap_err();
-    FAIL_STEP.with(|f| f.set(None));
-    assert!(!e.io_uring);
+    for name in ["open data directory again", "getrandom"] {
+        FAIL_STEP.with(|f| f.set(Some(name)));
+        let e = UringRuntime::new(&d.0).unwrap_err();
+        FAIL_STEP.with(|f| f.set(None));
+        assert_eq!(e.step, name);
+        assert!(!e.io_uring);
+    }
     assert!(require(false).is_err());
 }
 
@@ -2361,8 +2364,14 @@ fn the_lock_outlives_a_slow_fsync() {
     let waited = killed.elapsed();
     let gone = reaper.join().unwrap();
     println!("fsync: process gone after {gone:?}, lock after {waited:?}");
+    // The process itself stays until the fsync is done, so this is the
+    // guarantee as a whole, not the registration in the ring.
     assert!(
-        waited > Duration::from_secs(1),
+        waited + Duration::from_millis(100) > gone,
+        "free before the process was gone"
+    );
+    assert!(
+        waited > Duration::from_secs(3), // 4 MiB at 1 MB/s
         "free during the fsync: {waited:?}"
     );
 }
@@ -2460,6 +2469,8 @@ fn only_known_local_file_systems_are_accepted() {
         "ceph",
         "virtiofs",
         "fuse.sshfs",
+        "ext3",
+        "ext2",
         "ext",
         "",
     ] {
@@ -2486,17 +2497,19 @@ fn the_mount_table_names_the_file_system() {
     let fdinfo = "pos:\t0\nflags:\t02200000\nmnt_id:\t36\nino:\t2\n";
     assert_eq!(mount_id(fdinfo), Some("36"));
     assert_eq!(mount_id("pos:\t0\n"), None);
-    // With and without optional fields; a 9p mount whose server is on ext4;
-    // a path that looks like the separator.
-    let mounts = "3 1 0:5 / / rw - overlay overlay rw\n\
+    // With and without optional fields; a 9p mount whose server is on ext4; a
+    // path that looks like the separator; one that is not UTF-8.
+    let mounts = b"3 1 0:5 / / rw - overlay overlay rw\n\
+                  41 35 0:9 / /caf\xe9 rw - vfat /dev/sdb rw\n\
                   36 35 98:0 /a /m\\040t rw,noatime master:1 shared:2 - ext4 /dev/sda rw\n\
                   361 35 0:9 / /- rw - 9p ext4 rw\n\
                   40 35 0:9 / /broken rw";
-    assert_eq!(mounted_type(mounts, "3"), Some("overlay"));
-    assert_eq!(mounted_type(mounts, "36"), Some("ext4"));
-    assert_eq!(mounted_type(mounts, "361"), Some("9p"));
-    assert_eq!(mounted_type(mounts, "40"), None);
-    assert_eq!(mounted_type(mounts, "4"), None);
+    let known = |id| mounted_type(mounts, id);
+    assert_eq!(known("3").as_deref(), Some("overlay"));
+    assert_eq!(known("36").as_deref(), Some("ext4"));
+    assert_eq!(known("361").as_deref(), Some("9p"));
+    assert_eq!(known("40"), None);
+    assert_eq!(known("4"), None);
 }
 
 /// Helper process: submits concurrent `O_DIRECT` writes alongside `io-wq`
@@ -2541,69 +2554,18 @@ fn lock_iowq_storm_helper() {
     .unwrap();
 }
 
-/// Snapshots every regular file's name, size and byte contents in `dir`.
-fn snapshot_dir(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
-    let mut items = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name().into_string().unwrap();
-        let bytes = std::fs::read(entry.path()).unwrap();
-        items.push((name, bytes));
-    }
-    items.sort_by(|a, b| a.0.cmp(&b.0));
-    items
-}
-
-/// 1. Kills a child mid-storm of `write_at` + `io-wq` (`allocate`, `fsync`,
-///    `rename`, `sync_dir`) and probes `flock(LOCK_EX | LOCK_NB)` every 100 µs
-///    (500x tighter than `LOCK_RETRY = 50 ms`). The instant `flock` succeeds,
-///    snapshots the entire directory, sleeps 60 ms, and verifies not a single
-///    byte or file name changed after lock acquisition.
-/// 2. Also checks in-process that an active ring with an in-flight `io-wq`
-///    `fsync` keeps the directory locked even after user space drops `root`.
+/// Kills a child in the middle of writes and of requests that run on worker
+/// threads (`allocate`, `fsync`, `rename`, `sync_dir`), and takes the lock as
+/// soon as it is free. No name and no byte may change after that.
+///
+/// This checks the guarantee as a whole, not the registration in the ring:
+/// the process seems to wait for its worker threads before it closes its
+/// files. For that see `the_ring_holds_the_lock_without_the_descriptor` and
+/// `the_lock_outlives_a_delayed_write`.
 #[test]
-fn sigkill_during_inflight_iowq_fsync_fallocate_and_rename_settles_before_unlock() {
+fn a_process_killed_among_worker_requests_changes_nothing_later() {
     use std::io::BufRead as _;
 
-    // Part A: in-process ring with an unpolled in-flight `io-wq` `fsync` keeps
-    // the lock after `root` fd is closed (fails if `register_files` is omitted).
-    {
-        let d = TestDir::new();
-        let target = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(d.0.join("sync-target"))
-            .unwrap();
-        target.sync_all().unwrap();
-        let target_fd = Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(target)));
-
-        let dir_file = std::fs::File::open(&d.0).unwrap();
-        let root = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(dir_file));
-        lock(&root, Duration::ZERO).unwrap();
-        let (mut ring, _) = create_ring(&root).unwrap();
-        drop(root);
-
-        let entry = io_uring::opcode::Fsync::new(io_uring::types::Fd(target_fd.raw())).build();
-        let sub = Submission {
-            entry,
-            owned: Owned::None,
-            fds: [Some(Rc::clone(&target_fd)), None],
-            on_abandon: Abandon::Free,
-        };
-        // SAFETY: `Fsync` holds no pointers and `sub.fds` keeps `target_fd` open.
-        let _key = unsafe { ring.submit(sub) }.ok().unwrap();
-        ring.poll().unwrap();
-
-        lock_wait(Duration::ZERO);
-        assert_in_use(&d.0);
-        drop((ring, target_fd));
-        lock_wait(LOCK_WAIT);
-        drop(UringRuntime::new(&d.0).unwrap());
-    }
-
-    // Part B: 5 rounds of `SIGKILL` mid-`io-wq` storm + 100 µs `flock` probe.
     for _ in 0..5 {
         let d = TestDir::new();
         let probe_file = std::fs::File::open(&d.0).unwrap();
@@ -2645,9 +2607,9 @@ fn sigkill_during_inflight_iowq_fsync_fallocate_and_rename_settles_before_unlock
             }
         }
 
-        let at_acquire = snapshot_dir(&d.0);
+        let at_acquire = snapshot(&d.0);
         std::thread::sleep(Duration::from_millis(60));
-        let after_settle = snapshot_dir(&d.0);
+        let after_settle = snapshot(&d.0);
         assert_eq!(
             at_acquire, after_settle,
             "file bytes or directory names changed AFTER flock became free!"
@@ -2655,4 +2617,77 @@ fn sigkill_during_inflight_iowq_fsync_fallocate_and_rename_settles_before_unlock
         probe_fd.unlock().unwrap();
         reaper.join().unwrap();
     }
+}
+
+/// After a drain that failed, the lock comes back while the slots of the old
+/// runtime are leaked. Nothing of the old runtime may change a file then.
+#[test]
+fn after_a_failed_drain_old_handles_change_nothing() {
+    for through_ring in [true, false] {
+        let (rt, dir) = runtime();
+        rt.rt.ring_ftruncate.set(through_ring);
+        let env = rt.env();
+        let e2 = env.clone();
+        let f = rt
+            .block_on(async move { e2.disk().create("f").await.unwrap() })
+            .unwrap();
+        let d = env.disk();
+        let mut ones = AlignedBuf::zeroed(256 * ALIGN);
+        ones.fill(1);
+        // One request in the kernel, one only queued, one before its first poll.
+        let mut write = Box::pin(d.write_at(f, 0, ones));
+        assert!(poll_once(write.as_mut()).is_pending());
+        rt.rt
+            .ring
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .enter(0, None)
+            .unwrap();
+        let mut create = Box::pin(d.create("queued"));
+        assert!(poll_once(create.as_mut()).is_pending());
+        let mut late = Box::pin(d.set_len(f, 0));
+        let kept = break_ring(rt.rt.ring.borrow().as_ref().unwrap());
+        drop(rt);
+        lock_wait(Duration::ZERO);
+        assert_in_use(&dir.0);
+        drop(kept);
+        lock_wait(LOCK_WAIT);
+        let next = UringRuntime::new(&dir.0).unwrap();
+        let before = snapshot(&dir.0);
+        assert_eq!(before.len(), 1, "the queued create ran");
+        // The exit of the ring may cancel the write, but not leave it running.
+        assert!(matches!(poll_once(late.as_mut()), Poll::Ready(Err(_))));
+        assert!(matches!(
+            poll_once(write.as_mut()),
+            Poll::Ready((Err(_), _))
+        ));
+        assert!(matches!(poll_once(create.as_mut()), Poll::Ready(Err(_))));
+        assert!(matches!(
+            poll_once(pin!(d.remove("f"))),
+            Poll::Ready(Err(_))
+        ));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(snapshot(&dir.0) == before, "the directory changed");
+        drop(next);
+    }
+}
+
+/// The lock is on the directory that the runtime uses, whatever happens to
+/// the path.
+#[test]
+fn the_lock_follows_the_directory_not_the_path() {
+    let base = TestDir::new();
+    let (path, moved) = (base.0.join("data"), base.0.join("moved"));
+    std::fs::create_dir(&path).unwrap();
+    let rt = UringRuntime::new(&path).unwrap();
+    std::fs::rename(&path, &moved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    lock_wait(Duration::ZERO);
+    let other = UringRuntime::new(&path).map_err(|e| e.to_string()).unwrap();
+    assert_in_use(&moved);
+    drop(rt);
+    drop(UringRuntime::new(&moved).unwrap());
+    assert_in_use(&path);
+    drop(other);
 }

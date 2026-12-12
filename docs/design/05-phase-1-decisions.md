@@ -975,14 +975,17 @@ finish a write after a process was killed, and it must not land after the next p
   open file description, and the ring keeps its registered files until its last request has completed,
   also when the process is gone. Requests alone do not do this: they hold the file they write to, not
   the directory.
-- **Only file systems known to be local are accepted:** ext2 to ext4, XFS and Btrfs, and for tests and
-  trials tmpfs and overlayfs, where data does not survive a reboot or the container. On NFS, SMB and
+- **Only file systems known to be local are accepted:** ext4, XFS and Btrfs, and for tests and trials
+  tmpfs and overlayfs, where data does not survive a reboot or the container. ext2 and ext3 are
+  local but have no `fallocate`, which the log needs. tmpfs probably takes `O_DIRECT` only from Linux
+  6.6 on; before that the first file cannot be opened. On NFS, SMB and
   9p an `flock` of a directory succeeds but only this machine knows of it, so two machines could use
   one directory. This is checked before the lock, and the error names the path, the type and the way
   out.
   - The type is the *name* in the mount table (`/proc/self/mountinfo`, by the mount ID of the
     descriptor), not the number from `fstatfs`: a 9p client passes on the number of the server's
-    file system, which may be that of ext4.
+    file system, which may be that of ext4. So `/proc` must be mounted, and in a `chroot` the
+    directory or the new root must be a mount of its own, or the table does not show it.
   - A new entry needs a local file system on which the tests of the backend have passed. There is no
     switch to go around the list.
   - **`wal/` and `pages/` must be real directories on the same mount** as the root. Otherwise a link
