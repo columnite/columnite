@@ -207,7 +207,7 @@ A table consists of four parts: the row ID tree, hot row pages, cold column bloc
 
 **Row ID tree.** A B+tree maps contiguous RowId ranges to either a hot page or a cold block. A leaf entry is the triple `(first RowId, row count, target)`; the row's position within the target is the difference `RowId - first RowId`.
 
-**Hot row page (PAX).** Fixed-width columns are laid out column by column within the page; variable-length values sit in an area that grows from the end of the page. So for OLTP the page arrives in a single read like a row store, while for scans it is already in columnar layout. Rows do not move within the page; a value that does not fit goes to an overflow page. There is no per-row transaction header in the page.
+**Hot row page (PAX).** Fixed-width columns are laid out column by column within the page; variable-length values sit in an area that grows from the end of the page body. So for OLTP the page arrives in a single read like a row store, while for scans it is already in columnar layout. Rows do not move within the page; a value that does not fit goes to an overflow page. There is no per-row transaction header in the page.
 
 **Primary key.** The primary key is a unique secondary index that maps the key to the RowId. A point query walks two trees: the key index and the row ID tree. This is the known cost of the Colibri design; by writing a last-seen page hint into the index leaf, the second walk is skipped in most cases.
 

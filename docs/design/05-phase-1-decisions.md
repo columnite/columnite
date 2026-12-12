@@ -102,6 +102,8 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   | 28 | `count` | 2 | type-specific |
   | 30 | `free` | 2 | type-specific |
 
+- **Reserved:** bytes 16320..16384 of every page are zero and checked; page types have bytes
+  32..16320 (P1-A16).
 - **LSN convention, used everywhere** (page header, redo, full page images, WAL-before-data):
   an LSN is a byte position in the log; a record occupies [start, end); `page_lsn` is the end
   of the last record applied. A record applies to a page if `record.start >= page.page_lsn`.
@@ -120,7 +122,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   from the file's high-water mark; the file grows in 64 MiB steps with `allocate`. The mark is
   an exclusive end (at most 2^32, so a plain integer, not a `Slot`); running out of slots is
   handled like a full disk (P1-D4), and a slot in an unallocated entry is 0.
-- **Mapping: a three-level radix tree of mapping pages**, 1,020 entries of 16 bytes per page:
+- **Mapping: a three-level radix tree of mapping pages**, 1,018 entries of 16 bytes per page (P1-A16):
   physical slot (32 bits, P1-A14), 16 reserved bits (zero; a non-zero value is corruption),
   flags (16 bits: allocated; bit 15 reserved as "shared, copy before write" for Phase 6
   branches), and 8 bytes reserved for the expected `page_lsn`
@@ -305,7 +307,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
 ## P1-D8. B+tree
 
 - **Node layout:** page header; node header (level, right sibling, low and high fence key
-  offsets); slot array of 2-byte offsets; entries growing from the end. No prefix truncation in
+  offsets); slot array of 2-byte offsets; entries growing from the end of the body. No prefix truncation in
   Phase 1 (P1-A10).
 - **Size limits** (D M5, I 10): an entry (key and value) is at most 2 KiB, fence keys are
   separators no longer than a key, so a node always holds at least four entries. Longer keys
@@ -335,7 +337,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
 - **Layout:** page header; schema version; column directory; per row a slot byte (live,
   deleted; bit 7 reserved for "has versions", Phase 2); per column a null bitmap and an array
   of fixed-width values, each array 8-byte aligned (I 14); variable-length values in an area
-  growing from the end, referenced by (offset, length).
+  growing from the end of the body, referenced by (offset, length).
 - **Capacity** is computed from the schema when the page is created; rows never move within a
   page.
 - **Growth** (Z 6.5): an update that does not fit compacts the variable area; if it still does
@@ -411,6 +413,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
 | cold block target tag | row ID tree value | Phase 3 freezer |
 | page hint | index entry value | primary key lookups |
 | per-resource-manager sections | checkpoint record | Phases 2 and 3 |
+| bytes 16320..16384 | every page | Phase 7 encryption at rest |
 
 ## Phase 1 amendments (gate rule 2)
 
@@ -491,6 +494,42 @@ names of a position near a segment's end. Decided:
   log record for this was considered and rejected: it would only move the gap to itself.
 
 Step 3 becomes two pull requests, 3a and 3b, each with its S4 reviews.
+
+### P1-A16. 64 reserved bytes at the end of every page
+
+ADR 0020 decided the place, the size and the cost. The rules are in `docs/format/page.md`, Reserved
+bytes. Decided here, reviewed by `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and
+`egm-codebase-details` (no blocker; their findings are folded in):
+
+- **A set byte is corruption (`XX001`), even if the checksum holds.** Nothing that writes format 1
+  sets one, so it is a writer's defect, not a newer format. The check comes after the type's
+  format, so a page of a newer type format is reported as such. It is a function of its own, so
+  that `dump-page` still shows the header of the page that fails.
+- **Page types use the constant `page::BODY`** (32..16320), not `PAGE_SIZE`; "the end" in P1-D8
+  and P1-D10 is the end of the body. A mapping page has (16320 − 32) / 16 = 1,018 entries and no
+  byte left over, so whatever else a node needs goes into the common header or the page ID. Four
+  B+tree entries of 2 KiB, two fence keys and the node header still take less than 13 KiB.
+- **`PageCodec::seal` panics if one is set, as the last line of defence.** It keeps the page in the
+  file intact, but by then the change may be durable in the log: a defect in a page layout would
+  set the byte again in redo, and the database would stop at every start until a release with the
+  fix replays the log. Sealing the page or clearing the bytes would lose data instead.
+
+So the defect has to be stopped before it is logged. Duties of later steps:
+
+- **Step 3b and 5:** the flusher sees a group only after the `with_write` closure has returned. A
+  panic in the closure (P1-D7) then comes before the change is durable, and a restart is clean.
+  Today one worker and synchronous closures give this; with more workers (Phase 3) it must be kept.
+- **Step 5:** `PageMut` writes only inside `BODY`, with typed setters for the header, and gives out
+  no `&mut [u8]` of the page. Page code then cannot write the reserve.
+- **Step 6:** full page images are checked before they are logged, and redo refuses an image with a
+  set byte. Otherwise an image could bring the defect back over a page that a fixed release had
+  replayed correctly. Redo checks the offsets in a record before it uses them. Both report
+  `XX001` with the LSN and the page, and do not panic.
+- **Step 7:** three levels of the mapping address 1,018³ ≈ 1.05 × 10⁹ pages, fewer than there are
+  slots. A page ID beyond that is handled like a full disk (`53100`).
+- **Phase 7:** encrypting a page, or changing its key, rewrites it without a logical change, and
+  still needs protection against a torn write. Whether a decrypted frame has zeros in the reserve
+  is decided there.
 
 ## Order of work
 

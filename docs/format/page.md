@@ -68,7 +68,7 @@ valid by itself.
 | 28 | 2 | count | type-specific (keys, rows) |
 | 30 | 2 | free | type-specific (start of free space) |
 
-Bytes 32..16384 belong to the page type.
+Bytes 32..16320 (16,288 bytes) belong to the page type; the rest is [reserved](#reserved-bytes).
 
 | Type | Page |
 | --- | --- |
@@ -92,6 +92,19 @@ writes the first page that needs it, and must be able to finish or undo a torn r
 slot 0. How it does so is specified with the first such format.
 
 The layouts of types 1, 3, 4, 5 and 7 are specified with the steps that implement them.
+
+## Reserved bytes
+
+Bytes 16320..16384 of every page are zero in this file format. They are kept for encryption at
+rest (nonce, tag and key ID, [ADR 0020](../adr/0020-cryptography-policy.md)), so that a full page
+can be encrypted in place.
+
+- They belong to the file format, not to the page type: no type, and no new format of a type, may
+  use them. A release that gives them a meaning raises the file format, so that older releases
+  refuse the file.
+- A writer never writes a page in which one of them is set, to this file or as a full page image
+  to the WAL. A reader refuses such a page or image as corrupt: in a file of format 1 it can only
+  come from a defect in the writer.
 
 ## Checksum
 
@@ -148,7 +161,8 @@ A page read for logical page *p* is accepted only if, in this order:
 2. its type is one of 1, 3, 4, 5, 7;
 3. its format is one this release reads (1);
 4. its owner is not the invalid value `0x8000_0000`;
-5. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
+5. its [reserved bytes](#reserved-bytes) are zero;
+6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
 A failure of check 3 means the page is intact but written by a newer release: SQLSTATE `0A000`,
 with the advice to use a release that supports the format. The same holds for an unknown file
@@ -177,4 +191,4 @@ slot 0 is unusable. For slot 0 itself, a given ID is compared with the header's.
 
 | Version | Change |
 | --- | --- |
-| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. |
+| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. Bytes 16320..16384 of every page are reserved (ADR 0020), also before any data existed. |

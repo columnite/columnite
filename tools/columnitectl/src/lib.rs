@@ -25,7 +25,8 @@ pub use wal::dump_wal;
 use columnite_base::config::Config;
 use columnite_base::id::Slot;
 use columnite_buffer::page::{
-    FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, slot_offset,
+    FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, check_reserved,
+    slot_offset,
 };
 
 /// Text printed by `help`.
@@ -285,8 +286,8 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
     }
     // `ok` only for what the engine would accept, apart from the page ID,
     // which only the mapping knows.
-    let status = match (checksum, header) {
-        (Ok(()), Ok(_)) => "ok".to_owned(),
+    let status = match (checksum, header.and_then(|_| check_reserved(bytes))) {
+        (Ok(()), Ok(())) => "ok".to_owned(),
         (Err(e), _) => e,
         (Ok(()), Err(e)) => e.to_string(),
     };
@@ -899,6 +900,39 @@ mod dump_tests {
     fn empty_slot_is_never_written_without_a_codec() {
         let out = dump_page(Some(Slot::MIN), &[0; PAGE_SIZE], &Err("x".into()));
         assert!(out.contains("never written"), "{out}");
+    }
+
+    /// A set reserved byte: never `ok`, and the header is shown whether the
+    /// checksum holds, fails or cannot be checked (a newer file, which may use
+    /// the bytes).
+    #[test]
+    fn reserved_bytes_are_reported_with_the_header() {
+        let mut good = file();
+        good[2 * PAGE_SIZE - 64] = 1;
+        let mut msg = ID.to_vec();
+        msg.extend_from_slice(&1u64.to_le_bytes());
+        msg.extend_from_slice(&good[PAGE_SIZE + 4..]);
+        let crc = columnite_base::crc32c::crc32c(&msg);
+        good[PAGE_SIZE..PAGE_SIZE + 4].copy_from_slice(&crc.to_le_bytes());
+        let mut damaged = good.clone();
+        damaged[PAGE_SIZE + 100] ^= 1;
+        let mut newer = good.clone();
+        newer[8] = 2;
+        let crc = columnite_base::crc32c::crc32c(&newer[..32]);
+        newer[32..36].copy_from_slice(&crc.to_le_bytes());
+        for (f, status) in [
+            (
+                good,
+                "status: reserved bytes at the end of the page are not zero\n",
+            ),
+            (damaged, "status: checksum mismatch"),
+            (newer, "status: checksum not checked: "),
+        ] {
+            let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+            assert!(out.contains(status), "{out}");
+            assert!(out.contains("type: btree-leaf (4)\n"), "{out}");
+            assert!(out.contains("page_id: 9\n"), "{out}");
+        }
     }
 
     /// Slot 0 of another database is not `ok` for the ID the user gave.

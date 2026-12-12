@@ -4,9 +4,10 @@
 //! `docs/format/page.md`).
 //!
 //! `pages/main.db` is an array of [`PAGE_SIZE`] slots. Slot 0 holds the
-//! [`FileHeader`]; every other slot holds a page that starts with a 32-byte
-//! [`PageHeader`]. Everything here is a pure function over bytes, so the
-//! engine and `columnitectl` share one decoder.
+//! [`FileHeader`]; every other slot holds a page: a 32-byte [`PageHeader`],
+//! the page type's bytes ([`BODY`]) and 64 reserved zero bytes. Everything
+//! here is a pure function over bytes, so the engine and `columnitectl`
+//! share one decoder.
 //!
 //! # Examples
 //! ```
@@ -29,6 +30,7 @@
 //! ```
 
 use std::fmt;
+use std::ops::Range;
 
 use columnite_base::crc32c::{crc32c, crc32c_append};
 use columnite_base::error::SqlState;
@@ -38,6 +40,10 @@ use columnite_base::id::{IndexId, Lsn, PageId, Slot, TableId};
 pub const PAGE_SIZE: usize = 16 * 1024;
 /// Size of the common page header.
 pub const HEADER_SIZE: usize = 32;
+/// The bytes of a page that belong to its type: all but the header and the
+/// 64 bytes at the end, which are reserved for encryption at rest (ADR 0020)
+/// and zero in this file format.
+pub const BODY: Range<usize> = HEADER_SIZE..PAGE_SIZE - 64;
 /// The page format version every page type has in this release.
 pub const PAGE_FORMAT: u16 = 1;
 
@@ -224,7 +230,8 @@ impl PageHeader {
         h[30..32].copy_from_slice(&self.free.to_le_bytes());
     }
 
-    /// Reads the header of `page` without verifying its checksum or ID.
+    /// Reads the header of `page` without verifying its checksum or ID, or
+    /// the reserved bytes at the end of the page ([`check_reserved`]).
     ///
     /// # Errors
     /// [`PageError::WrongSize`], [`PageError::BadType`],
@@ -253,6 +260,22 @@ impl PageHeader {
             free: u16_at(page, 30),
         })
     }
+}
+
+/// Checks that the bytes after [`BODY`] are zero. Separate from
+/// [`PageHeader::read_from`], so that a diagnosis can still show the header of
+/// a page that fails; [`PageCodec::verify`] does both.
+///
+/// # Errors
+/// [`PageError::WrongSize`] or [`PageError::ReservedBytes`].
+pub fn check_reserved(page: &[u8]) -> Result<(), PageError> {
+    if page.len() != PAGE_SIZE {
+        return Err(PageError::WrongSize(page.len()));
+    }
+    if page[BODY.end..].iter().any(|&b| b != 0) {
+        return Err(PageError::ReservedBytes);
+    }
+    Ok(())
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -321,13 +344,22 @@ impl PageCodec {
     /// * `page` - the page; bytes `0..4` are overwritten.
     ///
     /// # Panics
-    /// If `page` is not [`PAGE_SIZE`] bytes long: sealing it would write a
-    /// page that no reader accepts.
+    /// If `page` is not [`PAGE_SIZE`] bytes long or its reserved bytes are not
+    /// zero (a write past [`BODY`]): sealing it would replace an intact page in
+    /// the file by one that no reader accepts. This is the last line of
+    /// defence: the change may already be in the log (P1-A16).
     ///
     /// # Complexity
     /// O(page size): one CRC32C pass (about 1.4 µs for 16 KiB, ADR 0019).
     pub fn seal(&self, slot: Slot, page: &mut [u8]) {
         assert_eq!(page.len(), PAGE_SIZE, "sealing a partial page");
+        assert!(
+            check_reserved(page).is_ok(),
+            "reserved bytes set in page {} (type {}, page_lsn {}), sealed for slot {slot}",
+            u64_at(page, 16),
+            page[4],
+            u64_at(page, 8)
+        );
         let crc = self.checksum(slot, page);
         page[..4].copy_from_slice(&crc.to_le_bytes());
     }
@@ -358,8 +390,8 @@ impl PageCodec {
     }
 
     /// Verifies a page read from `slot` for logical page `expected` (P1-D2):
-    /// the checksum, the type, the format and the page ID (which catches a
-    /// mapping that points at the wrong page).
+    /// the checksum, the type, the format, the owner, the reserved bytes and
+    /// the page ID (which catches a mapping that points at the wrong page).
     ///
     /// # Errors
     /// The first check that fails. The caller adds the file, the slot and the
@@ -375,6 +407,7 @@ impl PageCodec {
     ) -> Result<PageHeader, PageError> {
         self.verify_checksum(slot, page)?;
         let h = PageHeader::read_from(page)?;
+        check_reserved(page)?;
         if h.page_id != expected {
             return Err(PageError::WrongPage {
                 expected,
@@ -485,6 +518,8 @@ pub enum PageError {
     BadType(u8),
     /// The owner field holds index ID 0, which no index has.
     BadOwner(u32),
+    /// The 64 bytes after [`BODY`] are not zero.
+    ReservedBytes,
     /// Bytes 36.. of slot 0 are not zero.
     FileHeaderPadding,
     /// The page type's format version is not one this release reads.
@@ -522,6 +557,9 @@ impl fmt::Display for PageError {
             ),
             Self::BadType(t) => write!(f, "invalid page type {t}"),
             Self::BadOwner(o) => write!(f, "invalid owner {o:#010x}"),
+            Self::ReservedBytes => {
+                f.write_str("reserved bytes at the end of the page are not zero")
+            }
             Self::FileHeaderPadding => f.write_str("file header padding is not zero"),
             Self::UnknownFormat { page_type, format } => {
                 write!(f, "unknown {} page format {format}", page_type.name())
@@ -604,7 +642,7 @@ mod tests {
     fn sealed(h: &PageHeader) -> Vec<u8> {
         let mut p = vec![0u8; PAGE_SIZE];
         h.write_to(&mut p);
-        p[HEADER_SIZE..].iter_mut().enumerate().for_each(|(i, b)| {
+        p[BODY].iter_mut().enumerate().for_each(|(i, b)| {
             #[allow(clippy::cast_possible_truncation)]
             {
                 *b = i as u8;
@@ -612,6 +650,12 @@ mod tests {
         });
         codec().seal(SLOT, &mut p);
         p
+    }
+
+    /// Writes a checksum that holds, for pages `seal` refuses.
+    fn force_seal(p: &mut [u8]) {
+        let crc = codec().checksum(SLOT, p);
+        p[..4].copy_from_slice(&crc.to_le_bytes());
     }
 
     #[test]
@@ -830,6 +874,7 @@ mod tests {
             },
             PageError::BadMagic,
             PageError::BadOwner(INDEX_BIT),
+            PageError::ReservedBytes,
             PageError::FileHeaderPadding,
             PageError::UnknownFileFormat(2),
             PageError::PageSize(1),
@@ -881,9 +926,7 @@ mod tests {
         let mut old_h = h;
         old_h.page_lsn = Lsn::new(1);
         let mut old = sealed(&old_h);
-        old[HEADER_SIZE..]
-            .iter_mut()
-            .for_each(|b| *b = b.wrapping_add(1));
+        old[BODY].iter_mut().for_each(|b| *b = b.wrapping_add(1));
         codec().seal(SLOT, &mut old);
         for sector in 0..PAGE_SIZE / 512 {
             let r = sector * 512..(sector + 1) * 512;
@@ -1028,25 +1071,30 @@ mod tests {
             let _ = FileHeader::decode(&bytes);
         }
 
-        /// Arbitrary content, correctly sealed: accepted only with a valid
-        /// type, format 1 and the expected ID; never panics.
+        /// Arbitrary content with a correct checksum: accepted only with a
+        /// valid type, format 1, zero reserved bytes and the expected ID; never
+        /// panics.
         #[test]
         fn arbitrary_sealed_pages(
             mut bytes in prop::collection::vec(any::<u8>(), PAGE_SIZE),
-            t: u8, fmt_lo in 0u8..4, fmt_hi in prop::sample::select(vec![0u8, 1, 255]),
-            id: u64, same_id: bool,
+            t in prop_oneof![3 => prop::sample::select(vec![1u8, 3, 4, 5, 7]), 1 => any::<u8>()],
+            fmt in prop_oneof![3 => Just(1u16), 1 => any::<u16>()],
+            id: u64, same_id: bool, zero_reserve: bool,
         ) {
             bytes[4] = t;
-            bytes[6] = fmt_lo;
-            bytes[7] = fmt_hi;
+            bytes[6..8].copy_from_slice(&fmt.to_le_bytes());
             if same_id {
                 bytes[16..24].copy_from_slice(&id.to_le_bytes());
             }
-            codec().seal(SLOT, &mut bytes);
+            if zero_reserve {
+                bytes[16_320..].fill(0);
+            }
+            force_seal(&mut bytes);
             let r = codec().verify(SLOT, &bytes, PageId::new(id));
             let ok = PageType::from_u8(t).is_some()
                 && u16_at(&bytes, 6) == PAGE_FORMAT
                 && u32_at(&bytes, 24) != INDEX_BIT
+                && bytes[16_320..].iter().all(|&b| b == 0)
                 && u64_at(&bytes, 16) == id;
             prop_assert_eq!(r.is_ok(), ok);
         }
@@ -1150,29 +1198,71 @@ mod tests {
         }
     }
 
+    /// `page.md`, "Reserved bytes": exactly the last 64 bytes, each bit of
+    /// them, after the owner and before the page ID in the order of checks.
+    #[test]
+    fn reserved_bytes_must_be_zero() {
+        assert_eq!(BODY, 32..16_320);
+        assert_eq!(check_reserved(&[0; 10]), Err(PageError::WrongSize(10)));
+        let h = sample();
+        let good = sealed(&h);
+        assert_ne!(good[16_319], 0, "the body reaches its last byte");
+        for bit in 16_320 * 8..PAGE_SIZE * 8 {
+            let mut p = good.clone();
+            p[bit / 8] ^= 1 << (bit % 8);
+            force_seal(&mut p);
+            assert_eq!(codec().verify_checksum(SLOT, &p), Ok(()));
+            for id in [h.page_id, PageId::new(1)] {
+                let r = codec().verify(SLOT, &p, id);
+                assert_eq!(r, Err(PageError::ReservedBytes), "bit {bit}");
+            }
+        }
+        let mut p = good;
+        p[16_320] = 1;
+        p[24..28].copy_from_slice(&INDEX_BIT.to_le_bytes());
+        force_seal(&mut p);
+        let r = codec().verify(SLOT, &p, h.page_id);
+        assert_eq!(r, Err(PageError::BadOwner(INDEX_BIT)));
+        // A newer layout of the type is named as such, not as damage.
+        p[6] = 2;
+        force_seal(&mut p);
+        let e = codec().verify(SLOT, &p, h.page_id).unwrap_err();
+        assert!(e.is_unsupported(), "{e}");
+    }
+
+    #[test]
+    #[should_panic(expected = "reserved bytes set")]
+    fn a_page_with_reserved_bytes_set_is_not_sealed() {
+        let mut p = sealed(&sample());
+        p[PAGE_SIZE - 1] = 1;
+        codec().seal(SLOT, &mut p);
+    }
+
     /// Multi-fault verification rejection order, forward-version refusal and
     /// panic-freedom on wrong-size slices.
     #[test]
     fn verification_precedence_and_future_version_refusal() {
-        // 1. Multi-fault rejection precedence on pages (`page.md` Verification 1..5):
-        //    Checksum -> BadType -> UnknownFormat -> BadOwner -> WrongPage.
+        // 1. Multi-fault rejection precedence on pages (`page.md` Verification 1..6):
+        //    Checksum -> BadType -> UnknownFormat -> BadOwner -> ReservedBytes
+        //    -> WrongPage.
         let mut multi = vec![0u8; PAGE_SIZE];
         multi[4] = 2;
         multi[6..8].copy_from_slice(&9u16.to_le_bytes());
         multi[16..24].copy_from_slice(&999u64.to_le_bytes());
         multi[24..28].copy_from_slice(&INDEX_BIT.to_le_bytes());
+        multi[PAGE_SIZE - 1] = 1;
         multi[0] = 0xEE;
         assert!(matches!(
             codec().verify(SLOT, &multi, PageId::new(1)),
             Err(PageError::Checksum { .. })
         ));
-        codec().seal(SLOT, &mut multi);
+        force_seal(&mut multi);
         assert_eq!(
             codec().verify(SLOT, &multi, PageId::new(1)),
             Err(PageError::BadType(2))
         );
         multi[4] = PageType::HotRow as u8;
-        codec().seal(SLOT, &mut multi);
+        force_seal(&mut multi);
         assert_eq!(
             codec().verify(SLOT, &multi, PageId::new(1)),
             Err(PageError::UnknownFormat {
@@ -1181,13 +1271,19 @@ mod tests {
             })
         );
         multi[6..8].copy_from_slice(&1u16.to_le_bytes());
-        codec().seal(SLOT, &mut multi);
+        force_seal(&mut multi);
         assert_eq!(
             codec().verify(SLOT, &multi, PageId::new(1)),
             Err(PageError::BadOwner(INDEX_BIT))
         );
         multi[24..28].copy_from_slice(&0u32.to_le_bytes());
-        codec().seal(SLOT, &mut multi);
+        force_seal(&mut multi);
+        assert_eq!(
+            codec().verify(SLOT, &multi, PageId::new(1)),
+            Err(PageError::ReservedBytes)
+        );
+        multi[PAGE_SIZE - 1] = 0;
+        force_seal(&mut multi);
         assert_eq!(
             codec().verify(SLOT, &multi, PageId::new(1)),
             Err(PageError::WrongPage {
@@ -1453,8 +1549,8 @@ mod tests {
         /// never written (zero) or from a foreign page in the same slot.
         #[test]
         fn torn_subset_of_sectors_is_refused(
-            new in prop::collection::vec(any::<u8>(), PAGE_SIZE - HEADER_SIZE),
-            old in prop::collection::vec(any::<u8>(), PAGE_SIZE - HEADER_SIZE),
+            new in prop::collection::vec(any::<u8>(), BODY.len()),
+            old in prop::collection::vec(any::<u8>(), BODY.len()),
             mask in prop_oneof![any::<u32>(), (0..32u32).prop_map(|b| 1 << b), (0..32u32).prop_map(|b| !(1 << b))],
             base in 0u8..3,
         ) {
@@ -1463,7 +1559,7 @@ mod tests {
                 let mut h = sample();
                 h.page_lsn = Lsn::new(lsn);
                 h.write_to(&mut p);
-                p[HEADER_SIZE..].copy_from_slice(body);
+                p[BODY].copy_from_slice(body);
                 PageCodec::new(cluster).seal(SLOT, &mut p);
                 p
             };
