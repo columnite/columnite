@@ -278,7 +278,7 @@ ALTER TABLE events SET (cold_storage = 'archive', tier_after = '30 days');
 **Design rules**
 
 1. **Interface.** The `ObjectStore` interface lives in `columnite-sys`: range read, write, multipart upload, delete, list, metadata query. The client is written by hand (SigV4 signing, retries); the off-the-shelf `object_store` crate and the AWS SDK depend on tokio and therefore violate rule M9.
-2. **Credentials.** Keys are stored encrypted in the catalog and are never shown in any `sys` view. Using a storage connection requires role-based permission.
+2. **Credentials.** Keys are stored encrypted in the catalog, under a root key kept outside the data directory ([ADR 0020](../adr/0020-cryptography-policy.md)), and are never shown in any `sys` view. Using a storage connection requires role-based permission.
 3. **Write order in the cold tier.** The block is uploaded first and its checksum verified; only after that does a single WAL record make the row ID tree point to the remote block. It is the same rule as local freezing.
 4. **Indexes stay local.** Block indexes and zone maps are kept on local disk. Pruning runs without making remote requests; only the needed column chunks are fetched with range requests.
 5. **Local cache.** Fetched chunks are kept in the `cache/` directory with a size limit, and the least recently used are evicted. This is a disk budget separate from the memory budget.
@@ -401,7 +401,7 @@ The goal is for common Postgres drivers to connect and run queries without modif
 
 | Feature | Status | Phase |
 | --- | --- | --- |
-| Startup, TLS (rustls), SCRAM-SHA-256 | Yes | 2 |
+| Startup, TLS 1.3 (rustls), SCRAM-SHA-256 ([ADR 0020](../adr/0020-cryptography-policy.md)) | Yes | 2 |
 | Simple query and extended query (Parse, Bind, Describe, Execute, Sync) | Yes | 2 |
 | Text and binary value formats, portals and row limits | Yes | 2 |
 | Cancel request, error and notice messages, SQLSTATE codes | Yes | 2 |
@@ -677,7 +677,7 @@ Most rules are enforced by tooling; a rule that cannot be enforced by tooling is
 | S1 | Architecture decisions are recorded as `docs/adr/NNNN-title.md`: context, decision, options, consequences. |
 | S2 | The main branch is always green. PRs are small and focused on a single topic. |
 | S3 | Every PR is reviewed by a human other than its author. AI-generated code is subject to the same rule. |
-| S4 | AI agents open PRs but cannot merge them. Agent PRs that touch a persistent format, `unsafe` code or transaction logic require two independent reviews, human or AI, with different lenses; AI reviews follow the independence and evidence rules of [ADR 0015](../adr/0015-s4-independent-agent-reviews.md), and the maintainer decides on every finding and merges. |
+| S4 | AI agents open PRs but cannot merge them. Agent PRs that touch a persistent format, `unsafe` code, transaction logic or cryptography require two independent reviews, human or AI, with different lenses; AI reviews follow the independence and evidence rules of [ADR 0015](../adr/0015-s4-independent-agent-reviews.md), and the maintainer decides on every finding and merges. |
 | S5 | Before an agent is given a task, that module's comparison oracle (a model, differential test or simulation checker) must be ready. Agent code is not accepted in a module without an oracle. |
 | S6 | Until 1.0 the disk format may break, but every break comes with an export and restore path. After 1.0, in-place upgrade is mandatory. |
 | S7 | Security vulnerabilities are reported through a private channel (`SECURITY.md`); details are not disclosed before the fix is released. |
