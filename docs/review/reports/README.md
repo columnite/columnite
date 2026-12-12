@@ -193,3 +193,9 @@ after the follow-ups (`404f6c0`) were checked by tests only. The maintainer sign
 **S4 status:** complete. Both lenses approve; the first review of lens B is by another model family (Gemini),
 the follow-ups are by the author's model. The small fixes after the follow-ups (`1bb3d64`, `1c9920e`) were checked by
 tests only. The maintainer signed off on 2026-12-12.
+
+## The two files of the manifest (step 4, fourth part)
+
+Brief: [`manifest-files-s4.md`](../manifest-files-s4.md).
+
+**S4 status:** open. Both reviews are missing.
