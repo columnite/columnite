@@ -23,8 +23,8 @@ flowchart LR
 ```
 
 Logical page IDs are mapped to slots by the mapping tree (P1-D3; its pages are pages of type 1
-in this file). Outside the mapping, only the manifest and the checkpoint record (the slot of the
-mapping's root) and the WAL records of mapping changes hold slot numbers.
+in this file). Outside the mapping, only the checkpoint record (the slot of the mapping's root) and
+the WAL records of mapping changes hold slot numbers.
 
 ## File header (slot 0)
 
