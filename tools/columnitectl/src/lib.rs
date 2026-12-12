@@ -287,11 +287,11 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
     // With a codec, the status line says it.
     let reserved = check_reserved(bytes);
     if let (Err(_), Err(e)) = (codec, &reserved) {
-        let _ = writeln!(out, "note: {e}, as page file format 1 requires");
+        let _ = writeln!(out, "note: {e}; page file format 1 requires zeros");
     }
     // `ok` only for what the engine would accept, apart from the page ID,
     // which only the mapping knows.
-    let status = match (checksum, header.and(reserved)) {
+    let status = match (checksum, reserved.and(header.map(|_| ()))) {
         (Ok(()), Ok(())) => "ok".to_owned(),
         (Err(e), _) => e,
         (Ok(()), Err(e)) => e.to_string(),
@@ -1049,5 +1049,95 @@ mod dump_tests {
         let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
         assert!(out.contains("checksum not checked"), "{out}");
         assert!(out.contains("reserved bytes"), "{out}");
+    }
+
+    // ---- From the S4 lens B follow-up review (Gemini, reserved bytes) ----
+
+    /// Adversarial Lens B check of `ce45d03..fc11a90` in `dump-page`: exact
+    /// 16319/16320/16383 boundary, reserved bytes together with a bad header,
+    /// recovery with `--cluster-id` on a damaged slot 0, and forward
+    /// compatibility when `--cluster-id` is passed on a Format 2 file that uses
+    /// bytes 16320..16384 for encryption metadata.
+    #[test]
+    fn dump_page_reserved_precedence_and_future_encrypted_file() {
+        let raw_seal_slot1 = |f: &mut [u8]| {
+            let mut msg = ID.to_vec();
+            msg.extend_from_slice(&1u64.to_le_bytes());
+            msg.extend_from_slice(&f[PAGE_SIZE + 4..2 * PAGE_SIZE]);
+            let crc = columnite_base::crc32c::crc32c(&msg);
+            f[PAGE_SIZE..PAGE_SIZE + 4].copy_from_slice(&crc.to_le_bytes());
+        };
+        let hex_id = "ab".repeat(16);
+
+        // 1. Last body byte (16319) set to 0xFF is `status: ok`.
+        let mut body_edge = file();
+        body_edge[PAGE_SIZE + 16_319] = 0xFF;
+        seal(&mut body_edge[PAGE_SIZE..]);
+        let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &body_edge);
+        assert!(out.ends_with("status: ok\n"), "{out}");
+
+        // 2. First (16320) and last (16383) reserved bytes: header fields still
+        //    printed, status reports reserved-bytes corruption, including when
+        //    slot 0 is damaged and `--cluster-id` supplies the cluster ID.
+        for (idx, mask) in [(16_320usize, 0x01u8), (PAGE_SIZE - 1, 0x80u8)] {
+            let mut f = file();
+            f[PAGE_SIZE + idx] = mask;
+            raw_seal_slot1(&mut f);
+            let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+            assert!(out.contains("type: btree-leaf (4)\n"), "{out}");
+            assert!(out.contains("free: 0\n"), "{out}");
+            assert!(
+                out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{out}"
+            );
+
+            // Corrupt slot 0, supply `--cluster-id`: still detects reserved byte.
+            f[0] ^= 0xFF;
+            let (out_cid, _, _) = exec_bytes(&["dump-page", "f", "1", "--cluster-id", &hex_id], &f);
+            assert!(out_cid.contains("type: btree-leaf (4)\n"), "{out_cid}");
+            assert!(
+                out_cid.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{out_cid}"
+            );
+        }
+
+        // 3. Future Format 2 file (using 16320..16384 for AEAD nonce/tag/key_id)
+        //    inspected WITH `--cluster-id`: never `ok` and never misreported as
+        //    Format 1 reserved-bytes corruption.
+        let mut v2 = file();
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let fh_crc = columnite_base::crc32c::crc32c(&v2[..32]);
+        v2[32..36].copy_from_slice(&fh_crc.to_le_bytes());
+        v2[PAGE_SIZE + 16_320..2 * PAGE_SIZE].fill(0xEE);
+        raw_seal_slot1(&mut v2);
+        let (out_v2, _, _) = exec_bytes(&["dump-page", "f", "1", "--cluster-id", &hex_id], &v2);
+        assert!(
+            out_v2.contains(
+                "status: checksum not checked: unknown page file format 2; \
+                 fields shown as in page file format 1\n"
+            ),
+            "{out_v2}"
+        );
+        assert!(!out_v2.contains("status: reserved bytes"), "{out_v2}");
+        assert!(!out_v2.ends_with("status: ok\n"), "{out_v2}");
+
+        // 4. Both a set reserved byte and a bad header are reported.
+        for (at, v, expected) in [
+            (4, 6, "invalid page type 6"),
+            (6, 2, "unknown btree-leaf page format 2"),
+            (27, 0x80, "invalid owner 0x80000000"),
+        ] {
+            let mut f = file();
+            f[PAGE_SIZE + 24] = 0;
+            f[PAGE_SIZE + at] = v;
+            f[PAGE_SIZE + 16_320] = 0xFF;
+            raw_seal_slot1(&mut f);
+            let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+            assert!(out.contains(&format!("header: {expected}\n")), "{out}");
+            assert!(
+                out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{out}"
+            );
+        }
     }
 }

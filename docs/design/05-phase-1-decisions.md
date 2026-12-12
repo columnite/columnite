@@ -118,7 +118,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 ## P1-D3. Page mapping layer
 
 - **Logical page IDs** are 64-bit and allocated from a counter; never reused (the counter
-  cannot run out). ID 1 is the **system root page** (P1-D11). Physical slots are allocated
+  cannot run out, but the mapping addresses only 1,018³ IDs, P1-A16). ID 1 is the **system root page** (P1-D11). Physical slots are allocated
   from the file's high-water mark; the file grows in 64 MiB steps with `allocate`. The mark is
   an exclusive end (at most 2^32, so a plain integer, not a `Slot`); running out of slots is
   handled like a full disk (P1-D4), and a slot in an unallocated entry is 0.
@@ -502,8 +502,9 @@ bytes. Decided here, reviewed by `egm-design`, `egm-inventive-catalyst`, `egm-zo
 `egm-codebase-details` (no blocker; their findings are folded in):
 
 - **A set byte is corruption (`XX001`), even if the checksum holds.** Nothing that writes format 1
-  sets one, so it is a writer's defect, not a newer format. The check comes after the type's
-  format, so a page of a newer type format is reported as such. It is a function of its own, so
+  sets one, so it is a writer's defect, not a newer format. What the file format fixes (reserved
+  bytes, type, owner) is checked before the type's own format, so such a defect is never reported
+  as a newer release; nor is format 0, which was never issued (S4 review, lens B). It is a function of its own, so
   that `dump-page` still shows the header of the page that fails.
 - **Page types use the constant `page::BODY`** (32..16320), not `PAGE_SIZE`; "the end" in P1-D8
   and P1-D10 is the end of the body. A mapping page has (16320 − 32) / 16 = 1,018 entries and no
@@ -521,10 +522,11 @@ So the defect has to be stopped before it is logged. Duties of later steps:
   Today one worker and synchronous closures give this; with more workers (Phase 3) it must be kept.
 - **Step 5:** `PageMut` writes only inside `BODY`, with typed setters for the header, and gives out
   no `&mut [u8]` of the page. Page code then cannot write the reserve.
-- **Step 6:** full page images are checked before they are logged, and redo refuses an image with a
-  set byte. Otherwise an image could bring the defect back over a page that a fixed release had
-  replayed correctly. Redo checks the offsets in a record before it uses them. Both report
-  `XX001` with the LSN and the page, and do not panic.
+- **Step 6:** a full page image is checked before it is logged; a set byte there is a broken
+  invariant, and the process stops (rule C4) before the group can reach the flusher. Redo refuses
+  an image with a set byte, which could otherwise bring the defect back over a page that a fixed
+  release had replayed correctly, and checks the offsets in a record before it uses them. In redo
+  both are `XX001` with the LSN and the page, without a panic.
 - **Step 7:** three levels of the mapping address 1,018³ ≈ 1.05 × 10⁹ pages, fewer than there are
   slots. A page ID beyond that is handled like a full disk (`53100`).
 - **Phase 7:** encrypting a page, or changing its key, rewrites it without a logical change, and

@@ -158,15 +158,17 @@ A page read for logical page *p* is accepted only if, in this order:
    the checksum of an all-zero page is 0), and its checksum matches for this database and the
    slot it was read from (a mismatch means damage, or a page of another database or
    another slot);
-2. its type is one of 1, 3, 4, 5, 7;
-3. its format is one this release reads (1);
+2. its [reserved bytes](#reserved-bytes) are zero;
+3. its type is one of 1, 3, 4, 5, 7;
 4. its owner is not the invalid value `0x8000_0000`;
-5. its [reserved bytes](#reserved-bytes) are zero;
+5. its format is one this release reads (1);
 6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
-A failure of check 3 means the page is intact but written by a newer release: SQLSTATE `0A000`,
-with the advice to use a release that supports the format. The same holds for an unknown file
-format or page size in slot 0. Any other failure is corruption, SQLSTATE `XX001`. The decoder
+Checks 2 to 4 are rules of the file format, so they hold for pages of every type format and come
+first. A failure of check 5 means the page is intact but written by a newer release: SQLSTATE
+`0A000`, with the advice to use a release that supports the format. The same holds for an unknown
+file format or page size in slot 0. Format 0, of a page type or of the file, was never issued and
+is corruption. The page ID is compared last: it tests the mapping, not the page. Any other failure is corruption, SQLSTATE `XX001`. The decoder
 names the check; the reader that called it adds the file, the slot and the page ID. During
 recovery, pages that redo re-initialises or restores from a full image are not read first.
 
