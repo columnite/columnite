@@ -1455,4 +1455,169 @@ mod tests {
             buf.complete(b);
         }
     }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// A shadow of the rule for a full disk: a refusal needs a failed
+        /// attempt since the request, and when both sides have done their
+        /// work nobody waits.
+        #[test]
+        fn s4_refusals_follow_attempts(
+            steps in proptest::collection::vec((0u8..9, 0usize..61_425), 1..120),
+        ) {
+            let mut c = credit();
+            let start = SMALL.segment_start(1).unwrap().get();
+            let (mut at, mut ready, mut room) = (start, 1u64, 2u64);
+            let mut attempts = 0u32; // failed ones
+            let mut open: Vec<(Ticket, u32, bool)> = Vec::new();
+            let mut held: Vec<u64> = Vec::new();
+            let tail = std::iter::repeat_n([(6u8, 0usize), (4, 0)], 200).flatten();
+            for (what, n) in steps.into_iter().chain(tail) {
+                match what {
+                    0..=2 => open.push((c.request(n).unwrap(), attempts, false)),
+                    3 if !open.iter().any(|o| o.2) =>
+                        open.push((c.request_checkpoint(), attempts, true)),
+                    // A group is placed, at its worst.
+                    4 | 5 => if let Some(charge) = held.pop() {
+                        at = SMALL.normalize(Lsn::new(at + charge / 8 * 8)).get();
+                        c.release(charge);
+                    },
+                    6 => if c.wants_segment(Lsn::new(at), ready) {
+                        if room > 0 { room -= 1; ready += 1; }
+                        else { attempts += 1; c.creation_failed(); }
+                    },
+                    7 => room = (n % 3) as u64,
+                    8 if !open.is_empty() => {
+                        let (t, ..) = open.swap_remove(n % open.len());
+                        c.cancel(t);
+                    }
+                    _ => {}
+                }
+                let h = headroom(SMALL, Lsn::new(at), ready);
+                settle(&mut c, Space { headroom: h, undurable: 0 });
+                let mut still = Vec::new();
+                for (t, since, cp) in open {
+                    match poll(&mut c, t) {
+                        Poll::Pending => still.push((t, since, cp)),
+                        Poll::Ready(Ok(charge)) => held.push(charge),
+                        Poll::Ready(Err(_)) => prop_assert!(attempts > since, "refused without an attempt"),
+                    }
+                }
+                open = still;
+                prop_assert!(h >= c.outstanding());
+            }
+            prop_assert!(open.is_empty(), "waits for ever: {open:?}");
+        }
+
+        /// The last ordinary grant at exactly the floor, a checkpoint granted
+        /// beside it, then 25 openings and two checkpoints in any order, with
+        /// the real buffer and the smallest segments that allow it.
+        #[test]
+        fn s4_the_reserve_in_any_order(
+            blocks in 32u32..80,
+            sizes in proptest::collection::vec(0usize..=32_744, 8),
+            order in any::<[u8; 27]>(),
+            skew in 0u64..8,
+        ) {
+            let g = Geometry::new(blocks * 4096).unwrap();
+            let log = crate::segment::LogId { geometry: g, ..LOG };
+            let floor = MIN_LIMIT + RESERVE;
+            let ready = 1 + floor.div_ceil(usable(g));
+            let start = g.segment_start(1).unwrap();
+            // The last block boundary with enough headroom, or a few before.
+            let mut at = start;
+            let mut p = start;
+            while g.locate(p).0 <= ready {
+                if headroom(g, p, ready) >= floor { at = p; }
+                p = g.normalize(Lsn::new(p.get() + 4096));
+            }
+            let at = Lsn::new(at.get().saturating_sub(skew * 4096).max(start.get()));
+            let mut buf = LogBuffer::new(&log, at, 0);
+            let mut c = Credit::new(g, MIN_LIMIT);
+            let write = |buf: &mut LogBuffer| {
+                let mut b = buf.cut().unwrap();
+                while let Some(p) = b.next_piece() {
+                    assert!(p.segment <= ready, "segment {} is missing", p.segment);
+                }
+                buf.complete(b);
+            };
+            let grant = |c: &mut Credit, buf: &LogBuffer, t: Ticket| {
+                let space = Space { headroom: headroom(g, buf.cut_end(), ready), undurable: buf.undurable() };
+                settle(c, space);
+                match poll(c, t) {
+                    Poll::Ready(Ok(n)) => n,
+                    other => panic!("not granted: {other:?}, {space:?}"),
+                }
+            };
+            let header = RecordHeader { rm: 1, ..RecordHeader::OPEN };
+            let t = c.request(61_424).unwrap();
+            let ordinary = grant(&mut c, &buf, t);
+            let t = c.request_checkpoint();
+            let beside = grant(&mut c, &buf, t);
+            let mut group = Group::new(61_424);
+            let mut left = 61_424;
+            for s in sizes.iter().chain(std::iter::repeat(&32_744)) {
+                if left < RECORD_HEADER { break; }
+                let body = (*s).min(left - RECORD_HEADER) / 8 * 8;
+                group.append(&header, &vec![1; body]).unwrap();
+                left -= RECORD_HEADER + body;
+            }
+            buf.place(group);
+            c.release(ordinary);
+            write(&mut buf);
+            buf.place(Group::checkpoint(&[1; MAX_CHECKPOINT]).unwrap());
+            c.release(beside);
+            write(&mut buf);
+            let mut order: Vec<(u8, usize)> = order.into_iter().zip(0..).collect();
+            order.sort_unstable();
+            for (_, i) in order {
+                if i < 2 {
+                    let t = c.request_checkpoint();
+                    let n = grant(&mut c, &buf, t);
+                    buf.place(Group::checkpoint(&[1; MAX_CHECKPOINT]).unwrap());
+                    c.release(n);
+                } else {
+                    let mut open = Group::new(32);
+                    open.append(&header, &[0; 8]).unwrap();
+                    buf.place(open);
+                }
+                write(&mut buf);
+            }
+        }
+    }
+
+    /// P1-A17: in a log that never got a second segment, the openings may
+    /// leave too little for the two checkpoints, if the segments are smaller
+    /// than 168 KiB. They would free nothing.
+    #[test]
+    fn s4_a_new_log_with_openings_first() {
+        let mut bad = Vec::new();
+        for room in 0..6 {
+            for kib in (128..=240).step_by(4) {
+                let mut m = S4Model::new(s4_geometry(kib), MIN_LIMIT, room);
+                assert!(m.reopen());
+                while m.refused == 0 {
+                    m.request(5000);
+                    m.drain();
+                }
+                let want = if (kib, room) == (128, 0) { 24 } else { 25 };
+                let opened = (0..want).take_while(|_| m.reopen()).count();
+                m.refused = 0;
+                for _ in 0..2 {
+                    m.request(CHECKPOINT_BYTES);
+                    m.drain();
+                }
+                let nothing_to_free = room == 0 && kib < 168;
+                assert!(!m.credit.space_short(m.buffer.cut_end(), 1) || !nothing_to_free);
+                if opened < want || (m.refused > 0) != nothing_to_free {
+                    bad.push((kib, room, opened, m.refused));
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "(KiB, room, openings, checkpoints refused): {bad:?}"
+        );
+    }
 }

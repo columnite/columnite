@@ -677,7 +677,8 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
   credit. The reserve exists once an ordinary request was granted. Before that, if the disk fills
   while the log has only its first segment, what is left of that segment serves as the reserve;
-  with the smallest size (128 KiB, tests only) it covers one opening less. A periodic checkpoint
+  with segments below 168 KiB (tests only) that can be too little for the two checkpoints after 24
+  or 25 openings. It does no harm, because such a log has nothing to free. A periodic checkpoint
   that is granted together with the last ordinary request, with its *R* still in the old segment,
   frees nothing and uses the reserve too; the size allows for one.
 - `space_short()` resolves, also right after opening, when the log is marked full *and* a whole
@@ -720,7 +721,8 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   read while the chain of records goes on, otherwise the end of the log. So a group that crosses
   segments stays whole, and spare segments after the end cost no memory.
 - The memory is reserved from the budget: one segment, plus the bytes kept, plus the reader's copy
-  of an open group. The last two are each about one batch, at most *L* in a healthy log.
+  of an open group. In a healthy log the bytes kept are up to 2 *L*, because the claim of the last
+  batch counts only once its first group is complete, and the reader's copy is up to *L*.
 - `replay` reads from *R* again, with the open record as the anchor, so it fails if the second read
   differs from the first. Nothing can be appended before `into_wal`.
 - Existing segments after *E* are reused as they are (`wal.md`, Opening).
