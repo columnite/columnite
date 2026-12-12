@@ -5,7 +5,8 @@
 //! Commands: `check-config` validates a configuration file with the server's
 //! own parser ([`columnite_base::config::Config`]); `dump-page` decodes one
 //! slot of a page file with the engine's own decoder
-//! ([`columnite_buffer::page`]). Data directory checks, WAL dumps, backups and
+//! ([`columnite_buffer::page`]); `dump-wal` lists the records of a WAL segment
+//! ([`columnite_wal`]). Data directory checks, backups and
 //! gem management arrive with the phases that create those formats (see
 //! `docs/design/05-phase-1-decisions.md`, P1-D12). The dump commands read a
 //! stopped database's files and never modify them.
@@ -15,7 +16,11 @@
 
 #![forbid(unsafe_code)]
 
+mod wal;
+
 use std::process::ExitCode;
+
+pub use wal::dump_wal;
 
 use columnite_base::config::Config;
 use columnite_base::id::Slot;
@@ -42,6 +47,8 @@ COMMANDS:
                      for slot 0 the given ID is compared with the header's;
                      the checksum is not checked if the file has a format this
                      version does not read; never modifies the file
+    dump-wal <FILE>  List the intact records of one WAL segment (wal/*.wal), also
+                     those after damage; never modifies the file
     help             Print this help (also -h, --help)
     version          Print the version (also -V, --version)
 ";
@@ -68,6 +75,11 @@ pub enum Command {
         slot: Option<Slot>,
         /// Cluster ID to check with instead of the file header's.
         cluster_id: Option<[u8; 16]>,
+    },
+    /// List the records of a WAL segment.
+    DumpWal {
+        /// Path of the segment file.
+        path: String,
     },
 }
 
@@ -170,6 +182,11 @@ where
                 cluster_id,
             })
         }
+        "dump-wal" => match (args.next(), args.next()) {
+            (Some(a), _) if a.starts_with('-') => Err(format!("unknown option `{a}`")),
+            (Some(path), None) => Ok(Command::DumpWal { path }),
+            _ => Err("dump-wal needs one FILE".to_owned()),
+        },
         other => Err(format!("unknown command `{other}`")),
     }
 }
@@ -397,6 +414,16 @@ where
                 }
             }
         }
+        Ok(Command::DumpWal { path }) => match read(&path, None) {
+            Ok(b) => {
+                let _ = dump_wal(&b, out);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(err, "error: cannot read {path}: {e}");
+                ExitCode::from(1)
+            }
+        },
         Err(e) => {
             let _ = write!(err, "error: {e}\n\n{USAGE}");
             ExitCode::from(2)
@@ -478,6 +505,9 @@ mod tests {
             (&["check-config", "a", "b"], "check-config takes one file"),
             (&["check-config", "a", "--set"], "--set needs KEY=VALUE"),
             (&["check-config", "--x"], "unknown option `--x`"),
+            (&["dump-wal"], "dump-wal needs one FILE"),
+            (&["dump-wal", "a", "b"], "dump-wal needs one FILE"),
+            (&["dump-wal", "--x"], "unknown option `--x`"),
         ] {
             let (out, err, code) = exec(args, None);
             assert!(out.is_empty());
@@ -514,6 +544,13 @@ mod tests {
         let (_, err, code) = exec(&["check-config", "missing.toml"], None);
         assert!(err.starts_with("error: cannot read missing.toml:"), "{err}");
         assert_eq!(code, ExitCode::from(1));
+
+        let (_, err, code) = exec(&["dump-wal", "gone"], None);
+        assert!(err.starts_with("error: cannot read gone:"), "{err}");
+        assert_eq!(code, ExitCode::from(1));
+        let (out, _, code) = exec(&["dump-wal", "f"], Some("short"));
+        assert!(out.starts_with("status: "), "{out}");
+        assert_eq!(code, ExitCode::SUCCESS);
 
         let (_, err, code) = exec(&["check-config", "k.toml"], Some("bogus = 1\n"));
         assert!(err.starts_with("error: "), "{err}");
