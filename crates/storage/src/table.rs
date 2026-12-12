@@ -776,7 +776,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     ///
     /// # Arguments
     /// * `average`, `first` - see [`hot::capacity`].
-    async fn add_page(
+    pub(crate) async fn add_page(
         &self,
         permit: &Permit<E>,
         average: usize,
