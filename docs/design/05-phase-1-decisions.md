@@ -1525,8 +1525,37 @@ repeats the runs, a change of documents or tools does not.
 
 - The loader fills an ordinary table with one index through `Table::insert` and takes its own
   checkpoints, because nothing else does.
-- Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1, as a
-  change of their own.
+- Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1 (P1-A24).
+
+### P1-A24. No links or mounts below the data directory
+
+The last part of P1-A18. It ends the trust in links of Phase 0 and takes `openat2` out of P1-A12.
+
+**Why.** If `wal/` is a link or a mount, the log can be on a file system whose locks other
+machines do not see, or a copy of the data directory can share its log with the original. The
+check of the file system at the start looks only at the data directory itself.
+
+**Decision.** The kernel refuses them while it resolves a path: every file and directory is
+opened by `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS` and
+`RESOLVE_NO_XDEV`. `mkdirat`, `unlinkat`, `renameat` and `statx` have no such flags. They get the
+directory of the file, opened that way for this one operation, and a name without `/`.
+`openat` is no longer among the ring's operations.
+
+| Alternative | Why not |
+| --- | --- |
+| Check `wal/` and `pages/` once at the start | A later change goes unnoticed, and the next path is resolved through it |
+| Keep both directories open | Saves one request on operations that happen once per segment or checkpoint, and needs a rule for when they are opened and created |
+| `lstat` before each operation | Another process can change the path in between |
+
+**Consequences.**
+
+- `wal/` cannot be on a device of its own. Who wants that needs a setting for it, which then
+  checks that file system too. No phase plans one yet.
+- The error is `SysError::Unsupported` and says what was found, not where; callers name the path.
+- The data directory itself may still be reached through a link. Hard links are not noticed.
+- An operation on a name is now two requests. If its future is dropped after the first one, it
+  does not happen.
+- `columnitectl check` refuses links and other devices by itself, also on macOS (P1-A23).
 
 ## Order of work
 
