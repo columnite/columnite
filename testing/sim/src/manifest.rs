@@ -1,0 +1,838 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The two files of the manifest under crashes, kills, I/O errors and silent
+//! faults (P1-A18, Verification).
+//!
+//! Each seed is one database that goes through several rounds. In a round it
+//! is opened, checkpoints update the manifest and segments below
+//! [`Manifests::keep`] are removed, until a crash point, the death of the
+//! process or a clean end. Between two rounds the process is killed or the
+//! power fails.
+//!
+//! Before each opening the checker reads the two files and the names of the
+//! segments from the disk. An opening that succeeds must use the newest valid
+//! copy there, unless the device could not read it, and
+//!
+//! 1. the segment with the redo LSN of that copy exists: none of the log it
+//!    needs was removed;
+//! 2. the anchor is the last acknowledged one or one begun later, unless a
+//!    silent fault was injected or a file could not be read, also by an
+//!    opening before this one that failed.
+//!
+//! An opening may fail only because of an error or a fault in this very
+//! round. **A seed has one kind of trouble besides crashes:** failing fsyncs,
+//! failing reads and writes, or a single silent fault at any write. Whatever
+//! the crashes, the database must open in the end. One exception is out of
+//! scope (P1-D12): a lost write that reads hide until the power fails,
+//! followed by a torn one.
+
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::rc::Rc;
+use std::time::Duration;
+
+use columnite_base::id::Lsn;
+use columnite_buffer::page::FileHeader;
+use columnite_storage::manifest::{Manifest, TIMELINE};
+use columnite_storage::manifests::{FILES, ManifestError, Manifests, PAGE_FILE, Problem};
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::rng::Rng;
+use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+use columnite_sys::time::Instant;
+use columnite_sys::{Disk, Env, FileId, JoinHandle, Result as SysResult, SysError};
+use columnite_wal::scan::Anchor;
+use columnite_wal::segment::{DIRECTORY, Geometry, LogId, file_name, parse_file_name};
+
+use crate::Failure;
+
+const SCENARIO: &str = "manifest";
+const SEGMENT: u32 = 128 << 10;
+
+/// Scenario parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// Seed of the environment.
+    pub seed: u64,
+    /// Rounds before the last one, which has no faults.
+    pub rounds: u32,
+    /// Most updates in a round.
+    pub ops: u32,
+    /// Deliberate bug, used to prove the checker catches violations.
+    pub bug: Bug,
+    /// The trouble of every seed; `None`: a random one.
+    pub trouble: Option<Trouble>,
+}
+
+impl Params {
+    /// Default parameters for `seed`.
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            rounds: 10,
+            ops: 5,
+            bug: Bug::None,
+            trouble: None,
+        }
+    }
+}
+
+/// Deliberately wrong behaviour between the manifest and the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bug {
+    /// None.
+    None,
+    /// Writes that change nothing are left out, as if an opening trusted
+    /// the bytes it has read to be durable.
+    SkipRewrite,
+    /// An update does not fsync a copy that it had to write again.
+    SkipRewriteFsync,
+    /// Reading back finds whatever was written last.
+    NoReadBack,
+    /// An update writes to the file of the copy in use.
+    OverwriteNewest,
+    /// The log is removed up to the last checkpoint.
+    KeepTooLittle,
+}
+
+/// The trouble of a seed besides crashes. All but the first three are silent
+/// and happen once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// None.
+    None,
+    /// Failing fsyncs.
+    Fsync,
+    /// Failing reads and writes.
+    Io,
+    /// A write is dropped, and reads show it.
+    Dropped,
+    /// A write is lost, and reads hide it until the power fails.
+    Lost,
+    /// A write lands in the other file.
+    Misdirected,
+    /// A bit flips in one of two good copies.
+    Rot,
+    /// The operator moves one of two good files away.
+    Moved,
+}
+
+/// Which operation is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Other,
+    /// With the index of the file that holds the copy in use: the one that an
+    /// update opens first.
+    Update(Option<usize>),
+}
+
+/// Counts of what happened, to prove that the scenario reaches it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Successful openings.
+    pub opened: u32,
+    /// Openings that failed.
+    pub not_opened: u32,
+    /// Updates acknowledged.
+    pub updated: u32,
+    /// Copies that an opening replaced.
+    pub repaired: u32,
+    /// Openings that used an older copy because of an unreadable file.
+    pub older: u32,
+    /// Silent faults injected.
+    pub silent: u32,
+    /// Databases given up for the exception that is out of scope.
+    pub excused: u32,
+}
+
+struct Shared {
+    sim: SimEnv,
+    bug: Bug,
+    phase: Cell<Phase>,
+    /// Open files of the manifest, by index in [`FILES`].
+    open: RefCell<Vec<(FileId, usize)>>,
+    /// What was last written to each.
+    written: RefCell<[Vec<u8>; 2]>,
+    /// Writes of the manifest until the drop or loss of one.
+    fault_in: Cell<Option<(u32, Trouble)>>,
+    /// Only writes of updates count for that.
+    in_updates: Cell<bool>,
+}
+
+/// The simulator with a [`Bug`] and a silent fault at a chosen write.
+#[derive(Clone)]
+struct TestEnv(Rc<Shared>);
+
+impl Rng for TestEnv {
+    fn next_u64(&self) -> u64 {
+        self.0.sim.next_u64()
+    }
+}
+
+impl Env for TestEnv {
+    type Disk = Self;
+    type Net = <SimEnv as Env>::Net;
+
+    fn disk(&self) -> &Self {
+        self
+    }
+    fn net(&self) -> &Self::Net {
+        self.0.sim.net()
+    }
+    fn now(&self) -> Instant {
+        self.0.sim.now()
+    }
+    fn sleep(&self, d: Duration) -> impl Future<Output = ()> + 'static {
+        self.0.sim.sleep(d)
+    }
+    fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        self.0.sim.spawn(fut)
+    }
+}
+
+impl TestEnv {
+    fn sim_disk(&self) -> &<SimEnv as Env>::Disk {
+        self.0.sim.disk()
+    }
+
+    fn start(&self, phase: Phase) {
+        self.0.phase.set(phase);
+    }
+
+    /// Index in [`FILES`] of an open file of the manifest.
+    fn copy_of(&self, file: FileId) -> Option<usize> {
+        let open = self.0.open.borrow();
+        open.iter().find(|(f, _)| *f == file).map(|&(_, at)| at)
+    }
+
+    fn opened(&self, path: &str, file: FileId) {
+        if let Some(at) = FILES.iter().position(|f| *f == path) {
+            self.0.open.borrow_mut().push((file, at));
+        }
+    }
+
+    /// `true` if this write of the manifest is the one to drop or lose.
+    fn is_hit(&self) -> Option<Trouble> {
+        let (left, kind) = self.0.fault_in.get()?;
+        if self.0.in_updates.get() && self.0.phase.get() == Phase::Other {
+            return None;
+        }
+        let next = left.checked_sub(1).map(|n| (n, kind));
+        self.0.fault_in.set(next);
+        next.is_none().then_some(kind)
+    }
+}
+
+impl Disk for TestEnv {
+    async fn create_dir(&self, path: &str) -> SysResult<()> {
+        self.sim_disk().create_dir(path).await
+    }
+    async fn create(&self, path: &str) -> SysResult<FileId> {
+        let file = self.sim_disk().create(path).await?;
+        self.opened(path, file);
+        Ok(file)
+    }
+    async fn open(&self, path: &str) -> SysResult<FileId> {
+        let mut path = path;
+        match self.0.phase.get() {
+            Phase::Update(None) => {
+                let own = FILES.iter().position(|f| *f == path);
+                self.0.phase.set(Phase::Update(own));
+            }
+            Phase::Update(Some(own)) if self.0.bug == Bug::OverwriteNewest => path = FILES[own],
+            _ => {}
+        }
+        let file = self.sim_disk().open(path).await?;
+        self.opened(path, file);
+        Ok(file)
+    }
+    async fn close(&self, file: FileId) -> SysResult<()> {
+        self.0.open.borrow_mut().retain(|(f, _)| *f != file);
+        self.sim_disk().close(file).await
+    }
+    async fn read_at(
+        &self,
+        file: FileId,
+        offset: u64,
+        buf: AlignedBuf,
+    ) -> (SysResult<usize>, AlignedBuf) {
+        let (result, mut buf) = self.sim_disk().read_at(file, offset, buf).await;
+        let update = matches!(self.0.phase.get(), Phase::Update(_));
+        if self.0.bug == Bug::NoReadBack
+            && update
+            && result == Ok(4096)
+            && let Some(at) = self.copy_of(file)
+        {
+            let written = &self.0.written.borrow()[at];
+            if !written.is_empty() {
+                buf[..4096].copy_from_slice(written);
+            }
+        }
+        (result, buf)
+    }
+    async fn write_at(
+        &self,
+        file: FileId,
+        offset: u64,
+        buf: AlignedBuf,
+    ) -> (SysResult<usize>, AlignedBuf) {
+        let Some(at) = self.copy_of(file) else {
+            return self.sim_disk().write_at(file, offset, buf).await;
+        };
+        if self.0.bug == Bug::SkipRewrite {
+            let there = AlignedBuf::zeroed(buf.len());
+            let (read, there) = self.sim_disk().read_at(file, offset, there).await;
+            if read == Ok(buf.len()) && *there == *buf {
+                return (read, buf);
+            }
+        }
+        self.0.written.borrow_mut()[at] = buf.to_vec();
+        let before = self.sim_disk().faults();
+        match self.is_hit() {
+            Some(Trouble::Dropped) => self.sim_disk().set_faults(DiskFaults {
+                dropped_write_ppm: 1_000_000,
+                ..before.clone()
+            }),
+            Some(Trouble::Lost) => self.sim_disk().set_faults(DiskFaults {
+                lost_write_ppm: 1_000_000,
+                ..before.clone()
+            }),
+            _ => {}
+        }
+        let result = self.sim_disk().write_at(file, offset, buf).await;
+        self.sim_disk().set_faults(before);
+        result
+    }
+    async fn fsync(&self, file: FileId) -> SysResult<()> {
+        if let Some(at) = self.copy_of(file) {
+            let skip = match self.0.bug {
+                Bug::SkipRewriteFsync => self.0.phase.get() == Phase::Update(Some(at)),
+                _ => false,
+            };
+            if skip {
+                return Ok(());
+            }
+        }
+        self.sim_disk().fsync(file).await
+    }
+    async fn set_len(&self, file: FileId, len: u64) -> SysResult<()> {
+        self.sim_disk().set_len(file, len).await
+    }
+    async fn allocate(&self, file: FileId, offset: u64, len: u64) -> SysResult<()> {
+        self.sim_disk().allocate(file, offset, len).await
+    }
+    async fn len(&self, file: FileId) -> SysResult<u64> {
+        self.sim_disk().len(file).await
+    }
+    async fn remove(&self, path: &str) -> SysResult<()> {
+        self.sim_disk().remove(path).await
+    }
+    async fn rename(&self, from: &str, to: &str) -> SysResult<()> {
+        self.sim_disk().rename(from, to).await
+    }
+    async fn list(&self, dir: &str) -> SysResult<Vec<String>> {
+        self.sim_disk().list(dir).await
+    }
+    async fn sync_dir(&self, dir: &str) -> SysResult<()> {
+        self.sim_disk().sync_dir(dir).await
+    }
+}
+
+/// What must be true of the manifest.
+struct World {
+    env: TestEnv,
+    geometry: Geometry,
+    /// The last acknowledged anchor.
+    acked: Cell<Anchor>,
+    /// The highest segment that was created.
+    segments: Cell<u64>,
+    trouble: Trouble,
+    /// The round may crash.
+    crashes: Cell<bool>,
+    /// The silent fault was set up.
+    armed: Cell<bool>,
+    /// A copy was damaged or moved between two rounds.
+    damaged: Cell<bool>,
+    /// An opening failed while files could not be read. Its repair may have
+    /// given the newer copy up.
+    gave_up: Cell<bool>,
+    /// The database is lost to the exception that is out of scope.
+    excused: Cell<bool>,
+    coverage: Cell<Coverage>,
+}
+
+/// What the disk holds before an opening.
+#[derive(Debug)]
+struct Truth {
+    copies: [Option<Manifest>; 2],
+    segments: Vec<u64>,
+}
+
+fn segment_path(number: u64) -> String {
+    format!("{DIRECTORY}/{}", file_name(number))
+}
+
+async fn put(env: &TestEnv, path: &str, bytes: &[u8]) -> SysResult<()> {
+    let file = env.create(path).await?;
+    if !bytes.is_empty() {
+        let buf = AlignedBuf::from_slice(bytes);
+        env.write_at(file, 0, buf).await.0?;
+    }
+    env.fsync(file).await?;
+    env.close(file).await
+}
+
+impl World {
+    fn count(&self, f: impl FnOnce(&mut Coverage)) {
+        let mut c = self.coverage.get();
+        f(&mut c);
+        self.coverage.set(c);
+    }
+
+    /// A database as its creation leaves it, with a few segments.
+    async fn create(&self) -> SysResult<()> {
+        let cluster_id = [0x5A; 16];
+        let env = &self.env;
+        for dir in [DIRECTORY, "pages"] {
+            env.create_dir(dir).await?;
+        }
+        put(env, PAGE_FILE, &FileHeader { cluster_id }.encode()).await?;
+        put(env, &segment_path(1), &[]).await?;
+        let first = Manifest {
+            log: LogId {
+                cluster_id,
+                timeline: TIMELINE,
+                geometry: self.geometry,
+            },
+            sequence: 1,
+            anchor: self.acked.get(),
+        };
+        put(env, FILES[0], &first.encode()).await?;
+        for dir in [DIRECTORY, "pages", ""] {
+            env.sync_dir(dir).await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the disk without faults.
+    async fn truth(&self) -> SysResult<Truth> {
+        let disk = self.env.sim_disk();
+        let mut copies = [None; 2];
+        for (copy, name) in copies.iter_mut().zip(FILES) {
+            let file = match disk.open(name).await {
+                Ok(file) => file,
+                Err(SysError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            let len = usize::try_from(disk.len(file).await?).unwrap_or(0);
+            let (n, buf) = disk.read_at(file, 0, AlignedBuf::zeroed(8192)).await;
+            disk.close(file).await?;
+            *copy = Manifest::decode(&buf[..n?.min(len)]).ok();
+        }
+        let names = disk.list(DIRECTORY).await?;
+        let segments = names.iter().filter_map(|n| parse_file_name(n)).collect();
+        Ok(Truth { copies, segments })
+    }
+
+    fn has_log(&self, truth: &Truth, m: &Manifest) -> bool {
+        let first = self.geometry.locate(m.anchor.redo).0;
+        truth.segments.contains(&first)
+    }
+
+    /// Opens the manifest and checks what it found.
+    ///
+    /// # Returns
+    /// `None` if it did not open, for a reason that is allowed.
+    async fn open(&self, faults: DiskFaults) -> Result<Option<Manifests<TestEnv>>, String> {
+        let truth = self.truth().await.map_err(|e| e.to_string())?;
+        self.env.sim_disk().set_faults(faults);
+        let silent = self.env.sim_disk().injected().len();
+        let opened = Manifests::open(self.env.clone(), self.geometry).await;
+        let silent = self.env.sim_disk().injected().len() > silent;
+        let m = match opened {
+            Ok(m) => m,
+            Err(e) => {
+                self.count(|c| c.not_opened += 1);
+                self.gave_up.set(self.trouble == Trouble::Io);
+                return self.explain(&e, &truth, silent).map(|()| None);
+            }
+        };
+        let problem = m.repaired().map(|(_, p)| p.clone());
+        let unreadable = problem == Some(Problem::Unreadable);
+        let newest = truth.copies.iter().flatten().max_by_key(|c| c.sequence);
+        let newest = newest.ok_or("opened without a valid copy")?;
+        let used = m.anchor();
+        self.count(|c| {
+            c.opened += 1;
+            c.repaired += u32::from(!matches!(problem, None | Some(Problem::Gap(_))));
+            c.older += u32::from(used != newest.anchor);
+        });
+        if used != newest.anchor && !unreadable {
+            return Err(format!("{used:?} is used although the disk has {newest:?}"));
+        }
+        let (first, _) = self.geometry.locate(used.redo);
+        if !truth.segments.contains(&first) {
+            return Err(format!("{used:?} is used, but its log was removed"));
+        }
+        let acked = self.acked.get();
+        let gave_up = self.gave_up.replace(false);
+        if used.end < acked.end && !unreadable && !gave_up && !self.was_hit() {
+            return Err(format!("{acked:?} was acknowledged, {used:?} is found"));
+        }
+        self.acked.set(used);
+        Ok(Some(m))
+    }
+
+    /// Checks that an opening was allowed to fail.
+    fn explain(&self, e: &ManifestError, truth: &Truth, silent: bool) -> Result<(), String> {
+        if self.out_of_scope(truth) {
+            self.excused.set(true);
+            return Ok(());
+        }
+        let allowed = match e {
+            ManifestError::Io { .. } => true,
+            ManifestError::NoCopy(problems) => problems.contains(&Problem::Unreadable),
+            ManifestError::SegmentMissing { other, .. } => other == &Some(Problem::Unreadable),
+            ManifestError::NotWritten(_) => silent,
+            _ => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(format!("did not open: {e}; on the disk: {truth:?}"))
+        }
+    }
+
+    /// A lost write that reads hid, followed by a torn one, left no copy that
+    /// can be used.
+    fn out_of_scope(&self, truth: &Truth) -> bool {
+        self.trouble == Trouble::Lost
+            && self.was_hit()
+            && !truth
+                .copies
+                .iter()
+                .flatten()
+                .any(|m| self.has_log(truth, m))
+    }
+
+    /// The silent fault has happened.
+    fn was_hit(&self) -> bool {
+        self.damaged.get() || !self.env.sim_disk().injected().is_empty()
+    }
+
+    /// Moves the checkpoint on and removes the log that is not needed.
+    ///
+    /// # Returns
+    /// `false` if an error stopped it.
+    async fn checkpoint(&self, m: &mut Manifests<TestEnv>) -> bool {
+        self.try_checkpoint(m).await.is_some()
+    }
+
+    async fn try_checkpoint(&self, m: &mut Manifests<TestEnv>) -> Option<()> {
+        let env = &self.env;
+        let last = m.anchor();
+        // Often in the same segment, sometimes several further on.
+        let skip = [0, 0, 1, 1, 3][pick(env, 5)];
+        let target = self.geometry.locate(last.end).0 + skip;
+        for n in self.segments.get() + 1..=target {
+            // The log writes the records before anything points to them.
+            let path = segment_path(n);
+            let file = match env.create(&path).await {
+                Err(SysError::AlreadyExists) => env.open(&path).await.ok()?,
+                file => file.ok()?,
+            };
+            env.close(file).await.ok()?;
+            env.sync_dir(DIRECTORY).await.ok()?;
+            self.segments.set(n);
+        }
+        let redo = if skip == 0 {
+            last.end
+        } else {
+            self.geometry.segment_start(target)?
+        };
+        let next = Anchor {
+            redo,
+            end: self.geometry.normalize(Lsn::new(redo.get() + 64)),
+            crc: u32::try_from(env.next_u64() >> 32).ok()?,
+        };
+        let faults = env.sim_disk().faults();
+        if self.crashes.get() && env.below(if self.was_hit() { 2 } else { 5 }) == 0 {
+            // Most crash points of a round lie outside the few I/Os of an
+            // update, and the one after a silent fault is the critical one.
+            env.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(env.sim_disk().io_count() + 1 + env.below(6)),
+                ..faults
+            });
+        }
+        env.start(Phase::Update(None));
+        let updated = m.update(next).await;
+        env.start(Phase::Other);
+        updated.ok()?;
+        self.acked.set(next);
+        self.count(|c| c.updated += 1);
+        let keep = if env.0.bug == Bug::KeepTooLittle {
+            next.redo
+        } else {
+            m.keep()
+        };
+        self.remove_log(keep).await
+    }
+
+    /// Removes the segments wholly below `keep`, as the log does.
+    async fn remove_log(&self, keep: Lsn) -> Option<()> {
+        let env = &self.env;
+        let (keep, _) = self.geometry.locate(keep);
+        let names = env.list(DIRECTORY).await.ok()?;
+        for n in names.iter().filter_map(|n| parse_file_name(n)) {
+            if n < keep {
+                env.remove(&segment_path(n)).await.ok()?;
+            }
+        }
+        env.sync_dir(DIRECTORY).await.ok()
+    }
+
+    /// Sets up the silent fault of this seed, in some round.
+    ///
+    /// # Arguments
+    /// * `power_failed` - everything that can be read is durable. Only then
+    ///   can one damaged copy be survived.
+    async fn arm(&self, power_failed: bool) -> SysResult<()> {
+        let (env, disk) = (&self.env, self.env.sim_disk());
+        if self.armed.get() || env.below(3) != 0 {
+            return Ok(());
+        }
+        let at = pick(env, 2);
+        match self.trouble {
+            Trouble::None | Trouble::Fsync | Trouble::Io => return Ok(()),
+            Trouble::Dropped | Trouble::Lost => {
+                let skip = u32::try_from(env.below(5)).unwrap_or(0);
+                env.0.fault_in.set(Some((skip, self.trouble)));
+                env.0.in_updates.set(env.below(2) == 0);
+            }
+            Trouble::Misdirected => {
+                let skip = u32::try_from(env.below(3)).unwrap_or(0);
+                disk.misdirect_write(FILES[at], FILES[1 - at], skip);
+            }
+            Trouble::Rot | Trouble::Moved => {
+                let truth = self.truth().await?;
+                let good = |c: &Option<Manifest>| c.is_some_and(|m| self.has_log(&truth, &m));
+                if !power_failed || !truth.copies.iter().all(good) {
+                    return Ok(());
+                }
+                if self.trouble == Trouble::Rot {
+                    disk.corrupt(FILES[at], env.below(4096), 3);
+                } else {
+                    disk.remove(FILES[at]).await?;
+                    disk.sync_dir("").await?;
+                }
+                self.damaged.set(true);
+            }
+        }
+        self.armed.set(true);
+        Ok(())
+    }
+
+    /// The faults of one round.
+    fn faults(&self) -> DiskFaults {
+        let env = &self.env;
+        let ppm = |trouble, ppm| if self.trouble == trouble { ppm } else { 0 };
+        let crash = (env.below(4) != 0).then(|| {
+            env.sim_disk().io_count() + 1 + env.below(if env.below(2) == 0 { 12 } else { 40 })
+        });
+        DiskFaults {
+            crash_after_io: crash,
+            torn_ppm: 700_000,
+            fsync_error_ppm: ppm(Trouble::Fsync, 80_000),
+            io_error_ppm: ppm(Trouble::Io, 150_000),
+            ..DiskFaults::default()
+        }
+    }
+
+    /// One round with faults.
+    async fn round(&self, ops: u32, power_failed: bool) -> Result<(), String> {
+        self.arm(power_failed).await.map_err(|e| e.to_string())?;
+        let opened = self.open(self.faults()).await?;
+        let Some(mut m) = opened else { return Ok(()) };
+        if self.remove_log(m.keep()).await.is_none() {
+            return Ok(());
+        }
+        for _ in 0..self.env.below(u64::from(ops) + 1) {
+            if !self.checkpoint(&mut m).await {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The last round: no new faults, so everything has to work.
+    async fn last_round(&self) -> Result<(), String> {
+        self.env.0.fault_in.set(None);
+        self.crashes.set(false);
+        for _ in 0..3 {
+            // The first may still meet a misdirection that was set up.
+            let mut opened = self.open(DiskFaults::default()).await?;
+            if opened.is_none() && !self.excused.get() {
+                opened = self.open(DiskFaults::default()).await?;
+            }
+            if self.excused.get() {
+                return Ok(());
+            }
+            let mut m = opened.ok_or("did not open without faults")?;
+            if !self.checkpoint(&mut m).await {
+                return Err("an update failed without faults".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A random index below `n`.
+fn pick(env: &TestEnv, n: u64) -> usize {
+    usize::try_from(env.below(n)).unwrap_or(0)
+}
+
+/// Runs the scenario for one seed.
+///
+/// # Errors
+/// The violation found.
+pub fn run(p: &Params) -> Result<(), Failure> {
+    run_counted(p).map(|_| ())
+}
+
+/// Like [`run`], and tells what happened.
+///
+/// # Errors
+/// The violation found.
+pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
+    let sim = SimEnv::new(p.seed, SimConfig::default());
+    let fail = |message: String| Failure {
+        scenario: SCENARIO,
+        seed: p.seed,
+        ops: p.ops,
+        message,
+    };
+    let geometry = Geometry::new(SEGMENT).ok_or_else(|| fail("bad segment size".into()))?;
+    let start = geometry.segment_start(1).unwrap_or(Lsn::new(0));
+    let env = TestEnv(Rc::new(Shared {
+        sim: sim.clone(),
+        bug: p.bug,
+        phase: Cell::new(Phase::Other),
+        open: RefCell::default(),
+        written: RefCell::default(),
+        fault_in: Cell::new(None),
+        in_updates: Cell::new(false),
+    }));
+    let random = [
+        Trouble::None,
+        Trouble::Fsync,
+        Trouble::Io,
+        Trouble::Dropped,
+        Trouble::Lost,
+        Trouble::Misdirected,
+        Trouble::Rot,
+        Trouble::Moved,
+    ][pick(&env, 8)];
+    let trouble = p.trouble.unwrap_or(random);
+    let world = Rc::new(World {
+        env,
+        geometry,
+        acked: Cell::new(Anchor::new_log(start)),
+        segments: Cell::new(1),
+        trouble,
+        crashes: Cell::new(true),
+        armed: Cell::new(false),
+        damaged: Cell::new(false),
+        gave_up: Cell::new(false),
+        excused: Cell::new(false),
+        coverage: Cell::default(),
+    });
+    let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
+    let w = Rc::clone(&world);
+    let created = sim.block_on(async move { w.create().await });
+    created
+        .map_err(stuck)?
+        .map_err(|e| fail(format!("create: {e}")))?;
+    let mut power_failed = true;
+    for _ in 0..p.rounds {
+        let (w, ops) = (Rc::clone(&world), p.ops);
+        let round = sim.block_on(async move { w.round(ops, power_failed).await });
+        round.map_err(stuck)?.map_err(&fail)?;
+        world.env.0.open.borrow_mut().clear();
+        world.env.start(Phase::Other);
+        power_failed = sim.below(5) < 3;
+        if power_failed {
+            sim.crash();
+        } else {
+            sim.kill();
+        }
+        sim.sim_disk().set_faults(DiskFaults::default());
+        if world.excused.get() {
+            break;
+        }
+    }
+    if !world.excused.get() {
+        let w = Rc::clone(&world);
+        let last = sim.block_on(async move { w.last_round().await });
+        last.map_err(stuck)?.map_err(&fail)?;
+    }
+    world.count(|c| {
+        c.silent += u32::from(world.was_hit());
+        c.excused += u32::from(world.excused.get());
+    });
+    Ok(world.coverage.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_manifest_survives_and_every_case_is_reached() {
+        let mut sum = Coverage::default();
+        for seed in 0..1500 {
+            let c = run_counted(&Params::new(seed)).unwrap_or_else(|f| panic!("{f}"));
+            sum.opened += c.opened;
+            sum.not_opened += c.not_opened;
+            sum.updated += c.updated;
+            sum.repaired += c.repaired;
+            sum.older += c.older;
+            sum.silent += c.silent;
+            sum.excused += c.excused;
+        }
+        assert!(sum.opened > 10_000 && sum.updated > 8000, "{sum:?}");
+        assert!(sum.not_opened > 1000 && sum.repaired > 500, "{sum:?}");
+        assert!(sum.silent > 400 && sum.older > 3, "{sum:?}");
+        // The exception must stay rare.
+        assert!(sum.excused < 10, "{sum:?}");
+    }
+
+    /// An opening without its first fsync is not here: it takes a kill, a
+    /// misdirected write and a power failure in three certain places, which
+    /// random seeds hardly ever meet. A directed test of `manifests` has it.
+    #[test]
+    fn deliberate_bugs_are_noticed() {
+        let (none, dropped) = (Trouble::None, Trouble::Dropped);
+        for (bug, trouble, seeds, least) in [
+            (Bug::SkipRewrite, Trouble::Fsync, 1000, 5),
+            (Bug::SkipRewriteFsync, dropped, 5000, 2),
+            (Bug::NoReadBack, dropped, 5000, 2),
+            (Bug::OverwriteNewest, none, 1000, 5),
+            (Bug::KeepTooLittle, dropped, 1000, 5),
+        ] {
+            let noticed = (0..seeds)
+                .filter(|&seed| {
+                    let p = Params {
+                        bug,
+                        trouble: Some(trouble),
+                        ..Params::new(seed)
+                    };
+                    run(&p).is_err()
+                })
+                .count();
+            assert!(noticed >= least, "{bug:?} was noticed {noticed} times");
+        }
+    }
+}
