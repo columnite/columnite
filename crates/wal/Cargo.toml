@@ -17,3 +17,6 @@ workspace = true
 [dependencies]
 columnite-base = { workspace = true }
 columnite-sys = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -351,6 +351,7 @@ version = "0.0.1"
 dependencies = [
  "columnite-base",
  "columnite-sys",
+ "proptest",
 ]
 
 [[package]]
@@ -359,6 +360,7 @@ version = "0.0.1"
 dependencies = [
  "columnite-base",
  "columnite-buffer",
+ "columnite-wal",
 ]
 
 [[package]]
