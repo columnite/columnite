@@ -33,6 +33,7 @@ use columnite_storage::store::Config;
 use columnite_storage::table::{
     FIRST_ROW, IndexSchema, MAX_PINS, Row, Schema, Table, TableError, Unconfirmed,
 };
+use columnite_storage::verify::verify;
 use columnite_sys::Env;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
@@ -88,6 +89,8 @@ pub struct Coverage {
     pub checkpoints: u32,
     /// Pages of all databases at their openings.
     pub pages: u32,
+    /// Databases whose files were checked after the last round.
+    pub verified: u32,
 }
 
 /// One operation: rows that were written or removed.
@@ -628,10 +631,25 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     for task in tasks {
         task.await?;
     }
-    match db.close().await {
-        Err(e) if !is_fault(&e) => Err(format!("close: {e}")),
-        _ => Ok(()),
+    if may_fail {
+        return match db.close().await {
+            Err(e) if !is_fault(&e) => Err(format!("close: {e}")),
+            _ => Ok(()),
+        };
     }
+    // What `columnitectl check` does.
+    let checkpoint = db.checkpoint().await;
+    checkpoint.map_err(|e| format!("last checkpoint: {e}"))?;
+    let id = db.store().log().cluster_id;
+    let end = db.store().wal().insert_position();
+    db.close().await.map_err(|e| format!("close: {e}"))?;
+    let verified = verify(&env, id, end).await;
+    let report = verified.map_err(|e| format!("the closed database: {e}"))?;
+    if report.tables.rows != world.now.borrow().len() as u64 {
+        return Err("the closed database has other rows".into());
+    }
+    world.count(|c| c.verified += 1);
+    Ok(())
 }
 
 /// Runs the scenario for one seed.
@@ -709,11 +727,12 @@ mod tests {
             sum.moved += c.moved;
             sum.checkpoints += c.checkpoints;
             sum.pages += c.pages;
+            sum.verified += c.verified;
         }
         println!("{sum:?}");
         assert!(sum.opened > 400 && sum.acked > 10_000, "{sum:?}");
         assert!(sum.lost > 30 && sum.checkpoints > 100, "{sum:?}");
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");
-        assert!(sum.pages > 3000, "{sum:?}");
+        assert!(sum.pages > 3000 && sum.verified == 150, "{sum:?}");
     }
 }

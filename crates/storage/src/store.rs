@@ -16,7 +16,7 @@ use columnite_wal::error::WalError;
 use columnite_wal::open::{self, Opening};
 use columnite_wal::record::RM_LOG;
 use columnite_wal::scan::Anchor;
-use columnite_wal::segment::Geometry;
+use columnite_wal::segment::{Geometry, LogId};
 use columnite_wal::writer::Wal;
 
 use crate::manifests::{ManifestError, Manifests, PAGE_FILE};
@@ -123,6 +123,8 @@ pub struct Store<E: Env> {
     wal: Wal<E>,
     pool: Pool<E>,
     file: FileId,
+    log: LogId,
+    repaired: Option<String>,
 }
 
 impl<E: Env + Clone + 'static> Store<E> {
@@ -168,8 +170,11 @@ impl<E: Env + Clone + 'static> Store<E> {
         }
         let wal = opening.into_wal();
         pool.attach(wal.clone());
+        let repaired = manifests.repaired();
         Ok(Self {
             env,
+            log: manifests.log(),
+            repaired: repaired.map(|(file, problem)| format!("{file}: {problem}")),
             manifests: RefCell::new(Some(manifests)),
             wal,
             pool,
@@ -180,6 +185,17 @@ impl<E: Env + Clone + 'static> Store<E> {
     /// The pages.
     pub const fn pool(&self) -> &Pool<E> {
         &self.pool
+    }
+
+    /// Identity of the log, and with it of the database.
+    pub const fn log(&self) -> LogId {
+        self.log
+    }
+
+    /// What was wrong with a copy of the manifest before this opening, which
+    /// has repaired it. The device may be failing.
+    pub fn repaired(&self) -> Option<&str> {
+        self.repaired.as_deref()
     }
 
     /// The log.
