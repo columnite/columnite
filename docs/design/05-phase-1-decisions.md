@@ -374,7 +374,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   | WAL | torn tail | tolerated: unacknowledged records dropped |
   | WAL | bit rot or lost write before a later durable record | detected (`XX001`) |
   | WAL | lost write of the last durable batch | out of scope (an invariant, P1-D4) |
-  | manifest | torn, lost or misdirected write, read error or bit rot of one copy | tolerated: the other copy, or the misdirected one itself (P1-A18). A copy of another database, misdirected from there: detected (`XX001`), the error names both cluster IDs. If a file stays unreadable or cannot be written, the operator has to move it away. Out of scope: a lost write that reads hide until the power fails, followed by a torn one or during a creation |
+  | manifest | torn, lost or misdirected write, read error or bit rot of one copy | tolerated: the other copy, or the misdirected one itself (P1-A18). A copy of another database, misdirected from there: detected (`XX001`), the error names both cluster IDs. If a file stays unreadable or cannot be written, the operator has to move it away. Out of scope: a lost write that reads hide until the power fails, followed by a torn one or during a creation; damage to one copy after a write of the other was cut off, until the next opening has succeeded |
   | any | fsync or write error | engine stops; recovery on restart |
   | any | disk full | writes refused; reads continue |
 
@@ -855,7 +855,7 @@ another one. The result is one of three:
   manifest.
 
 Two valid copies must agree in cluster ID, segment size and timeline, and the newer one must not
-have the lower *R*; otherwise opening is refused. The one with the higher sequence is used, in
+have the lower *R* or *M*; otherwise opening is refused. The one with the higher sequence is used, in
 whichever file it is. **If the sequences are equal, the bytes must be too;** the one in
 `.a` is used, and the first update goes to `.b`. Two
 different copies with one number cannot come from a single fault, only from faults that reading back
@@ -900,6 +900,10 @@ is opened:
 4. **Read both files.** They must hold what they should; otherwise opening fails. A rewrite that landed
    on the fallback would leave a wrong idea of what the files hold, and of *K*.
 
+**The limit of two copies:** while one is being written, only the other is good. If a crash or a kill
+tears the write, and the good copy then rots or becomes unreadable before the next opening has
+finished, no copy is left (`NoCopy`) and the database has to come from a backup.
+
 Steps 2 and 3 also overwrite a copy with its own bytes. That is safe because a write that a power
 failure tears leaves old or new data in every 512 bytes; the log relies on the same (`wal.md`). With
 two copies *n* the order could not help: nobody knows which of them is durable.
@@ -934,6 +938,8 @@ removed after that.
   fails is not found out; that case is out of scope (P1-D12).
 - Neither *R* nor *M* may go down. This is checked before any I/O.
 - `update` never creates a file and needs no space, so a checkpoint can free a full disk (P1-A17).
+  Btrfs may write the change to new blocks and report a full disk; the update then fails like any
+  other (S4 review, not tested).
 - After an error, or if the future was dropped, no further update is accepted, and the caller stops
   the log. The next opening decides by what is on disk, after every write in flight has ended: in
   another process the lock sees to that, in the same one the caller has to wait.
