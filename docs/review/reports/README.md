@@ -167,3 +167,11 @@ signed off on 2026-12-12.
       downgraded only with a refuting test or trace.
 - [ ] Every unsure answer about memory or descriptors is resolved by a test or a trace.
 - [ ] Disagreements between the two reports are settled by cross-examination (ADR 0015, item 7).
+
+## `unsafe`: the lock of the data directory (step 4, first part)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A | `604bf89` | `604bf89` | yes | yes, but its first command showed five commit titles | 2 (Q4, Q8, both of lens B) | `approve with findings` | [Claude lens A](2026-12-12-claude-opus-5.5-directory-lock-lens-a.md) | In `9e77c38`. F1, F2: the cases in which the lock lasts until the process ends are documented. F3: test kept. F4: test kept; that `new` passes all random bytes on has no test. F5: mode 0700 documented, to be enforced when the server starts. F6: contents checked first, polling every millisecond in tests. F7: tested, `ENOLCK` is reported as it is; the message still does not name the directory |
+
+**S4 status:** open. Lens B is missing.
