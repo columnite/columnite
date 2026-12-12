@@ -10,7 +10,8 @@ formats are a critical decision, see CLAUDE.md rule 1). Licensed under Apache-2.
 | [WAL segments and records](wal.md) | Version 1, reader implemented in `columnite_wal` | 1 |
 | [Page file and page header](page.md) | Version 1, implemented in `columnite_buffer::page` | 1 |
 | [Manifest](manifest.md) | Version 1, implemented in `columnite_storage::manifest` | 1 |
-| Page types (mapping, B+tree, hot row, system root) | Not yet specified | 1 |
+| [Page mapping](mapping.md) | Version 1, implemented in `columnite_buffer::mapping` | 1 |
+| Page types (B+tree, hot row, system root) | Not yet specified | 1 |
 | Cold column blocks | Not yet specified | 2 |
 | Catalog | Not yet specified | 2 |
 | Simulation regression list (`testing/sim/regressions.txt`) | `<scenario> seed=<u64> ops=<n> rng=<RNG_VERSION>` | 0 |

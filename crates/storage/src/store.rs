@@ -32,7 +32,10 @@ pub struct Config {
     pub budget: MemoryBudget,
     /// The most pages in memory.
     pub max_frames: usize,
-    /// Applies the records of all resource managers but the log's own.
+    /// Bytes that the page file grows by, a multiple of the page size.
+    pub grow_by: u64,
+    /// Applies the records of all resource managers but the log
+    /// and the mapping.
     pub apply: Apply,
 }
 
@@ -152,6 +155,7 @@ impl<E: Env + Clone + 'static> Store<E> {
             codec: PageCodec::new(manifests.log().cluster_id),
             budget: config.budget,
             max_frames: config.max_frames,
+            grow_by: config.grow_by,
             apply: config.apply,
         };
         let pool = Pool::start(&env, pages, anchor.redo, opening.end());

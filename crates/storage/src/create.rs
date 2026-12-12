@@ -12,7 +12,8 @@ use std::fmt;
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Lsn;
 use columnite_base::memory::MemoryBudget;
-use columnite_buffer::page::FileHeader;
+use columnite_buffer::mapping;
+use columnite_buffer::page::{FileHeader, PageCodec};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::{read_all, write_all};
 use columnite_sys::{Disk, Env, SysError};
@@ -269,7 +270,7 @@ async fn is_unused<D: Disk>(disk: &D, path: &str) -> Result<bool, ManifestError>
     Ok(bytes.iter().skip(SEGMENT_HEADER).all(|&b| b == 0))
 }
 
-/// Writes the page file with nothing but its header, replacing one that an
+/// Writes the page file with its header and an empty mapping, replacing one that an
 /// unfinished creation left.
 async fn create_page_file<D: Disk>(disk: &D, header: &FileHeader) -> Result<(), ManifestError> {
     let file = match disk.create(PAGE_FILE).await {
@@ -281,7 +282,9 @@ async fn create_page_file<D: Disk>(disk: &D, header: &FileHeader) -> Result<(), 
         created => created,
     };
     let file = file.map_err(failed("create", PAGE_FILE))?;
-    let buf = AlignedBuf::from_slice(&header.encode());
+    let mut bytes = header.encode();
+    bytes.extend(mapping::initial(&PageCodec::new(header.cluster_id), 1));
+    let buf = AlignedBuf::from_slice(&bytes);
     let written = write_all(disk, &|| Ok(file), &failed("write", PAGE_FILE), 0, buf).await;
     if let Err(e) = written.0 {
         // The first error counts.

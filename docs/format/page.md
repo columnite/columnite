@@ -22,9 +22,9 @@ flowchart LR
     S0["slot 0<br/>file header"] --> S1["slot 1<br/>page"] --> S2["slot 2<br/>page"] --> SN["…"]
 ```
 
-Logical page IDs are mapped to slots by the mapping tree (P1-D3; its pages are pages of type 1
-in this file). Outside the mapping, only the checkpoint record (the slot of the mapping's root) and
-the WAL records of mapping changes hold slot numbers.
+Logical page IDs are mapped to slots by the [mapping](mapping.md), whose pages are in this file too.
+Its space page is always in slot 1 and its root in slot 2. Outside the mapping, only the WAL's page
+records hold slot numbers.
 
 ## File header (slot 0)
 
@@ -74,7 +74,7 @@ Bytes 32..16320 (16,288 bytes) belong to the page type; the rest is [reserved](#
 | --- | --- |
 | 0 | invalid |
 | 1 | mapping tree node |
-| 2 | reserved (free space) |
+| 2 | space page of the mapping |
 | 3 | B+tree inner node |
 | 4 | B+tree leaf |
 | 5 | hot row page |

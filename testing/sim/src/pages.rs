@@ -4,14 +4,15 @@
 //! crashes and recovery (P1-D12, P1-A19).
 //!
 //! The pages hold cells with numbers. Several tasks change a few pages at a
-//! time, or create one, in a pool that holds only some of them. A checkpoint
+//! time, or allocate some through the mapping, in a pool that holds only some of them. A checkpoint
 //! runs now and then. A round ends with a crash, a kill, an I/O error or a
 //! clean end; then the database is opened again. The checker demands:
 //!
 //! 1. every read sees the pages as the last operations left them;
 //! 2. after an opening all pages are in the state after some prefix of the
 //!    operations, which includes every acknowledged one;
-//! 3. an opening fails only because of an I/O error in this round.
+//! 3. page IDs are given out without gaps, also after a crash;
+//! 4. an opening fails only because of an I/O error in this round.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -19,17 +20,21 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use columnite_base::error::{SqlError, SqlState};
-use columnite_base::id::{Lsn, PageId, Slot};
+use columnite_base::id::{Lsn, PageId};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::{Change, change_len};
-use columnite_buffer::page::{Owner, PageType};
-use columnite_buffer::pool::{Pin, PoolError};
+use columnite_buffer::mapping::{FANOUT, initial};
+use columnite_buffer::page::{FileHeader, Owner, PAGE_SIZE, PageCodec, PageType};
+use columnite_buffer::pool::{ALLOCATION_PINS, Allocation, Pin, PoolError, Writer};
 use columnite_storage::create::create;
+use columnite_storage::manifests::PAGE_FILE;
 use columnite_storage::store::{Config, Store, StoreError};
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::io::write_all;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
-use columnite_sys::{Env, SysError};
+use columnite_sys::{Disk, Env, SysError};
 use columnite_wal::error::WalError;
 use columnite_wal::segment::Geometry;
 
@@ -39,6 +44,9 @@ const SCENARIO: &str = "pages";
 const SEGMENT: u32 = 128 << 10;
 /// Numbers on a page, spread over all of it, so that a torn page shows.
 const CELLS: usize = 8;
+/// Pins of an operation: three pages, and three new ones.
+const OPERATION_PINS: usize = 6 + ALLOCATION_PINS;
+const MAX_PAGES: u64 = 40;
 const RM: u8 = 9;
 const INIT: u8 = 1;
 const SET: u8 = 2;
@@ -84,6 +92,10 @@ pub struct Coverage {
     pub restarted: u32,
     /// Checkpoints completed.
     pub checkpoints: u32,
+    /// Acknowledged operations that allocated pages.
+    pub allocated: u32,
+    /// Operations refused because the disk was full.
+    pub full: u32,
     /// Operations that an opening did not find.
     pub lost: u32,
 }
@@ -132,6 +144,8 @@ struct Operation {
 struct World {
     env: SimEnv,
     config: Config,
+    /// ID of the first page.
+    first: u64,
     /// The pages after all operations so far.
     now: RefCell<BTreeMap<u64, Cells>>,
     /// The pages as the last opening found them.
@@ -155,29 +169,20 @@ impl World {
     async fn open(&self, may_fail: bool) -> Result<Option<Store_>, String> {
         let store = match Store::open(self.env.clone(), self.config.clone()).await {
             Ok(store) => store,
-            Err(e) if may_fail && e.sqlstate() == SqlState::IO_ERROR => {
+            Err(e) if may_fail && is_fault(&e) => {
                 self.count(|c| c.not_opened += 1);
                 return Ok(None);
             }
             Err(e) => return Err(format!("did not open: {e}")),
         };
         self.count(|c| c.opened += 1);
-        // Here an I/O error means that the page was never written.
-        let disk = self.env.sim_disk();
-        let faults = disk.faults();
-        disk.set_faults(DiskFaults {
-            io_error_ppm: 0,
-            ..faults.clone()
-        });
-        let compared = self.compare(&store).await;
-        disk.set_faults(faults);
-        match compared {
+        match self.compare(&store).await {
             Ok(()) => Ok(Some(store)),
-            Err(Trouble::Io) if may_fail => {
+            Err(Trouble::Io | Trouble::Full) if may_fail => {
                 let _ = store.close().await;
                 Ok(None)
             }
-            Err(Trouble::Io) => Err("pages cannot be read without faults".into()),
+            Err(Trouble::Io | Trouble::Full) => Err("pages cannot be read without faults".into()),
             Err(Trouble::Wrong(e)) => Err(e),
         }
     }
@@ -195,28 +200,27 @@ impl World {
                 first = n + 1;
             }
         }
-        // Which pages exist is known from the model only: later ones of a
-        // longer prefix may be missing or never written.
         let mut found = BTreeMap::new();
         for &id in state.keys() {
             let permit = store.pool().permit(1).await?;
-            match permit.load(PageId::new(id), slot(id)).await {
+            match permit.page(PageId::new(id)).await {
                 Ok(pin) => {
                     found.insert(id, pin.read(cells)?);
                 }
-                Err(PoolError::Page { .. }) => {}
-                Err(PoolError::Io {
-                    cause: SysError::Io,
-                    ..
-                }) if !states[first].contains_key(&id) => {}
+                // Of an operation that was lost.
+                Err(PoolError::Unmapped(_)) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        let matching = states.iter().rposition(|s| {
-            // A page of a lost creation may be in the file only if its
-            // records were durable, so it must not be there.
-            *s == found
-        });
+        // Space that the log has given out survives a crash.
+        let disk = self.env.disk();
+        let file = disk.open(PAGE_FILE).await?;
+        let len = disk.len(file).await;
+        disk.close(file).await?;
+        if len? < (3 + found.len() as u64) * PAGE_SIZE as u64 {
+            return Err(Trouble::Wrong("the page file is too short".into()));
+        }
+        let matching = states.iter().rposition(|s| *s == found);
         match matching {
             Some(n) if n >= first => {
                 let lost = u32::try_from(states.len() - 1 - n).unwrap_or(0);
@@ -237,30 +241,25 @@ impl World {
         }
     }
 
-    /// One operation: changes one to three pages, or creates one as well.
+    /// One operation: changes up to three pages, and may allocate some.
     async fn operate(&self, store: &Store_) -> Result<(), Trouble> {
         let env = &self.env;
         let pool = store.pool();
         loop {
-            let permit = pool.permit(4).await?;
+            let count = self.now.borrow().len() as u64;
+            let allocates = count == 0 || count < MAX_PAGES && env.below(4) == 0;
+            let permit = pool
+                .permit(if allocates { OPERATION_PINS } else { 3 })
+                .await?;
             let mut pins: Vec<Pin<SimEnv>> = Vec::new();
             let mut ids = Vec::new();
             let mut seen = Vec::new();
-            let count = self.now.borrow().len() as u64;
             for _ in 0..=env.below(2) {
-                let id = 1 + env.below(count.max(1));
-                if id > count || ids.contains(&id) {
+                let id = self.first + env.below(count.max(1));
+                if count == 0 || ids.contains(&id) {
                     continue;
                 }
-                let pin = match permit.try_pin(PageId::new(id)) {
-                    Some(pin) => pin,
-                    None => match permit.load(PageId::new(id), slot(id)).await {
-                        // Somebody with an old count creates it again, and
-                        // will notice before the change.
-                        Err(PoolError::InUse(_)) => continue,
-                        loaded => loaded?,
-                    },
-                };
+                let pin = permit.page(PageId::new(id)).await?;
                 // No wait in between: the model is in step with the page.
                 let (found, lsn) = pin.read(|page| (cells(page), page.page_lsn()))?;
                 let expected = self.now.borrow().get(&id).copied();
@@ -273,36 +272,37 @@ impl World {
                 ids.push(id);
                 pins.push(pin);
             }
-            let existing = pins.len();
-            if existing == 0 || count < 24 && env.below(4) == 0 {
-                let id = count + 1;
-                match permit.create(PageId::new(id), slot(id)).await {
-                    Ok(pin) => pins.push(pin),
-                    Err(PoolError::InUse(_)) => {
-                        drop(pins);
-                        drop(permit);
-                        self.count(|c| c.restarted += 1);
-                        env.sleep(Duration::from_micros(50)).await;
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
+            let old = pins.len();
+            let new = if allocates {
+                let new = permit.allocate(index_of(env.below(3) + 1)).await?;
+                // Those before may have allocated meanwhile, but nobody can
+                // now.
+                let next = self.first + self.now.borrow().len() as u64;
+                if new.first().get() != next {
+                    let first = new.first();
+                    return Err(Trouble::Wrong(format!("{first:?} is new, not {next}")));
                 }
-                ids.push(id);
-            }
-            let record = change_len(16).unwrap_or(0);
-            let credit = pool.credit(record * 3 * pins.len(), existing).await?;
+                Some(new)
+            } else {
+                None
+            };
+            let created = new.as_ref().map_or(0, Allocation::len);
+            ids.extend(
+                (0..created as u64).map(|i| new.as_ref().map_or(0, |n| n.first().get()) + i),
+            );
+            let bytes = change_len(16).unwrap_or(0) * 3 * ids.len();
+            let credit = match &new {
+                Some(new) => pool.credit_new(bytes, old, new).await?,
+                None => pool.credit(bytes, old).await?,
+            };
             let refs: Vec<_> = pins.iter().collect();
-            let done = pool.with_write(&refs, credit, |w| {
-                if (0..existing).any(|i| w.page(i).page_lsn() != seen[i]) {
-                    return Err(());
-                }
-                // Others may have created this page since `count` was read.
-                if pins.len() > existing && self.now.borrow().len() as u64 != count {
+            let change = |w: &mut Writer<SimEnv>| {
+                if (0..old).any(|i| w.page(i).page_lsn() != seen[i]) {
                     return Err(());
                 }
                 let mut pages = Vec::new();
                 for (i, &id) in ids.iter().enumerate() {
-                    if i >= existing {
+                    if i >= old {
                         w.init(i, RM, INIT, &[]);
                     }
                     for _ in 0..=env.below(1 + u64::from(i == 0)) {
@@ -315,7 +315,11 @@ impl World {
                     pages.push((id, cells(w.page(i))));
                 }
                 Ok(pages)
-            })?;
+            };
+            let done = match new {
+                Some(new) => pool.with_new(&refs, new, credit, change)?,
+                None => pool.with_write(&refs, credit, change)?,
+            };
             drop(pins);
             let Ok((pages, Some(end))) = done else {
                 self.count(|c| c.restarted += 1);
@@ -330,7 +334,10 @@ impl World {
                 .await
                 .map_err(PoolError::Log)?;
             self.acked.set(self.acked.get().max(end));
-            self.count(|c| c.acked += 1);
+            self.count(|c| {
+                c.acked += 1;
+                c.allocated += u32::from(created > 0);
+            });
             return Ok(());
         }
     }
@@ -346,30 +353,55 @@ impl World {
             short_io_ppm: chance(100_000),
             fsync_error_ppm: chance(20_000),
             io_error_ppm: chance(5_000),
+            capacity: (env.below(5) == 0).then(|| (40 + env.below(120)) << 14),
             ..DiskFaults::default()
         }
     }
+}
+
+fn is_fault(e: &StoreError) -> bool {
+    matches!(e.sqlstate(), SqlState::IO_ERROR | SqlState::DISK_FULL)
 }
 
 /// Why an operation ended.
 enum Trouble {
     /// An error that the faults explain.
     Io,
+    /// The disk is full. Nothing has happened.
+    Full,
     /// A violation.
     Wrong(String),
+}
+
+impl From<SysError> for Trouble {
+    fn from(_: SysError) -> Self {
+        Self::Io
+    }
 }
 
 impl From<PoolError> for Trouble {
     fn from(e: PoolError) -> Self {
         match e.sqlstate() {
             SqlState::IO_ERROR => Self::Io,
+            SqlState::DISK_FULL => Self::Full,
             _ => Self::Wrong(format!("an operation failed: {e}")),
         }
     }
 }
 
-fn slot(id: u64) -> Slot {
-    Slot::new(id).unwrap_or(Slot::MIN)
+/// Lets a new database give out the page IDs from `first` on.
+async fn start_at(env: SimEnv, first: u64) -> Result<(), SysError> {
+    let disk = env.disk();
+    let file = disk.open(PAGE_FILE).await?;
+    let (read, header) = disk.read_at(file, 0, AlignedBuf::zeroed(PAGE_SIZE)).await;
+    read?;
+    let header = FileHeader::decode(&header).map_err(|_| SysError::Io)?;
+    let pages = initial(&PageCodec::new(header.cluster_id), first);
+    let buf = AlignedBuf::from_slice(&pages);
+    let written = write_all(disk, &|| Ok(file), &|e| e, PAGE_SIZE as u64, buf).await;
+    written.0?;
+    disk.fsync(file).await?;
+    disk.close(file).await
 }
 
 /// Opens the database, works with it and closes it.
@@ -389,8 +421,14 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
             for _ in 0..ops {
                 match world.operate(&store).await {
                     Ok(()) => {}
+                    Err(Trouble::Full) if may_fail => {
+                        world.count(|c| c.full += 1);
+                        world.env.sleep(Duration::from_micros(100)).await;
+                    }
                     Err(Trouble::Io) if may_fail => return Ok(()),
-                    Err(Trouble::Io) => return Err("an I/O error without faults".into()),
+                    Err(Trouble::Io | Trouble::Full) => {
+                        return Err("an I/O error without faults".into());
+                    }
                     Err(Trouble::Wrong(e)) => return Err(e),
                 }
             }
@@ -401,7 +439,8 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
         env.sleep(Duration::from_micros(env.below(3000))).await;
         match store.checkpoint().await {
             Ok(()) => world.count(|c| c.checkpoints += 1),
-            Err(e) if may_fail && e.sqlstate() == SqlState::IO_ERROR => break,
+            Err(e) if may_fail && e.sqlstate() == SqlState::DISK_FULL => {}
+            Err(e) if may_fail && is_fault(&e) => break,
             Err(e) => return Err(format!("checkpoint: {e}")),
         }
     }
@@ -440,15 +479,19 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     };
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
     let geometry = Geometry::new(SEGMENT).ok_or_else(|| fail("bad segment size".into()))?;
+    // Near the ends of the mapping's pages, so that the tree grows.
+    let first = [1, FANOUT - 9, FANOUT * FANOUT - 9][index_of(env.below(3))];
     let world = Rc::new(World {
         env: env.clone(),
         config: Config {
             geometry,
             log_buffer: 128 << 10,
             budget: MemoryBudget::root("pages", Limit::Unlimited),
-            max_frames: 4 + index_of(env.below(12)),
+            max_frames: OPERATION_PINS + index_of(env.below(30)),
+            grow_by: 4 * PAGE_SIZE as u64,
             apply,
         },
+        first,
         now: RefCell::default(),
         base: RefCell::default(),
         since: RefCell::default(),
@@ -459,6 +502,8 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let (e, budget) = (env.clone(), world.config.budget.clone());
     let created = env.block_on(async move { create(e, geometry, &budget).await });
     created.map_err(stuck)?.map_err(|e| fail(e.to_string()))?;
+    let started = env.block_on(start_at(env.clone(), first));
+    started.map_err(stuck)?.map_err(|e| fail(e.to_string()))?;
     for n in 0..=p.rounds {
         let faults = (n < p.rounds).then(|| world.faults());
         let ended = env.block_on(round(Rc::clone(&world), p.clone(), faults));
@@ -490,10 +535,13 @@ mod tests {
             sum.restarted += c.restarted;
             sum.checkpoints += c.checkpoints;
             sum.lost += c.lost;
+            sum.allocated += c.allocated;
+            sum.full += c.full;
         }
         println!("{sum:?}");
         assert!(sum.opened > 900 && sum.acked > 5000, "{sum:?}");
         assert!(sum.not_opened > 20 && sum.restarted > 100, "{sum:?}");
         assert!(sum.checkpoints > 200 && sum.lost > 50, "{sum:?}");
+        assert!(sum.allocated > 1000 && sum.full > 50, "{sum:?}");
     }
 }

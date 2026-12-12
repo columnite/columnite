@@ -46,8 +46,8 @@ or the database is new and has no checkpoint: *R* = *M* = the start of segment 1
 a constant, so the checksum at 4092 is the same whatever bytes 0..32 hold: damage there is found by
 the header checksum alone, and damage in 36..4092 by the other. Every byte is covered by one of them.
 
-Mapping root, next page ID and high-water mark are not here. The checkpoint record that ends at *M*
-holds them, and recovery always reads it.
+The mapping's root, the next page ID and the next slot are not here: they are in or at fixed pages
+(`mapping.md`).
 
 **Frozen across formats:** bytes 0..12, and at 32..36 the CRC32C of bytes 0..32. So every release can
 tell a newer manifest from a damaged one. Everything else may change with the format, also the

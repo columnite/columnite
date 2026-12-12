@@ -683,9 +683,9 @@ mod dump_tests {
             "{out}"
         );
         // A header error is still shown when the checksum is unchecked.
-        f[PAGE_SIZE + 4] = 2;
+        f[PAGE_SIZE + 4] = 6;
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f);
-        assert!(out.contains("header: invalid page type 2"), "{out}");
+        assert!(out.contains("header: invalid page type 6"), "{out}");
         // A file that cannot be read at slot 0 at all.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let read = |_: &str, range: Option<(u64, usize)>| match range {
@@ -717,11 +717,11 @@ mod dump_tests {
         );
         // A sealed page with a reserved type: the header error is shown.
         let mut f = file();
-        f[PAGE_SIZE + 4] = 2;
+        f[PAGE_SIZE + 4] = 6;
         seal(&mut f[PAGE_SIZE..]);
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f);
         assert!(
-            out.contains("header: invalid page type 2\nstatus: invalid page type 2"),
+            out.contains("header: invalid page type 6\nstatus: invalid page type 6"),
             "{out}"
         );
         // Damaged file header.

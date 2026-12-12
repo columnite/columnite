@@ -101,13 +101,15 @@ Records of the log itself (`rm` 0):
 | --- | --- | --- |
 | 0 | filler | zeros; belongs to no group, has no flags |
 | 1 | open | 8-byte random nonce, so `len` is 32; a group of its own: `flags` is 1. Written each time the log is opened for writing, the first time at creation |
-| 2 | checkpoint | at most 8,192 bytes, specified with recovery (step 6); a group of its own: `flags` is 1 |
+| 2 | checkpoint | empty in this version; at most 8,192 bytes; a group of its own: `flags` is 1 |
 
 A record never crosses the end of a segment. If it does not fit, the rest of the segment is one
 filler (or nothing, if fewer than 32 bytes are left). A group may continue in the
 next segment, so a filler can stand inside a group there.
 
 ### Page records
+
+Resource manager 1 is the [page mapping](mapping.md).
 
 Every other record changes one page of the space. Its body starts with 16 bytes:
 
