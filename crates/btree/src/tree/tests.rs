@@ -7,6 +7,8 @@ use std::future::Future;
 
 use columnite_base::id::TableId;
 use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_buffer::access::PageMut;
+use columnite_buffer::change::Change;
 use columnite_buffer::mapping;
 use columnite_buffer::page::{PAGE_SIZE, PageCodec};
 use columnite_buffer::pool;
@@ -23,6 +25,7 @@ use columnite_wal::writer::Wal;
 
 use super::*;
 use crate::check::{Fault, Stopped, Summary, check};
+use crate::node;
 
 const OWNER: Owner = match Owner::table(TableId::new(3)) {
     Some(owner) => owner,
@@ -244,6 +247,41 @@ fn a_descent_that_comes_late() {
         drop((late, permit));
         assert!(checked(&tree).await.levels >= 3);
         close(tree, wal).await;
+    });
+}
+
+/// A root that claims the highest level there can be.
+#[test]
+fn a_level_that_is_too_high() {
+    let root = Contents {
+        owner: OWNER,
+        level: u16::MAX,
+        sibling: None,
+        low: &[],
+        high: &[],
+        entries: vec![encode_entry(&[], &9_u64.to_le_bytes())],
+    };
+    let mut bytes = vec![0; PAGE_SIZE];
+    let mut page = PageMut::empty(&mut bytes, PageId::new(1)).unwrap();
+    let body = root.body();
+    let change = Change {
+        rm: RM_BTREE,
+        kind: REBUILD,
+        body: &body,
+    };
+    assert!(!node::apply(change, &mut page), "nobody may make one");
+    run(|_| async move {
+        // As if its level had been damaged afterwards.
+        let mut body = body;
+        body[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        let mut page = PageMut::empty(&mut bytes, PageId::new(1)).unwrap();
+        let body = &body[..];
+        let (rm, kind) = (RM_BTREE, REBUILD);
+        assert!(node::apply(Change { rm, kind, body }, &mut page));
+        bytes[40..42].copy_from_slice(&u16::MAX.to_le_bytes());
+        let read = async |_| Ok::<_, ()>(bytes.clone());
+        let checked = check(PageId::new(1), OWNER, read, |_, _| {}).await;
+        assert!(matches!(checked, Err(Stopped::Fault(_))));
     });
 }
 

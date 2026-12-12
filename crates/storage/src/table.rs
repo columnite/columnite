@@ -478,13 +478,33 @@ impl<E: Env + Clone + 'static> Table<E> {
     pub async fn scan(&self, from: RowId) -> Result<Unconfirmed<Rows>, TableError> {
         let permit = self.0.pool.permit(1).await?;
         let from = from.max(FIRST_ROW);
-        let (found, lsn) = self.page_of(&permit, from).await?;
-        let Some((base, pin)) = found else {
-            let value = Rows::default();
-            return Ok(Unconfirmed { value, lsn });
-        };
+        let mut before = None;
+        loop {
+            let (found, lsn) = self.page_of(&permit, from).await?;
+            let Some((base, pin)) = found else {
+                let value = Rows::default();
+                return Ok(Unconfirmed { value, lsn });
+            };
+            let (value, page) = self.rows_from(&pin, base, from)?;
+            if value.next != Some(from) {
+                return Ok(Unconfirmed { value, lsn });
+            }
+            // The next page was added after the search, so now it is found.
+            if before.replace(page) == Some(page) {
+                return Err(TableError::Damaged(page));
+            }
+        }
+    }
+
+    /// Reads the rows of a page, as [`Table::scan`] returns them.
+    fn rows_from(
+        &self,
+        pin: &Pin<E>,
+        base: RowId,
+        from: RowId,
+    ) -> Result<(Rows, PageId), TableError> {
         let last = self.0.last.get().map(|last| last.page);
-        let value = self.read(&pin, |hot, page| {
+        self.read(pin, |hot, page| {
             let first = usize::try_from(from.get() - base.get()).ok()?;
             let id = |slot: usize| RowId::new(base.get() + slot as u64);
             let mut rows = Vec::new();
@@ -494,9 +514,8 @@ impl<E: Env + Clone + 'static> Table<E> {
                 }
             }
             let next = (last != Some(page)).then(|| id(hot.count()).max(from));
-            Some(Rows { rows, next })
-        })?;
-        Ok(Unconfirmed { value, lsn })
+            Some((Rows { rows, next }, page))
+        })
     }
 
     /// Reads entries of an index: the keys of `docs/format/key.md` with the

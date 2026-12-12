@@ -9,7 +9,7 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::RowId;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
-use columnite_btree::tree::Tree;
+use columnite_btree::tree::{SPLIT_PINS, Tree};
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::Column;
 use columnite_sys::sim::{SimConfig, SimEnv};
@@ -347,6 +347,35 @@ fn what_is_refused() {
         assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
         other.indexes.pop();
         assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+        db.close().await.unwrap();
+    });
+}
+
+/// A gap in the row IDs ends a scan with an error, not never.
+#[test]
+fn a_gap_in_the_row_ids() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        for n in 0..400 {
+            insert(&table, &row(n, "text", None)).await.unwrap();
+        }
+        let first = table.scan(FIRST_ROW).await.unwrap();
+        let second = first.peek().next.unwrap();
+        // The entry of the second page says that it begins one row later.
+        let roots = db.tables().await.unwrap().remove(0);
+        let pool = db.store().pool();
+        let owner = Owner::table(roots.table).unwrap();
+        let tree = Tree::new(pool.clone(), roots.rows, owner);
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        let key = second.get().to_be_bytes();
+        let (found, _) = tree.get(&permit, &key).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        let key = (second.get() + 1).to_be_bytes();
+        tree.put(&permit, &key, &found.unwrap()).await.unwrap();
+        drop(permit);
+        let error = table.scan(second).await.unwrap_err();
+        assert!(matches!(error, TableError::Damaged(_)), "{error}");
         db.close().await.unwrap();
     });
 }
