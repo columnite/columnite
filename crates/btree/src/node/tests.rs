@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use columnite_base::id::IndexId;
 use columnite_buffer::page::PAGE_SIZE;
 use proptest::prelude::*;
 

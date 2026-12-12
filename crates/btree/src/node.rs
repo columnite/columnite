@@ -8,7 +8,7 @@
 use std::cmp::Ordering;
 use std::ops::Range;
 
-use columnite_base::id::{IndexId, PageId, TableId};
+use columnite_base::id::PageId;
 use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::Change;
 use columnite_buffer::page::{BODY, Owner, PageType};
@@ -431,12 +431,7 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
 fn rebuild(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     let first = body.u64()?;
     let owner = u32::try_from(first & 0xFFFF_FFFF).ok()?;
-    let index = owner & !(1 << 31);
-    let owner = match owner {
-        0 => Owner::SYSTEM,
-        _ if index == owner => Owner::table(TableId::new(owner))?,
-        _ => Owner::index(IndexId::new(index))?,
-    };
+    let owner = Owner::from_raw(owner)?;
     let level = short(usize::try_from(first >> 32 & 0xFFFF).ok()?);
     let count = first >> 48;
     let sibling = body.u64()?;

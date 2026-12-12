@@ -261,7 +261,7 @@ impl World {
                 bytes
             })
         };
-        let summary = match check(ROOT, owner(), read, |_| {}).await {
+        let summary = match check(ROOT, owner(), read, |_, _| {}).await {
             Ok(summary) => summary,
             Err(Stopped::Fault(fault)) => return Err(Trouble::Wrong(fault.to_string())),
             Err(Stopped::Read(e)) => return Err(e.into()),
