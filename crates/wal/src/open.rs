@@ -1047,7 +1047,7 @@ mod tests {
         });
     }
 
-    /// a batch over three segments is in flight when the process
+    /// A batch over three segments is in flight when the process
     /// dies. The next opening is cut off after its `first`-th I/O, the one
     /// after that at its `second`-th. What was acknowledged, and what a
     /// completed opening reported, must be there in the end.
@@ -1280,7 +1280,7 @@ mod tests {
         });
     }
 
-    /// both reads report the same records at the same positions, for
+    /// Both reads report the same records at the same positions, for
     /// random groups over several segments, with every kind of segment end,
     /// also when the redo position lies inside a segment.
     #[test]
@@ -1391,7 +1391,7 @@ mod tests {
         });
     }
 
-    /// what the second read holds is reserved, with the real segment
+    /// What the second read holds is reserved, with the real segment
     /// size and a device that sometimes reads less than it was asked to.
     #[test]
     fn s4_the_second_read_holds_what_it_reserved() {
@@ -1438,5 +1438,107 @@ mod tests {
             worst.0,
             worst.1
         );
+    }
+
+    /// A read error at any segment ends the second read
+    /// for good, also when the device works again. A new read is complete.
+    #[test]
+    fn s4_an_io_error_ends_the_second_read_for_good() {
+        run(&new_env(70), |e| async move {
+            let (opening, groups) = three_segments(&e).await;
+            opening.close().await;
+            let (opening, _) = start(&e, new_log(), new_log().redo).await;
+            let mut whole = 0;
+            let mut replay = opening.replay().unwrap();
+            while replay.next().await.unwrap().is_some() {
+                whole += 1;
+            }
+            assert!(whole >= 3);
+            for good in 0..whole {
+                let mut replay = opening.replay().unwrap();
+                for _ in 0..good {
+                    assert!(replay.next().await.unwrap().is_some());
+                }
+                e.sim_disk().set_faults(DiskFaults {
+                    io_error_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                let error = replay.next().await.err();
+                assert!(matches!(error, Some(WalError::Stopped { .. })));
+                e.sim_disk().set_faults(DiskFaults::default());
+                for _ in 0..3 {
+                    assert_eq!(replay.next().await.err(), error, "after {good}");
+                }
+            }
+            assert_eq!(second_read(&opening).await.0, groups);
+            opening.close().await;
+        });
+    }
+
+    /// Whatever ends a second read, be it an error of any kind in any
+    /// segment or a dropped future, the same read never claims to be whole
+    /// afterwards, unless it has reported everything. A new one does.
+    #[test]
+    fn s4_a_broken_second_read_never_looks_whole() {
+        let (mut errors, mut dropped) = (0, 0);
+        for at in 0..3 {
+            for kind in 0..3 {
+                let (e1, d1) = run(&new_env(70), move |e| async move {
+                    let (opening, groups) = three_segments(&e).await;
+                    opening.close().await;
+                    let (opening, _) = start(&e, new_log(), new_log().redo).await;
+                    let used = opening.config.budget.used();
+                    let mut replay = opening.replay().unwrap();
+                    let mut seen = Seen::default();
+                    for _ in 0..at {
+                        let found = replay.next().await.unwrap().unwrap();
+                        found.records().for_each(|r| seen.record(&r));
+                    }
+                    let (mut errors, mut dropped) = (0, 0);
+                    let victim = path(at + 1);
+                    match kind {
+                        0 => e.sim_disk().set_faults(DiskFaults {
+                            io_error_ppm: 1_000_000,
+                            ..DiskFaults::default()
+                        }),
+                        1 => assert!(e.sim_disk().corrupt(&victim, 10, 3)),
+                        _ => {
+                            let mut next = Box::pin(replay.next());
+                            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                            assert!(next.as_mut().poll(&mut cx).is_pending());
+                            dropped += 1;
+                        }
+                    }
+                    let mut last = None;
+                    for _ in 0..6 {
+                        match replay.next().await {
+                            Ok(Some(found)) => found.records().for_each(|r| seen.record(&r)),
+                            Ok(None) => {
+                                assert_eq!(seen.0, groups, "kind {kind} at {at}");
+                                break;
+                            }
+                            Err(error) => {
+                                errors += 1;
+                                assert!(last.is_none_or(|l| l == error));
+                                last = Some(error);
+                                // The cause is gone, the error stays.
+                                e.sim_disk().set_faults(DiskFaults::default());
+                                if kind == 1 && errors == 1 {
+                                    assert!(e.sim_disk().corrupt(&victim, 10, 3));
+                                }
+                            }
+                        }
+                    }
+                    drop(replay);
+                    assert_eq!(opening.config.budget.used(), used);
+                    assert_eq!(second_read(&opening).await.0, groups);
+                    opening.close().await;
+                    (errors, dropped)
+                });
+                errors += e1;
+                dropped += d1;
+            }
+        }
+        assert!(errors >= 36 && dropped == 3, "{errors} {dropped}");
     }
 }

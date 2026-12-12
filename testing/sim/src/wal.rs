@@ -413,9 +413,13 @@ impl World {
     /// Damage that no injected fault explains.
     async fn judge(&self) -> Result<Verdict, String> {
         let disk = self.env.sim.sim_disk();
-        let faults = disk.faults();
+        let mut faults = disk.faults();
+        let before = disk.io_count();
         disk.set_faults(DiskFaults::default());
         let on_disk = self.read_segments().await;
+        // These reads are not the log's: a crash point moves behind them.
+        let used = disk.io_count() - before;
+        faults.crash_after_io = faults.crash_after_io.map(|n| n + used);
         disk.set_faults(faults);
         let on_disk = on_disk.map_err(|e| format!("reading the files failed: {e}"))?;
         let geometry = self.log.geometry;
@@ -579,8 +583,10 @@ impl World {
             Ok(opening) => opening,
             Err(WalError::Stopped { .. } | WalError::DiskFull) if may_fail => {
                 self.count(|c| c.not_opened += 1);
-                // If it has begun to write, it has cut the log at the damage:
-                // a loss that could not be noticed has happened now.
+                // If it has begun to write, the model has taken the bytes that
+                // were read, damaged or not, for the intended ones, and cannot
+                // see the damage any more. The loss, which could not be
+                // noticed, has happened now.
                 let cut = writes() > before;
                 if cut && verdict.first.is_some() && !verdict.header && !verdict.proof {
                     let m = &mut *self.model.borrow_mut();
@@ -1214,7 +1220,7 @@ mod tests {
         }
     }
 
-    /// damage right behind the sectors of a recorded fault was not
+    /// Damage right behind the sectors of a recorded fault was not
     /// caused by it.
     #[test]
     fn s4_a_fault_does_not_explain_its_neighbour() {
@@ -1467,5 +1473,123 @@ mod tests {
             !adjacent_explained && verdict.proof,
             "checker blind spots: adjacent_explained={adjacent_explained} (expected false), verdict={verdict:?} (expected proof=true)"
         );
+    }
+
+    /// A new database with silent faults, without its files.
+    fn silent_world(sim: &SimEnv) -> Rc<World> {
+        let disk = BugDisk {
+            sim: sim.clone(),
+            bug: Bug::None,
+            fsyncs: Rc::default(),
+            written: Rc::default(),
+        };
+        let env = BugEnv {
+            sim: sim.clone(),
+            disk,
+        };
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        Rc::new(World {
+            env,
+            log: LogId {
+                cluster_id: [0x5A; 16],
+                timeline: 1,
+                geometry,
+            },
+            silent: true,
+            model: RefCell::new(Model {
+                groups: Vec::new(),
+                durable: start,
+                anchor: Anchor::new_log(start),
+                older: Anchor::new_log(start),
+                silent_loss: false,
+            }),
+            coverage: Cell::default(),
+        })
+    }
+
+    /// The last durable batch is lost silently, and
+    /// the next opening is cut off after each of its I/Os. The model gives up
+    /// the batch only if that opening had begun to write, and the log then
+    /// opens in any case.
+    #[test]
+    fn s4_a_failed_opening_relaxes_the_model_only_after_a_write() {
+        let mut kinds = [0; 2];
+        for seed in 0..12 {
+            for cut in 1.. {
+                let sim = SimEnv::new(seed, SimConfig::default());
+                let world = silent_world(&sim);
+                let (env, log) = (world.env.clone(), world.log);
+                let w = Rc::clone(&world);
+                sim.block_on(async move {
+                    env.sim.disk().create_dir("wal").await.unwrap();
+                    env.sim.disk().sync_dir("").await.unwrap();
+                    let budget = MemoryBudget::root("wal", Limit::Unlimited);
+                    create(&env, &log, &budget).await.unwrap();
+                    let Opened::Log(wal) = w.open(false).await.unwrap() else {
+                        panic!("not open");
+                    };
+                    env.sleep(Duration::from_millis(50)).await;
+                    for lost in [0, 1_000_000] {
+                        env.sim.sim_disk().set_faults(DiskFaults {
+                            lost_write_ppm: lost,
+                            ..DiskFaults::default()
+                        });
+                        let end = loop {
+                            if let Some(end) = append(&w, &wal).await.unwrap().unwrap() {
+                                break end;
+                            }
+                        };
+                        acknowledged(&w, &wal, end).await.unwrap().unwrap();
+                    }
+                })
+                .unwrap();
+                sim.sim_disk().set_faults(DiskFaults::default());
+                sim.crash();
+                let w = Rc::clone(&world);
+                let verdict = sim
+                    .block_on(async move { w.judge().await })
+                    .unwrap()
+                    .unwrap();
+                if verdict.first.is_none() || verdict.header || verdict.proof {
+                    break;
+                }
+                let durable = world.model.borrow().durable;
+                let writes = world.env.disk.written.borrow().writes;
+                sim.sim_disk().set_faults(DiskFaults {
+                    crash_after_io: Some(sim.sim_disk().io_count() + cut),
+                    ..DiskFaults::default()
+                });
+                let w = Rc::clone(&world);
+                let opened = sim
+                    .block_on(async move { w.open(true).await })
+                    .unwrap()
+                    .unwrap();
+                if !matches!(opened, Opened::NotNow) {
+                    break;
+                }
+                let wrote = world.env.disk.written.borrow().writes > writes;
+                if world.coverage.get().opened == 1 && world.coverage.get().not_opened == 1 {
+                    let m = world.model.borrow();
+                    assert_eq!(m.silent_loss, wrote, "seed {seed} cut {cut}");
+                    assert_eq!(m.durable < durable, wrote, "seed {seed} cut {cut}");
+                    kinds[usize::from(wrote)] += 1;
+                }
+                if cut % 2 == 0 {
+                    sim.crash();
+                } else {
+                    sim.kill();
+                }
+                sim.sim_disk().set_faults(DiskFaults::default());
+                let w = Rc::clone(&world);
+                let opened = sim.block_on(async move { w.open(false).await }).unwrap();
+                match opened {
+                    Ok(Opened::Log(_)) => {}
+                    Ok(_) => panic!("seed {seed} cut {cut}: did not open"),
+                    Err(e) => panic!("seed {seed} cut {cut}: {e}"),
+                }
+            }
+        }
+        assert!(kinds.iter().all(|&n| n > 10), "{kinds:?}");
     }
 }

@@ -673,8 +673,9 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   comes, clears the mark and causes one new attempt first. A removal clears the mark too. Every
   other error stops the log. If no segment number is left (positions are 64 bits), that counts as a
   full disk as well.
-- Removal never touches the last existing segment, whatever position it is given. It goes from the lowest number up, closes the file first (an open file keeps its space), and
-  ends with one `sync_dir`.
+- Removal never touches the last existing segment, whatever position it is given. It goes from the
+  lowest number up, closes the file first (an open file keeps its space), and ends with one
+  `sync_dir`.
 - **The reserve** pays for what frees space. Segments go only below the *older* manifest copy's
   redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
   credit. The reserve exists once an ordinary request was granted. Before that, if the disk fills

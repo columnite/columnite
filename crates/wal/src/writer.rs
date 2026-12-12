@@ -319,7 +319,8 @@ impl<E: Env> Wal<E> {
     }
 
     /// Removes the segments wholly below `lsn`, after no manifest needs them
-    /// any more. The last existing segment always stays. Dropping the future does not stop the removal.
+    /// any more. The last existing segment always stays. Dropping the future
+    /// does not stop the removal.
     ///
     /// # Errors
     /// [`WalError::Stopped`] or [`WalError::Closed`].
@@ -1187,7 +1188,7 @@ mod tests {
         });
     }
 
-    /// one fixed run with checkpoints and removals, cut off after
+    /// One fixed run with checkpoints and removals, cut off after
     /// every single I/O. Both manifest copies must still open the log, and
     /// what was acknowledged is there.
     #[test]
@@ -1728,7 +1729,7 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
-    /// the log stops with a batch in flight while every kind of
+    /// The log stops with a batch in flight while every kind of
     /// caller is there. `close` gives back memory and files, and handles and
     /// credit that outlive it neither panic nor take memory again.
     #[test]
@@ -1776,7 +1777,7 @@ mod tests {
         });
     }
 
-    /// once the log has stopped, because the segment
+    /// Once the log has stopped, because the segment
     /// task could not sync the directory, the flusher must start no I/O, not
     /// even the rest of a write that was short.
     #[test]
@@ -1833,5 +1834,143 @@ mod tests {
             late.len(),
             late[0]
         );
+    }
+
+    /// The log is stopped at any moment of
+    /// batches over several segments, with short writes. The flusher starts
+    /// nothing more, nothing more is published, and what was published is
+    /// found after a crash.
+    #[test]
+    fn s4_a_stop_at_any_moment_ends_the_flusher() {
+        let (mut in_flight, mut partial) = (0, 0);
+        for seed in 0..600u64 {
+            let fenv = FaultEnv::new(seed);
+            let sim = fenv.sim.clone();
+            let (acknowledged, late, busy) = sim
+                .block_on(async move {
+                    let mut ignore = |_: &Record<'_>| {};
+                    let keep = new_log().redo;
+                    let cfg = config(1 << 30);
+                    let opening = Opening::start(fenv.clone(), cfg, new_log(), keep, &mut ignore);
+                    let wal = opening.await.unwrap().into_wal();
+                    fenv.sleep(Duration::from_millis(50)).await;
+                    fenv.sim.sim_disk().set_faults(DiskFaults {
+                        short_io_ppm: 700_000,
+                        ..DiskFaults::default()
+                    });
+                    let mut ends = Vec::new();
+                    for id in 0..8u64 {
+                        let len = HEADER.record_len(28_000).unwrap();
+                        let credit = wal.credit(len).await.unwrap();
+                        let mut group = wal.begin(credit).unwrap();
+                        let mut body = vec![0; 28_000];
+                        body[..8].copy_from_slice(&id.to_le_bytes());
+                        group.append(&HEADER, &body).unwrap();
+                        ends.push(group.finish().last());
+                    }
+                    fenv.sleep(Duration::from_nanos(fenv.sim.below(1_500_000)))
+                        .await;
+                    let busy = wal.with(|s| s.buffer.in_flight());
+                    let probe = wal.clone();
+                    *fenv.disk.stopped.borrow_mut() =
+                        Some(Rc::new(move || probe.with(|s| s.error.is_some())));
+                    wal.stop("fsync", "pages/0", SysError::Io);
+                    let durable = wal.durable();
+                    let stopped = failed("fsync", "pages/0")(SysError::Io);
+                    assert_eq!(wal.close().await, Err(stopped.clone()));
+                    assert_eq!(wal.durable(), durable, "published after the stop");
+                    let mut acknowledged = 0;
+                    for end in ends {
+                        let waited = wal.wait_durable(end).await;
+                        if end <= durable {
+                            assert_eq!(waited, Ok(()));
+                            acknowledged += 1;
+                        } else {
+                            assert_eq!(waited, Err(stopped.clone()));
+                        }
+                    }
+                    *fenv.disk.stopped.borrow_mut() = None;
+                    (acknowledged, fenv.disk.late.take(), busy)
+                })
+                .unwrap();
+            assert!(
+                late.is_empty(),
+                "seed {seed}: started after the stop: {late:?}"
+            );
+            in_flight += u32::from(busy);
+            partial += u32::from(busy && acknowledged > 0);
+            sim.sim_disk().set_faults(DiskFaults::default());
+            sim.crash();
+            run(&sim, move |e| async move {
+                let (wal, found) = open(&e, new_log(), new_log().redo).await.unwrap();
+                assert!(found.len() >= acknowledged, "seed {seed}");
+                assert!((0..).zip(&found).all(|(i, id)| i == *id), "seed {seed}");
+                wal.close().await.unwrap();
+            });
+        }
+        assert!(in_flight > 100 && partial > 30, "{in_flight} {partial}");
+    }
+
+    /// `stop` or `close` at any moment of a batch whose writes are all
+    /// short. After `stop` the flusher starts nothing; after `close` the rest
+    /// of the write is still done. What was acknowledged is found again.
+    #[test]
+    fn s4_stop_or_close_during_short_writes() {
+        let mut unfinished = 0;
+        for seed in 0..300u64 {
+            let fenv = FaultEnv::new(2000 + seed);
+            let sim = fenv.sim.clone();
+            let stop = seed % 2 == 0;
+            let lost = sim
+                .block_on(async move {
+                    let cfg = config(1 << 30);
+                    let budget = cfg.budget.clone();
+                    let keep = new_log().redo;
+                    let opening =
+                        Opening::start(fenv.clone(), cfg, new_log(), keep, &mut |_| {}).await;
+                    let wal = opening.unwrap().into_wal();
+                    fenv.sleep(Duration::from_millis(50)).await;
+                    let probe = wal.clone();
+                    *fenv.disk.stopped.borrow_mut() =
+                        Some(Rc::new(move || probe.with(|s| s.error.is_some())));
+                    fenv.sim.sim_disk().set_faults(DiskFaults {
+                        short_io_ppm: 900_000,
+                        ..DiskFaults::default()
+                    });
+                    let mut ends = Vec::new();
+                    for id in 0..2u64 {
+                        let len = HEADER.record_len(29_000).unwrap();
+                        let mut group = wal.begin(wal.credit(len).await.unwrap()).unwrap();
+                        let mut body = vec![0; 29_000];
+                        body[..8].copy_from_slice(&id.to_le_bytes());
+                        group.append(&HEADER, &body).unwrap();
+                        ends.push(group.finish().last());
+                    }
+                    fenv.sleep(Duration::from_micros(seed * 2)).await;
+                    if stop {
+                        wal.stop("write", "pages/0", SysError::Io);
+                    }
+                    assert_eq!(wal.close().await.is_err(), stop);
+                    let durable = wal.durable();
+                    let late = fenv.disk.late.take();
+                    assert!(late.is_empty(), "seed {seed}: {late:?} after the stop");
+                    *fenv.disk.stopped.borrow_mut() = None;
+                    assert_eq!(budget.used(), 0);
+                    assert!(stop || durable >= ends[1], "seed {seed}");
+
+                    fenv.sim.sim_disk().set_faults(DiskFaults::default());
+                    let mut found = 0;
+                    let mut count = |r: &Record<'_>| found += usize::from(r.header().rm == 9);
+                    let cfg = config(1 << 30);
+                    let again = Opening::start(fenv.clone(), cfg, new_log(), keep, &mut count);
+                    again.await.unwrap().close().await;
+                    let least = ends.iter().filter(|&&end| end <= durable).count();
+                    assert!(found >= least, "seed {seed}: {found} of {least}");
+                    least < 2
+                })
+                .unwrap();
+            unfinished += usize::from(lost);
+        }
+        assert!((20..150).contains(&unfinished), "{unfinished}");
     }
 }
