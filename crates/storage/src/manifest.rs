@@ -54,7 +54,7 @@ const CRC_AT: usize = MANIFEST_SIZE - 4;
 pub struct Manifest {
     /// Identity of the log, and with it of the database.
     pub log: LogId,
-    /// 1 at creation, one more with every update.
+    /// 1 at creation, higher with every new copy.
     pub sequence: u64,
     /// The last checkpoint.
     pub anchor: Anchor,
@@ -600,23 +600,41 @@ mod tests {
         }
     }
 
-    /// An engine's mistake must not reach the disk with right checksums.
+    /// `encode` panics exactly when `decode` refuses.
     #[test]
-    fn a_copy_that_would_be_refused_is_not_encoded() {
-        let mut bad = [sample(); 3];
-        bad[0].sequence = 0;
-        bad[1].log.timeline = 2;
-        bad[2].anchor.end = bad[2].anchor.redo;
-        for m in bad {
-            let e = std::panic::catch_unwind(|| m.encode()).unwrap_err();
-            let text = e.downcast_ref::<String>().unwrap();
-            assert!(text.starts_with("impossible manifest"), "{text}");
-            assert!(
-                Manifest::decode(&m.encode_unchecked())
-                    .unwrap_err()
-                    .is_refused()
-            );
+    fn encode_panics_exactly_when_decode_refuses() {
+        let d = START;
+        let last = (u64::MAX / d) * d; // the end of the last possible segment
+        let at = [0, d - 32, d, d + 4, d + 8, 2 * d - 32, 2 * d - 24, 2 * d];
+        let top = [last - 40, last - 32, last - 8, last, u64::MAX];
+        let positions: Vec<u64> = at.into_iter().chain(top).collect();
+        let (mut good, mut bad) = (0, 0);
+        for &redo in &positions {
+            for &end in &positions {
+                for (crc, sequence, timeline) in
+                    [(0, 1, 1), (9, u64::MAX, 1), (0, 0, 1), (0, 2, 0), (0, 2, 2)]
+                {
+                    let mut m = sample();
+                    (m.sequence, m.log.timeline) = (sequence, timeline);
+                    m.anchor = Anchor {
+                        redo: Lsn::new(redo),
+                        end: Lsn::new(end),
+                        crc,
+                    };
+                    let decoded = Manifest::decode(&m.encode_unchecked());
+                    let encoded = std::panic::catch_unwind(|| m.encode());
+                    assert_eq!(decoded.is_ok(), encoded.is_ok(), "{m:?}: {decoded:?}");
+                    if let Ok(read) = decoded {
+                        assert_eq!(read, m);
+                        good += 1;
+                    } else {
+                        assert!(decoded.unwrap_err().is_refused());
+                        bad += 1;
+                    }
+                }
+            }
         }
+        assert!(good > 20 && bad > 20, "{good} {bad}");
     }
 
     /// An encoder written from `docs/format/manifest.md` alone (S4 lens B), at
@@ -765,6 +783,59 @@ mod tests {
             Manifest::decode(&bad7),
             Err(CopyError::BadAnchor(_))
         ));
+    }
+
+    /// This release opens a directory in which a newer one
+    /// was interrupted at any sector of either write of "Upgrading", or
+    /// in which one new copy was damaged later. It may go on only with the
+    /// old copy in use, and only before the second write began.
+    #[test]
+    fn an_interrupted_upgrade_is_never_overwritten() {
+        // What this release would do with two files; `None`: refuses.
+        fn open(files: [&[u8]; 2]) -> Option<Manifest> {
+            let read = files.map(Manifest::decode);
+            if read.iter().any(|r| r.is_err_and(|e| e.is_refused())) {
+                return None;
+            }
+            let best = read.into_iter().flatten().max_by_key(|m| m.sequence);
+            Some(best.expect("the upgrade lost both copies"))
+        }
+        // The sectors of `new` in `mask` over `old`; the file has `len` bytes.
+        fn torn(old: &[u8], new: &[u8], mask: u32, len: usize) -> Vec<u8> {
+            let mut b = old.to_vec();
+            b.resize(len, 0);
+            for (i, sector) in new.chunks(512).enumerate() {
+                if mask >> i & 1 == 1 && (i + 1) * 512 <= len {
+                    b[i * 512..(i + 1) * 512].copy_from_slice(sector);
+                }
+            }
+            b
+        }
+        let [older, in_use, _] = generations();
+        let (older, used) = (older.encode(), in_use.encode());
+        for new_len in [512usize, 2048, 4096, 8192] {
+            let mut new = vec![0xC3; new_len];
+            new[..8].copy_from_slice(&MAGIC);
+            new[8..12].copy_from_slice(&2u32.to_le_bytes());
+            let crc = crc32c(&new[..32]);
+            new[32..36].copy_from_slice(&crc.to_le_bytes());
+            let sectors = new_len / 512;
+            // The length changes before or after the bytes.
+            for len in [4096, new_len] {
+                for mask in 0..1u32 << sectors.min(10) {
+                    let first = torn(&older, &new, mask, len);
+                    let got = open([&used, &first]);
+                    let want = (mask & 1 == 0).then_some(in_use);
+                    assert_eq!(got, want, "first write, {new_len}/{len}, {mask:b}");
+                    let second = torn(&used, &new, mask, len);
+                    assert_eq!(open([&second, &new]), None, "second write");
+                }
+            }
+            for damaged in [&[][..], &[0; 4096], &[0xFF; 8192], &new[..35]] {
+                assert_eq!(open([&new, damaged]), None);
+                assert_eq!(open([damaged, &new]), None);
+            }
+        }
     }
 
     proptest! {

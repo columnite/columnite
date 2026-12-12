@@ -12,10 +12,10 @@ and *C* its checksum. The three together are an *anchor*.
 ## Files
 
 `MANIFEST.a` and `MANIFEST.b` in the data directory, each exactly 4096 bytes, each a whole copy.
-Every new copy has the next sequence number and goes to the file that does not hold the copy in use,
-so the two take turns. **A reader must not conclude anything from the name:** a copy that is found
-in the other file, because the device misdirected a write or somebody copied a file, is as good as
-any.
+Every new copy has a higher sequence number than the copy in use and goes to the file that does not
+hold the copy in use, so the two take turns. **A reader must not conclude anything from the name:**
+a copy that is found in the other file, because the device misdirected a write or somebody copied a
+file, is as good as any.
 
 `MANIFEST.new` is the mark of a creation that has not finished. It is not a copy, whatever it
 contains: the creation ends by renaming it to `MANIFEST.a`.
@@ -30,7 +30,7 @@ contains: the creation ends by renaming it to `MANIFEST.a`.
 | 16 | 16 | cluster ID | 16 bytes, no integer: random at creation; equal in the page file and every WAL segment |
 | 32 | 4 | header checksum | CRC32C of bytes 0..32 |
 | 36 | 4 | checkpoint checksum | *C*; 0 in a new database |
-| 40 | 8 | sequence | 1 at creation, one more with every update; never 0 |
+| 40 | 8 | sequence | 1 at creation, higher with every new copy; never 0 |
 | 48 | 8 | segment size | *S*: a multiple of 4 KiB, 128 KiB to 1 GiB; 64 MiB in every real database |
 | 56 | 8 | timeline | 1 until Phase 7 defines promotion |
 | 64 | 8 | redo LSN | *R* |
@@ -39,8 +39,8 @@ contains: the creation ends by renaming it to `MANIFEST.a`.
 | 4092 | 4 | checksum | CRC32C of bytes 0..4092 |
 
 *R* and *M* are normal positions (see `wal.md`), multiples of 8, and lie in segments that can exist:
-from segment 1 up to the last one that ends at or below the largest LSN, 2^64 − 1. Either *R* < *M*, or the
-database is new and has no checkpoint: *R* = *M* = the start of segment 1 and *C* = 0.
+from segment 1 up to the last one that ends at or below the largest LSN, 2^64 − 1. Either *R* < *M*,
+or the database is new and has no checkpoint: *R* = *M* = the start of segment 1 and *C* = 0.
 
 **The two checksums divide the copy between them.** The CRC of any bytes followed by their own CRC is
 a constant, so the checksum at 4092 is the same whatever bytes 0..32 hold: damage there is found by
@@ -57,11 +57,13 @@ length of the file and the meaning of bytes 12..32.
 misread raises it: another timeline, for example, or a field in the zero bytes. The same holds for a
 change in any other file that an older release would not itself refuse.
 
-**Upgrading.** A release that raises the format writes both copies in the new format, one after the
-other, fsyncs each and reads it back, before it writes anything else in the data directory. Until then
-it accepts one copy of each format. One new copy alone would not do: if it is damaged later, an older
-release falls back to the other one and overwrites what it does not understand. Every later format
-keeps the names of the two files.
+**Upgrading.** A release that raises the format first makes both copies good in the old format, as
+at every opening (P1-A18): otherwise the copy in use may be one that a power failure still takes
+away. Then it writes the new format to the file that does not hold the copy in use, fsyncs it and
+reads it back, and after that to the other file in the same way. Nothing outside the two files is
+written before both are done. Until then it accepts one copy of each format. One new copy alone
+would not do: if it is damaged later, an older release falls back to the other one and overwrites
+what it does not understand. Every later format keeps the names of the two files.
 
 ## Reading a copy
 
@@ -90,11 +92,14 @@ A reader of the format accepts every segment size of the table. The database its
 other than its own, 64 MiB.
 
 A format above 1 and another page or segment size are reported as not supported, SQLSTATE `0A000`.
-Every other failure is corruption, `XX001`, also format 0, which no version writes. A size that makes no sense at all is reported as not
-supported too, as in the page file: its checksum is right, so some program wrote it on purpose.
+Every other failure is corruption, `XX001`, also format 0, which no version writes. A size that
+makes no sense at all is reported as not supported too, as in the page file: its checksum is right,
+so some program wrote it on purpose.
 
-Of two valid copies the one with the higher sequence is used. How they are compared, when each may be overwritten and how a database is created is
-described in P1-A18 and will move here with its implementation.
+Of two valid copies that agree in cluster ID, segment size and timeline, the one with the higher
+sequence is used. Copies that contradict each other are refused. The exact rules, when each copy may
+be overwritten and how a database is created are described in P1-A18 and will move here with their
+implementation.
 
 ## Test vector
 
@@ -104,9 +109,10 @@ Cluster ID bytes `00 01 02` to `0F`, sequence 2, *S* = 131072, timeline 1, *R* =
 
 ## Inspecting a file
 
-`columnitectl dump-manifest <file>` prints the fields of a valid copy. Of any other copy it prints the first check that
-failed and whether it is unusable or refused. It looks at one copy only, so it does not say which of
-the two an opening would use. It never modifies the file.
+`columnitectl dump-manifest <file>` prints the fields of a valid copy. Of any other copy it prints
+the first check that failed and whether it is unusable or refused. It looks at one copy only, so it
+does not say which of the two an opening would use. It never modifies the file. Nor does it look at
+the name: an intact `MANIFEST.new` is reported as `ok`, although it is no copy.
 
 ## Changes
 

@@ -374,7 +374,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   | WAL | torn tail | tolerated: unacknowledged records dropped |
   | WAL | bit rot or lost write before a later durable record | detected (`XX001`) |
   | WAL | lost write of the last durable batch | out of scope (an invariant, P1-D4) |
-  | manifest | torn, lost or misdirected write, read error or bit rot of one copy | tolerated: the other copy, or the misdirected one itself (P1-A18). Out of scope: a lost write that reads hide until the power fails, followed by a torn one |
+  | manifest | torn, lost or misdirected write, read error or bit rot of one copy | tolerated: the other copy, or the misdirected one itself (P1-A18). A copy of another database, misdirected from there: detected (`XX001`), the error names both cluster IDs. Out of scope: a lost write that reads hide until the power fails, followed by a torn one |
   | any | fsync or write error | engine stops; recovery on restart |
   | any | disk full | writes refused; reads continue |
 
@@ -898,6 +898,15 @@ and the copy came back.
 What the repair wrote is read back once. If the repair fails, opening fails and names the file, so
 that the operator can move one away that cannot be written; a missing file is then created on other
 blocks. A disk without 4 KiB for a missing file is `53100`.
+
+**Open, to be decided with the implementation:** a file that could not be *read* may still hold a
+copy *n* + 1. If the repair's own *n* + 1 is then misdirected onto *n*, two different copies have one
+number, and every later opening is refused although the newest copy is intact. It takes two
+independent faults and fails safely. Writing *n* + 2 instead is not a free answer: the next opening
+would count the good copy *n* as unusable and overwrite it after an fsync of *n* + 2 alone.
+
+**The largest sequence number has no successor.** A repair or update that would need one fails with
+an error; the number never wraps. Only a forged file gets there.
 
 #### Update
 
