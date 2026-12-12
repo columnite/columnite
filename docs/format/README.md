@@ -7,7 +7,7 @@ formats are a critical decision, see CLAUDE.md rule 1). Licensed under Apache-2.
 | Format | Status | Phase |
 | --- | --- | --- |
 | Checksums: CRC32C (Castagnoli, reflected, RFC 3720 vectors) | Implemented in `columnite_base::crc32c` | 0 |
-| WAL segment and record layout | Not yet specified | 1 |
+| [WAL segments and records](wal.md) | Version 1, reader implemented in `columnite_wal` | 1 |
 | [Page file and page header](page.md) | Version 1, implemented in `columnite_buffer::page` | 1 |
 | Page types (mapping, B+tree, hot row, system root) | Not yet specified | 1 |
 | Cold column blocks | Not yet specified | 2 |

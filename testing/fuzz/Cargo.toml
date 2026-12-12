@@ -18,10 +18,18 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 columnite-base = { path = "../../crates/base" }
+columnite-wal = { path = "../../crates/wal" }
 
 [[bin]]
 name = "config_parser"
 path = "fuzz_targets/config_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal_scan"
+path = "fuzz_targets/wal_scan.rs"
 test = false
 doc = false
 bench = false
