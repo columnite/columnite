@@ -7,6 +7,8 @@ use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use super::*;
 use crate::manifest::TIMELINE;
 
+mod exhaustive;
+
 const G: Geometry = match Geometry::new(128 << 10) {
     Some(g) => g,
     None => unreachable!(),
@@ -553,7 +555,7 @@ fn a_misdirected_repair_changes_nothing() {
             let error = make_good(e.disk(), &choice()).await.unwrap_err();
             assert_eq!(error, ManifestError::NotWritten(FILES[0]));
             assert_eq!(error.sqlstate().as_str(), "58030");
-            assert!(error.hint().unwrap().contains("move it out"));
+            assert!(error.hint().unwrap().contains("the other copy is valid"));
             assert_eq!(on_disk(&e).await, [Some(6), Some(5)]);
         }
         assert_eq!(open(&e).await.unwrap().anchor(), anchor(6));
@@ -728,7 +730,46 @@ fn texts_hints_and_sources() {
     }
     let back = ManifestError::Backwards(anchor(2));
     assert_eq!(back.hint(), None);
+    // An error that is not the device's says nothing about the copy.
+    let denied = ManifestError::Io {
+        operation: "open",
+        file: FILES[0],
+        cause: SysError::Os(13),
+    };
+    assert!(!denied.hint().unwrap().contains("move"));
     assert!(back.to_string().contains("redo LSN"));
     assert!(Problem::Missing.to_string().contains("not exist"));
     assert!(Problem::Gap(3).to_string().contains("copy 3"));
+}
+
+/// The device drops an update and also the attempt to repair it.
+/// The only good copy must not be touched.
+#[test]
+fn a_device_that_goes_on_dropping_writes() {
+    run(&pair(1, 4, 3), |e| async move {
+        let mut m = open(&e).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults {
+            dropped_write_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        m.update(anchor(5)).await.unwrap();
+        let error = m.update(anchor(6)).await.unwrap_err();
+        assert_eq!(error, ManifestError::NotWritten(FILES[1]));
+        assert_eq!(m.update(anchor(6)).await, Err(ManifestError::Stopped));
+        assert_eq!(m.keep(), anchor(4).redo);
+        assert_eq!(on_disk(&e).await, [Some(4), Some(3)]);
+    });
+}
+
+/// `update` never lets the checkpoint end go down, so a newer copy
+/// with a lower one contradicts the older.
+#[test]
+fn a_newer_copy_with_a_lower_checkpoint_end() {
+    let mut older = copy(4);
+    older.anchor.end = Lsn::new(older.anchor.redo.get() + 800);
+    let mut newer = copy(4);
+    newer.sequence = 5;
+    let env = database(1, Some(older.encode()), Some(newer.encode()));
+    let error = run(&env, |e| async move { open(&e).await.map(|m| m.anchor()) });
+    assert!(error.is_err(), "opened with {error:?}");
 }

@@ -246,10 +246,22 @@ impl SqlError for ManifestError {
                 cause: SysError::NoSpace,
                 ..
             } => Some("free space on the device that holds the data directory, then try again"),
-            Self::Io { file, .. } | Self::NotWritten(file) if FILES.contains(file) => Some(
-                "check the device and the system log; if only this copy of the manifest cannot \
-                 be written, move it out of the data directory and start again",
-            ),
+            // Only for a failing device: `EACCES`, say, tells nothing about
+            // the copy. This one may be the only good one.
+            Self::Io {
+                file,
+                cause: SysError::Io,
+                ..
+            }
+            | Self::NotWritten(file)
+                if FILES.contains(file) =>
+            {
+                Some(
+                    "check the device and the system log; if this file keeps failing and \
+                     `columnitectl dump-manifest` shows that the other copy is valid, move this \
+                     one out of the data directory and start again",
+                )
+            }
             Self::Io { .. } | Self::NotWritten(_) | Self::Stopped => {
                 Some("check the device and the system log, then restart the database")
             }
@@ -345,7 +357,8 @@ impl<E: Env> Manifests<E> {
 
     /// Makes `anchor` the last checkpoint. Its record must be durable.
     ///
-    /// Needs no space on the disk. Must be awaited to the end. Afterwards
+    /// Needs no space on the disk, except where the file system writes every
+    /// change to new blocks (Btrfs). Must be awaited to the end. Afterwards
     /// [`Manifests::keep`] has moved on.
     ///
     /// # Errors
@@ -509,7 +522,9 @@ fn choose(
                 (0, a, b)
             };
             let same = new.sequence == old.sequence;
-            if new.log != old.log || new.anchor.redo < old.anchor.redo || (same && new != old) {
+            // An update never lets either position go down.
+            let back = new.anchor.redo < old.anchor.redo || new.anchor.end < old.anchor.end;
+            if new.log != old.log || back || (same && new != old) {
                 return Err(ManifestError::Contradiction(Box::new([a, b])));
             }
             (at, new, Ok(old))
@@ -594,6 +609,7 @@ async fn make_good<D: Disk>(disk: &D, choice: &Choice) -> Result<Lsn, ManifestEr
     };
     // The fsync above proves nothing if an earlier one failed.
     write_file(disk, own, &bytes, false).await?;
+    // A precaution: no single fault is known that only this one finds.
     verify(disk, own, &bytes).await?;
     verify(disk, other, &beside).await?;
     let oldest = choice.fallback.as_ref().unwrap_or(&choice.current);
