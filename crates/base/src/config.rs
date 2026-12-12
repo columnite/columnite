@@ -14,9 +14,6 @@
 //! [memory]
 //! limit = "256MiB"        # or "auto": 70% of the cgroup memory limit
 //!
-//! [wal]
-//! segment_size = "64MiB"
-//!
 //! [log]
 //! level = "info"
 //! ```
@@ -84,8 +81,6 @@ pub struct Config {
     pub data_dir: String,
     /// Global memory budget (`memory_limit`).
     pub memory_limit: MemoryLimit,
-    /// Size of each preallocated WAL segment, in bytes.
-    pub wal_segment_size: u64,
     /// Log verbosity.
     pub log_level: LogLevel,
 }
@@ -96,7 +91,6 @@ impl Default for Config {
             listen: "127.0.0.1:5432".to_owned(),
             data_dir: "data".to_owned(),
             memory_limit: MemoryLimit::Auto,
-            wal_segment_size: 64 << 20,
             log_level: LogLevel::Info,
         }
     }
@@ -160,11 +154,10 @@ impl Config {
         };
         format!(
             "[server]\nlisten = {}\ndata_dir = {}\n\n[memory]\nlimit = {}\n\n\
-             [wal]\nsegment_size = {}\n\n[log]\nlevel = {}\n",
+             [log]\nlevel = {}\n",
             quote(&self.listen),
             quote(&self.data_dir),
             quote(&memory),
-            self.wal_segment_size,
             quote(self.log_level.as_str()),
         )
     }
@@ -226,9 +219,6 @@ impl Config {
                     _ => MemoryLimit::Bytes(value.as_size().ok_or(invalid("\"auto\" or a size"))?),
                 };
             }
-            ("wal", "segment_size") => {
-                self.wal_segment_size = value.as_size().ok_or(invalid("a size"))?;
-            }
             ("log", "level") => {
                 let text = value.as_str();
                 self.log_level = [
@@ -260,16 +250,6 @@ impl Config {
                 ErrorKind::InvalidValue {
                     key: "memory.limit".into(),
                     expected: "at least 256MiB",
-                },
-            ));
-        }
-        let seg = self.wal_segment_size;
-        if !seg.is_power_of_two() || !(1 << 20..=1 << 30).contains(&seg) {
-            return Err(ConfigError::new(
-                0,
-                ErrorKind::InvalidValue {
-                    key: "wal.segment_size".into(),
-                    expected: "a power of two between 1MiB and 1GiB",
                 },
             ));
         }
@@ -577,13 +557,12 @@ mod tests {
         assert_eq!(Config::from_toml("").unwrap(), Config::default());
         let c = Config::from_toml(
             "# top comment\n[server]\nlisten = \"0.0.0.0:6543\" # trailing\ndata_dir=\"/d\"\n\n\
-             [ memory ] # c\nlimit = \"512MiB\"\n[wal]\nsegment_size = 16_777_216\n[log]\nlevel = \"debug\"\n",
+             [ memory ] # c\nlimit = 536_870_912\n[log]\nlevel = \"debug\"\n",
         )
         .unwrap();
         assert_eq!(c.listen, "0.0.0.0:6543");
         assert_eq!(c.data_dir, "/d");
         assert_eq!(c.memory_limit, MemoryLimit::Bytes(512 << 20));
-        assert_eq!(c.wal_segment_size, 16 << 20);
         assert_eq!(c.log_level, LogLevel::Debug);
     }
 
@@ -633,7 +612,7 @@ mod tests {
             ("\n[server]\nlisten\n", 3, "expected `key = value`"),
             ("[server]\nli sten = 1\n", 2, "invalid key"),
             ("listen = \"x\"\n", 1, "key outside of a [section]"),
-            ("[wal]\nsegment_size = 12x\n", 2, "invalid value"),
+            ("[memory]\nlimit = 12x\n", 2, "invalid value"),
             (
                 "[server]\nlisten = \"a\" b\n",
                 2,
@@ -653,6 +632,11 @@ mod tests {
             err("[server]\nport = 1").kind,
             ErrorKind::UnknownKey("server.port".into())
         );
+        // The segment size is fixed when a database is created (P1-A17).
+        assert_eq!(
+            err("[wal]\nsegment_size = \"64MiB\"").kind,
+            ErrorKind::UnknownKey("wal.segment_size".into())
+        );
         assert_eq!(
             err("[log]\nlevel=\"info\"\n[log]\nlevel=\"warn\"").kind,
             ErrorKind::DuplicateKey("log.level".into())
@@ -666,18 +650,7 @@ mod tests {
         assert_eq!(invalid("[memory]\nlimit = true"), "memory.limit");
         assert_eq!(invalid("[memory]\nlimit = -5"), "memory.limit");
         assert_eq!(invalid("[memory]\nlimit = \"1MiB\""), "memory.limit");
-        assert_eq!(
-            invalid("[wal]\nsegment_size = \"3MiB\""),
-            "wal.segment_size"
-        );
-        assert_eq!(
-            invalid("[wal]\nsegment_size = \"2GiB\""),
-            "wal.segment_size"
-        );
-        assert_eq!(
-            invalid("[wal]\nsegment_size = \"lots\""),
-            "wal.segment_size"
-        );
+        assert_eq!(invalid("[memory]\nlimit = \"lots\""), "memory.limit");
         assert_eq!(invalid("[log]\nlevel = \"loud\""), "log.level");
     }
 
@@ -686,8 +659,8 @@ mod tests {
         let mut c = Config::default();
         c.set("memory.limit=1GiB").unwrap();
         assert_eq!(c.memory_limit, MemoryLimit::Bytes(1 << 30));
-        c.set(" wal.segment_size = 1048576 ").unwrap();
-        assert_eq!(c.wal_segment_size, 1 << 20);
+        c.set(" memory.limit = 536870912 ").unwrap();
+        assert_eq!(c.memory_limit, MemoryLimit::Bytes(512 << 20));
         c.set("server.listen=[::1]:5432").unwrap();
         assert_eq!(c.listen, "[::1]:5432");
         assert!(c.set("log.level=true").is_err());
@@ -810,7 +783,6 @@ mod tests {
                 listen,
                 data_dir,
                 memory_limit: limit.map_or(MemoryLimit::Auto, MemoryLimit::Bytes),
-                wal_segment_size: 1 << 20,
                 log_level: [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug][level],
             };
             proptest::prop_assert_eq!(Config::from_toml(&c.to_toml()), Ok(c));
