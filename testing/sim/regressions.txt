@@ -2,3 +2,5 @@
 #   <scenario> seed=<u64> ops=<n> rng=<RNG_VERSION>
 # Every entry is replayed by `cargo test -p columnite-sim`; entries are never
 # removed, only fixed.
+wal seed=5070644 ops=12 rng=1
+wal seed=5537396 ops=12 rng=1

@@ -33,7 +33,7 @@
 //!   durable. Only without such a record may the groups from *d* on be
 //!   missing silently: the fault hit the last durable batch;
 //! * damage must be explained by an injected fault, and without damage the log
-//!   must not be refused.
+//!   must not be refused, unless a loss that was silent at first shows later.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -295,6 +295,10 @@ struct Model {
     anchor: Anchor,
     /// The older manifest copy.
     older: Anchor,
+    /// Durable groups were lost and the log could not notice it. It may
+    /// still do so later: a crash can bring back older sectors, with records
+    /// that show the loss.
+    silent_loss: bool,
 }
 
 /// Counts of what happened, to prove that the scenario reaches it.
@@ -333,8 +337,8 @@ struct Verdict {
     header: bool,
     /// Start of the first damaged record that was durable.
     first: Option<Lsn>,
-    /// With damage: where the log ends for a reader, which is the start of
-    /// the group that the damage hit.
+    /// Where the log ends for a reader: before the first group that is not
+    /// whole.
     end: Lsn,
     /// An intact record shows that more was durable than can be read.
     proof: bool,
@@ -444,6 +448,15 @@ impl World {
         // What the log knew to be durable can be more than the model knows.
         let claims = records.iter().map(|r| r.claim);
         let durable = claims.fold(durable, Lsn::max);
+        let mut end = redo;
+        let mut in_group = false;
+        for r in records.iter().take_while(|r| r.intact) {
+            in_group = !(r.ends_group || (r.filler && !in_group));
+            if !in_group {
+                end = r.end;
+            }
+        }
+        verdict.end = end;
         let damaged = records.iter().find(|r| r.start < durable && !r.intact);
         if let Some(d) = damaged {
             verdict.first = Some(d.start);
@@ -451,19 +464,35 @@ impl World {
             let len = index(d.end.get() - d.start.get());
             let last = (offset + len - 1).min(geometry.segment_size() - 1) / SECTOR;
             self.explain(number, offset / SECTOR, last + 1)?;
-            let mut end = redo;
-            let mut in_group = false;
-            for r in records.iter().take_while(|r| r.start < d.start) {
-                in_group = !(r.ends_group || (r.filler && !in_group));
-                if !in_group {
-                    end = r.end;
-                }
-            }
-            verdict.end = end;
-            let mut behind = records.iter().filter(|r| r.start >= end && r.intact);
-            verdict.proof = end < checkpoint_end || behind.any(|r| r.claim > end);
+        }
+        verdict.proof = end < checkpoint_end || self.claims_more(&on_disk, end);
+        if verdict.proof && !verdict.damaged() && !self.model.borrow().silent_loss {
+            return Err(format!(
+                "a record claims more than {end:?}, but nothing was lost"
+            ));
         }
         Ok(verdict)
+    }
+
+    /// Looks behind `end` for an intact record, of whatever age, that shows
+    /// that more was durable.
+    fn claims_more(&self, on_disk: &BTreeMap<u64, Vec<u8>>, end: Lsn) -> bool {
+        let geometry = self.log.geometry;
+        let seed = Seed::new(&self.log);
+        let (segment, offset) = geometry.locate(end);
+        on_disk.range(segment..).any(|(&number, file)| {
+            let from = if number == segment {
+                offset
+            } else {
+                SEGMENT_HEADER
+            };
+            let start = geometry.segment_start(number).unwrap_or(Lsn::ZERO).get();
+            (from..file.len()).step_by(8).any(|at| {
+                let lsn = Lsn::new(start + (at - SEGMENT_HEADER) as u64);
+                let record = Record::decode(seed, &file[at..], lsn);
+                record.is_some_and(|r| geometry.normalize(r.durable_claim()) > end)
+            })
+        })
     }
 
     /// The segments that exist, as a reader sees them.
@@ -543,6 +572,7 @@ impl World {
                 if verdict.first.is_some() && !verdict.proof {
                     let m = &mut *self.model.borrow_mut();
                     m.durable = m.durable.min(verdict.end);
+                    m.silent_loss = true;
                 }
                 return Ok(Opened::NotNow);
             }
@@ -622,6 +652,7 @@ impl World {
         let silently = found.len() < acknowledged;
         m.groups.truncate(before + found.len());
         m.durable = opening.durable();
+        m.silent_loss |= silently;
         self.count(|c| {
             let extra = found.len().saturating_sub(acknowledged);
             c.found_unacknowledged += u32::try_from(extra).unwrap_or(0);
@@ -1041,6 +1072,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             durable: start,
             anchor: Anchor::new_log(start),
             older: Anchor::new_log(start),
+            silent_loss: false,
         }),
         coverage: Cell::default(),
     });
@@ -1191,6 +1223,7 @@ mod tests {
                 durable: start,
                 anchor: Anchor::new_log(start),
                 older: Anchor::new_log(start),
+                silent_loss: false,
             }),
             coverage: Cell::default(),
         });

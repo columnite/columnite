@@ -760,8 +760,9 @@ checkpoint inside a group, is corruption; `append` refuses `rm` 0. Format 0 beco
   included, and judges by what the disk holds before each opening. Let *d* be the first sector from
   *M* on whose acknowledged bytes differ.
   - Every group wholly below *d* must be found.
-  - Groups from *d* on may be missing silently only if no later batch, that is, one whose claim is
-    above the end found, has an intact record on disk. Otherwise opening must fail with `XX001`.
+  - Groups from *d* on may be missing silently only if no intact record on disk, of whatever age,
+    claims more than the end found. Otherwise opening must fail with `XX001`. Without damage below
+    the durable position it may do so only if an earlier loss was silent.
   - Every difference must be explained by an injected fault (lost write, bit rot, misdirected
     write). So `InjectedFault` gets the number of sectors and the place where a misdirected write
     landed; a fault on a `.tmp` file counts for the `.wal` file.

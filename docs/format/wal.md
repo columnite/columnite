@@ -215,6 +215,8 @@ and the open record of an earlier, interrupted opening could follow it.
 | a segment of another database, or in the wrong place | corruption |
 | damage after *M* in the last durable batch, or loss of the newest segment files after *M* | **not told apart from a torn tail**: acknowledged operations are lost silently |
 
-The last row is the known limit of the design. A checkpoint at clean shutdown, and one when the
+The last row is the known limit of the design. Such a loss may still show later: a crash can bring
+back older sectors with records that claim more, and from then on the log is refused as corrupt.
+A checkpoint at clean shutdown, and one when the
 database becomes idle, keep *M* at the end of the log, so that the gap exists only while the
 database is being written to (P1-D6).
