@@ -308,9 +308,16 @@ fn lock_child() {
         env.sleep(Duration::from_millis(1)).await;
         std::fs::write(std::path::Path::new(&dir).join("ready"), b"").unwrap();
         let _ = write.await;
-        std::future::pending::<()>().await;
+        wait_to_be_killed(&env).await;
     })
     .unwrap();
+}
+
+/// Keeps a helper process alive. A future that is never ready would not: once
+/// nothing is in flight, the runtime reports a deadlock and the helper ends.
+/// A process that is killed while it ends leaves a broken coverage file.
+async fn wait_to_be_killed(env: &UringEnv) {
+    env.sleep(Duration::from_secs(600)).await;
 }
 
 /// Size of the helper's write.
@@ -2332,7 +2339,7 @@ fn fsync_child() {
         let r = sync.await;
         eprintln!("child: fsync {r:?} after {:?}", begun.elapsed());
         std::fs::write(dir.join("synced"), b"").unwrap();
-        std::future::pending::<()>().await;
+        wait_to_be_killed(&env).await;
     })
     .unwrap();
 }
@@ -2549,7 +2556,7 @@ fn lock_iowq_storm_helper() {
         env.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
         std::io::stdout().write_all(b"R\n").unwrap();
         std::io::stdout().flush().unwrap();
-        std::future::pending::<()>().await;
+        wait_to_be_killed(&env).await;
     })
     .unwrap();
 }
