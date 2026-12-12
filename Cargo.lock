@@ -377,7 +377,10 @@ version = "0.0.1"
 dependencies = [
  "columnite-base",
  "columnite-buffer",
+ "columnite-hot",
  "columnite-storage",
+ "columnite-sys",
+ "columnite-types",
  "columnite-wal",
 ]
 
