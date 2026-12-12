@@ -34,6 +34,7 @@ pub fn trace(seed: u64) -> (u64, u64) {
         dropped_write_ppm: 20_000,
         misdirected_write_ppm: 5_000,
         bit_rot_ppm: 100_000,
+        bit_rot_in: "",
         capacity: None,
         slow_io_ppm: 50_000,
         strict_dir_sync: true,

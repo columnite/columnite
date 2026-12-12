@@ -230,13 +230,15 @@ pub struct Expectation {
 ///
 /// | File | Fault | Behaviour |
 /// | --- | --- | --- |
-/// | pages | bit rot, misdirected write | detected or repaired: may refuse, state exact if it opens |
-/// | pages | lost write | out of scope: may refuse, state not checked |
-/// | WAL | bit rot | detected: may refuse, state exact if it opens |
-/// | WAL | lost write | detected unless it was the last durable batch: may refuse, any prefix |
+/// | pages | bit rot | detected or repaired: may refuse, state exact if it opens |
+/// | pages | lost or misdirected write | out of scope: may refuse, state not checked |
+/// | WAL | any | detected unless it hit the last durable batch: may refuse, any prefix |
 /// | manifest | one copy hit | tolerated: must open, state exact |
 /// | manifest | both copies hit | may refuse |
 /// | any | disk full | writes refused, nothing else: state exact |
+///
+/// A misdirected write is two faults: what it overwrites is detected, but the
+/// page it was meant for keeps its old contents, as after a lost write.
 ///
 /// Torn writes, fsync and I/O errors need no entry: they are tolerated with
 /// the exact check (fsync errors stop the engine before an acknowledgement).
@@ -257,19 +259,14 @@ pub fn expect(faults: &[InjectedFault]) -> Expectation {
                         .map_or(String::new(), |p| p.trim_end_matches(".tmp").to_owned()),
                 );
             }
-            (FileClass::Pages, FaultKind::LostWrite | FaultKind::DroppedWrite) => {
+            (FileClass::Pages, FaultKind::BitRot) => e.may_refuse = true,
+            (FileClass::Pages, _) => {
                 e.may_refuse = true;
                 e.state = e.state.max(StateCheck::Skip);
             }
-            (FileClass::Wal, FaultKind::LostWrite | FaultKind::DroppedWrite) => {
+            (FileClass::Wal, _) => {
                 e.may_refuse = true;
                 e.state = e.state.max(StateCheck::AnyPrefix);
-            }
-            (
-                FileClass::Pages | FileClass::Wal,
-                FaultKind::BitRot | FaultKind::MisdirectedWrite,
-            ) => {
-                e.may_refuse = true;
             }
         }
     }
@@ -390,21 +387,20 @@ mod tests {
             state: StateCheck::Exact,
         };
         assert_eq!(expect(&[fault(BitRot, "pages/main.db")]), detected);
+        let refused = |state| Expectation {
+            may_refuse: true,
+            state,
+        };
         assert_eq!(
             expect(&[fault(MisdirectedWrite, "pages/main.db")]),
-            detected
+            refused(StateCheck::Skip)
         );
-        assert_eq!(
-            expect(&[fault(BitRot, "wal/0000000000000001.wal")]),
-            detected
-        );
-        assert_eq!(
-            expect(&[fault(LostWrite, "wal/0000000000000001.wal")]),
-            Expectation {
-                may_refuse: true,
-                state: StateCheck::AnyPrefix
-            }
-        );
+        for kind in [BitRot, LostWrite, MisdirectedWrite] {
+            assert_eq!(
+                expect(&[fault(kind, "wal/0000000000000001.wal")]),
+                refused(StateCheck::AnyPrefix)
+            );
+        }
         // The weakest check wins when faults combine.
         assert_eq!(
             expect(&[

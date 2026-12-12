@@ -222,6 +222,7 @@ fn ci(root: &Path) -> bool {
         ("pages", "10000", &[]),
         ("tree", "5000", &[]),
         ("table", "5000", &[]),
+        ("storage", "5000", &[]),
         ("determinism", "10000", &["--cross-process", "100"]),
     ];
     for (name, seeds, more) in scenarios {

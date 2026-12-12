@@ -1507,6 +1507,17 @@ overlay, closes the database and reads every page from its slot, without the poo
 - `check` judges the state after recovery. It does not prove that the server can open the
   database: there may be no space, or no right to write.
 
+**The gate scenario** is `storage`: the scenario `table` on a disk that also flips bits, loses
+writes and puts them elsewhere. P1-D12 is made more precise:
+
+- A misdirected write in the page file is two faults. What it overwrites is detected. The
+  page it was meant for keeps its old contents, which is a lost write and out of scope
+  (P1-A7).
+- Bit rot in the last durable batch of the log looks like a torn tail, as a lost write does.
+  The scenario `wal` judges each case exactly; `storage` then accepts any prefix.
+- After bit rot in the page file alone, every answer must still be right, and the error must
+  name a slot in which a bit was flipped.
+
 **Closing Phase 1.** In this order: the tool, storage faults in the simulation, fuzzing,
 loader and benchmarks; rehearsals; the reviews of ADR 0021 and their fixes; then the commit
 is frozen for the long runs and the gate report. A later change of the engine or of a format
