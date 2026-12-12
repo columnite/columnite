@@ -99,6 +99,8 @@ impl SqlState {
     pub const DISK_FULL: Self = Self::new(b"53100");
     /// Out of memory (query exceeded its memory budget).
     pub const OUT_OF_MEMORY: Self = Self::new(b"53200");
+    /// Program limit exceeded (an operation is too large).
+    pub const PROGRAM_LIMIT_EXCEEDED: Self = Self::new(b"54000");
     /// Lock not available (lock timeout).
     pub const LOCK_NOT_AVAILABLE: Self = Self::new(b"55P03");
     /// Query canceled.
@@ -198,6 +200,7 @@ mod tests {
             SqlState::UNDEFINED_TABLE,
             SqlState::DISK_FULL,
             SqlState::OUT_OF_MEMORY,
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
             SqlState::LOCK_NOT_AVAILABLE,
             SqlState::QUERY_CANCELED,
             SqlState::ADMIN_SHUTDOWN,

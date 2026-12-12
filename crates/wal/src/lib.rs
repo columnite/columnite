@@ -10,12 +10,20 @@
 //! | --- | --- |
 //! | [`segment`] | Positions in the log and the segment header |
 //! | [`record`] | Records: encoding, stamping, decoding |
+//! | [`error`] | Why the log refuses an operation |
+//! | `buffer` | Groups, the log buffer, cutting and stamping batches |
+//! | `credit` | Space in the buffer and in the segments, the queue for it |
 //! | [`scan`] | Reading a log: atomic groups, the end of the log, corruption |
 //!
 //! The format is specified in `docs/format/wal.md`.
 
 #![forbid(unsafe_code)]
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the writer, step 3b-3"))]
+mod buffer;
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the writer, step 3b-3"))]
+mod credit;
+pub mod error;
 pub mod record;
 pub mod scan;
 pub mod segment;
