@@ -7,7 +7,7 @@
 
 ## Context
 
-The project, renamed from Kars to Columnite before publication, is published on GitHub under
+The project is published on GitHub under
 the `columnite` organization, with the domain `columnite.com`. One maintainer leads it, with
 AI agents doing much of the work (ADR 0015). Later it should take outside contributors, ship
 releases and gems, and handle vulnerability reports without moving files or renaming things
@@ -144,8 +144,7 @@ maintainer to make).
 
 ## EGM review
 
-`egm-design`, `egm-zoom-out` and `egm-inventive-catalyst` reviewed the first draft (written for
-the name Kars). Folded in:
+`egm-design`, `egm-zoom-out` and `egm-inventive-catalyst` reviewed the first draft. Folded in:
 
 - **design:** the agent identity question (recorded as an accepted risk in section 4, with
   the trigger to revisit); the CLA allowlist, which did not contain the maintainer; protection
