@@ -148,7 +148,7 @@ sequenceDiagram
 
 ## Opening
 
-Input, from one copy of the manifest, never mixed between copies:
+Input, from one copy of the [manifest](manifest.md), never mixed between copies:
 
 - *R*, the redo LSN;
 - *M*, the end of the checkpoint record, the smallest acceptable end of the log;

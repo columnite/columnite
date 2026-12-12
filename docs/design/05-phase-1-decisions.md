@@ -839,7 +839,7 @@ position below which log segments may be removed. Copy *n* is the one with seque
 
 #### Choosing a copy
 
-The first 4 KiB are read and checked in this order: magic, header checksum, format, file length,
+The file is read and checked in this order: magic, header checksum, format, file length,
 checksum, the other fields. The format comes before the length, since a newer format may have
 another one. The result is one of three:
 
@@ -1045,7 +1045,7 @@ pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
 - SQLSTATEs beyond the table above: no valid copy `XX001`, or `58030` if one could not be read; a
   newer format, or another page or segment size `0A000`; format 0 and all other refusals `XX001`;
   disk full `53100`. I/O errors name the operation, the file and the cause.
-- `Anchor::check(geometry)` is taken out of `LogScanner::new` and used by both. The loops for whole
+- `Anchor::is_possible(geometry)` is taken out of `LogScanner::new` and used by both. The loops for whole
   blocks in `wal::files` move to `columnite-sys`, where the manifest and `main.db` use them too.
 - `decode` is pure and shared with the new `columnitectl dump-manifest` and a fuzz target.
 

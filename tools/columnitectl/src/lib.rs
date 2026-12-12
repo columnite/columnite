@@ -6,7 +6,8 @@
 //! own parser ([`columnite_base::config::Config`]); `dump-page` decodes one
 //! slot of a page file with the engine's own decoder
 //! ([`columnite_buffer::page`]); `dump-wal` lists the records of a WAL segment
-//! ([`columnite_wal`]). Data directory checks, backups and
+//! ([`columnite_wal`]); `dump-manifest` decodes a copy of the manifest
+//! ([`columnite_storage::manifest`]). Data directory checks, backups and
 //! gem management arrive with the phases that create those formats (see
 //! `docs/design/05-phase-1-decisions.md`, P1-D12). The dump commands read a
 //! stopped database's files and never modify them.
@@ -16,10 +17,12 @@
 
 #![forbid(unsafe_code)]
 
+mod manifest;
 mod wal;
 
 use std::process::ExitCode;
 
+pub use manifest::dump_manifest;
 pub use wal::dump_wal;
 
 use columnite_base::config::Config;
@@ -28,6 +31,7 @@ use columnite_buffer::page::{
     FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, check_reserved,
     slot_offset,
 };
+use columnite_storage::manifest::MANIFEST_SIZE;
 
 /// Text printed by `help`.
 pub const USAGE: &str = "\
@@ -40,6 +44,9 @@ COMMANDS:
     check-config <FILE> [--set KEY=VALUE]...
                      Validate a configuration file and print the effective
                      settings; --set applies overrides as the server would
+    dump-manifest <FILE>
+                     Decode one copy of the manifest (MANIFEST.a or .b) and
+                     say whether it is valid; never modifies the file
     dump-page <FILE> <SLOT> [--cluster-id HEX]
                      Decode one slot of a page file (pages/main.db): the file
                      header for slot 0, otherwise the page header and whether
@@ -67,6 +74,11 @@ pub enum Command {
         path: String,
         /// `KEY=VALUE` overrides, applied in order.
         overrides: Vec<String>,
+    },
+    /// Decode a copy of the manifest.
+    DumpManifest {
+        /// Path of the file.
+        path: String,
     },
     /// Decode one slot of a page file.
     DumpPage {
@@ -183,10 +195,11 @@ where
                 cluster_id,
             })
         }
-        "dump-wal" => match (args.next(), args.next()) {
+        "dump-manifest" | "dump-wal" => match (args.next(), args.next()) {
             (Some(a), _) if a.starts_with('-') => Err(format!("unknown option `{a}`")),
-            (Some(path), None) => Ok(Command::DumpWal { path }),
-            _ => Err("dump-wal needs one FILE".to_owned()),
+            (Some(path), None) if cmd == "dump-wal" => Ok(Command::DumpWal { path }),
+            (Some(path), None) => Ok(Command::DumpManifest { path }),
+            _ => Err(format!("{cmd} needs one FILE")),
         },
         other => Err(format!("unknown command `{other}`")),
     }
@@ -420,6 +433,19 @@ where
                 }
             }
         }
+        // One byte more than a copy, so that a longer file is noticed.
+        Ok(Command::DumpManifest { path }) => match read(&path, Some((0, MANIFEST_SIZE + 1))) {
+            Ok(b) => {
+                let name = std::path::Path::new(&path).file_name();
+                let name = name.unwrap_or_default().to_string_lossy();
+                let _ = out.write_all(dump_manifest(&name, &b).as_bytes());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(err, "error: cannot read {path}: {e}");
+                ExitCode::from(1)
+            }
+        },
         Ok(Command::DumpWal { path }) => match read(&path, None) {
             Ok(b) => {
                 let _ = dump_wal(&b, out);
@@ -514,6 +540,8 @@ mod tests {
             (&["dump-wal"], "dump-wal needs one FILE"),
             (&["dump-wal", "a", "b"], "dump-wal needs one FILE"),
             (&["dump-wal", "--x"], "unknown option `--x`"),
+            (&["dump-manifest"], "dump-manifest needs one FILE"),
+            (&["dump-manifest", "--x"], "unknown option `--x`"),
         ] {
             let (out, err, code) = exec(args, None);
             assert!(out.is_empty());
@@ -774,6 +802,39 @@ mod dump_tests {
         assert_eq!(run(["dump-page", p, "1"]), ExitCode::SUCCESS);
         assert!(read_file(&dir.join("missing").to_string_lossy(), Some((0, 1))).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dump_manifest_reads_one_byte_more_than_a_copy() {
+        use columnite_storage::manifest::Manifest;
+        use columnite_wal::scan::Anchor;
+        use columnite_wal::segment::{Geometry, LogId};
+        let geometry = Geometry::DEFAULT;
+        let copy = Manifest {
+            log: LogId {
+                cluster_id: ID,
+                timeline: 1,
+                geometry,
+            },
+            sequence: 1,
+            anchor: Anchor::new_log(geometry.segment_start(1).unwrap()),
+        };
+        let args = ["dump-manifest", "data/MANIFEST.a"];
+        let mut file = copy.encode();
+        let (out, _, code) = exec_bytes(&args, &file);
+        assert!(out.ends_with("status: ok\n"), "{out}");
+        assert_eq!(code, ExitCode::SUCCESS);
+        file.resize(1 << 20, 0);
+        let (out, _, _) = exec_bytes(&args, &file);
+        assert_eq!(
+            out,
+            "status: unusable: wrong length: more than 4096 bytes\n"
+        );
+        let missing = |_: &str, _| Err(std::io::ErrorKind::NotFound.into());
+        let mut err = Vec::new();
+        let code = run_with(args, &missing, &mut Vec::new(), &mut err);
+        assert!(err.starts_with(b"error: cannot read data/MANIFEST.a"));
+        assert_eq!(code, ExitCode::from(1));
     }
 
     // From the S4 lens B review (Gemini).

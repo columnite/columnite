@@ -1,0 +1,555 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The manifest: which database this is, and where its log has to be read from.
+//!
+//! Two files, `MANIFEST.a` and `MANIFEST.b`, hold one copy each; the parity of
+//! the sequence number says which file a copy belongs to. This module is the
+//! format only, pure functions over bytes that are shared with `columnitectl`.
+//! It is specified in `docs/format/manifest.md`.
+
+use std::fmt;
+
+use columnite_base::crc32c::crc32c;
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::id::Lsn;
+use columnite_buffer::page::PAGE_SIZE;
+use columnite_wal::scan::Anchor;
+use columnite_wal::segment::{Geometry, LogId};
+
+/// Magic number at the start of every copy.
+pub const MAGIC: [u8; 8] = *b"CLMNMNFT";
+/// Format version of the manifest.
+pub const FORMAT: u32 = 1;
+/// Length of a copy, and of its file.
+pub const MANIFEST_SIZE: usize = 4096;
+/// The timeline of every database until a replica can be promoted (Phase 7).
+pub const TIMELINE: u64 = 1;
+
+/// The header's checksum covers the bytes before this offset.
+const HEADER_CRC_AT: usize = 32;
+/// Bytes whose place and meaning no later format changes end here.
+const HEADER_END: usize = HEADER_CRC_AT + 4;
+/// End of the fields; zeros follow.
+const FIELDS_END: usize = 80;
+/// The checksum of the copy covers the bytes before this offset.
+const CRC_AT: usize = MANIFEST_SIZE - 4;
+
+/// One copy of the manifest.
+///
+/// # Examples
+/// ```
+/// use columnite_storage::manifest::{Manifest, TIMELINE};
+/// use columnite_wal::scan::Anchor;
+/// use columnite_wal::segment::{Geometry, LogId};
+///
+/// let geometry = Geometry::DEFAULT;
+/// let new = Manifest {
+///     log: LogId { cluster_id: [7; 16], timeline: TIMELINE, geometry },
+///     sequence: 1,
+///     anchor: Anchor::new_log(geometry.segment_start(1).unwrap()),
+/// };
+/// assert_eq!(new.file_name(), "MANIFEST.a");
+/// assert_eq!(Manifest::decode(&new.encode()), Ok(new));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    /// Identity of the log, and with it of the database.
+    pub log: LogId,
+    /// 1 at creation, one more with every update.
+    pub sequence: u64,
+    /// The last checkpoint.
+    pub anchor: Anchor,
+}
+
+impl Manifest {
+    /// Name of the file that this copy belongs in.
+    #[must_use]
+    pub const fn file_name(&self) -> &'static str {
+        if self.sequence.is_multiple_of(2) {
+            "MANIFEST.b"
+        } else {
+            "MANIFEST.a"
+        }
+    }
+
+    /// Encodes the copy as the whole contents of its file.
+    ///
+    /// The fields are not checked: [`Manifest::decode`] refuses a copy whose
+    /// fields break a rule.
+    ///
+    /// # Returns
+    /// [`MANIFEST_SIZE`] bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = vec![0u8; MANIFEST_SIZE];
+        let mut put = |at: usize, bytes: &[u8]| b[at..at + bytes.len()].copy_from_slice(bytes);
+        put(0, &MAGIC);
+        put(8, &FORMAT.to_le_bytes());
+        #[allow(clippy::cast_possible_truncation)] // 16384
+        put(12, &(PAGE_SIZE as u32).to_le_bytes());
+        put(16, &self.log.cluster_id);
+        put(36, &self.anchor.crc.to_le_bytes());
+        put(40, &self.sequence.to_le_bytes());
+        put(48, &(self.log.geometry.segment_size() as u64).to_le_bytes());
+        put(56, &self.log.timeline.to_le_bytes());
+        put(64, &self.anchor.redo.get().to_le_bytes());
+        put(72, &self.anchor.end.get().to_le_bytes());
+        seal(&mut b);
+        b
+    }
+
+    /// Decodes one copy.
+    ///
+    /// The name of the file is not known here, so the caller compares it with
+    /// [`Manifest::file_name`]. Any valid segment size is accepted.
+    ///
+    /// # Arguments
+    /// * `file` - the contents of the file. Of a file that is longer than
+    ///   [`MANIFEST_SIZE`], any longer part will do.
+    ///
+    /// # Errors
+    /// The first check that fails, in the order of `docs/format/manifest.md`.
+    /// [`CopyError::is_refused`] says whether a crash can have left it.
+    pub fn decode(file: &[u8]) -> Result<Self, CopyError> {
+        let Some(header) = file.get(..HEADER_END) else {
+            return Err(CopyError::WrongLength(file.len()));
+        };
+        if header[..8] != MAGIC {
+            return Err(CopyError::BadMagic);
+        }
+        verify(header, HEADER_CRC_AT)
+            .map_err(|(stored, computed)| CopyError::HeaderChecksum { stored, computed })?;
+        let format = u32_at(header, 8);
+        if format != FORMAT {
+            return Err(CopyError::UnknownFormat(format));
+        }
+        if file.len() != MANIFEST_SIZE {
+            return Err(CopyError::WrongLength(file.len()));
+        }
+        verify(file, CRC_AT)
+            .map_err(|(stored, computed)| CopyError::Checksum { stored, computed })?;
+        let page_size = u32_at(file, 12);
+        if page_size as usize != PAGE_SIZE {
+            return Err(CopyError::PageSize(page_size));
+        }
+        let size = u64_at(file, 48);
+        let geometry = u32::try_from(size).ok().and_then(Geometry::new);
+        let geometry = geometry.ok_or(CopyError::SegmentSize(size))?;
+        let timeline = u64_at(file, 56);
+        if timeline != TIMELINE {
+            return Err(CopyError::Timeline(timeline));
+        }
+        let sequence = u64_at(file, 40);
+        if sequence == 0 {
+            return Err(CopyError::Sequence);
+        }
+        if file[FIELDS_END..CRC_AT].iter().any(|&b| b != 0) {
+            return Err(CopyError::Padding);
+        }
+        let anchor = Anchor {
+            redo: Lsn::new(u64_at(file, 64)),
+            end: Lsn::new(u64_at(file, 72)),
+            crc: u32_at(file, 36),
+        };
+        if !anchor.is_possible(geometry) {
+            return Err(CopyError::BadAnchor(anchor));
+        }
+        let mut cluster_id = [0u8; 16];
+        cluster_id.copy_from_slice(&file[16..32]);
+        Ok(Self {
+            log: LogId {
+                cluster_id,
+                timeline,
+                geometry,
+            },
+            sequence,
+            anchor,
+        })
+    }
+}
+
+/// Writes both checksums of a copy.
+fn seal(copy: &mut [u8]) {
+    for at in [HEADER_CRC_AT, CRC_AT] {
+        let crc = crc32c(&copy[..at]);
+        copy[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// Compares the checksum at `at` with that of the bytes before it.
+///
+/// # Errors
+/// The stored and the computed checksum, if they differ.
+fn verify(bytes: &[u8], at: usize) -> Result<(), (u32, u32)> {
+    let (stored, computed) = (u32_at(bytes, at), crc32c(&bytes[..at]));
+    if stored == computed {
+        Ok(())
+    } else {
+        Err((stored, computed))
+    }
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from(u32_at(b, at)) | u64::from(u32_at(b, at + 4)) << 32
+}
+
+/// Which check a copy of the manifest failed. The caller names the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyError {
+    /// The file does not have [`MANIFEST_SIZE`] bytes, but this many, or at
+    /// least this many if it is longer.
+    WrongLength(usize),
+    /// The file does not start with [`MAGIC`].
+    BadMagic,
+    /// The checksum of the header does not match it.
+    HeaderChecksum {
+        /// Checksum in the file.
+        stored: u32,
+        /// Checksum of the bytes read.
+        computed: u32,
+    },
+    /// The checksum of the copy does not match it.
+    Checksum {
+        /// Checksum in the file.
+        stored: u32,
+        /// Checksum of the bytes read.
+        computed: u32,
+    },
+    /// An intact header of a format this version does not read.
+    UnknownFormat(u32),
+    /// Another page size than [`PAGE_SIZE`].
+    PageSize(u32),
+    /// A segment size that is not valid.
+    SegmentSize(u64),
+    /// Another timeline than [`TIMELINE`].
+    Timeline(u64),
+    /// Sequence number 0.
+    Sequence,
+    /// Non-zero bytes after the fields.
+    Padding,
+    /// An anchor that no checkpoint can have left.
+    BadAnchor(Anchor),
+}
+
+impl CopyError {
+    /// `true` if no crash leaves such a copy: its checksums are right, but
+    /// this version cannot use what it says. The database must not be opened
+    /// then, whatever the other copy says. Otherwise the copy is merely
+    /// unusable, as after a torn or lost update.
+    #[must_use]
+    pub const fn is_refused(&self) -> bool {
+        !matches!(
+            self,
+            Self::WrongLength(_)
+                | Self::BadMagic
+                | Self::HeaderChecksum { .. }
+                | Self::Checksum { .. }
+        )
+    }
+
+    /// `true` if the copy is intact, but another version's. No version
+    /// writes format 0, so a copy that claims it is corrupt.
+    #[must_use]
+    pub const fn is_unsupported(&self) -> bool {
+        match self {
+            Self::UnknownFormat(v) => *v > FORMAT,
+            Self::PageSize(_) | Self::SegmentSize(_) => true,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for CopyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // The caller need not have read all of it.
+            Self::WrongLength(n) if *n > MANIFEST_SIZE => {
+                write!(f, "wrong length: more than {MANIFEST_SIZE} bytes")
+            }
+            Self::WrongLength(n) => {
+                write!(f, "wrong length: {n} bytes instead of {MANIFEST_SIZE}")
+            }
+            Self::BadMagic => f.write_str("not a manifest (wrong magic number)"),
+            Self::HeaderChecksum { stored, computed } => write!(
+                f,
+                "header checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
+            ),
+            Self::Checksum { stored, computed } => write!(
+                f,
+                "checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
+            ),
+            Self::UnknownFormat(v) => write!(f, "manifest format {v} is not supported"),
+            Self::PageSize(n) => write!(f, "page size {n} is not supported"),
+            Self::SegmentSize(n) => write!(f, "WAL segment size {n} is not supported"),
+            Self::Timeline(n) => write!(f, "impossible timeline {n}"),
+            Self::Sequence => f.write_str("impossible sequence number 0"),
+            Self::Padding => f.write_str("non-zero bytes after the fields"),
+            Self::BadAnchor(a) => write!(
+                f,
+                "impossible checkpoint: redo LSN {}, end {}, checksum {:#010x}",
+                a.redo, a.end, a.crc
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CopyError {}
+
+impl SqlError for CopyError {
+    fn sqlstate(&self) -> SqlState {
+        if self.is_unsupported() {
+            SqlState::FEATURE_NOT_SUPPORTED
+        } else {
+            SqlState::DATA_CORRUPTED
+        }
+    }
+
+    fn hint(&self) -> Option<&str> {
+        Some(if self.is_unsupported() {
+            "open the database with the Columnite version that wrote it, or a newer one"
+        } else {
+            "restore the database from a backup; do not delete manifest or WAL files"
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const SMALL: Geometry = match Geometry::new(128 << 10) {
+        Some(g) => g,
+        None => unreachable!(),
+    };
+    /// Start of segment 1 with [`SMALL`] segments.
+    const START: u64 = (128 << 10) - 4096;
+
+    fn sample() -> Manifest {
+        Manifest {
+            log: LogId {
+                cluster_id: [0x5A; 16],
+                timeline: 1,
+                geometry: SMALL,
+            },
+            sequence: 2,
+            anchor: Anchor {
+                redo: Lsn::new(START + 8),
+                end: Lsn::new(START + 800),
+                crc: 0x1234_5678,
+            },
+        }
+    }
+
+    /// The sample with the bytes at `at` replaced and both checksums right.
+    fn sealed(at: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut b = sample().encode();
+        b[at..at + bytes.len()].copy_from_slice(bytes);
+        seal(&mut b);
+        b
+    }
+
+    /// The layout of `docs/format/manifest.md`, written down again by hand,
+    /// with its test vector.
+    #[test]
+    fn layout() {
+        let b = sample().encode();
+        assert_eq!(b.len(), 4096);
+        let mut want = Vec::new();
+        want.extend_from_slice(b"CLMNMNFT");
+        want.extend_from_slice(&[1, 0, 0, 0, 0, 0x40, 0, 0]);
+        want.extend_from_slice(&[0x5A; 16]);
+        want.extend_from_slice(&b[32..36]);
+        want.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]);
+        for field in [2, 131_072, 1, 126_984, 127_776u64] {
+            want.extend_from_slice(&field.to_le_bytes());
+        }
+        want.resize(4092, 0);
+        assert_eq!(b[..4092], want);
+        assert_eq!(u32_at(&b, 32), crc32c(&b[..32]));
+        assert_eq!(u32_at(&b, 4092), crc32c(&b[..4092]));
+        assert_eq!(
+            (u32_at(&b, 32), u32_at(&b, 4092)),
+            (0x8B7B_F95C, 0xCFAF_D239)
+        );
+    }
+
+    #[test]
+    fn parity_names_the_file() {
+        let mut m = sample();
+        assert_eq!(m.file_name(), "MANIFEST.b");
+        m.sequence = 1;
+        assert_eq!(m.file_name(), "MANIFEST.a");
+        m.sequence = u64::MAX;
+        assert_eq!(m.file_name(), "MANIFEST.a");
+    }
+
+    #[test]
+    fn every_flipped_bit_is_noticed() {
+        let good = sample().encode();
+        assert_eq!(Manifest::decode(&good), Ok(sample()));
+        for bit in 0..8 * MANIFEST_SIZE {
+            let mut b = good.clone();
+            b[bit / 8] ^= 1 << (bit % 8);
+            // Damage is never taken for a copy that stops the opening.
+            assert!(!Manifest::decode(&b).unwrap_err().is_refused(), "bit {bit}");
+        }
+    }
+
+    /// What a crash can leave: the other copy decides.
+    #[test]
+    fn unusable_copies() {
+        let good = sample().encode();
+        for len in [0, 35, 36, 4095] {
+            let e = Manifest::decode(&good[..len]).unwrap_err();
+            assert_eq!(e, CopyError::WrongLength(len));
+            assert!(!e.is_refused());
+        }
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(Manifest::decode(&long), Err(CopyError::WrongLength(4097)));
+        assert_eq!(Manifest::decode(&[0; 4096]), Err(CopyError::BadMagic));
+        // Torn between two sectors.
+        let mut old = sample();
+        old.sequence = 4;
+        old.anchor.end = Lsn::new(START + 8000);
+        let mut torn = good;
+        torn[..512].copy_from_slice(&old.encode()[..512]);
+        let e = Manifest::decode(&torn).unwrap_err();
+        assert!(matches!(e, CopyError::Checksum { .. }), "{e}");
+    }
+
+    /// What no crash leaves: the database is not opened.
+    #[test]
+    fn refused_copies() {
+        let anchor = |redo: u64, end: u64, crc: u32| {
+            let mut m = sample();
+            m.anchor = Anchor {
+                redo: Lsn::new(redo),
+                end: Lsn::new(end),
+                crc,
+            };
+            (m.encode(), CopyError::BadAnchor(m.anchor), "XX001")
+        };
+        let cases = [
+            (sealed(8, &[2]), CopyError::UnknownFormat(2), "0A000"),
+            (sealed(8, &[0]), CopyError::UnknownFormat(0), "XX001"),
+            (sealed(12, &[1]), CopyError::PageSize(16385), "0A000"),
+            (sealed(48, &[1]), CopyError::SegmentSize(131_073), "0A000"),
+            (
+                sealed(52, &[1]),
+                CopyError::SegmentSize((1 << 32) + 131_072),
+                "0A000",
+            ),
+            (sealed(56, &[2]), CopyError::Timeline(2), "XX001"),
+            (sealed(56, &[0]), CopyError::Timeline(0), "XX001"),
+            (sealed(40, &[0]), CopyError::Sequence, "XX001"),
+            (sealed(80, &[1]), CopyError::Padding, "XX001"),
+            (sealed(4091, &[1]), CopyError::Padding, "XX001"),
+            // Equal positions are those of a new log only.
+            anchor(START, START, 1),
+            anchor(START + 8, START + 8, 0),
+            anchor(START + 8, START, 1),
+            anchor(START - 8, START + 8, 1),
+            anchor(START + 4, START + 800, 1),
+            anchor(0, START + 800, 1),
+            // In a segment that would end beyond the largest LSN.
+            anchor(START + 8, u64::MAX - 7, 1),
+        ];
+        for (bytes, error, code) in cases {
+            assert_eq!(Manifest::decode(&bytes), Err(error));
+            assert!(error.is_refused(), "{error}");
+            assert_eq!(error.sqlstate().as_str(), code, "{error}");
+        }
+    }
+
+    /// A newer format is recognised by the first 36 bytes, whatever its
+    /// length and the rest of it.
+    #[test]
+    fn a_newer_format_may_look_different() {
+        let mut b = sealed(8, &[9]);
+        let newer = Err(CopyError::UnknownFormat(9));
+        b[100] = 1; // not covered by this format's checksum any more
+        assert_eq!(Manifest::decode(&b), newer);
+        assert_eq!(Manifest::decode(&b[..36]), newer);
+        b.resize(8192, 7);
+        assert_eq!(Manifest::decode(&b), newer);
+    }
+
+    #[test]
+    fn texts_and_hints() {
+        let (stored, computed) = (1, 2);
+        for (e, text, version) in [
+            (CopyError::WrongLength(5), "5 bytes instead of 4096", false),
+            (CopyError::WrongLength(4097), "more than 4096 bytes", false),
+            (CopyError::BadMagic, "not a manifest", false),
+            (
+                CopyError::HeaderChecksum { stored, computed },
+                "header checksum mismatch: stored 0x00000001, computed 0x00000002",
+                false,
+            ),
+            (
+                CopyError::Checksum { stored, computed },
+                "checksum mismatch: stored 0x00000001",
+                false,
+            ),
+            (CopyError::UnknownFormat(2), "format 2", true),
+            (CopyError::PageSize(8192), "page size 8192", true),
+            (CopyError::SegmentSize(9), "segment size 9", true),
+            (CopyError::Timeline(3), "timeline 3", false),
+            (CopyError::Sequence, "sequence number 0", false),
+            (CopyError::Padding, "non-zero bytes", false),
+            (
+                CopyError::BadAnchor(sample().anchor),
+                "redo LSN 126984, end 127776, checksum 0x12345678",
+                false,
+            ),
+        ] {
+            assert!(e.to_string().contains(text), "{e}");
+            assert_eq!(e.hint().unwrap().contains("version"), version, "{e}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn round_trip(
+            cluster_id: [u8; 16],
+            sequence in 1u64..,
+            redo in 0u64..1 << 40,
+            len in 4u64..1 << 30,
+            crc: u32,
+            size in 32u32..=1 << 18,
+        ) {
+            let geometry = Geometry::new(size * 4096).unwrap();
+            let start = geometry.segment_start(1).unwrap().get();
+            let m = Manifest {
+                log: LogId { cluster_id, timeline: 1, geometry },
+                sequence,
+                anchor: Anchor {
+                    redo: geometry.normalize(Lsn::new(start + redo * 8)),
+                    end: geometry.normalize(Lsn::new(start + (redo + len) * 8)),
+                    crc,
+                },
+            };
+            prop_assert_eq!(Manifest::decode(&m.encode()), Ok(m));
+        }
+
+        /// Any bytes behind right checksums give a copy that encodes to the
+        /// same bytes, or an error.
+        #[test]
+        fn any_fields(fields in proptest::collection::vec(any::<u8>(), 72), rest: u8) {
+            let mut b = vec![0u8; MANIFEST_SIZE];
+            b[..8].copy_from_slice(&MAGIC);
+            b[8..80].copy_from_slice(&fields);
+            b[500] = rest & 1;
+            seal(&mut b);
+            if let Ok(m) = Manifest::decode(&b) {
+                prop_assert_eq!(m.encode(), b);
+            }
+        }
+    }
+}

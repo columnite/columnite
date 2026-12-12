@@ -2,7 +2,13 @@
 
 //! Table interface: row-id tree, hot and cold stores, indexes, freezer, recovery and checkpoints.
 //!
-//! Layer L1. This crate is a placeholder until its phase starts; see
-//! `docs/design/03-phase-plan.md`.
+//! Layer L1. Phase 1 fills it step by step
+//! (`docs/design/05-phase-1-decisions.md`, P1-A18 and the order of work).
+//!
+//! | Module | Contents |
+//! | --- | --- |
+//! | [`manifest`] | The format of the manifest's copies |
 
 #![forbid(unsafe_code)]
+
+pub mod manifest;

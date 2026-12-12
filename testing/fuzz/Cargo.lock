@@ -50,16 +50,72 @@ dependencies = [
 ]
 
 [[package]]
+name = "columnite-btree"
+version = "0.0.1"
+dependencies = [
+ "columnite-buffer",
+ "columnite-types",
+ "columnite-wal",
+]
+
+[[package]]
+name = "columnite-buffer"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "columnite-sys",
+]
+
+[[package]]
+name = "columnite-cold"
+version = "0.0.1"
+dependencies = [
+ "columnite-encoding",
+ "columnite-sys",
+ "columnite-types",
+]
+
+[[package]]
 name = "columnite-crc32c"
 version = "0.0.1"
+
+[[package]]
+name = "columnite-encoding"
+version = "0.0.1"
+dependencies = [
+ "columnite-types",
+]
 
 [[package]]
 name = "columnite-fuzz"
 version = "0.0.0"
 dependencies = [
  "columnite-base",
+ "columnite-storage",
  "columnite-wal",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "columnite-hot"
+version = "0.0.1"
+dependencies = [
+ "columnite-buffer",
+ "columnite-types",
+ "columnite-wal",
+]
+
+[[package]]
+name = "columnite-storage"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "columnite-btree",
+ "columnite-buffer",
+ "columnite-cold",
+ "columnite-hot",
+ "columnite-txn",
+ "columnite-wal",
 ]
 
 [[package]]
@@ -69,6 +125,21 @@ dependencies = [
  "columnite-base",
  "io-uring",
  "libc",
+]
+
+[[package]]
+name = "columnite-txn"
+version = "0.0.1"
+dependencies = [
+ "columnite-types",
+ "columnite-wal",
+]
+
+[[package]]
+name = "columnite-types"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
 ]
 
 [[package]]

@@ -18,6 +18,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 columnite-base = { path = "../../crates/base" }
+columnite-storage = { path = "../../crates/storage" }
 columnite-wal = { path = "../../crates/wal" }
 
 [[bin]]
@@ -30,6 +31,13 @@ bench = false
 [[bin]]
 name = "wal_scan"
 path = "fuzz_targets/wal_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
 test = false
 doc = false
 bench = false
