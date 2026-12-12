@@ -1,0 +1,941 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Creating and opening a log (P1-A17, Opening; `docs/format/wal.md`).
+//!
+//! [`Opening::start`] finds the end of the log, makes everything before it
+//! durable again and continues it with an open record. Redo then reads the
+//! log a second time with [`Opening::replay`].
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::ops::Range;
+
+use columnite_base::id::Lsn;
+use columnite_base::memory::{MemoryBudget, MemoryReservation};
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::{Disk, Env, FileId, SysError};
+
+use crate::buffer::{BLOCK, Batch, Group, LogBuffer, PIECE};
+use crate::error::WalError;
+use crate::files::{
+    clean, create_segment, failed, open_segment, path, read_segment, remove_segments, write_all,
+};
+use crate::record::Record;
+use crate::scan::{Anchor, LogEnd, LogError, LogScanner};
+use crate::segment::{FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER};
+use crate::u32_at;
+
+/// What a log needs to know from its database.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Identity of the log.
+    pub log: LogId,
+    /// Limit of the log buffer in bytes, 64 KiB to 1 GiB.
+    pub buffer_limit: u64,
+    /// Where the log reserves its memory.
+    pub budget: MemoryBudget,
+}
+
+/// The segments that exist, with the files that are open.
+pub(crate) type Segments = BTreeMap<u64, Option<FileId>>;
+
+/// Creates the log of a new database: segment 1. The directory `wal/` must
+/// exist and be durable.
+///
+/// Only to be called while the database has no manifest. What an interrupted
+/// creation left is removed first.
+///
+/// # Errors
+/// [`WalError::DiskFull`]; [`WalError::Stopped`] after an I/O error, or if
+/// there are segments that no creation can have left: they are somebody's
+/// log.
+pub async fn create<E: Env>(env: &E, log: &LogId) -> Result<(), WalError> {
+    let disk = env.disk();
+    let found = clean(disk).await?;
+    if let Some(&number) = found.iter().find(|&&n| n != FIRST_SEGMENT) {
+        return Err(failed("create", &path(number))(SysError::AlreadyExists));
+    }
+    remove_segments(disk, &found).await?;
+    let file = create_segment(disk, log, FIRST_SEGMENT).await?;
+    let closed = disk.close(file).await;
+    closed.map_err(failed("close", &path(FIRST_SEGMENT)))
+}
+
+/// Writes a batch piece by piece and fsyncs every segment it touches.
+///
+/// # Arguments
+/// * `file` - the open file of a segment. Asked before every operation, so
+///   that its error keeps the next one from starting.
+/// * `io` - buffer for the transfers, of [`PIECE`] bytes.
+pub(crate) async fn write_batch<D: Disk>(
+    disk: &D,
+    batch: &mut Batch,
+    file: &dyn Fn(u64) -> Result<FileId, WalError>,
+    io: &mut AlignedBuf,
+) -> Result<(), WalError> {
+    let mut touched: Vec<u64> = Vec::new();
+    while let Some(piece) = batch.next_piece() {
+        let (segment, offset) = (piece.segment, piece.offset);
+        let target = file(segment)?;
+        let mut buf = std::mem::replace(io, AlignedBuf::zeroed(0));
+        buf.set_len(piece.bytes.len());
+        buf.copy_from_slice(piece.bytes);
+        let (result, back) = write_all(disk, target, offset, buf).await;
+        *io = back;
+        result.map_err(failed("write", &path(segment)))?;
+        if touched.last() != Some(&segment) {
+            touched.push(segment);
+        }
+    }
+    for segment in touched {
+        let synced = disk.fsync(file(segment)?).await;
+        synced.map_err(failed("fsync", &path(segment)))?;
+    }
+    Ok(())
+}
+
+/// Closes every open file. Only for a log that is given up: errors have no
+/// consequence any more.
+pub(crate) async fn close_all<D: Disk>(disk: &D, segments: &mut Segments) {
+    for file in segments.values_mut().filter_map(Option::take) {
+        let _ = disk.close(file).await;
+    }
+}
+
+/// Start of the block that holds `lsn`.
+fn block_start(geometry: Geometry, lsn: Lsn) -> Lsn {
+    Lsn::new(lsn.get() - lsn.get() % geometry.data_len() % BLOCK as u64)
+}
+
+/// `lsn` if a block starts there, otherwise the end of its block.
+fn block_end(geometry: Geometry, lsn: Lsn) -> Lsn {
+    let start = block_start(geometry, lsn);
+    if start == lsn {
+        lsn
+    } else {
+        Lsn::new(start.get() + BLOCK as u64)
+    }
+}
+
+/// Length of a range of log that is in memory.
+#[allow(clippy::cast_possible_truncation)]
+const fn span(from: Lsn, to: Lsn) -> usize {
+    to.get().saturating_sub(from.get()) as usize
+}
+
+/// Verified bytes that opening will write again: whole blocks, from the
+/// highest durable claim (or the end of the checkpoint) to the end of the
+/// log, as far as it is known.
+struct Kept {
+    geometry: Geometry,
+    /// Position of `bytes[0]`.
+    from: Lsn,
+    bytes: Vec<u8>,
+}
+
+impl Kept {
+    /// Drops what lies before `from`'s block or after `until`'s.
+    ///
+    /// # Returns
+    /// The range that is needed and not here yet.
+    fn narrow(&mut self, from: Lsn, until: Lsn) -> Range<Lsn> {
+        let from = block_start(self.geometry, from);
+        let until = block_end(self.geometry, until).max(from);
+        self.bytes.truncate(span(self.from, until));
+        if from > self.from {
+            let gone = span(self.from, from).min(self.bytes.len());
+            self.bytes.drain(..gone);
+            self.from = from;
+        }
+        self.end()..until
+    }
+
+    fn end(&self) -> Lsn {
+        Lsn::new(self.from.get() + self.bytes.len() as u64)
+    }
+
+    /// The bytes from `from`, which is not before the first, to `to`.
+    fn slice(&self, from: Lsn, to: Lsn) -> &[u8] {
+        &self.bytes[span(self.from, from)..span(self.from, to)]
+    }
+}
+
+/// A log that was opened and cannot be appended to yet.
+pub struct Opening<E: Env> {
+    env: E,
+    config: Config,
+    redo: Lsn,
+    segments: Segments,
+    end: Lsn,
+    buffer: LogBuffer,
+}
+
+impl<E: Env> Opening<E> {
+    /// Opens a log: steps 1 to 7 of `docs/format/wal.md`.
+    ///
+    /// The log may have been opened before only if that log was closed, or
+    /// its process is gone with all its I/O. Must be awaited to the end.
+    ///
+    /// # Arguments
+    /// * `anchor` - the last checkpoint, from the newest manifest.
+    /// * `keep` - the redo LSN of the older manifest copy. Segments wholly
+    ///   below it are removed.
+    /// * `analysis` - called for every record of every complete group. It
+    ///   may only collect: if this function fails, nothing it saw counts.
+    ///
+    /// # Errors
+    /// [`WalError::Corrupt`]; [`WalError::DiskFull`] if the log needs
+    /// another segment for its open record; [`WalError::OutOfMemory`];
+    /// [`WalError::Stopped`] after an I/O error. The log can be opened again
+    /// after each of them.
+    pub async fn start(
+        env: E,
+        config: Config,
+        anchor: Anchor,
+        keep: Lsn,
+        analysis: &mut dyn FnMut(&Record<'_>),
+    ) -> Result<Self, WalError> {
+        let mut segments = Segments::new();
+        let opened = open(&env, &config, anchor, keep, analysis, &mut segments).await;
+        match opened {
+            Ok((end, buffer)) => Ok(Self {
+                env,
+                config,
+                redo: anchor.redo,
+                segments,
+                end,
+                buffer,
+            }),
+            Err(e) => {
+                close_all(env.disk(), &mut segments).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Where the log ended: no page can have a higher `page_lsn`.
+    pub const fn end(&self) -> Lsn {
+        self.end
+    }
+
+    /// Everything below this position is durable. It includes the open
+    /// record, so every page that redo changes may be written.
+    pub const fn durable(&self) -> Lsn {
+        self.buffer.durable()
+    }
+
+    /// Reads the log again from the redo LSN on.
+    ///
+    /// # Errors
+    /// [`WalError::OutOfMemory`].
+    pub fn replay(&self) -> Result<Replay<'_, E>, WalError> {
+        let log = self.config.log;
+        // The last record, which opening wrote, verifies all before it.
+        let Some(crc) = self.buffer.prev_crc() else {
+            return Err(WalError::Closed); // not reached: no batch in flight
+        };
+        let anchor = Anchor {
+            redo: self.redo,
+            end: self.durable(),
+            crc,
+        };
+        let fixed = log.geometry.segment_size() + PIECE;
+        let memory = self.config.budget.try_reserve(fixed);
+        Ok(Replay {
+            scanner: Some(LogScanner::new(log, anchor).map_err(WalError::Corrupt)?),
+            memory: memory.map_err(WalError::OutOfMemory)?,
+            fixed,
+            io: AlignedBuf::zeroed(PIECE),
+            segment: Vec::new(),
+            carried: Vec::new(),
+            opening: self,
+        })
+    }
+
+    /// Gives the log up, for example after a failed [`Opening::replay`].
+    /// It can be opened again afterwards.
+    pub async fn close(mut self) {
+        close_all(self.env.disk(), &mut self.segments).await;
+    }
+}
+
+/// Steps 1 to 7. The files it opens are in `segments`, also if it fails.
+///
+/// # Returns
+/// The end of the log, and the buffer that continues after the open record.
+async fn open<E: Env>(
+    env: &E,
+    config: &Config,
+    anchor: Anchor,
+    keep: Lsn,
+    analysis: &mut dyn FnMut(&Record<'_>),
+    segments: &mut Segments,
+) -> Result<(Lsn, LogBuffer), WalError> {
+    let (disk, log) = (env.disk(), &config.log);
+    let geometry = log.geometry;
+    let mut scanner = LogScanner::new(*log, anchor).map_err(WalError::Corrupt)?;
+    let first = scanner.next_segment();
+    for number in clean(disk).await? {
+        segments.insert(number, None);
+    }
+    let fixed = geometry.segment_size() + PIECE;
+    let mut memory = reserve(&config.budget, fixed)?;
+    let mut io = AlignedBuf::zeroed(PIECE);
+
+    // Steps 1 to 5: find the end.
+    let mut bytes = Vec::with_capacity(geometry.segment_size());
+    let mut kept = Kept {
+        geometry,
+        from: Lsn::ZERO,
+        bytes: Vec::new(),
+    };
+    while segments.range(scanner.next_segment()..).next().is_some() {
+        let number = scanner.next_segment();
+        let Some(slot) = segments.get_mut(&number) else {
+            return Err(WalError::Corrupt(LogError::MissingSegment(number)));
+        };
+        let file = open_segment(disk, number).await?;
+        *slot = Some(file);
+        read_segment(disk, file, log, number, &mut io, &mut bytes).await?;
+        let verdict = scanner.segment(number, &bytes, analysis);
+        verdict.map_err(WalError::Corrupt)?;
+        let from = scanner.progress().durable.max(anchor.end);
+        let missing = kept.narrow(from, scanner.keep_until());
+        let Some(start) = geometry.segment_start(number) else {
+            break; // not reached: the header was verified
+        };
+        let until = missing.end.min(Lsn::new(start.get() + geometry.data_len()));
+        let more = span(missing.start, until);
+        debug_assert!(more == 0 || missing.start >= start, "a gap in what is kept");
+        // What the scanner copied is at most this segment, and reserved
+        // only now.
+        let needed = fixed + kept.bytes.len() + more + scanner.held();
+        memory.try_resize(needed).map_err(WalError::OutOfMemory)?;
+        if more > 0 {
+            let at = SEGMENT_HEADER + span(start, missing.start);
+            kept.bytes.reserve_exact(more);
+            kept.bytes.extend_from_slice(&bytes[at..at + more]);
+        }
+    }
+    drop(bytes);
+    let end = scanner.finish().map_err(WalError::Corrupt)?;
+    kept.narrow(end.durable, end.end);
+
+    // Step 6: make it durable, whatever an earlier fsync said.
+    rewrite(disk, &kept, segments, &mut io).await?;
+
+    // Segments below `keep` go only now, because the log is known to be
+    // intact, but before the next step, which may need their space.
+    let oldest = geometry.locate(keep).0.min(first);
+    let old: Vec<u64> = segments.range(..oldest).map(|(&n, _)| n).collect();
+    remove_segments(disk, &old).await?;
+    segments.retain(|&n, _| n >= oldest);
+
+    // Step 7: continue with an open record.
+    let current = geometry.locate(end.end).0;
+    if let Entry::Vacant(missing) = segments.entry(current) {
+        missing.insert(Some(create_segment(disk, log, current).await?));
+    }
+    let buffer = write_open_record(env, log, end, &kept, segments, &mut io).await?;
+    Ok((end.end, buffer))
+}
+
+/// Writes the kept blocks to where they were read, and fsyncs every segment
+/// that was read.
+async fn rewrite<D: Disk>(
+    disk: &D,
+    kept: &Kept,
+    segments: &Segments,
+    io: &mut AlignedBuf,
+) -> Result<(), WalError> {
+    let mut at = kept.from;
+    while at < kept.end() {
+        let (segment, offset) = kept.geometry.locate(at);
+        let len = PIECE
+            .min(kept.geometry.segment_size() - offset)
+            .min(span(at, kept.end()));
+        let next = Lsn::new(at.get() + len as u64);
+        let mut buf = std::mem::replace(io, AlignedBuf::zeroed(0));
+        buf.set_len(len);
+        buf.copy_from_slice(kept.slice(at, next));
+        let file = open_file(segments, segment)?;
+        let (result, back) = write_all(disk, file, offset as u64, buf).await;
+        *io = back;
+        result.map_err(failed("write", &path(segment)))?;
+        at = next;
+    }
+    for (&number, file) in segments {
+        if let Some(file) = *file {
+            let synced = disk.fsync(file).await;
+            synced.map_err(failed("fsync", &path(number)))?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_open_record<E: Env>(
+    env: &E,
+    log: &LogId,
+    end: LogEnd,
+    kept: &Kept,
+    segments: &Segments,
+    io: &mut AlignedBuf,
+) -> Result<LogBuffer, WalError> {
+    let block = block_start(log.geometry, end.end);
+    let prefix = if block == end.end {
+        &[]
+    } else {
+        kept.slice(block, end.end)
+    };
+    let mut buffer = LogBuffer::resume(log, end.end, end.prev_crc, prefix);
+    buffer.place(Group::open(env.next_u64()));
+    if let Some(mut batch) = buffer.cut() {
+        let file = |number| open_file(segments, number);
+        write_batch(env.disk(), &mut batch, &file, io).await?;
+        buffer.complete(batch);
+    }
+    Ok(buffer)
+}
+
+fn open_file(segments: &Segments, number: u64) -> Result<FileId, WalError> {
+    let file = segments.get(&number).copied().flatten();
+    file.ok_or(WalError::Corrupt(LogError::MissingSegment(number)))
+}
+
+fn reserve(budget: &MemoryBudget, bytes: usize) -> Result<MemoryReservation, WalError> {
+    budget.try_reserve(bytes).map_err(WalError::OutOfMemory)
+}
+
+/// The second read of a log, segment by segment.
+pub struct Replay<'a, E: Env> {
+    opening: &'a Opening<E>,
+    /// `None` after the end.
+    scanner: Option<LogScanner>,
+    memory: MemoryReservation,
+    /// Bytes reserved besides the copies of records.
+    fixed: usize,
+    io: AlignedBuf,
+    segment: Vec<u8>,
+    /// Records of the segments before, whose group ended in this one.
+    carried: Vec<(Lsn, Vec<u8>)>,
+}
+
+impl<E: Env> Replay<'_, E> {
+    /// Reads the next segment.
+    ///
+    /// # Returns
+    /// The groups that end in it, possibly none; `None` after the last
+    /// segment. The caller must read to the end: only then is it certain
+    /// that this read saw the same log as the first.
+    ///
+    /// # Errors
+    /// [`WalError::Corrupt`] if the file now has other contents;
+    /// [`WalError::OutOfMemory`]; [`WalError::Stopped`] after an I/O error.
+    pub async fn next(&mut self) -> Result<Option<Groups<'_>>, WalError> {
+        let Some(scanner) = &mut self.scanner else {
+            return Ok(None);
+        };
+        let opening = self.opening;
+        let log = &opening.config.log;
+        let number = scanner.next_segment();
+        let start = log.geometry.segment_start(number);
+        let Some(start) = start.filter(|&start| start < opening.durable()) else {
+            let end = self.scanner.take().map(LogScanner::finish);
+            return end.transpose().map_err(WalError::Corrupt).map(|_| None);
+        };
+        let file = open_file(&opening.segments, number)?;
+        let (io, segment) = (&mut self.io, &mut self.segment);
+        read_segment(opening.env.disk(), file, log, number, io, segment).await?;
+        self.carried.clear();
+        let carried = &mut self.carried;
+        let before = scanner.held();
+        let verdict = scanner.segment(number, segment, &mut |record| {
+            if record.start() < start {
+                carried.push((record.start(), record.bytes().to_vec()));
+            }
+        });
+        verdict.map_err(WalError::Corrupt)?;
+        let resized = self.memory.try_resize(self.fixed + before + scanner.held());
+        resized.map_err(WalError::OutOfMemory)?;
+        Ok(Some(Groups {
+            geometry: log.geometry,
+            carried: &self.carried,
+            segment: &self.segment,
+            from: start.max(opening.redo),
+            end: scanner.progress().end,
+        }))
+    }
+}
+
+/// Complete groups, in the order of the log.
+pub struct Groups<'a> {
+    geometry: Geometry,
+    carried: &'a [(Lsn, Vec<u8>)],
+    segment: &'a [u8],
+    /// The records from here to `end` lie in the segment.
+    from: Lsn,
+    end: Lsn,
+}
+
+impl Groups<'_> {
+    /// The records. The last one of each group has `group_end` set.
+    pub fn records(&self) -> impl Iterator<Item = Record<'_>> {
+        let carried = self.carried.iter();
+        let carried = carried.map(|(at, bytes)| Record::from_decoded(bytes, *at));
+        let mut at = self.from;
+        let here = std::iter::from_fn(move || {
+            if at >= self.end {
+                return None;
+            }
+            let offset = self.geometry.locate(at).1;
+            let len = u32_at(self.segment, offset) as usize;
+            let record = Record::from_decoded(&self.segment[offset..offset + len], at);
+            at = self.geometry.normalize(record.end());
+            Some(record)
+        });
+        carried.chain(here.filter(|r| !r.is_filler()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::DIR;
+    use crate::record::{MAX_RECORD, RECORD_HEADER, RecordHeader};
+    use crate::segment::file_name;
+    use crate::testlog::{LOG, SMALL};
+    use columnite_base::memory::Limit;
+    use columnite_sys::rng::Rng;
+    use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::rc::Rc;
+
+    const HEADER: RecordHeader = RecordHeader {
+        rm: 9,
+        kind: 1,
+        ..RecordHeader::OPEN
+    };
+
+    fn config(limit: usize) -> Config {
+        Config {
+            log: LOG,
+            buffer_limit: 64 << 10,
+            budget: MemoryBudget::root("wal", Limit::Bytes(limit)),
+        }
+    }
+
+    fn new_env(seed: u64) -> SimEnv {
+        let env = SimEnv::new(seed, SimConfig::default());
+        run(&env, |e| async move {
+            e.disk().create_dir(DIR).await.unwrap();
+            e.disk().sync_dir("").await.unwrap();
+            create(&e, &LOG).await.unwrap();
+        });
+        env
+    }
+
+    fn run<F: Future<Output = T> + 'static, T: 'static>(
+        env: &SimEnv,
+        f: impl FnOnce(SimEnv) -> F,
+    ) -> T {
+        env.block_on(f(env.clone())).unwrap()
+    }
+
+    fn new_log() -> Anchor {
+        Anchor::new_log(SMALL.segment_start(1).unwrap())
+    }
+
+    /// The bodies of the records of resource manager 9, by group.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct Seen(Vec<Vec<Vec<u8>>>, Vec<Vec<u8>>);
+
+    impl Seen {
+        fn record(&mut self, r: &Record<'_>) {
+            if r.header().rm == 9 {
+                self.1.push(r.body().to_vec());
+                if r.header().group_end {
+                    self.0.push(std::mem::take(&mut self.1));
+                }
+            }
+        }
+    }
+
+    async fn start(e: &SimEnv, anchor: Anchor, keep: Lsn) -> (Opening<SimEnv>, Seen) {
+        let mut seen = Seen::default();
+        let mut visit = |r: &Record<'_>| seen.record(r);
+        let config = config(1 << 30);
+        let opened = Opening::start(e.clone(), config, anchor, keep, &mut visit).await;
+        (opened.unwrap(), seen)
+    }
+
+    async fn second_read(opening: &Opening<SimEnv>) -> Seen {
+        let mut seen = Seen::default();
+        let mut replay = opening.replay().unwrap();
+        while let Some(groups) = replay.next().await.unwrap() {
+            groups.records().for_each(|r| seen.record(&r));
+        }
+        assert!(replay.next().await.unwrap().is_none());
+        seen
+    }
+
+    fn group(bodies: &[Vec<u8>]) -> Group {
+        let mut group = Group::new(usize::MAX);
+        for body in bodies {
+            group.append(&HEADER, body).unwrap();
+        }
+        group
+    }
+
+    /// A writer without tasks: one batch, with the segments it needs.
+    async fn write(
+        e: &SimEnv,
+        opening: &mut Opening<SimEnv>,
+        groups: &[Vec<Vec<u8>>],
+    ) -> Result<(), WalError> {
+        for g in groups {
+            opening.buffer.place(group(g));
+        }
+        let last = SMALL.locate(opening.buffer.cut_end()).0;
+        for number in opening.segments.keys().max().unwrap() + 1..=last {
+            let file = create_segment(e.disk(), &LOG, number).await?;
+            opening.segments.insert(number, Some(file));
+        }
+        let mut batch = opening.buffer.cut().unwrap();
+        let mut io = AlignedBuf::zeroed(PIECE);
+        let segments = &opening.segments;
+        let file = |n| open_file(segments, n);
+        write_batch(e.disk(), &mut batch, &file, &mut io).await?;
+        opening.buffer.complete(batch);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_log_can_be_opened_again_and_again() {
+        let env = new_env(1);
+        let start_1 = SMALL.segment_start(1).unwrap();
+        for n in 0..5u64 {
+            run(&env, move |e| async move {
+                let (opening, seen) = start(&e, new_log(), start_1).await;
+                assert_eq!(opening.end().get(), start_1.get() + n * 4096);
+                assert_eq!(opening.durable().get(), opening.end().get() + 4096);
+                assert_eq!(seen, Seen::default());
+                assert_eq!(second_read(&opening).await, seen);
+                opening.close().await;
+            });
+            env.crash();
+        }
+    }
+
+    /// Rounds of writes that end in a crash or a kill at any I/O, also
+    /// during the opening. What was acknowledged or found once is found
+    /// again, in order and whole, by both reads.
+    #[test]
+    fn nothing_acknowledged_or_found_is_lost() {
+        let mut lengths = [0usize; 2];
+        for seed in 0..400 {
+            let env = new_env(seed);
+            // Everything placed, and how many groups must be found.
+            let state = Rc::new(RefCell::new((Vec::<Vec<Vec<u8>>>::new(), 0)));
+            for _ in 0..5 {
+                env.sim_disk().set_faults(DiskFaults {
+                    crash_after_io: Some(env.sim_disk().io_count() + 1 + env.below(60)),
+                    short_io_ppm: 100_000,
+                    torn_ppm: 300_000,
+                    fsync_error_ppm: 20_000,
+                    ..DiskFaults::default()
+                });
+                let shared = Rc::clone(&state);
+                run(&env, |e| async move {
+                    let mut seen = Seen::default();
+                    let keep = new_log().redo;
+                    let mut visit = |r: &Record<'_>| seen.record(r);
+                    let config = config(1 << 30);
+                    let opening =
+                        Opening::start(e.clone(), config, new_log(), keep, &mut visit).await;
+                    let mut opening = match opening {
+                        Ok(opening) => opening,
+                        Err(WalError::Stopped { .. }) => return,
+                        Err(e) => panic!("seed {seed}: {e}"),
+                    };
+                    let found = seen.0.len();
+                    {
+                        let (all, least) = &mut *shared.borrow_mut();
+                        assert!(found >= *least, "seed {seed}: {found} of {least}");
+                        assert!(seen.0 == all[..found], "seed {seed}");
+                        all.truncate(found);
+                        *least = found;
+                    }
+                    match opening.replay().unwrap().next().await {
+                        Err(WalError::Stopped { .. }) => return,
+                        Err(e) => panic!("seed {seed}: {e}"),
+                        Ok(_) => {}
+                    }
+                    for _ in 0..e.below(6) {
+                        let groups: Vec<Vec<Vec<u8>>> = (0..=e.below(3))
+                            .map(|_| {
+                                (0..=e.below(5))
+                                    .map(|_| {
+                                        let most = (MAX_RECORD - RECORD_HEADER) as u64;
+                                        let most =
+                                            [100, 5000, most][usize::try_from(e.below(3)).unwrap()];
+                                        let mut body =
+                                            vec![
+                                                0;
+                                                usize::try_from(e.below(most)).unwrap() / 8 * 8
+                                            ];
+                                        e.fill(&mut body);
+                                        body
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        shared.borrow_mut().0.extend_from_slice(&groups);
+                        if write(&e, &mut opening, &groups).await.is_err() {
+                            return;
+                        }
+                        let mut s = shared.borrow_mut();
+                        s.1 = s.0.len();
+                    }
+                });
+                if env.below(2) == 0 {
+                    env.crash();
+                } else {
+                    env.kill();
+                }
+            }
+            env.sim_disk().set_faults(DiskFaults::default());
+            let shared = Rc::clone(&state);
+            let found = run(&env, |e| async move {
+                let (opening, seen) = start(&e, new_log(), new_log().redo).await;
+                let (all, least) = shared.take();
+                let found = seen.0.len();
+                assert!(found >= least && seen.0 == all[..found], "seed {seed}");
+                assert!(second_read(&opening).await == seen, "seed {seed}");
+                (found, opening.segments.len())
+            });
+            lengths[0] = lengths[0].max(found.0);
+            lengths[1] = lengths[1].max(found.1);
+        }
+        assert!(lengths[0] > 15 && lengths[1] > 4, "{lengths:?}");
+    }
+
+    /// Three segments with one group each; the second group crosses.
+    async fn three_segments(e: &SimEnv) -> (Opening<SimEnv>, Vec<Vec<Vec<u8>>>) {
+        let (mut opening, _) = start(e, new_log(), new_log().redo).await;
+        let groups: Vec<Vec<Vec<u8>>> = vec![
+            vec![vec![1; 30_000]; 2],
+            vec![vec![2; 30_000]; 3],
+            vec![vec![3; 30_000]; 4],
+        ];
+        for g in &groups {
+            write(e, &mut opening, std::slice::from_ref(g))
+                .await
+                .unwrap();
+        }
+        assert_eq!(opening.segments.keys().max(), Some(&3));
+        (opening, groups)
+    }
+
+    #[test]
+    fn segments_below_the_older_checkpoint_are_removed() {
+        run(&new_env(1), |e| async move {
+            let (mut opening, _) = three_segments(&e).await;
+            let redo = opening.buffer.position();
+            let groups = [vec![vec![4; 40_000 / 8 * 8 - 10_000]]];
+            write(&e, &mut opening, &groups).await.unwrap();
+            opening.buffer.place(Group::checkpoint(&[7; 9]).unwrap());
+            let mut batch = opening.buffer.cut().unwrap();
+            let segments = &opening.segments;
+            let mut io = AlignedBuf::zeroed(PIECE);
+            let file = |n| open_file(segments, n);
+            write_batch(e.disk(), &mut batch, &file, &mut io)
+                .await
+                .unwrap();
+            let checkpoint = opening.buffer.complete(batch)[0];
+            opening.close().await;
+            let anchor = Anchor {
+                redo,
+                end: checkpoint.end,
+                crc: checkpoint.crc,
+            };
+            let first = SMALL.locate(redo).0;
+            assert!(first >= 3);
+            let keep = SMALL.segment_start(2).unwrap();
+            let (opening, seen) = start(&e, anchor, keep).await;
+            assert_eq!(seen.0, groups);
+            assert_eq!(second_read(&opening).await, seen);
+            let names = e.disk().list(DIR).await.unwrap();
+            assert_eq!(names[0], file_name(2));
+            assert_eq!(opening.segments.keys().min(), Some(&2));
+            opening.close().await;
+        });
+    }
+
+    #[test]
+    fn failures_leave_the_log_as_it_was() {
+        run(&new_env(2), |e| async move {
+            let (opening, groups) = three_segments(&e).await;
+            opening.close().await;
+            let keep = new_log().redo;
+            let attempt = async |limit: usize| {
+                let config = config(limit);
+                let budget = config.budget.clone();
+                let result = Opening::start(e.clone(), config, new_log(), keep, &mut |_| {}).await;
+                assert_eq!(budget.used(), 0);
+                result.err()
+            };
+            // Not even the fixed part, then not the kept bytes.
+            for limit in [1 << 20, SMALL.segment_size() + PIECE] {
+                let error = attempt(limit).await;
+                assert!(matches!(error, Some(WalError::OutOfMemory(_))), "{error:?}");
+            }
+            let hidden = format!("{DIR}/hidden");
+            e.disk().rename(&path(2), &hidden).await.unwrap();
+            let missing = WalError::Corrupt(LogError::MissingSegment(2));
+            assert_eq!(attempt(1 << 30).await, Some(missing));
+            e.disk()
+                .rename(&path(1), &format!("{DIR}/first"))
+                .await
+                .unwrap();
+            let missing = WalError::Corrupt(LogError::MissingSegment(1));
+            assert_eq!(attempt(1 << 30).await, Some(missing));
+            e.disk().rename(&hidden, &path(2)).await.unwrap();
+            e.disk()
+                .rename(&format!("{DIR}/first"), &path(1))
+                .await
+                .unwrap();
+            let bad = Anchor {
+                crc: 1,
+                ..new_log()
+            };
+            let result = Opening::start(e.clone(), config(1 << 30), bad, keep, &mut |_| {}).await;
+            let error = WalError::Corrupt(LogError::BadAnchor(bad));
+            assert_eq!(result.err(), Some(error));
+            let (opening, seen) = start(&e, new_log(), keep).await;
+            assert_eq!(seen.0, groups);
+            // Not enough memory for the second read.
+            opening.config.budget.set_limit(Limit::Bytes(1000));
+            assert!(matches!(opening.replay(), Err(WalError::OutOfMemory(_))));
+        });
+    }
+
+    /// The log ends exactly where a segment ends, and there is no room for
+    /// the next one. Once there is, the log opens.
+    #[test]
+    fn opening_needs_a_segment_on_a_full_disk() {
+        let env = new_env(3);
+        run(&env, |e| async move {
+            let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+            let room = SMALL.segment_size() - SMALL.locate(opening.buffer.position()).1;
+            let last = room - 3 * MAX_RECORD - RECORD_HEADER;
+            let bodies: Vec<Vec<u8>> = [MAX_RECORD - RECORD_HEADER; 3]
+                .into_iter()
+                .chain([last])
+                .map(|n| vec![5; n])
+                .collect();
+            opening.buffer.place(group(&bodies));
+            let mut batch = opening.buffer.cut().unwrap();
+            let segments = &opening.segments;
+            let file = |n| open_file(segments, n);
+            let mut io = AlignedBuf::zeroed(PIECE);
+            write_batch(e.disk(), &mut batch, &file, &mut io)
+                .await
+                .unwrap();
+            opening.buffer.complete(batch);
+            assert_eq!(opening.durable(), SMALL.segment_start(2).unwrap());
+            opening.close().await;
+            let full = DiskFaults {
+                capacity: Some(SMALL.segment_size() as u64),
+                ..DiskFaults::default()
+            };
+            e.sim_disk().set_faults(full);
+            let keep = new_log().redo;
+            let mut ignore = |_: &Record<'_>| {};
+            let result =
+                Opening::start(e.clone(), config(1 << 30), new_log(), keep, &mut ignore).await;
+            assert_eq!(result.err(), Some(WalError::DiskFull));
+            e.sim_disk().set_faults(DiskFaults::default());
+            let (opening, seen) = start(&e, new_log(), keep).await;
+            assert_eq!(seen.0, [bodies]);
+            assert_eq!(opening.end(), SMALL.segment_start(2).unwrap());
+            assert_eq!(second_read(&opening).await, seen);
+        });
+    }
+
+    #[test]
+    fn creation_does_not_touch_an_existing_log() {
+        run(&new_env(4), |e| async move {
+            // What an interrupted creation left is replaced.
+            create(&e, &LOG).await.unwrap();
+            let (opening, _) = three_segments(&e).await;
+            opening.close().await;
+            let error = failed("create", &path(2))(SysError::AlreadyExists);
+            assert_eq!(create(&e, &LOG).await, Err(error));
+            assert_eq!(e.disk().list(DIR).await.unwrap().len(), 3);
+        });
+    }
+
+    #[test]
+    fn the_second_read_must_see_the_same_log() {
+        run(&new_env(5), |e| async move {
+            let (opening, _) = three_segments(&e).await;
+            opening.close().await;
+            let (opening, _) = start(&e, new_log(), new_log().redo).await;
+            assert!(e.sim_disk().corrupt(&path(2), 50_000, 3));
+            let mut replay = opening.replay().unwrap();
+            // At the latest the end of the read reports it.
+            let error = loop {
+                match replay.next().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("the damage was not noticed"),
+                    Err(e) => break e,
+                }
+            };
+            assert!(matches!(error, WalError::Corrupt(_)), "{error:?}");
+        });
+    }
+
+    /// The same open record twice could make what an interrupted opening
+    /// left look like the continuation of the next one.
+    #[test]
+    fn every_open_record_is_different() {
+        run(&new_env(6), |e| async move {
+            let mut nonces = Vec::new();
+            for _ in 0..3 {
+                let (opening, _) = start(&e, new_log(), new_log().redo).await;
+                let mut replay = opening.replay().unwrap();
+                nonces.clear();
+                while let Some(groups) = replay.next().await.unwrap() {
+                    let open = groups.records().filter(Record::is_open);
+                    nonces.extend(open.map(|r| r.body().to_vec()));
+                }
+                drop(replay);
+                opening.close().await;
+            }
+            assert_eq!(nonces.len(), 3);
+            nonces.sort();
+            nonces.dedup();
+            assert_eq!(nonces.len(), 3);
+        });
+    }
+
+    /// The last batch is kept in memory, and the budget knows it.
+    #[test]
+    fn kept_bytes_are_reserved() {
+        run(&new_env(7), |e| async move {
+            let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+            let groups = [vec![vec![1; 30_000]; 2]];
+            write(&e, &mut opening, &groups).await.unwrap();
+            opening.close().await;
+            let config = config(1 << 30);
+            let budget = config.budget.clone();
+            let keep = new_log().redo;
+            let opened = Opening::start(e, config, new_log(), keep, &mut |_| {}).await;
+            assert!(opened.is_ok());
+            let fixed = SMALL.segment_size() + PIECE;
+            assert!(budget.peak() >= fixed + 60_000, "{}", budget.peak());
+            assert_eq!(budget.used(), 0);
+        });
+    }
+}

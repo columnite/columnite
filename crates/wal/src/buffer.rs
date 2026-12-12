@@ -65,6 +65,15 @@ impl Group {
         Ok(group)
     }
 
+    /// The group of the open record, with which every opening continues the
+    /// log. The nonce makes it differ from those of earlier openings.
+    pub(crate) fn open(nonce: u64) -> Self {
+        let mut group = Self::new(RECORD_HEADER + 8);
+        let pushed = group.push(&RecordHeader::OPEN, &nonce.to_le_bytes());
+        debug_assert!(pushed.is_ok(), "the open record follows the format");
+        group
+    }
+
     /// Adds a record.
     ///
     /// # Arguments
@@ -138,6 +147,9 @@ pub(crate) struct LogBuffer {
     /// Position of the next record; normal, and `start` + `bytes.len()`.
     at: Lsn,
     bytes: Vec<u8>,
+    /// Bytes at the front that are durable already: they share the first
+    /// block with the first record. Not 0 only before the first cut.
+    prefix: usize,
     /// Everything below is durable.
     durable: Lsn,
     /// Checksum of the last record before `start`. Not known while a batch
@@ -158,23 +170,43 @@ impl LogBuffer {
     /// If `at` is not the normal form of a block boundary, because the next
     /// batch would write durable bytes again, or lies in no possible segment.
     pub(crate) fn new(log: &LogId, at: Lsn, prev_crc: u32) -> Self {
+        Self::resume(log, at, prev_crc, &[])
+    }
+
+    /// Like [`LogBuffer::new`], for a log that ends within a block, because
+    /// the last batch of the run before was cut short.
+    ///
+    /// # Arguments
+    /// * `prefix` - the bytes from the start of the block to `at`, which the
+    ///   first batch writes again as they are.
+    ///
+    /// # Panics
+    /// Like [`LogBuffer::new`], for the position at which `prefix` starts.
+    pub(crate) fn resume(log: &LogId, at: Lsn, prev_crc: u32, prefix: &[u8]) -> Self {
         let (segment, offset) = log.geometry.locate(at);
         assert!(
             log.geometry.segment_start(segment).is_some()
                 && log.geometry.normalize(at) == at
-                && offset.is_multiple_of(BLOCK),
+                && offset % BLOCK == prefix.len(),
             "a batch cannot start at {at:?}"
         );
         Self {
             geometry: log.geometry,
             seed: Seed::new(log),
-            start: at,
+            start: Lsn::new(at.get() - prefix.len() as u64),
             at,
-            bytes: Vec::new(),
+            bytes: prefix.to_vec(),
+            prefix: prefix.len(),
             durable: at,
             prev_crc: Some(prev_crc),
             spare: Vec::new(),
         }
+    }
+
+    /// Checksum of the last durable record; `None` while a batch is in
+    /// flight.
+    pub(crate) const fn prev_crc(&self) -> Option<u32> {
+        self.prev_crc
     }
 
     /// Position of the next record.
@@ -238,7 +270,7 @@ impl LogBuffer {
     /// `None` if there is nothing to write, or a batch is in flight: the
     /// records of the next one claim that this one is durable.
     pub(crate) fn cut(&mut self) -> Option<Batch> {
-        if self.bytes.is_empty() {
+        if self.bytes.len() == self.prefix {
             return None;
         }
         let prev_crc = self.prev_crc.take()?;
@@ -255,7 +287,7 @@ impl LogBuffer {
             start,
             durable: self.durable,
             bytes,
-            stamped: 0,
+            stamped: std::mem::take(&mut self.prefix),
             taken: 0,
             prev_crc,
             checkpoints: Vec::new(),

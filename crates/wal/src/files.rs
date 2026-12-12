@@ -188,19 +188,9 @@ pub(crate) async fn clean<D: Disk>(disk: &D) -> Result<Vec<u64>, WalError> {
 }
 
 /// Opens an existing segment.
-///
-/// # Returns
-/// `None` if it does not exist.
-pub(crate) async fn open_segment<D: Disk>(
-    disk: &D,
-    number: u64,
-) -> Result<Option<FileId>, WalError> {
+pub(crate) async fn open_segment<D: Disk>(disk: &D, number: u64) -> Result<FileId, WalError> {
     let path = path(number);
-    match disk.open(&path).await {
-        Ok(file) => Ok(Some(file)),
-        Err(SysError::NotFound) => Ok(None),
-        Err(e) => Err(failed("open", &path)(e)),
-    }
+    disk.open(&path).await.map_err(failed("open", &path))
 }
 
 /// Reads a whole segment into `into`, replacing its contents.
@@ -302,7 +292,7 @@ mod tests {
     }
 
     async fn read(e: &SimEnv, number: u64) -> Result<Vec<u8>, WalError> {
-        let file = open_segment(e.disk(), number).await?.unwrap();
+        let file = open_segment(e.disk(), number).await?;
         let (mut io, mut bytes) = (AlignedBuf::zeroed(3 * BLOCK), vec![1; 9]);
         let result = read_segment(e.disk(), file, &LOG, number, &mut io, &mut bytes).await;
         e.disk().close(file).await.unwrap();
@@ -333,7 +323,8 @@ mod tests {
             run(&env, |e| async move {
                 assert_eq!(clean(e.disk()).await, Ok(vec![7]));
                 assert_eq!(read(&e, 7).await.unwrap(), fresh(7));
-                assert_eq!(open_segment(e.disk(), 8).await, Ok(None));
+                let missing = failed("open", &path(8))(SysError::NotFound);
+                assert_eq!(open_segment(e.disk(), 8).await, Err(missing));
             });
         }
     }

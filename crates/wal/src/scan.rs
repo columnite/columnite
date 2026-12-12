@@ -174,6 +174,11 @@ impl LogScanner {
         }
     }
 
+    /// Bytes that the scanner holds: the records of an incomplete group.
+    pub(crate) const fn held(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Reads one segment.
     ///
     /// # Arguments
