@@ -18,6 +18,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 columnite-base = { path = "../../crates/base" }
+columnite-btree = { path = "../../crates/btree" }
+columnite-buffer = { path = "../../crates/buffer" }
+columnite-hot = { path = "../../crates/hot" }
 columnite-storage = { path = "../../crates/storage" }
 columnite-wal = { path = "../../crates/wal" }
 
@@ -38,6 +41,13 @@ bench = false
 [[bin]]
 name = "manifest"
 path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pages"
+path = "fuzz_targets/pages.rs"
 test = false
 doc = false
 bench = false
