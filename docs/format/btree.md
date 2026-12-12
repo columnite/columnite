@@ -20,7 +20,7 @@ start of the heap.
 | Offset | Size | Field |
 | --- | --- | --- |
 | 32 | 8 | page ID of the right sibling; 0 in the last node of a level |
-| 40 | 2 | level; 0 in leaves and only there |
+| 40 | 2 | level; 0 in leaves and only there; at most 63 |
 | 42 | 2 | unused bytes inside the heap |
 | 44 | 4 | low fence: offset (2) and length (2) |
 | 48 | 4 | high fence: offset (2) and length (2) |

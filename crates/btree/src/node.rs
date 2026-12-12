@@ -29,6 +29,10 @@ pub const MAX_KEY: usize = 2040;
 /// The longest key and value together.
 pub const MAX_ENTRY: usize = 2048;
 
+/// The highest level. No tree gets there, because every node has two children
+/// at least.
+const MAX_LEVEL: u16 = 63;
+
 const SIBLING: usize = 32;
 const LEVEL: usize = 40;
 const GARBAGE: usize = 42;
@@ -95,6 +99,7 @@ impl<'a> Node<'a> {
         };
         let (count, heap) = (usize::from(page.count()), usize::from(page.free()));
         let valid = leaf == (page.u16_at(LEVEL) == 0)
+            && page.u16_at(LEVEL) <= MAX_LEVEL
             && SLOTS + 2 * count <= heap
             && heap <= END
             && usize::from(page.u16_at(GARBAGE)) <= END - heap;

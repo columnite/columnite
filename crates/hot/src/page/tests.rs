@@ -299,6 +299,19 @@ fn records_that_do_not_fit() {
     assert_eq!((page.base(), page.schema_version()), (first, 4));
 }
 
+/// The last array is padded, and the heap may not begin in the padding.
+#[test]
+fn a_heap_inside_the_padding() {
+    let twin = Twin::new(&[col(DataType::Int2, false)], 3);
+    let mut bytes = twin.0[0].clone();
+    // States at 72, the numbers at 80..86, the padding up to 88.
+    bytes[30..32].copy_from_slice(&86_u16.to_le_bytes());
+    // The sizes add up.
+    bytes[48..50].copy_from_slice(&(16_320_u16 - 86).to_le_bytes());
+    let page = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert!(page.problem().is_some());
+}
+
 #[test]
 fn bytes_of_the_format() {
     let columns = [col(DataType::Int4, false), col(DataType::Text, true)];

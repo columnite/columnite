@@ -442,6 +442,9 @@ impl<'a> HotPage<'a> {
         if !layout.columns.iter().enumerate().all(offsets) {
             return Some("the columns are not in their places");
         }
+        if layout.end > self.heap {
+            return Some("the variable values begin inside of the columns");
+        }
         if !Owner::from_raw(self.page.owner()).is_some_and(is_table) {
             return Some("it belongs to no table");
         }
