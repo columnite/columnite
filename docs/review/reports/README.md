@@ -105,7 +105,7 @@ off on 2026-12-12, knowing this.
 **S4 status of the reserved bytes (P1-A16):** both lenses approve with findings at `91cc9ec`, lens B
 was first reviewed by another model family (Gemini), and every finding is handled or has a step. The
 commit after `91cc9ec` changes wording in `page.md` and P1-A16, one code comment and tests; no
-reviewer has seen that diff. The maintainer's sign-off is pending.
+reviewer has seen that diff. The maintainer signed off on 2026-12-12, knowing this.
 
 ## Persistent formats: write-ahead log (`docs/format/wal.md`)
 
