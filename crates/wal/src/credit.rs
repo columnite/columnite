@@ -1811,7 +1811,12 @@ mod tests {
             blocks in 32u32..300,
             limit in prop_oneof![MIN_LIMIT..(400 << 10), Just(4u64 << 20), Just(MAX_LIMIT)],
             room in 0u64..9,
-            sizes in proptest::collection::vec(0usize..61_425, 1..6),
+            // The sizes are requested again and again until the log is full, so
+            // one of them has to write something.
+            sizes in proptest::collection::vec(0usize..61_425, 1..6).prop_filter(
+                "only requests too small for a record",
+                |s| s.iter().any(|&n| n >= RECORD_HEADER && n != CHECKPOINT_BYTES),
+            ),
             before in 0usize..26,
         ) {
             let mut m = S4Model::new(Geometry::new(blocks * 4096).unwrap(), limit, room);
