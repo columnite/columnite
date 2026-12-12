@@ -86,13 +86,14 @@ pub(crate) async fn write_batch<D: Disk>(
     let mut touched: Vec<u64> = Vec::new();
     while let Some(piece) = batch.next_piece() {
         let (segment, offset) = (piece.segment, piece.offset);
-        let target = file(segment)?;
         let mut buf = std::mem::replace(io, AlignedBuf::zeroed(0));
         buf.set_len(piece.bytes.len());
         buf.copy_from_slice(piece.bytes);
-        let (result, back) = write_all(disk, target, offset, buf).await;
+        let name = path(segment);
+        let target = || file(segment);
+        let (result, back) = write_all(disk, &target, &failed("write", &name), offset, buf).await;
         *io = back;
-        result.map_err(failed("write", &path(segment)))?;
+        result?;
         if touched.last() != Some(&segment) {
             touched.push(segment);
         }
@@ -405,9 +406,11 @@ async fn rewrite<D: Disk>(
         buf.set_len(len);
         buf.copy_from_slice(kept.slice(at, next));
         let file = open_file(segments, segment)?;
-        let (result, back) = write_all(disk, file, offset as u64, buf).await;
+        let name = path(segment);
+        let failed = failed("write", &name);
+        let (result, back) = write_all(disk, &|| Ok(file), &failed, offset as u64, buf).await;
         *io = back;
-        result.map_err(failed("write", &path(segment)))?;
+        result?;
         at = next;
     }
     for (&number, file) in segments {
@@ -1211,7 +1214,8 @@ mod tests {
             let file = open_file(&opening.segments, 1).unwrap();
             let (res, _) = write_all(
                 e.disk(),
-                file,
+                &|| Ok(file),
+                &failed("write", "f"),
                 offset as u64,
                 AlignedBuf::from_slice(&block),
             )

@@ -1350,11 +1350,26 @@ mod tests {
         disk: FaultDisk,
     }
 
+    type Probe = Rc<dyn Fn() -> bool>;
+
     #[derive(Clone)]
     struct FaultDisk {
         sim: SimEnv,
         fail_next_close: Rc<std::cell::Cell<bool>>,
         fail_sync_if_empty: Rc<std::cell::Cell<bool>>,
+        fail_sync: Rc<std::cell::Cell<bool>>,
+        stopped: Rc<RefCell<Option<Probe>>>,
+        late: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl FaultDisk {
+        /// Notes an operation that starts although the log has stopped.
+        fn note(&self, what: &'static str) {
+            let probe = self.stopped.borrow().clone();
+            if probe.is_some_and(|stopped| stopped()) {
+                self.late.borrow_mut().push(what);
+            }
+        }
     }
 
     impl FaultEnv {
@@ -1366,6 +1381,9 @@ mod tests {
                     sim,
                     fail_next_close: Rc::default(),
                     fail_sync_if_empty: Rc::default(),
+                    fail_sync: Rc::default(),
+                    stopped: Rc::default(),
+                    late: Rc::default(),
                 },
             }
         }
@@ -1433,9 +1451,11 @@ mod tests {
             offset: u64,
             buf: AlignedBuf,
         ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+            self.note("write");
             self.sim.disk().write_at(file, offset, buf).await
         }
         async fn fsync(&self, file: FileId) -> columnite_sys::Result<()> {
+            self.note("fsync");
             self.sim.disk().fsync(file).await
         }
         async fn set_len(&self, file: FileId, len: u64) -> columnite_sys::Result<()> {
@@ -1457,6 +1477,9 @@ mod tests {
             self.sim.disk().list(dir).await
         }
         async fn sync_dir(&self, dir: &str) -> columnite_sys::Result<()> {
+            if self.fail_sync.get() {
+                return Err(SysError::Io);
+            }
             if self.fail_sync_if_empty.get()
                 && dir == DIR
                 && self.sim.disk().list(DIR).await?.is_empty()
@@ -1751,5 +1774,64 @@ mod tests {
                 (0, 0)
             );
         });
+    }
+
+    /// once the log has stopped, because the segment
+    /// task could not sync the directory, the flusher must start no I/O, not
+    /// even the rest of a write that was short.
+    #[test]
+    fn s4_no_flusher_io_after_the_segment_task_failed() {
+        let (mut stops, mut late) = (0, Vec::new());
+        for seed in 0..200 {
+            let fenv = FaultEnv::new(seed);
+            let sim = fenv.sim.clone();
+            let stopped = sim
+                .block_on(async move {
+                    let mut ignore = |_: &Record<'_>| {};
+                    let opening = Opening::start(
+                        fenv.clone(),
+                        config(1 << 30),
+                        new_log(),
+                        new_log().redo,
+                        &mut ignore,
+                    );
+                    let wal = opening.await.unwrap().into_wal();
+                    fenv.sleep(Duration::from_millis(50)).await;
+                    let probe = wal.clone();
+                    *fenv.disk.stopped.borrow_mut() =
+                        Some(Rc::new(move || probe.with(|s| s.error.is_some())));
+                    fenv.disk.fail_sync.set(true);
+                    fenv.sim.sim_disk().set_faults(DiskFaults {
+                        short_io_ppm: 1_000_000,
+                        ..DiskFaults::default()
+                    });
+                    for _ in 0..40 {
+                        let len = HEADER.record_len(29_000).unwrap();
+                        let Ok(credit) = wal.credit(len).await else {
+                            break;
+                        };
+                        let Ok(mut group) = wal.begin(credit) else {
+                            break;
+                        };
+                        group.append(&HEADER, &vec![7; 29_000]).unwrap();
+                        group.finish();
+                    }
+                    let stopped = wal.close().await.is_err();
+                    *fenv.disk.stopped.borrow_mut() = None;
+                    (stopped, fenv.disk.late.take())
+                })
+                .unwrap();
+            stops += usize::from(stopped.0);
+            if !stopped.1.is_empty() {
+                late.push((seed, stopped.1));
+            }
+        }
+        assert!(stops > 100, "{stops}");
+        assert!(
+            late.is_empty(),
+            "{} of {stops} runs wrote after the stop, first {:?}",
+            late.len(),
+            late[0]
+        );
     }
 }

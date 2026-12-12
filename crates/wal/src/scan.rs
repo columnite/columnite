@@ -1553,4 +1553,118 @@ mod tests {
             kept.peak
         );
     }
+
+    /// A crash leaves an intact record of the run before exactly where the
+    /// log continues after a new open record. Only its link shows that it
+    /// does not belong there.
+    #[test]
+    fn a_stale_record_after_the_open_record() {
+        let mut old = TestLog::new();
+        old.open(1);
+        let next = old.flush();
+        old.group(&[b"of the run before"]);
+        old.flush();
+        let mut log = TestLog::new();
+        log.open(2);
+        assert_eq!(log.flush(), next);
+        let offset = SMALL.locate(next).1;
+        log.write(next.get(), &old.file(0)[offset..offset + 4096]);
+        let mut seen = 0;
+        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+        s.segment(1, log.file(0), &mut |_| seen += 1).unwrap();
+        assert_eq!(seen, 1);
+        assert_eq!(s.finish().unwrap().end, next);
+    }
+
+    /// The complete groups of an undamaged log, read by the tables of
+    /// `docs/format/wal.md` alone: start, resource manager and body of each
+    /// record.
+    fn s4_by_the_specification(log: &TestLog) -> Vec<Vec<(u64, u8, Vec<u8>)>> {
+        let (mut groups, mut open) = (Vec::new(), Vec::new());
+        for index in 0..log.segments() {
+            let file = log.file(index);
+            let mut offset = 4096;
+            while file.len() - offset >= 32 {
+                let len = u32::from_le_bytes(file[offset..offset + 4].try_into().unwrap()) as usize;
+                if len == 0 {
+                    return groups;
+                }
+                let (rm, kind, flags) = (file[offset + 16], file[offset + 17], file[offset + 18]);
+                if (rm, kind) != (0, 0) {
+                    let at = (index as u64 + 1) * DATA + offset as u64 - 4096;
+                    open.push((at, rm, file[offset + 24..offset + len].to_vec()));
+                    if flags & 1 == 1 {
+                        groups.push(std::mem::take(&mut open));
+                    }
+                }
+                offset += len;
+            }
+        }
+        groups
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        /// groups over up to a dozen segments,
+        /// with segments that end 0 to 24 bytes after a record, where bytes
+        /// of an earlier run lie. The first read, the copies for the second
+        /// one and their sizes must follow from the specification.
+        #[test]
+        fn s4_long_groups_are_copied_exactly(
+            groups in proptest::collection::vec(
+                proptest::collection::vec((0usize..=4093, 0u64..6), 1..50), 1..5),
+            stale in any::<u8>(),
+        ) {
+            let mut log = TestLog::new();
+            log.open(1);
+            log.flush();
+            for group in &groups {
+                for (k, &(words, left)) in group.iter().enumerate() {
+                    // Now and then a record ends just before the segment does.
+                    let at = log.position();
+                    let room = SMALL.segment_size() - SMALL.locate(at).1;
+                    let fitted = room.checked_sub(usize::try_from(left * 8).unwrap());
+                    let fitted = fitted.filter(|n| left < 4 && (24..=MAX_RECORD).contains(n));
+                    let len = fitted.map_or(words * 8, |n| n - RECORD_HEADER);
+                    let mut r = rec(&vec![k.to_le_bytes()[0]; len], k + 1 == group.len());
+                    if r.len() > room {
+                        let mut filler = Vec::new();
+                        append_filler(room, &mut filler);
+                        log.raw(filler, None);
+                    }
+                    log.raw(std::mem::take(&mut r), None);
+                    let end = log.position();
+                    if SMALL.locate(end).1 == SEGMENT_HEADER && fitted.is_some() && left > 0 {
+                        let bytes = vec![stale; usize::try_from(left * 8).unwrap()];
+                        log.write(end.get() - left * 8, &bytes);
+                    }
+                }
+            }
+            log.flush();
+            let want = s4_by_the_specification(&log);
+            prop_assert_eq!(want.len(), groups.len() + 1);
+
+            let seen = |r: &Record<'_>| (r.start().get(), r.header().rm, r.body().to_vec());
+            let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+            let (mut first, mut read) = (Vec::new(), 0);
+            for index in 0..log.segments() {
+                let number = index as u64 + 1;
+                let before = first.len();
+                s.read(number, log.file(index), &mut |r| first.push(seen(r))).unwrap();
+                // What came from the segments before, and no more.
+                let start = number * DATA;
+                let crossed: Vec<_> = s.crossed().iter().flat_map(Piece::records).map(|r| seen(&r)).collect();
+                let wanted: Vec<_> = first[before..].iter().filter(|r| r.0 < start).cloned().collect();
+                prop_assert_eq!(crossed, wanted);
+                let size = s.held() + s.pending();
+                s.carry(log.file(index));
+                prop_assert_eq!((s.held(), s.pending()), (size, 0));
+                read = first.len();
+            }
+            prop_assert_eq!(read, first.len());
+            prop_assert_eq!(first, want.concat());
+            prop_assert_eq!(s.finish().unwrap().end, log.position());
+        }
+    }
 }

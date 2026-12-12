@@ -29,7 +29,7 @@ fn tmp_path(number: u64) -> String {
 }
 
 /// Names the operation and the file of an I/O error, which stops the log.
-pub(crate) fn failed(operation: &'static str, file: &str) -> impl FnOnce(SysError) -> WalError {
+pub(crate) fn failed(operation: &'static str, file: &str) -> impl Fn(SysError) -> WalError {
     move |cause| WalError::Stopped {
         operation,
         file: file.to_owned(),
@@ -54,21 +54,31 @@ fn whole_blocks(n: usize, stalled: &mut bool) -> Result<usize, SysError> {
 
 /// Writes all of `buf`, whole blocks, at `offset`.
 ///
+/// # Arguments
+/// * `file` - asked before every operation, also before the rest of a short
+///   write, so that its error keeps the next one from starting.
+/// * `failed` - makes the error of a failed operation.
+///
 /// # Returns
 /// The buffer, with unspecified contents and length, to be used again.
 pub(crate) async fn write_all<D: Disk>(
     disk: &D,
-    file: FileId,
+    file: &dyn Fn() -> Result<FileId, WalError>,
+    failed: &dyn Fn(SysError) -> WalError,
     mut offset: u64,
     mut buf: AlignedBuf,
-) -> (Result<(), SysError>, AlignedBuf) {
+) -> (Result<(), WalError>, AlignedBuf) {
     let mut stalled = false;
     while !buf.is_empty() {
+        let file = match file() {
+            Ok(file) => file,
+            Err(e) => return (Err(e), buf),
+        };
         let (result, back) = disk.write_at(file, offset, buf).await;
         buf = back;
         let done = match result.and_then(|n| whole_blocks(n, &mut stalled)) {
             Ok(done) => done,
-            Err(e) => return (Err(e), buf),
+            Err(e) => return (Err(failed(e)), buf),
         };
         let left = buf.len() - done;
         buf.copy_within(done.., 0);
@@ -146,8 +156,9 @@ async fn fill<D: Disk>(
     while offset < size {
         let len = buf.capacity().min(size - offset);
         buf.set_len(len);
-        let (result, back) = write_all(disk, file, offset as u64, buf).await;
-        result.map_err(failed("write"))?;
+        let (result, back) =
+            write_all(disk, &|| Ok(file), &failed("write"), offset as u64, buf).await;
+        result?;
         buf = back;
         if offset == 0 {
             // A short write moves the header; everything else is zero.
@@ -474,13 +485,27 @@ mod tests {
             d.set_len(file, 8192).await.unwrap();
             assert_eq!(read(&e, 1).await, corrupt(SegmentError::BadMagic));
             let mut header = fresh(1)[..BLOCK].to_vec();
-            let (r, _) = write_all(d, file, 0, AlignedBuf::from_slice(&header)).await;
+            let (r, _) = write_all(
+                d,
+                &|| Ok(file),
+                &failed("write", "f"),
+                0,
+                AlignedBuf::from_slice(&header),
+            )
+            .await;
             r.unwrap();
             assert_eq!(read(&e, 1).await, corrupt(SegmentError::WrongLength(8192)));
             header[8] = 2;
             let crc = columnite_base::crc32c::crc32c(&header[..56]);
             header[56..60].copy_from_slice(&crc.to_le_bytes());
-            let (r, _) = write_all(d, file, 0, AlignedBuf::from_slice(&header)).await;
+            let (r, _) = write_all(
+                d,
+                &|| Ok(file),
+                &failed("write", "f"),
+                0,
+                AlignedBuf::from_slice(&header),
+            )
+            .await;
             r.unwrap();
             assert_eq!(read(&e, 1).await, corrupt(SegmentError::UnknownFormat(2)));
         });

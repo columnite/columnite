@@ -124,6 +124,8 @@ struct BugDisk {
 struct Written {
     open: BTreeMap<FileId, String>,
     files: BTreeMap<String, Vec<u8>>,
+    /// Number of writes to segments that were there already.
+    writes: u64,
 }
 
 impl Written {
@@ -132,6 +134,7 @@ impl Written {
         let Some(contents) = path.and_then(|p| self.files.get_mut(p)) else {
             return;
         };
+        self.writes += u64::from(path.is_some_and(|p| p.contains(".wal")));
         let (from, to) = (index(offset), index(offset) + bytes.len());
         if contents.len() < to {
             contents.resize(to, 0);
@@ -569,14 +572,17 @@ impl World {
         };
         let mut first = Reader::default();
         let mut visit = |r: &Record<'_>| first.record(geometry, r);
+        let writes = || self.env.disk.written.borrow().writes;
+        let before = writes();
         let opened = Opening::start(self.env.clone(), config, anchor, keep, &mut visit).await;
         let opening = match opened {
             Ok(opening) => opening,
             Err(WalError::Stopped { .. } | WalError::DiskFull) if may_fail => {
                 self.count(|c| c.not_opened += 1);
-                // It may have cut the log at the damage and begun to write
-                // there: a loss that could not be noticed has happened now.
-                if verdict.first.is_some() && !verdict.header && !verdict.proof {
+                // If it has begun to write, it has cut the log at the damage:
+                // a loss that could not be noticed has happened now.
+                let cut = writes() > before;
+                if cut && verdict.first.is_some() && !verdict.header && !verdict.proof {
                     let m = &mut *self.model.borrow_mut();
                     m.durable = m.durable.min(verdict.end);
                     m.silent_loss = true;
