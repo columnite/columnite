@@ -71,8 +71,9 @@ const ENTRIES: u32 = 256;
 /// Largest single transfer: 1 GiB, keeping lengths in `u32` and aligned.
 const MAX_IO: usize = 1 << 30;
 
-/// Pause between two attempts to lock the data directory.
-const LOCK_RETRY: Duration = Duration::from_millis(50);
+/// Pause between two attempts to lock the data directory. Short in tests,
+/// which must notice a lock that comes a little too early.
+const LOCK_RETRY: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 50 });
 
 /// How long a locked data directory is waited for. The kernel releases the
 /// lock of a killed process only after its last write (P1-A18), and whoever
@@ -148,7 +149,7 @@ fn lock(dir: &Fd, wait: Duration) -> std::io::Result<()> {
                 ));
             }
             Some(libc::EINTR) => {}
-            Some(libc::EBADF | libc::ENOLCK | libc::EOPNOTSUPP) => {
+            Some(libc::EBADF | libc::EOPNOTSUPP) => {
                 return Err(Error::new(
                     ErrorKind::Unsupported,
                     "the file system cannot lock a directory; use a local one",
@@ -533,8 +534,16 @@ impl UringRuntime {
     /// any other on this machine. The lock is released when the runtime is
     /// dropped. If the process is killed, the kernel releases it after the
     /// last write that was in flight. A lock that is held is waited for, for
-    /// up to ten seconds, which blocks the thread. A child process must not
-    /// be forked without `exec`: it would keep the lock.
+    /// up to ten seconds, which blocks the thread.
+    ///
+    /// The lock is kept until the process ends in these cases, all of them
+    /// errors: the ring failed so that its requests could not be waited for
+    /// (the process must then exit before the directory is opened again);
+    /// the runtime was dropped by a [`Waker`], which must not touch the
+    /// runtime; a child was forked without `exec`.
+    ///
+    /// Every user who may open the directory can lock it and so keep the
+    /// server from starting. Its mode should be 0700.
     ///
     /// # Errors
     /// A [`SetupError`] explaining why `io_uring` or the directory is

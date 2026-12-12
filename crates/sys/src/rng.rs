@@ -154,6 +154,17 @@ mod tests {
     }
 
     #[test]
+    fn every_bit_is_in_the_state() {
+        for bit in 0..256 {
+            let mut bytes = [0; 32];
+            bytes[bit / 8] = 1 << (bit % 8);
+            let mut want = [0; 4];
+            want[bit / 64] = 1 << (bit % 64);
+            assert_eq!(Xoshiro256::from_bytes(&bytes).s.get(), want, "bit {bit}");
+        }
+    }
+
+    #[test]
     fn splitmix_reference_values() {
         // Reference output of SplitMix64 for seed 1234567 (from the
         // published C implementation).

@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Measures that the lock of the data directory outlives the writes of a
-# killed process (P1-A18): runs one test on a volume whose device writes
+# killed process (P1-A18): runs two tests on a volume whose device writes
 # 1 MB/s. Usage: sh docker/lock-test.sh
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 image=columnite-dev:latest
 target=${COLUMNITE_TARGET_VOLUME:-columnite-target}
-test=uring::tests::the_lock_outlives_a_delayed_write
+tests=uring::tests::the_lock_outlives
 
 # Builds at full speed first.
 sh "$root/docker/test.sh" cargo test --locked -p columnite-sys --lib --no-run
@@ -31,5 +31,5 @@ exec docker run --rm \
   -v columnite-cargo-registry:/usr/local/cargo/registry \
   -v /data \
   -e COLUMNITE_TEST_DIR=/data \
-  "$image" sh -c "cargo test --locked -p columnite-sys --lib -- --ignored --exact --nocapture $test |
-    tee /data/log && grep -q 'test result: ok. 1 passed' /data/log"
+  "$image" sh -c "cargo test --locked -p columnite-sys --lib -- --ignored --nocapture --test-threads 1 $tests |
+    tee /data/log && grep -q 'test result: ok. 2 passed' /data/log"

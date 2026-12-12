@@ -221,8 +221,9 @@ pub(crate) struct Ring {
     /// queued by the next poll, blocking wait or drain.
     cancels: Vec<u64>,
     /// The locked data directory, unlocked once the ring has drained. If it
-    /// cannot drain, the kernel keeps the lock until the last request is
-    /// done, because the directory is registered in the ring.
+    /// cannot drain, the lock stays: the kernel keeps it until the last
+    /// request is done, because the directory is registered in the ring, and
+    /// a leaked slot of a request for a name keeps it until the process ends.
     locked: Option<Rc<Fd>>,
 }
 
@@ -252,6 +253,12 @@ impl Ring {
     #[cfg(test)]
     pub(crate) fn forget_lock(&mut self) -> Option<Rc<Fd>> {
         self.locked.take()
+    }
+
+    /// The ring's descriptor, for tests that break it.
+    #[cfg(test)]
+    pub(crate) fn uring_fd(&self) -> i32 {
+        std::os::fd::AsRawFd::as_raw_fd(&self.uring)
     }
 
     /// Number of operations submitted and not yet completed.

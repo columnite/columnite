@@ -938,7 +938,8 @@ starts with a mark and ends by consuming it:
   byte in the 4 KiB after its header.** Every opening writes a record there, so this is a database
   that was used. If the device lost the rename of step 3, the mark comes back after a power failure
   beside a full database.
-- The data directory itself is made by the operator, mode 0700.
+- The data directory itself is made by the operator, mode 0700: who may open it can also lock it. The
+  server refuses another mode when it starts (the step that adds the server's start).
 
 #### Opening a database
 
@@ -978,14 +979,15 @@ finish a write after a process was killed, and it must not land after the next p
   | yes | ≤ 1 ms | 3.85 to 3.90 s | 3.82 to 3.87 s | 30, 29 and 22 ms |
   | no | ≤ 1 ms | ≤ 1 ms | 3.81 to 3.82 s | 3.8 s too early |
 
-  This is one kernel, one file system and one direct write. For `fsync`, `fallocate` and requests
-  for names the text rests on the kernel's design. The measurement becomes a nightly test that
+  This is one kernel, one file system and one direct write. An `fsync` runs in a worker thread of the
+  process: there the killed process itself stayed for 3.96 s, until the `fsync` was done, and the
+  lock with it. For `fallocate` and requests for names the text rests on the kernel's design. The measurement becomes a nightly test that
   checks the order in every run; cgroup throttling is enough for it, so no special block device is
   needed.
 - **A held lock is tried again** every 50 ms for 10 s before "already in use" is reported: the
   kernel releases a ring some time after the process is gone, and a supervisor restarts at once.
-- **A clean shutdown unlocks explicitly** once every ring has drained. If one has not, the lock stays
-  with the ring. After the unlock no operation may start through an old handle, also not the
+- **A clean shutdown unlocks explicitly** once every ring has drained. If one has not, the lock stays,
+  and the process has to exit before the directory can be opened again. After the unlock no operation may start through an old handle, also not the
   `ftruncate` that bypasses the ring on older kernels.
 - Several workers need one shared descriptor; the constructor for that comes with them. A child
   process that is forked without `exec` would keep the lock, so there are none.

@@ -178,6 +178,21 @@ fn lock_wait(wait: Duration) {
     TEST_LOCK_WAIT.with(|w| w.set(Some(wait)));
 }
 
+#[test]
+fn a_file_system_without_directory_locks_is_refused() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let d = TestDir::new();
+    // Such a descriptor cannot be locked either, with the same error.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&d.0)
+        .unwrap();
+    let dir = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(file));
+    let e = lock(&dir, LOCK_WAIT).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+}
+
 fn assert_in_use(dir: &std::path::Path) {
     let e = UringRuntime::new(dir).unwrap_err();
     assert_eq!(e.step, "lock data directory");
@@ -365,8 +380,8 @@ fn the_lock_outlives_a_delayed_write() {
             })
             .unwrap();
         println!("run {run}: waited {waited:?} for the lock, first byte missing: {missing:?}");
-        assert!(waited > Duration::from_secs(1), "the device is not slow");
         assert_eq!(missing, None, "the lock came before the last byte");
+        assert!(waited > Duration::from_secs(1), "the device is not slow");
     }
 }
 
@@ -2103,4 +2118,252 @@ fn panicking_task_destructors_after_a_drain_panic_do_not_abort() {
     drop(err);
     drop(read);
     drop((s, peer, env, bomb, d));
+}
+
+// ---- lock of the data directory, from the S4 review ---------------------------
+
+/// Puts `/dev/null` in place of the ring's descriptor, so that every later
+/// `io_uring_enter` fails, and returns a second descriptor of the real ring.
+fn break_ring(ring: &Ring) -> Fd {
+    use std::os::fd::AsRawFd as _;
+    let raw = ring.uring_fd();
+    let null = std::fs::File::open("/dev/null").unwrap();
+    // SAFETY: plain system call on a descriptor the ring owns.
+    let kept = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
+    assert!(kept >= 0);
+    // SAFETY: plain system call on two open descriptors.
+    assert!(unsafe { libc::dup3(null.as_raw_fd(), raw, libc::O_CLOEXEC) } >= 0);
+    Fd::new(kept)
+}
+
+/// A drain that fails while a request is in flight must not unlock.
+#[test]
+fn a_failed_drain_keeps_the_lock() {
+    let (rt, d) = runtime();
+    let (a, _peer) = unix_pair();
+    // SAFETY: the entry points into the owned vector; the slot holds the fd.
+    let op = unsafe { rt.rt.submit(recv_sub(&a, Abandon::Free), true) }
+        .ok()
+        .unwrap();
+    rt.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+    let kept = break_ring(rt.rt.ring.borrow().as_ref().unwrap());
+    drop(rt);
+    lock_wait(Duration::ZERO);
+    assert_in_use(&d.0);
+    // The real ring goes away: now the kernel gives the lock back.
+    drop((op, kept));
+    lock_wait(LOCK_WAIT);
+    drop(UringRuntime::new(&d.0).unwrap());
+}
+
+fn snapshot(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let bytes = std::fs::read(e.path()).unwrap_or_default();
+            (e.file_name().into_string().unwrap(), bytes)
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// Calls `set_len` when it is destroyed.
+struct TruncateOnDrop(UringEnv, crate::env::FileId);
+
+impl Drop for TruncateOnDrop {
+    fn drop(&mut self) {
+        let _ = poll_once(pin!(self.0.disk().set_len(self.1, 0)));
+    }
+}
+
+/// Every call that changes something, begun before the end or after it, by a
+/// handle, a future or the destructor of a task, while a new runtime owns
+/// the directory.
+#[test]
+fn nothing_left_over_changes_a_file() {
+    for through_ring in [true, false] {
+        let (rt, dir) = runtime();
+        rt.rt.ring_ftruncate.set(through_ring);
+        let env = rt.env();
+        let e2 = env.clone();
+        let f = rt
+            .block_on(async move {
+                let d = e2.disk();
+                let f = d.create("f").await.unwrap();
+                let (n, _) = d.write_at(f, 0, AlignedBuf::zeroed(2 * ALIGN)).await;
+                assert_eq!(n, Ok(2 * ALIGN));
+                d.close(d.create("g").await.unwrap()).await.unwrap();
+                f
+            })
+            .unwrap();
+        // A task that never ends, with a destructor that truncates.
+        let bomb = TruncateOnDrop(env.clone(), f);
+        env.spawn(async move {
+            let _bomb = bomb;
+            std::future::pending::<()>().await;
+        });
+        rt.block_on(yield_now()).unwrap();
+        let d = env.disk();
+        // Begun (waiting for its `statx`), forgotten, or never polled.
+        let mut rename = Box::pin(d.rename("g", "h"));
+        assert!(poll_once(rename.as_mut()).is_pending());
+        let mut read = Box::pin(d.read_at(f, 0, AlignedBuf::zeroed(ALIGN)));
+        assert!(poll_once(read.as_mut()).is_pending());
+        std::mem::forget(read);
+        let mut late_len = Box::pin(d.set_len(f, 0));
+        drop(rt);
+
+        lock_wait(Duration::ZERO);
+        let next = UringRuntime::new(&dir.0).unwrap();
+        let before = snapshot(&dir.0);
+        assert_eq!(before.len(), 2);
+        assert_eq!(
+            before[0].1.len(),
+            2 * ALIGN,
+            "a task's destructor truncated"
+        );
+        assert!(matches!(poll_once(rename.as_mut()), Poll::Ready(Err(_))));
+        let mut ones = AlignedBuf::zeroed(ALIGN);
+        ones.fill(1);
+        assert!(matches!(poll_once(late_len.as_mut()), Poll::Ready(Err(_))));
+        assert!(matches!(
+            poll_once(pin!(d.write_at(f, 0, ones))),
+            Poll::Ready((Err(_), _))
+        ));
+        assert!(matches!(
+            poll_once(pin!(d.allocate(f, 0, 1 << 20))),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(poll_once(pin!(d.fsync(f))), Poll::Ready(Err(_))));
+        assert!(matches!(
+            poll_once(pin!(d.remove("g"))),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            poll_once(pin!(d.rename("g", "x"))),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            poll_once(pin!(d.create("x"))),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            poll_once(pin!(d.create_dir("x"))),
+            Poll::Ready(Err(_))
+        ));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(snapshot(&dir.0) == before, "the directory changed");
+        drop(next);
+    }
+}
+
+/// Many starts in parallel: never two owners, and everybody gets a turn.
+#[test]
+fn parallel_starts_never_overlap() {
+    let d = TestDir::new();
+    let owners = std::sync::Arc::new(AtomicU32::new(0));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (dir, owners) = (d.0.clone(), std::sync::Arc::clone(&owners));
+            std::thread::spawn(move || {
+                lock_wait(Duration::from_secs(60));
+                for _ in 0..10 {
+                    let rt = UringRuntime::new(&dir).unwrap();
+                    assert_eq!(owners.fetch_add(1, Ordering::SeqCst), 0, "two owners");
+                    let env = rt.env();
+                    rt.block_on(async move {
+                        let f = env.disk().create("only").await.unwrap();
+                        env.disk().close(f).await.unwrap();
+                        env.disk().remove("only").await.unwrap();
+                    })
+                    .unwrap();
+                    owners.fetch_sub(1, Ordering::SeqCst);
+                    drop(rt);
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+}
+
+/// A program started by the server does not inherit the lock, neither
+/// through the directory nor through the ring.
+#[test]
+fn a_child_program_does_not_inherit_the_lock() {
+    let (rt, d) = runtime();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    // As after `kill -9`: nobody unlocks.
+    drop(rt.rt.ring.borrow_mut().as_mut().unwrap().forget_lock());
+    drop(rt);
+    lock_wait(Duration::from_secs(3));
+    let next = UringRuntime::new(&d.0).map(drop).map_err(|e| e.to_string());
+    let running = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(running);
+    assert_eq!(next, Ok(()));
+}
+
+/// Like `lock_child`, but what is slow is an `fsync` of 4 MiB that were
+/// written through the page cache.
+#[test]
+#[ignore = "helper process of the lock tests"]
+fn fsync_child() {
+    let dir = PathBuf::from(std::env::var_os("COLUMNITE_LOCK_CHILD").unwrap());
+    let rt = UringRuntime::new(&dir).unwrap();
+    let env = rt.env();
+    rt.block_on(async move {
+        let f = env.disk().open("data").await.unwrap();
+        std::fs::write(dir.join("data"), vec![0xAB; LOCK_WRITE]).unwrap();
+        let begun = std::time::Instant::now();
+        let mut sync = pin!(env.disk().fsync(f));
+        assert!(poll_once(sync.as_mut()).is_pending());
+        env.sleep(Duration::from_millis(50)).await;
+        std::fs::write(dir.join("ready"), b"").unwrap();
+        let r = sync.await;
+        eprintln!("child: fsync {r:?} after {:?}", begun.elapsed());
+        std::fs::write(dir.join("synced"), b"").unwrap();
+        std::future::pending::<()>().await;
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "needs a throttled device: docker/lock-test.sh"]
+fn the_lock_outlives_a_slow_fsync() {
+    let d = TestDir::new();
+    std::fs::write(d.0.join("data"), b"").unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "uring::tests::fsync_child", "--ignored"])
+        .env("COLUMNITE_LOCK_CHILD", &d.0)
+        .spawn()
+        .unwrap();
+    while !d.0.join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "the helper failed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!d.0.join("synced").exists(), "the fsync was not slow");
+    let killed = std::time::Instant::now();
+    child.kill().unwrap();
+    // Reaped elsewhere, so that the lock is asked for at once.
+    let reaper = std::thread::spawn(move || {
+        child.wait().unwrap();
+        killed.elapsed()
+    });
+    drop(UringRuntime::new(&d.0).unwrap());
+    let waited = killed.elapsed();
+    let gone = reaper.join().unwrap();
+    println!("fsync: process gone after {gone:?}, lock after {waited:?}");
+    assert!(
+        waited > Duration::from_secs(1),
+        "free during the fsync: {waited:?}"
+    );
 }
