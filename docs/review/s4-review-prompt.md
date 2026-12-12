@@ -2,8 +2,8 @@
 
 The prompt for each of the two independent reviews that rule S4 requires
 ([ADR 0015](../adr/0015-s4-independent-agent-reviews.md)) for the categories that have a brief
-in this directory: [`unsafe` CRC32C instructions](crc32c-s4.md) and
-[persistent formats](formats-s4.md). (The `columnite-sys` `unsafe` code keeps its own
+in this directory: [`unsafe` CRC32C instructions](crc32c-s4.md),
+[the page format](formats-s4.md) and [the write-ahead log](wal-s4.md). (The `columnite-sys` `unsafe` code keeps its own
 [prompt](unsafe-review-prompt.md).) Every reviewer, human or AI, gets the same text. Paste only
 the part between the two lines, replacing `<BRIEF>` with the brief's path and `<LENS>` with the
 full text of one lens from that brief.
