@@ -124,6 +124,14 @@ reviewer has seen that diff. The maintainer signed off on 2026-12-12, knowing th
 This covers the format and the reader. The writer (step 3b) gets its own reviews. The maintainer
 signed off on 2026-12-12, on the condition that the reviews are clean.
 
+## Persistent formats: log buffer, credit and format additions (step 3b-2)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `b90e883` | `b90e883` | yes | yes | 0 | `reject` | [lens A](2026-12-12-claude-opus-5.5-wal-buffer-lens-a.md) | All in `1a96744`. F1 fixed as proposed, also for checkpoints: a request made after a failed attempt is refused only after another one. F2: the exception is documented. F3: a checkpoint's group has no room for another record. F4: sizes saturate, and the buffer limit has an upper bound. `cancel` is in the list of events that need `settle`. The tests were kept. The reviewer saw five commit subjects before reading the rule |
+
+**S4 status:** open. Lens B and the follow-ups are missing.
+
 ## Maintainer checklist, per report
 
 - [ ] Independence is recorded: fresh session, own checkout, the prompt passed verbatim, and the
