@@ -492,8 +492,8 @@ mod tests {
             geometry: crate::segment::Geometry::DEFAULT,
         };
         let header = crate::segment::SegmentHeader::new(log, 1).unwrap();
-        assert_eq!(u32_at(&header.encode(), 56), 0x5fdcb0d5);
-        assert_eq!(header.first_lsn.get(), 67104768);
+        assert_eq!(u32_at(&header.encode(), 56), 0x5fdc_b0d5);
+        assert_eq!(header.first_lsn.get(), 67_104_768);
         let mut r = Vec::new();
         RecordHeader::OPEN
             .append_to(&[1, 2, 3, 4, 5, 6, 7, 8], &mut r)
