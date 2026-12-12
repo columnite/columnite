@@ -9,6 +9,7 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::RowId;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
+use columnite_btree::tree::Tree;
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::Column;
 use columnite_sys::sim::{SimConfig, SimEnv};
@@ -346,6 +347,101 @@ fn what_is_refused() {
         assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
         other.indexes.pop();
         assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+        db.close().await.unwrap();
+    });
+}
+
+/// Damage that no checksum shows is found, with its page.
+#[test]
+fn contradictions_between_pages() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        for n in 0..400 {
+            insert(&table, &row(n, "text", None)).await.unwrap();
+        }
+        let permit = db.store().pool().permit(1).await.unwrap();
+        let pages = std::cell::RefCell::new(BTreeMap::new());
+        let read = async |id| {
+            let pin = permit.page(id).await?;
+            let bytes = pin.read(|page| {
+                let mut bytes = Vec::new();
+                page.copy_to(0..PAGE_SIZE, &mut bytes);
+                bytes
+            })?;
+            pages.borrow_mut().insert(id, bytes.clone());
+            Ok::<_, PoolError>(bytes)
+        };
+        check(read, |_| {}).await.unwrap();
+        let pages = pages.into_inner();
+        let roots = db.tables().await.unwrap().remove(0);
+        let hot = |page: &&PageId| pages[*page][4] == 5;
+        let rows: Vec<PageId> = pages.keys().filter(hot).copied().collect();
+        assert!(rows.len() > 1);
+        let last = rows[rows.len() - 1];
+
+        // A page, a byte of it, its new value, what is said and about which.
+        let tree = roots.rows;
+        let count = pages[&last][28];
+        for (page, at, value, problem, named) in [
+            (
+                SYSTEM_ROOT,
+                28,
+                2,
+                "the system root is damaged",
+                SYSTEM_ROOT,
+            ),
+            (tree, 24, 9, "it belongs to something else", tree),
+            // The kind of the first target: the last byte is before the key.
+            (
+                tree,
+                16_320 - 16,
+                2,
+                "an entry of the row ID tree is damaged",
+                tree,
+            ),
+            (last, 4, 4, "not a page of rows", last),
+            (last, 24, 9, "it belongs to something else", last),
+            (last, 50, 1, "unused bytes are not zero", last),
+            (last, 32, 1, "it has the wrong row IDs", last),
+            // A row less: its text belongs to nobody then.
+            (last, 28, count - 1, "the sizes do not add up", last),
+        ] {
+            let mut pages = pages.clone();
+            let byte = &mut pages.get_mut(&page).unwrap()[at];
+            assert_ne!(*byte, value, "{problem}");
+            *byte = value;
+            let read = async |id| Ok::<_, ()>(pages[&id].clone());
+            let Err(Stopped::Fault(fault)) = check(read, |_| {}).await else {
+                panic!("{problem}: not noticed");
+            };
+            assert_eq!((fault.problem, fault.page), (problem, named));
+        }
+
+        // An index without the entry of a row.
+        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[7]
+            .0
+            .clone();
+        drop(permit);
+        let pool = db.store().pool();
+        let (id, root) = roots.indexes[0];
+        let tree = Tree::new(pool.clone(), root, Owner::index(id).unwrap());
+        let permit = pool.permit(1).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        drop(permit);
+        let Err(Stopped::Fault(fault)) = checked(&db).await else {
+            panic!("not noticed");
+        };
+        assert_eq!(fault.problem, "the index has not one entry per row");
+        // The operation that meets it changes nothing.
+        let answer = table.delete(8.into()).await;
+        assert!(matches!(answer, Err(TableError::Damaged(_))));
+        assert!(get(&table, 8.into()).await.is_some());
+
+        let read = async |_| Err::<Vec<u8>, _>(5);
+        assert_eq!(check(read, |_| {}).await, Err(Stopped::Read(5)));
+        let read = async |_| Ok::<_, ()>(vec![0; 7]);
+        assert!(check(read, |_| {}).await.is_err());
         db.close().await.unwrap();
     });
 }
