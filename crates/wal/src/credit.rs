@@ -17,8 +17,10 @@ use crate::error::WalError;
 use crate::record::{MAX_CHECKPOINT, MAX_RECORD, RECORD_HEADER};
 use crate::segment::Geometry;
 
-/// Log space that only checkpoint records and openings may use.
-pub(crate) const RESERVE: u64 = 128 << 10;
+/// Log space that only checkpoint records and openings may use: two
+/// checkpoints that free space, 25 openings of one block, and one checkpoint
+/// that was under way when the last ordinary request was granted.
+pub(crate) const RESERVE: u64 = 144 << 10;
 /// Smallest limit of the log buffer.
 pub(crate) const MIN_LIMIT: u64 = 64 << 10;
 /// Largest limit of the log buffer; far below what a record's durable claim
@@ -1107,6 +1109,350 @@ mod tests {
                 let want = if (kib, room) == (128, 0) { 24 } else { 25 };
                 assert_eq!(opened, want, "{kib} KiB, room {room}: openings");
             }
+        }
+    }
+
+    /// Checks reserve adequacy across extreme segment sizes (128 KiB to 1 GiB)
+    /// and buffer limits (from 64 KiB, including unaligned limits and large
+    /// buffer / small segment and vice versa), in both orders of checkpoints
+    /// and 25 one-block openings, plus every ticket cancellation lifecycle.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn s4_extremes_and_cancellation_accounting() {
+        for seg_size in [128 << 10, 256 << 10, 3 << 20, 64 << 20, 1 << 30] {
+            let geom = Geometry::new(seg_size).unwrap();
+            let data_len = geom.data_len();
+            let usable_len = usable(geom);
+            for limit in [MIN_LIMIT, MIN_LIMIT + 7, 1 << 20, 16 << 20] {
+                let mut c = Credit::new(geom, limit);
+                // Place `cut_end` at the worst valid point where `headroom`
+                // equals `floor = limit + RESERVE` (or the nearest block
+                // boundary at or above `floor`).
+                let floor = limit + RESERVE;
+                let spares = floor.div_ceil(usable_len);
+                let ready = 1 + spares;
+                // `headroom(start(1), ready) = ready * usable_len >= floor`.
+                // Advance `cut_end` in 4 KiB blocks until one more block
+                // would drop `headroom` below `floor`, or use exact block
+                // offset so `headroom` is in `floor .. floor + 4096`.
+                let max_h = ready * usable_len;
+                let excess_blocks = (max_h - floor) / 4096;
+                let full_segs = excess_blocks / (usable_len / 4096);
+                let rem_blocks = excess_blocks % (usable_len / 4096);
+                let cur_seg = 1 + full_segs;
+                let cut_end = Lsn::new(cur_seg * data_len + rem_blocks * 4096);
+                let h0 = headroom(geom, cut_end, ready);
+                assert!(h0 >= floor && h0 < floor + 4096);
+
+                // Grant the largest possible ordinary batch (`charge <= limit`),
+                // landing 16 bytes before a block boundary so padding takes the
+                // worst-case 4,112 bytes (`MAX_PADDING`) when aligned.
+                let max_req = usize::try_from(limit).unwrap() - MAX_PADDING;
+                let req_bytes = max_req / 8 * 8;
+                let t = c.request(req_bytes).unwrap();
+                settle(
+                    &mut c,
+                    Space {
+                        headroom: h0,
+                        undurable: 0,
+                    },
+                );
+                let Poll::Ready(Ok(granted)) = poll(&mut c, t) else {
+                    panic!("ordinary request at floor must be granted");
+                };
+
+                // Simulate worst-case LSN consumption for `req_bytes` + batch cut.
+                let advance_blocks = |mut at: Lsn, bytes: usize| -> Lsn {
+                    let (_, off) = geom.locate(at);
+                    let left = geom.segment_size() - off;
+                    if bytes > left {
+                        // Crosses segment boundary (at most in chunks <= MAX_RECORD).
+                        let mut rem = bytes;
+                        while rem > 0 {
+                            let step = rem.min(MAX_RECORD);
+                            let (_, o) = geom.locate(at);
+                            let l = geom.segment_size() - o;
+                            if step > l {
+                                at = geom.normalize(Lsn::new(at.get() + l as u64));
+                            }
+                            at = geom.normalize(Lsn::new(at.get() + step as u64));
+                            rem -= step;
+                        }
+                    } else {
+                        at = geom.normalize(Lsn::new(at.get() + bytes as u64));
+                    }
+                    let (_, o) = geom.locate(at);
+                    let pad = match o.next_multiple_of(4096) - o {
+                        0 => 0,
+                        n if n < RECORD_HEADER => n + 4096,
+                        n => n,
+                    };
+                    geom.normalize(Lsn::new(at.get() + pad as u64))
+                };
+
+                let after_ordinary = advance_blocks(cut_end, req_bytes);
+                c.release(granted);
+                c.creation_failed();
+
+                // Next ordinary request must now be refused with DiskFull.
+                let h1 = headroom(geom, after_ordinary, ready);
+                let refused = c.request(0).unwrap();
+                c.creation_failed();
+                settle(
+                    &mut c,
+                    Space {
+                        headroom: h1,
+                        undurable: 0,
+                    },
+                );
+                assert_eq!(poll(&mut c, refused), FULL);
+
+                // Both orders must fit in existing `<= ready` segments:
+                // Order 1: 2 checkpoints, then 25 one-block openings.
+                // Order 2: 25 one-block openings, then 2 checkpoints.
+                for checkpoints_first in [true, false] {
+                    let mut c_ord = Credit::new(geom, limit);
+                    c_ord.creation_failed();
+                    let mut pos = after_ordinary;
+                    let run_openings = |pos: &mut Lsn| {
+                        for _ in 0..25 {
+                            let (seg, _) = geom.locate(*pos);
+                            assert!(seg <= ready, "opening spilled past ready segments");
+                            *pos = advance_blocks(*pos, 32);
+                        }
+                    };
+                    let run_checkpoints = |c_ord: &mut Credit, pos: &mut Lsn| {
+                        for _ in 0..2 {
+                            let h = headroom(geom, *pos, ready);
+                            let cp = c_ord.request_checkpoint();
+                            c_ord.creation_failed();
+                            settle(
+                                c_ord,
+                                Space {
+                                    headroom: h,
+                                    undurable: 0,
+                                },
+                            );
+                            let Poll::Ready(Ok(ch)) = poll(c_ord, cp) else {
+                                panic!(
+                                    "checkpoint refused at seg_size={seg_size}, limit={limit}, first={checkpoints_first}, h={h}"
+                                );
+                            };
+                            *pos = advance_blocks(*pos, CHECKPOINT_BYTES);
+                            let (seg, off) = geom.locate(*pos);
+                            // If normalized to `ready + 1` at exact end of `ready`, no write touched `ready + 1`;
+                            // verify the checkpoint's last written byte was in `<= ready`.
+                            assert!(
+                                seg < ready || (seg == ready && off <= geom.segment_size()),
+                                "checkpoint spilled past ready segments"
+                            );
+                            c_ord.release(ch);
+                        }
+                    };
+                    if checkpoints_first {
+                        run_checkpoints(&mut c_ord, &mut pos);
+                        run_openings(&mut pos);
+                    } else {
+                        run_openings(&mut pos);
+                        run_checkpoints(&mut c_ord, &mut pos);
+                    }
+                }
+            }
+        }
+
+        // Ticket lifecycle & cancellation accounting: no leak, no double return.
+        let mut c = credit();
+        let oom = OutOfBudget {
+            budget: "wal",
+            requested: 1,
+            limit: 0,
+            used: 0,
+        };
+        // 1. Granted but unfetched (ordinary + checkpoint), then cancelled twice.
+        let t_grant = c.request(1000).unwrap();
+        let cp_grant = c.request_checkpoint();
+        settle(&mut c, PLENTY);
+        assert_eq!(c.outstanding(), charge(1000) + charge(CHECKPOINT_BYTES));
+        c.cancel(t_grant);
+        c.cancel(t_grant); // idempotent second cancel
+        c.cancel(cp_grant);
+        c.cancel(cp_grant);
+        assert_eq!(c.outstanding(), 0);
+
+        // 2. OOM-refused but unfetched, then cancelled.
+        let t_oom = c.request(500).unwrap();
+        let cp_oom = c.request_checkpoint();
+        c.settle(PLENTY, &mut |_| Err(oom.clone()));
+        assert_eq!(c.outstanding(), 0);
+        c.cancel(t_oom);
+        c.cancel(cp_oom);
+
+        // 3. `refuse_all` while waiting, unfetched, then cancelled.
+        let t_ref = c.request(500).unwrap();
+        let cp_ref = c.request_checkpoint();
+        c.refuse_all(&WalError::Closed);
+        c.cancel(t_ref);
+        c.cancel(cp_ref);
+
+        // 4. Granted, fetched via `poll`, then `cancel` (no-op) + `release`.
+        let t_ok = c.request(200).unwrap();
+        settle(&mut c, PLENTY);
+        let Poll::Ready(Ok(ch)) = poll(&mut c, t_ok) else {
+            panic!("must grant");
+        };
+        c.cancel(t_ok); // must NOT release after poll already fetched it
+        assert_eq!(c.outstanding(), ch);
+        c.release(ch);
+        assert_eq!((c.outstanding(), c.decided.len(), c.queue.len()), (0, 0, 0));
+        assert!(c.checkpoint.is_none());
+    }
+
+    /// A periodic checkpoint whose redo position still lies in segment 1 is
+    /// granted together with the last ordinary request. It frees nothing, and
+    /// afterwards two more checkpoints and 25 openings must fit.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn s4_an_overlapping_checkpoint_leaves_the_reserve_usable() {
+        let geom = Geometry::new(224 << 10).unwrap();
+        let log_id = crate::segment::LogId {
+            geometry: geom,
+            ..LOG
+        };
+        let mut c = Credit::new(geom, MIN_LIMIT);
+        let mut buf = LogBuffer::new(&log_id, geom.segment_start(1).unwrap(), 0);
+        let ready = 2u64;
+        // Advance in segment 1 until exactly limit and reserve are left.
+        let h_start = headroom(geom, buf.cut_end(), ready);
+        let drop_by = usize::try_from(h_start - (MIN_LIMIT + RESERVE)).unwrap();
+        let hdr = RecordHeader {
+            rm: 1,
+            ..RecordHeader::OPEN
+        };
+        let mut g0 = Group::new(drop_by);
+        let mut rem = drop_by;
+        while rem > 0 {
+            let step = rem.min(MAX_RECORD);
+            g0.append(&hdr, &vec![0u8; step - RECORD_HEADER]).unwrap();
+            rem -= step;
+        }
+        buf.place(g0);
+        let mut b0 = buf.cut().unwrap();
+        while b0.next_piece().is_some() {}
+        buf.complete(b0);
+        assert_eq!(geom.locate(buf.position()).0, 1);
+        assert_eq!(headroom(geom, buf.cut_end(), ready), MIN_LIMIT + RESERVE);
+
+        // Periodic checkpoint captures `R` in Segment 1, while ordinary request
+        // of 61,424 bytes (`charge == MIN_LIMIT`) is granted at `H == floor`.
+        let r_periodic = buf.position();
+        assert_eq!(geom.locate(r_periodic).0, 1);
+        let h_floor = headroom(geom, buf.cut_end(), ready);
+        let t_ord = c.request(61_424).unwrap();
+        settle(
+            &mut c,
+            Space {
+                headroom: h_floor,
+                undurable: 0,
+            },
+        );
+        let Poll::Ready(Ok(ch_ord)) = poll(&mut c, t_ord) else {
+            panic!("ordinary request fits");
+        };
+
+        // Before `t_ord` places its group, the periodic checkpoint requests
+        // credit and is granted alongside `ch_ord` (`credit.rs:184`).
+        let t_periodic = c.request_checkpoint();
+        settle(
+            &mut c,
+            Space {
+                headroom: h_floor,
+                undurable: 0,
+            },
+        );
+        let Poll::Ready(Ok(ch_periodic)) = poll(&mut c, t_periodic) else {
+            panic!("periodic checkpoint granted alongside ordinary grant");
+        };
+
+        // The ordinary group leaves 32,760 bytes of segment 1, which the
+        // next record does not fit in: the longest possible filler. It
+        // flushes, then the periodic checkpoint does.
+        let left = geom.segment_size() - geom.locate(buf.position()).1;
+        let first = left - MAX_RECORD + 8;
+        let mut g_ord = Group::new(61_424);
+        g_ord
+            .append(&hdr, &vec![2u8; first - RECORD_HEADER])
+            .unwrap();
+        g_ord
+            .append(&hdr, &vec![2u8; MAX_RECORD - RECORD_HEADER])
+            .unwrap();
+        g_ord
+            .append(
+                &hdr,
+                &vec![2u8; 61_424 - first - MAX_RECORD - RECORD_HEADER],
+            )
+            .unwrap();
+        buf.place(g_ord);
+        c.release(ch_ord);
+        let mut b_ord = buf.cut().unwrap();
+        while b_ord.next_piece().is_some() {}
+        buf.complete(b_ord);
+
+        buf.place(Group::checkpoint(&[7u8; MAX_CHECKPOINT]).unwrap());
+        c.release(ch_periodic);
+        let mut b_cp0 = buf.cut().unwrap();
+        while b_cp0.next_piece().is_some() {}
+        buf.complete(b_cp0);
+        assert_eq!(geom.locate(buf.cut_end()).0, 2);
+
+        // Disk is full: the first subsequent ordinary request is now refused.
+        c.creation_failed();
+        let h_refused = headroom(geom, buf.cut_end(), ready);
+        let t_ref = c.request(100).unwrap();
+        c.creation_failed();
+        settle(
+            &mut c,
+            Space {
+                headroom: h_refused,
+                undurable: 0,
+            },
+        );
+        assert_eq!(poll(&mut c, t_ref), FULL);
+        assert!(c.space_short(buf.cut_end(), 1));
+
+        // 25 one-block openings occur, followed by the 2 checkpoints needed to
+        // advance both manifest copies from Segment 1 (`r_periodic`) to Segment 2.
+        for _ in 0..25 {
+            let mut g_open = Group::new(32);
+            g_open.append(&hdr, &[9u8; 8]).unwrap();
+            buf.place(g_open);
+            let mut b = buf.cut().unwrap();
+            while b.next_piece().is_some() {}
+            buf.complete(b);
+        }
+        for round in 1..=2 {
+            let h = headroom(geom, buf.cut_end(), ready);
+            let cp = c.request_checkpoint();
+            c.creation_failed();
+            settle(
+                &mut c,
+                Space {
+                    headroom: h,
+                    undurable: 0,
+                },
+            );
+            let res = poll(&mut c, cp);
+            assert!(
+                matches!(res, Poll::Ready(Ok(_))),
+                "space-recovery checkpoint {round} refused after 25 openings: {res:?} (headroom {h})"
+            );
+            let Poll::Ready(Ok(ch)) = res else {
+                unreachable!()
+            };
+            buf.place(Group::checkpoint(&[8u8; MAX_CHECKPOINT]).unwrap());
+            c.release(ch);
+            let mut b = buf.cut().unwrap();
+            while b.next_piece().is_some() {}
+            buf.complete(b);
         }
     }
 }

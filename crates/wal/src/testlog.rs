@@ -234,6 +234,8 @@ pub fn scan(log: &TestLog, redo: Lsn, minimum: Lsn) -> Result<(LogEnd, Vec<Vec<u
         s.segment(number, log.file(index), &mut |r| {
             bodies.push(r.body().to_vec());
         })?;
+        let next = SMALL.segment_start(number + 1).unwrap();
+        assert!(s.keep_until() == next || s.keep_until() == s.progress().end);
     }
     let progress = s.progress();
     let end = s.finish()?;

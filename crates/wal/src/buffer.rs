@@ -155,12 +155,14 @@ impl LogBuffer {
     /// * `prev_crc` - checksum of the record before `at`.
     ///
     /// # Panics
-    /// If `at` is not the normal form of a block boundary: the next batch
-    /// would write durable bytes again.
+    /// If `at` is not the normal form of a block boundary, because the next
+    /// batch would write durable bytes again, or lies in no possible segment.
     pub(crate) fn new(log: &LogId, at: Lsn, prev_crc: u32) -> Self {
-        let offset = log.geometry.locate(at).1;
+        let (segment, offset) = log.geometry.locate(at);
         assert!(
-            log.geometry.normalize(at) == at && offset.is_multiple_of(BLOCK),
+            log.geometry.segment_start(segment).is_some()
+                && log.geometry.normalize(at) == at
+                && offset.is_multiple_of(BLOCK),
             "a batch cannot start at {at:?}"
         );
         Self {
@@ -987,5 +989,21 @@ mod tests {
                 prop_assert_eq!(end.durable, last_cut.max(anchor.end));
             }
         }
+    }
+
+    /// `LogBuffer::new` must reject `Lsn::ZERO` (segment 0 does
+    /// not exist) and block-aligned LSNs in the unaddressable tail segment
+    /// `u64::MAX / data_len` (where `place` overflows `u64`).
+    #[test]
+    fn s4_rejects_zero_and_unaddressable_start_lsns() {
+        let zero_ok = std::panic::catch_unwind(|| LogBuffer::new(&LOG, Lsn::ZERO, 0)).is_ok();
+        let unaddr_seg = u64::MAX / SMALL.data_len();
+        assert!(SMALL.segment_start(unaddr_seg).is_none());
+        let near_max = Lsn::new(unaddr_seg * SMALL.data_len());
+        let near_max_ok = std::panic::catch_unwind(|| LogBuffer::new(&LOG, near_max, 0)).is_ok();
+        assert!(
+            !zero_ok && !near_max_ok,
+            "LogBuffer::new accepted invalid start LSNs: zero_ok={zero_ok}, near_max_ok={near_max_ok}"
+        );
     }
 }
