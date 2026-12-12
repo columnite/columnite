@@ -111,8 +111,9 @@ off on 2026-12-12, knowing this.
 
 **S4 status:** both lenses approve with findings, lens B was first reviewed by another model family
 (Gemini), and every finding is handled. Lens A saw `f472cfe` and lens B `0ce279b`; since then
-`f5549c4` changes two sentences of `wal.md`, and no reviewer has seen that diff. This covers the format
-and the reader. The writer (step 3b) gets its own reviews. The maintainer's sign-off is pending.
+`f5549c4` changes two sentences of `wal.md` as lens B proposed, and no reviewer has seen that diff.
+This covers the format and the reader. The writer (step 3b) gets its own reviews. The maintainer
+signed off on 2026-12-12, on the condition that the reviews are clean.
 
 ## Maintainer checklist, per report
 
