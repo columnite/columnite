@@ -63,13 +63,24 @@ pub struct Manifest {
 impl Manifest {
     /// Encodes the copy as the whole contents of its file.
     ///
-    /// The fields are not checked: [`Manifest::decode`] refuses a copy whose
-    /// fields break a rule.
-    ///
     /// # Returns
     /// [`MANIFEST_SIZE`] bytes.
+    ///
+    /// # Panics
+    /// If [`Manifest::decode`] would refuse the copy. Written to one file, it
+    /// would stop every opening, however good the other copy is.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        assert!(
+            self.sequence != 0
+                && self.log.timeline == TIMELINE
+                && self.anchor.is_possible(self.log.geometry),
+            "impossible manifest: {self:?}"
+        );
+        self.encode_unchecked()
+    }
+
+    fn encode_unchecked(&self) -> Vec<u8> {
         let mut b = vec![0u8; MANIFEST_SIZE];
         let mut put = |at: usize, bytes: &[u8]| b[at..at + bytes.len()].copy_from_slice(bytes);
         put(0, &MAGIC);
@@ -321,7 +332,7 @@ mod tests {
     fn sample() -> Manifest {
         Manifest {
             log: LogId {
-                cluster_id: [0x5A; 16],
+                cluster_id: std::array::from_fn(|i| u8::try_from(i).unwrap()),
                 timeline: 1,
                 geometry: SMALL,
             },
@@ -351,7 +362,7 @@ mod tests {
         let mut want = Vec::new();
         want.extend_from_slice(b"CLMNMNFT");
         want.extend_from_slice(&[1, 0, 0, 0, 0, 0x40, 0, 0]);
-        want.extend_from_slice(&[0x5A; 16]);
+        want.extend(0..16);
         want.extend_from_slice(&b[32..36]);
         want.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]);
         for field in [2, 131_072, 1, 126_984, 127_776u64] {
@@ -363,7 +374,7 @@ mod tests {
         assert_eq!(u32_at(&b, 4092), crc32c(&b[..4092]));
         assert_eq!(
             (u32_at(&b, 32), u32_at(&b, 4092)),
-            (0x8B7B_F95C, 0xCFAF_D239)
+            (0xA04A_E63C, 0xCFAF_D239)
         );
     }
 
@@ -412,7 +423,11 @@ mod tests {
                 end: Lsn::new(end),
                 crc,
             };
-            (m.encode(), CopyError::BadAnchor(m.anchor), "XX001")
+            (
+                m.encode_unchecked(),
+                CopyError::BadAnchor(m.anchor),
+                "XX001",
+            )
         };
         let cases = [
             (sealed(8, &[2]), CopyError::UnknownFormat(2), "0A000"),
@@ -583,6 +598,173 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An engine's mistake must not reach the disk with right checksums.
+    #[test]
+    fn a_copy_that_would_be_refused_is_not_encoded() {
+        let mut bad = [sample(); 3];
+        bad[0].sequence = 0;
+        bad[1].log.timeline = 2;
+        bad[2].anchor.end = bad[2].anchor.redo;
+        for m in bad {
+            let e = std::panic::catch_unwind(|| m.encode()).unwrap_err();
+            let text = e.downcast_ref::<String>().unwrap();
+            assert!(text.starts_with("impossible manifest"), "{text}");
+            assert!(
+                Manifest::decode(&m.encode_unchecked())
+                    .unwrap_err()
+                    .is_refused()
+            );
+        }
+    }
+
+    /// An encoder written from `docs/format/manifest.md` alone (S4 lens B), at
+    /// the limits of the fields; then copies that fail every check from some
+    /// point on, which must report the first.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn limits_and_the_order_of_the_checks() {
+        fn spec_encode(
+            cluster_id: [u8; 16],
+            ckpt_crc: u32,
+            seq: u64,
+            seg_size: u64,
+            timeline: u64,
+            redo: u64,
+            end: u64,
+        ) -> [u8; 4096] {
+            let mut buf = [0u8; 4096];
+            buf[0..8].copy_from_slice(b"CLMNMNFT");
+            buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&16384u32.to_le_bytes());
+            buf[16..32].copy_from_slice(&cluster_id);
+            let hcrc = crc32c(&buf[0..32]);
+            buf[32..36].copy_from_slice(&hcrc.to_le_bytes());
+            buf[36..40].copy_from_slice(&ckpt_crc.to_le_bytes());
+            buf[40..48].copy_from_slice(&seq.to_le_bytes());
+            buf[48..56].copy_from_slice(&seg_size.to_le_bytes());
+            buf[56..64].copy_from_slice(&timeline.to_le_bytes());
+            buf[64..72].copy_from_slice(&redo.to_le_bytes());
+            buf[72..80].copy_from_slice(&end.to_le_bytes());
+            let fcrc = crc32c(&buf[0..4092]);
+            buf[4092..4096].copy_from_slice(&fcrc.to_le_bytes());
+            buf
+        }
+
+        // Non-palindromic cluster ID catches any byte-reversal of bytes 16..32.
+        let cid: [u8; 16] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        // Include S = 33 * 4096 (data_len = 2^17, which divides 2^64 evenly),
+        // plus the minimum (128 KiB) and maximum (1 GiB) segment sizes.
+        for seg_size in [128u32 << 10, 33 * 4096, 1u32 << 30] {
+            let g = Geometry::new(seg_size).unwrap();
+            let d = u64::from(seg_size) - 4096;
+            let k_max = (u64::MAX / d) - 1;
+            let last_end = (k_max + 1) * d - 32;
+            for (seq, redo, end, crc) in [
+                (1u64, d, d, 0u32),
+                // Checkpoint CRC 0 is valid whenever R < M.
+                (2, d, d + 32, 0),
+                (u64::MAX - 1, d, 2 * d - 32, u32::MAX),
+                (u64::MAX, last_end - 32, last_end, 0xDEAD_BEEF),
+            ] {
+                let raw = spec_encode(cid, crc, seq, u64::from(seg_size), 1, redo, end);
+                let got = Manifest::decode(&raw).expect("valid limit copy");
+                assert_eq!(got.encode(), raw);
+                assert_eq!(got.log.cluster_id, cid);
+                assert_eq!(got.sequence, seq);
+                assert_eq!(got.log.geometry, g);
+                assert_eq!(got.anchor.redo.get(), redo);
+                assert_eq!(got.anchor.end.get(), end);
+                assert_eq!(got.anchor.crc, crc);
+            }
+        }
+
+        // Check-order precedence ladder (checks 1..7) when all later checks also fail.
+        // 1 before 2: < 36 bytes with wrong magic is WrongLength, not BadMagic.
+        assert_eq!(
+            Manifest::decode(&[0xFF; 20]),
+            Err(CopyError::WrongLength(20))
+        );
+
+        // 2 before 3 & 4: wrong magic with format=2 and valid header CRC is BadMagic (unusable).
+        let mut b = [0u8; 36];
+        b[0..8].copy_from_slice(b"CLMNPAGE");
+        b[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let hcrc = crc32c(&b[..32]);
+        b[32..36].copy_from_slice(&hcrc.to_le_bytes());
+        let e = Manifest::decode(&b).unwrap_err();
+        assert_eq!(e, CopyError::BadMagic);
+        assert!(!e.is_refused());
+
+        // 3 before 4: right magic with format=2 and bad header CRC is HeaderChecksum (unusable).
+        b[0..8].copy_from_slice(&MAGIC);
+        let e = Manifest::decode(&b).unwrap_err();
+        assert!(matches!(e, CopyError::HeaderChecksum { .. }));
+        assert!(!e.is_refused());
+
+        // 4 before 5: both format=0 (XX001) and format=u32::MAX (0A000) refuse at len 36 and 8192.
+        for (fmt, state) in [(0u32, "XX001"), (u32::MAX, "0A000")] {
+            let mut v = vec![0xAA; 8192];
+            v[0..8].copy_from_slice(&MAGIC);
+            v[8..12].copy_from_slice(&fmt.to_le_bytes());
+            let crc = crc32c(&v[..32]);
+            v[32..36].copy_from_slice(&crc.to_le_bytes());
+            for slice in [&v[..36], &v[..]] {
+                let err = Manifest::decode(slice).unwrap_err();
+                assert_eq!(err, CopyError::UnknownFormat(fmt));
+                assert!(err.is_refused());
+                assert_eq!(err.sqlstate().as_str(), state);
+            }
+        }
+
+        // 5 before 6 & 7: format=1 with valid header CRC and bad page_size, at wrong lengths.
+        let mut bad7 = sample().encode();
+        bad7[12..16].copy_from_slice(&8192u32.to_le_bytes()); // bad page_size
+        bad7[48..56].copy_from_slice(&0u64.to_le_bytes()); // bad segment_size
+        bad7[56..64].copy_from_slice(&9u64.to_le_bytes()); // bad timeline
+        bad7[40..48].copy_from_slice(&0u64.to_le_bytes()); // bad sequence
+        bad7[80] = 1; // bad padding
+        bad7[64..72].copy_from_slice(&3u64.to_le_bytes()); // bad anchor
+        let hcrc = crc32c(&bad7[..32]);
+        bad7[32..36].copy_from_slice(&hcrc.to_le_bytes());
+        for len in [36usize, 4095] {
+            let err = Manifest::decode(&bad7[..len]).unwrap_err();
+            assert_eq!(err, CopyError::WrongLength(len));
+            assert!(!err.is_refused());
+        }
+        let mut longer = bad7.clone();
+        longer.push(0);
+        let err = Manifest::decode(&longer).unwrap_err();
+        assert_eq!(err, CopyError::WrongLength(4097));
+        assert!(!err.is_refused());
+
+        // 6 before 7: valid header CRC, len 4096, bad full CRC -> Checksum (unusable), never refused.
+        let err = Manifest::decode(&bad7).unwrap_err();
+        assert!(matches!(err, CopyError::Checksum { .. }));
+        assert!(!err.is_refused());
+
+        // 7a..7f internal order: page_size -> segment_size -> timeline -> sequence -> padding -> anchor.
+        seal(&mut bad7);
+        assert_eq!(Manifest::decode(&bad7), Err(CopyError::PageSize(8192)));
+        bad7[12..16].copy_from_slice(&16384u32.to_le_bytes());
+        seal(&mut bad7);
+        assert_eq!(Manifest::decode(&bad7), Err(CopyError::SegmentSize(0)));
+        bad7[48..56].copy_from_slice(&131_072u64.to_le_bytes());
+        seal(&mut bad7);
+        assert_eq!(Manifest::decode(&bad7), Err(CopyError::Timeline(9)));
+        bad7[56..64].copy_from_slice(&1u64.to_le_bytes());
+        seal(&mut bad7);
+        assert_eq!(Manifest::decode(&bad7), Err(CopyError::Sequence));
+        bad7[40..48].copy_from_slice(&2u64.to_le_bytes());
+        seal(&mut bad7);
+        assert_eq!(Manifest::decode(&bad7), Err(CopyError::Padding));
+        bad7[80] = 0;
+        seal(&mut bad7);
+        assert!(matches!(
+            Manifest::decode(&bad7),
+            Err(CopyError::BadAnchor(_))
+        ));
     }
 
     proptest! {

@@ -2,8 +2,8 @@
 
 Status: the format is implemented in `columnite_storage::manifest`; reading and updating the two
 files follow with the next pull request of step 4. Decided in
-[Phase 1 decisions](../design/05-phase-1-decisions.md), P1-A18. Every integer is little-endian;
-checksums are CRC32C (see the [README](README.md)).
+[Phase 1 decisions](../design/05-phase-1-decisions.md), P1-A18. Every integer is unsigned and
+little-endian; checksums are CRC32C (see the [README](README.md)).
 
 The manifest says which database a data directory holds and where its log has to be read from. The
 symbols are those of [`wal.md`](wal.md): *R* is the redo LSN, *M* the end of the checkpoint record
@@ -27,7 +27,7 @@ contains: the creation ends by renaming it to `MANIFEST.a`.
 | 0 | 8 | magic | ASCII `CLMNMNFT` |
 | 8 | 4 | format | 1 |
 | 12 | 4 | page size | 16384 |
-| 16 | 16 | cluster ID | random at creation; equal in the page file and every WAL segment |
+| 16 | 16 | cluster ID | 16 bytes, no integer: random at creation; equal in the page file and every WAL segment |
 | 32 | 4 | header checksum | CRC32C of bytes 0..32 |
 | 36 | 4 | checkpoint checksum | *C*; 0 in a new database |
 | 40 | 8 | sequence | 1 at creation, one more with every update; never 0 |
@@ -39,8 +39,12 @@ contains: the creation ends by renaming it to `MANIFEST.a`.
 | 4092 | 4 | checksum | CRC32C of bytes 0..4092 |
 
 *R* and *M* are normal positions (see `wal.md`), multiples of 8, and lie in segments that can exist:
-from segment 1 up to the last one that ends at or below the largest LSN. Either *R* < *M*, or the
+from segment 1 up to the last one that ends at or below the largest LSN, 2^64 − 1. Either *R* < *M*, or the
 database is new and has no checkpoint: *R* = *M* = the start of segment 1 and *C* = 0.
+
+**The two checksums divide the copy between them.** The CRC of any bytes followed by their own CRC is
+a constant, so the checksum at 4092 is the same whatever bytes 0..32 hold: damage there is found by
+the header checksum alone, and damage in 36..4092 by the other. Every byte is covered by one of them.
 
 Mapping root, next page ID and high-water mark are not here. The checkpoint record that ends at *M*
 holds them, and recovery always reads it.
@@ -82,16 +86,20 @@ The result is one of three:
 A refused copy must not be passed over, because the next update would overwrite it: an older release
 would destroy a newer one's manifest.
 
+A reader of the format accepts every segment size of the table. The database itself refuses any
+other than its own, 64 MiB.
+
 A format above 1 and another page or segment size are reported as not supported, SQLSTATE `0A000`.
-Every other failure is corruption, `XX001`, also format 0, which no version writes.
+Every other failure is corruption, `XX001`, also format 0, which no version writes. A size that makes no sense at all is reported as not
+supported too, as in the page file: its checksum is right, so some program wrote it on purpose.
 
 Of two valid copies the one with the higher sequence is used. How they are compared, when each may be overwritten and how a database is created is
 described in P1-A18 and will move here with its implementation.
 
 ## Test vector
 
-Cluster ID 16 bytes `0x5A`, sequence 2, *S* = 131072, timeline 1, *R* = 126984, *M* = 127776,
-*C* = `0x12345678`: header checksum `0x8B7BF95C` (bytes `5C F9 7B 8B` at offset 32), checksum
+Cluster ID bytes `00 01 02` to `0F`, sequence 2, *S* = 131072, timeline 1, *R* = 126984, *M* = 127776,
+*C* = `0x12345678`: header checksum `0xA04AE63C` (bytes `3C E6 4A A0` at offset 32), checksum
 `0xCFAFD239` (bytes `39 D2 AF CF` at offset 4092).
 
 ## Inspecting a file

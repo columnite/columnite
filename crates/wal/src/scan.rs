@@ -1107,6 +1107,137 @@ mod tests {
         }
     }
 
+    /// Anchors at a segment's end and at the largest LSN, for both standard
+    /// non-power-of-two `data_len` (`SMALL`, 128 KiB) and `S = 33 * 4096` where
+    /// `data_len = 2^17` divides `2^64` evenly: the last normal position of
+    /// `k_max` scans without panic or overflow, while the start of `k_max + 1`
+    /// (even though `<= u64::MAX`, normal, and 8-byte aligned) is rejected.
+    #[test]
+    fn anchors_at_last_possible_segment_end_and_largest_lsn() {
+        let pow2_data = Geometry::new(33 * 4096).unwrap(); // data_len = 131_072 = 2^17
+        for g in [SMALL, pow2_data, Geometry::DEFAULT] {
+            let d = g.data_len();
+            let start1 = g.segment_start(1).unwrap();
+            let k_max = (u64::MAX / d) - 1;
+            let k_max_start = g.segment_start(k_max).unwrap().get();
+            assert!(g.segment_start(k_max + 1).is_none());
+            let unaddressable_start = (k_max + 1) * d;
+            let last_normal = unaddressable_start - 32;
+
+            // Valid extremes: creation, CRC=0 checkpoint, segment-1 end-32, and k_max end-32.
+            for good in [
+                Anchor::new_log(start1),
+                Anchor {
+                    redo: start1,
+                    end: Lsn::new(start1.get() + 32),
+                    crc: 0,
+                },
+                Anchor {
+                    redo: Lsn::new(2 * d - 32),
+                    end: Lsn::new(2 * d),
+                    crc: 7,
+                },
+                Anchor {
+                    redo: Lsn::new(k_max_start),
+                    end: Lsn::new(last_normal),
+                    crc: 0,
+                },
+                Anchor {
+                    redo: Lsn::new(last_normal - 32),
+                    end: Lsn::new(last_normal),
+                    crc: u32::MAX,
+                },
+            ] {
+                assert!(good.is_possible(g), "{g:?} {good:?}");
+                let log = LogId { geometry: g, ..LOG };
+                assert!(LogScanner::new(log, good).is_ok(), "{g:?} {good:?}");
+            }
+
+            // Invalid extremes near segment boundaries and u64::MAX.
+            for (r, m, c) in [
+                (0, start1.get() + 32, 1),
+                (d - 32, start1.get() + 32, 1),
+                (start1.get(), 2 * d - 24, 1),
+                (start1.get(), 2 * d - 16, 1),
+                (start1.get(), 2 * d - 8, 1),
+                (last_normal, last_normal, 0),
+                (last_normal - 32, unaddressable_start - 24, 1),
+                (last_normal - 32, unaddressable_start - 16, 1),
+                (last_normal - 32, unaddressable_start - 8, 1),
+                // Normal and 8-byte aligned, yet in segment k_max + 1, which cannot exist.
+                (last_normal - 32, unaddressable_start, 1),
+                (unaddressable_start, unaddressable_start + 32, 1),
+                (start1.get(), !7, 1),
+                (start1.get(), u64::MAX, 1),
+                (u64::MAX, u64::MAX, 0),
+            ] {
+                let bad = Anchor {
+                    redo: Lsn::new(r),
+                    end: Lsn::new(m),
+                    crc: c,
+                };
+                assert!(!bad.is_possible(g), "accepted bad anchor {g:?} {bad:?}");
+                let log = LogId { geometry: g, ..LOG };
+                assert_eq!(
+                    LogScanner::new(log, bad).unwrap_err(),
+                    LogError::BadAnchor(bad)
+                );
+            }
+        }
+    }
+
+    /// A checkpoint that ends 32 bytes before the end of the last segment that
+    /// can exist, and one record after it.
+    #[test]
+    fn the_last_possible_segment_is_read_to_its_end() {
+        let pow2_data = Geometry::new(33 * 4096).unwrap();
+        for g in [SMALL, pow2_data] {
+            let log = LogId { geometry: g, ..LOG };
+            let seed = Seed::new(&log);
+            let d = g.data_len();
+            let k_max = (u64::MAX / d) - 1;
+            let last_normal = (k_max + 1) * d - 32;
+            let ckpt_at = last_normal - 32;
+
+            let mut file = SegmentHeader::new(log, k_max).unwrap().encode();
+            file.resize(g.segment_size(), 0);
+
+            let mut r1 = Vec::new();
+            RecordHeader::CHECKPOINT
+                .append_to(&[0xAA; 8], &mut r1)
+                .unwrap();
+            let c1 = stamp(seed, &mut r1, Lsn::new(ckpt_at), 0, Lsn::new(ckpt_at));
+            let off1 = g.locate(Lsn::new(ckpt_at)).1;
+            file[off1..off1 + 32].copy_from_slice(&r1);
+
+            let mut r2 = Vec::new();
+            RecordHeader::OPEN.append_to(&[0xBB; 8], &mut r2).unwrap();
+            let c2 = stamp(
+                seed,
+                &mut r2,
+                Lsn::new(last_normal),
+                c1,
+                Lsn::new(last_normal),
+            );
+            let off2 = g.locate(Lsn::new(last_normal)).1;
+            file[off2..off2 + 32].copy_from_slice(&r2);
+
+            let anchor = Anchor {
+                redo: Lsn::new(ckpt_at),
+                end: Lsn::new(last_normal),
+                crc: c1,
+            };
+            let mut scanner = LogScanner::new(log, anchor).unwrap();
+            assert_eq!(scanner.next_segment(), k_max);
+            let mut count = 0usize;
+            scanner.segment(k_max, &file, &mut |_| count += 1).unwrap();
+            let end = scanner.finish().unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(end.end, Lsn::new((k_max + 1) * d));
+            assert_eq!(end.prev_crc, c2);
+        }
+    }
+
     /// The shortest room for an open record: a group that began there is lost,
     /// and the open record takes exactly the rest of the segment. With one
     /// record less room, a filler that is the same in every opening would come

@@ -106,10 +106,12 @@ mod tests {
         let mut b = sample(1).encode();
         b[50] ^= 1;
         assert!(dump_manifest(&b).starts_with("status: unusable: checksum mismatch"));
-        let mut m = sample(1);
-        m.sequence = 0;
+        let mut b = sample(1).encode();
+        b[40] = 0;
+        let crc = columnite_base::crc32c::crc32c(&b[..4092]);
+        b[4092..].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(
-            dump_manifest(&m.encode()),
+            dump_manifest(&b),
             "status: refused: impossible sequence number 0\n"
         );
     }

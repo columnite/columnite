@@ -835,6 +835,99 @@ mod dump_tests {
         assert_eq!(code, ExitCode::from(1));
     }
 
+    /// Verifies that `dump-manifest` reads at most `MANIFEST_SIZE + 1` bytes
+    /// even on huge files, still refuses a newer format of arbitrary length
+    /// whose bytes `12..32` and `36..` were redefined, and never modifies a
+    /// read-only file on disk.
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "tests of a tool use real files")]
+    fn dump_manifest_bounded_read_future_format_and_readonly() {
+        use columnite_base::crc32c::crc32c;
+        use columnite_storage::manifest::Manifest;
+        use columnite_wal::scan::Anchor;
+        use columnite_wal::segment::{Geometry, LogId};
+        use std::cell::RefCell;
+
+        let geometry = Geometry::new(128 << 10).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let make = |sequence: u64| Manifest {
+            log: LogId {
+                cluster_id: ID,
+                timeline: 1,
+                geometry,
+            },
+            sequence,
+            anchor: Anchor::new_log(start),
+        };
+
+        // 1. Spy on the exact byte range requested for a huge Format 1 file
+        //    and a huge Format 2 file (whose bytes 12..32 and 36.. are non-v1).
+        let mut huge_v1 = make(1).encode();
+        huge_v1.resize(2 << 20, 0xEE);
+
+        let mut huge_v2 = vec![0xCC; 2 << 20];
+        huge_v2[..8].copy_from_slice(b"CLMNMNFT");
+        huge_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        huge_v2[12..32].fill(0x99); // redefined in format 2
+        let hcrc = crc32c(&huge_v2[..32]);
+        huge_v2[32..36].copy_from_slice(&hcrc.to_le_bytes());
+
+        for (blob, expected) in [
+            (
+                &huge_v1[..],
+                "status: unusable: wrong length: more than 4096 bytes\n",
+            ),
+            (
+                &huge_v2[..],
+                "status: refused: manifest format 2 is not supported\n",
+            ),
+            (
+                &huge_v2[..36],
+                "status: refused: manifest format 2 is not supported\n",
+            ),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let read = |_: &str, range: Option<(u64, usize)>| {
+                calls.borrow_mut().push(range);
+                let (off, len) = range.unwrap();
+                let s = usize::try_from(off).unwrap().min(blob.len());
+                Ok(blob[s..(s + len).min(blob.len())].to_vec())
+            };
+            let code = run_with(
+                ["dump-manifest", "dir/MANIFEST.a"],
+                &read,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.is_empty());
+            assert_eq!(calls.into_inner(), vec![Some((0, MANIFEST_SIZE + 1))]);
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+
+        // 2. Read-only (0o444) real file on disk is inspected without modification.
+        let dir = std::env::temp_dir().join(format!("columnitectl-mnft-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MANIFEST.a");
+        let _ = std::fs::remove_file(&path);
+        let bytes = make(1).encode();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms.clone()).unwrap();
+        let code = run(["dump-manifest", path.to_str().unwrap()]);
+        let after = std::fs::read(&path).unwrap();
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            perms.set_readonly(false);
+        }
+        let _ = std::fs::set_permissions(&path, perms);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(after, bytes);
+    }
+
     // From the S4 lens B review (Gemini).
     #[test]
     #[expect(clippy::disallowed_methods, reason = "tests of a tool use real files")]
