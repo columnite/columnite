@@ -13,8 +13,8 @@ Constraints behind every decision:
 - Until the Phase 3 technical preview there is no user data, so a format version may still be
   bumped without a migration (rule S6). Fields later phases need are reserved now anyway
   (P1-D14), because a reserved field is cheaper than a migration.
-- Rule C1: `unsafe` only in `columnite-sys`, `columnite-buffer` and the CRC instructions of
-  `columnite-base` ([ADR 0019](../adr/0019-hardware-crc32c.md)). `columnite-btree`,
+- Rule C1: `unsafe` only in `columnite-sys`, `columnite-buffer` (from step 5) and
+  `columnite-crc32c` ([ADR 0019](../adr/0019-hardware-crc32c.md)). `columnite-btree`,
   `columnite-hot`, `columnite-wal`, `columnite-types` and `columnite-storage` forbid it.
 - Rule S4: pull requests that touch a persistent format or `unsafe` code get two independent
   reviews (ADR 0015) before the maintainer merges them.
@@ -74,7 +74,8 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   over several pieces).
 - **Versions:** every file starts with a magic number and a format version; every page carries
   its page-type format version. Unknown versions are rejected with a clear error.
-- **Sizes are constants in Phase 1:** page 16 KiB, WAL segment 64 MiB, I/O alignment 4 KiB
+- **Sizes are constants in Phase 1** (the segment size only for real databases, P1-A15): page
+  16 KiB, WAL segment 64 MiB, I/O alignment 4 KiB
   (`AlignedBuf`'s alignment). The manifest records page and segment size only so that a
   mismatch is rejected. The `wal.segment_size` configuration key is removed (C 6). Two-byte
   in-page offsets cap a future page size at 64 KiB.
@@ -136,6 +137,9 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   mechanism.
 
 ## P1-D4. Write-ahead log
+
+Amended by P1-A15 after an EGM review before implementation; where the two differ, P1-A15 and
+[the format specification](../format/wal.md) are right.
 
 - **Segments:** `wal/<16 hex digits>.wal`, 64 MiB, created ahead of use with `allocate`,
   zeroed, fsynced, with `sync_dir("wal")`, so appending never changes file metadata. A 4 KiB
@@ -426,6 +430,55 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 | P1-A13 | (new, S4 review of the page format) a sealed page of another database, or of another slot holding the same logical page (copy-on-write branches), passed verification | The page checksum is seeded with the cluster ID and the slot (`docs/format/page.md`, Checksum). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`) chose this over a header tag (no bytes free) and over an opener check alone (misses a single foreign page). Recorded for later steps: the opener requires the cluster IDs of the manifest, the WAL segments and slot 0 to agree, and refuses a never-written slot 0 when a manifest exists (step 4); full page images are resealed at write-back, never copied verbatim (steps 3, 6); WAL record CRCs seeded with cluster ID and timeline is an open question (step 3); "restore as an independent database" mints a new ID and verifies, then reseals, every page (Phase 4); `check` diagnoses a failed checksum by its seed fingerprint (step 11) | Step 2 (done); the rest as listed |
 | P1-A14 | (new, S4 lens B review of the page format) the wrong-slot guarantee of P1-A13 was false above 2^32: slots *s* and *s* XOR `0x105EC76F1` give every page the same checksum, and slots were 48 to 64 bits wide | Page slots are 1 to 2^32 − 1, as the type `columnite_base::id::Slot` (64 TiB per file, four times what the mapping addresses). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`) chose this over a guarantee with an exception that every caller must know: no 32-bit checksum can tell more than 2^32 slots apart. Also from that review: only the magic, the format and the header CRC of slot 0 are frozen across formats; a new page type raises the file format; `PageError` is not an `SqlError`, so the reader must add file, slot and page ID. For later steps: the mapping root slot in the manifest and the checkpoint record decodes through `Slot` (steps 4, 6); the reader's error type, with a test of its message (step 5); slot exhaustion as `53100` (step 7) | Step 2 (done); the rest as listed |
 
+### P1-A15. The write-ahead log, reviewed before implementation
+
+Four EGM reviewers (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`,
+`egm-implementation-readiness`) read a draft of [`docs/format/wal.md`](../format/wal.md) against
+P1-D4 and the code. All four rejected the same credit rule; three independently found the two
+names of a position near a segment's end. Decided:
+
+**Format and reading (step 3a):**
+
+- The segment size is a parameter, stored in every segment header: 64 MiB in real databases, from
+  128 KiB in the simulator, which cannot zero 64 MiB per crash in ten million runs. There is no
+  configuration key.
+- `durable_back` is exact or the writer stops. P1-D4 said "saturating", which would claim too much
+  and make a healthy log look corrupt.
+- Record checksums are seeded with the cluster ID and the timeline (the open question of P1-A13).
+- **Normal positions:** where fewer than 24 bytes are left in a segment, the position *is* the
+  start of the next segment. Otherwise an ordinary crash there is reported as corruption.
+- Segments are numbered from 1, so LSN 0 is never a position. They are created under a temporary
+  name, so a `.wal` file with a bad header is always corruption.
+- The log ends at the end of the last complete group, not at the last valid record.
+- An intact record that breaks a rule of the format is corruption, not the end of the log.
+- The look-ahead tries every 8-byte position; it does not follow `len`.
+
+**Writing and opening (step 3b):**
+
+- **Credit counts log space as well as buffer space:** a request of *n* bytes is charged *n* +
+  4,112 (the worst padding of one flush), and a segment counts as its size − 4 KiB − 32 KiB (the
+  worst filler at its end). Segments are created until the first waiting request fits. The draft's
+  fixed margin would never have granted credit in the simulator and was no bound in production.
+- The buffer limit is fixed (16 MiB, a parameter). A larger request is granted alone, when no
+  other credit is outstanding, until step 8 derives the largest group from the tree heights.
+- **A reserve** of log space (64 KiB) is kept for checkpoint and open records. Otherwise a disk
+  filled by the log could never be freed, because freeing segments takes a checkpoint.
+- "Disk full" while creating a `.tmp` segment is reported as `53100` and can be retried: the space
+  is allocated first, and the file is closed and removed on failure. Every error on a `.wal` file
+  stops the log.
+- **Opening** syncs `wal/` (a rename without its sync can still be undone by a power failure),
+  writes the last batch again before it fsyncs (an fsync after a failed one proves nothing), and
+  keeps segments down to the older manifest copy's redo LSN.
+- The simulator gets a process kill without power loss. Without it neither of the two previous
+  defects can be found.
+- The fault oracle accepts the loss of the last durable batch for bit rot and misdirected writes in
+  the WAL as well, which P1-D12 listed only for lost writes.
+- A checkpoint is taken at clean shutdown and when the database becomes idle (step 6), so that the
+  undetectable loss of the last batch is limited to a database that is being written to. An extra
+  log record for this was considered and rejected: it would only move the gap to itself.
+
+Step 3 becomes two pull requests, 3a and 3b, each with its S4 reviews.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its
@@ -436,8 +489,9 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
    misdirected writes, seeded bit rot, disk full, a latency distribution; in `testing/sim`, the
    reference-model checker, the fault oracle and shrinking.
 2. **Page format:** header, verification, file header; `dump-page`; `docs/format/page.md`.
-3. **WAL:** segments, records, atomic groups, chained CRCs, group commit, reader with the
-   corruption look-ahead; `dump-wal`; `docs/format/wal.md`.
+3. **WAL** (P1-A15): a. the format and its reader: segments, records, atomic groups, chained CRCs,
+   the corruption look-ahead; `dump-wal`; `docs/format/wal.md`. b. the writer: group commit,
+   credit, segment creation, opening; the simulator's process kill.
 4. **Manifest and creation;** `docs/format/manifest.md`; config keys for checkpoints.
 5. **Buffer manager** (`unsafe`, S4): `Sync` core, latches, closure API, I/O part.
 6. **Recovery and checkpoints** over a test resource manager (fixed-slot key-value pages),
@@ -449,4 +503,4 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
 11. **`columnitectl check`, micro-benchmarks, the gate report**, then the billion-key and
     ten-million-seed runs with the first measurement round on Google Cloud.
 
-The hardware CRC (ADR 0019) was written before this revision and is in review separately.
+The hardware CRC (ADR 0019) was written before this revision.
