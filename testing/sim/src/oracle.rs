@@ -369,6 +369,8 @@ mod tests {
             kind,
             path: Some(path.to_owned()),
             sector: 0,
+            sectors: 1,
+            landed: None,
         }
     }
 
@@ -422,7 +424,9 @@ mod tests {
             expect(&[InjectedFault {
                 kind: BitRot,
                 path: None,
-                sector: 3
+                sector: 3,
+                sectors: 1,
+                landed: None,
             }]),
             exact
         );

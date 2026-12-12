@@ -125,6 +125,26 @@ impl SimEnv {
         self.disk.crash();
     }
 
+    /// Simulates the death of the process while the machine keeps running
+    /// (`kill -9`), and a restart: every task, timer, socket and file handle
+    /// is destroyed, but names and completed writes stay visible, synced or
+    /// not. Each sector of a write in flight, and each name change in
+    /// flight, is applied or not. What was not synced can still be lost by a
+    /// later [`SimEnv::crash`].
+    ///
+    /// To cut I/O short, let [`SimEnv::block_on`] return while other tasks
+    /// still have operations in flight, or arm
+    /// [`DiskFaults::crash_after_io`]: both calls use up a crash point that
+    /// was reached.
+    ///
+    /// # Panics
+    /// Panics if called from inside a simulated task.
+    pub fn kill(&self) {
+        self.core.kill_all_tasks();
+        self.net.crash();
+        self.disk.kill();
+    }
+
     /// The simulated disk, with test controls beyond the [`crate::Disk`] trait.
     pub fn sim_disk(&self) -> &SimDisk {
         &self.disk

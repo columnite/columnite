@@ -153,5 +153,8 @@ mod tests {
         assert_eq!(digest, GOLDEN_DIGEST_1000);
     }
 
-    const GOLDEN_DIGEST_1000: u64 = 13_219_933_488_076_457_572;
+    // Updated when a crash began to decide the fate of name changes in
+    // flight; without that the previous value still holds (checked), and the
+    // regression list had no entries that could be invalidated.
+    const GOLDEN_DIGEST_1000: u64 = 3_900_750_296_389_696_006;
 }
