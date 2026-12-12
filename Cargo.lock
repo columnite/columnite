@@ -308,6 +308,7 @@ version = "0.0.1"
 dependencies = [
  "columnite-base",
  "columnite-sys",
+ "columnite-wal",
 ]
 
 [[package]]
