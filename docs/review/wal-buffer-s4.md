@@ -36,7 +36,8 @@ the duties the code places on them are part of the review.
 7. Is space ever lost (a charge never returned) or returned twice: cancelled, refused, granted but
    not fetched?
 8. Are two checkpoints and 25 openings of one block always possible after ordinary requests are
-   refused, for every segment size from 128 KiB to 1 GiB and every buffer limit from 64 KiB?
+   refused, for every segment size from 128 KiB to 1 GiB and every buffer limit from 64 KiB to
+   1 GiB? (P1-A17 names one exception.)
 9. Is what `progress` returns enough for the opening described in P1-A17, and never too high?
 10. Can any input make this code overflow or loop without end? Which panics are there, and is each one
     justified by rule C4 (continuing would write a wrong log)?

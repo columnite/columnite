@@ -666,14 +666,17 @@ One task does all creations and removals, one at a time, so that a dropped `remo
 - It keeps *H* ≥ *L* + *V* after the current segment is full: ⌈(*L* + *V*) / usable size⌉ spare
   segments, one in real databases. The segment at *cut_end* comes first if it is missing.
 - **Disk full** (`NoSpace` before the rename): the `.tmp` file is closed and removed, the log is
-  marked full, and every ordinary request that waits for log space fails with `53100`. The mark is
-  cleared by a removal, or by the next request, which causes one new attempt. Every other error
-  stops the log.
+  marked full, and every ordinary request that waits for log space and was made before the attempt
+  ended fails with `53100`. A later request that finds too little log space, now or when its turn
+  comes, clears the mark and causes one new attempt first. A removal clears the mark too. Every
+  other error stops the log.
 - Removal goes from the lowest number up, closes the file first (an open file keeps its space), and
   ends with one `sync_dir`.
 - **The reserve** pays for what frees space. Segments go only below the *older* manifest copy's
   redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
-  credit.
+  credit. The reserve exists once an ordinary request was granted. Before that, if the disk fills
+  while the log has only its first segment, what is left of that segment serves as the reserve;
+  with the smallest size (128 KiB, tests only) it covers one opening less.
 - `space_short()` resolves, also right after opening, when the log is marked full *and* a whole
   segment lies below the one at *cut_end*. Step 6 then takes checkpoints until none is left. If the
   log has nothing to free, because something else filled the disk, no checkpoint is taken for space

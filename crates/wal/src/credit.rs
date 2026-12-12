@@ -21,13 +21,16 @@ use crate::segment::Geometry;
 pub(crate) const RESERVE: u64 = 128 << 10;
 /// Smallest limit of the log buffer.
 pub(crate) const MIN_LIMIT: u64 = 64 << 10;
+/// Largest limit of the log buffer; far below what a record's durable claim
+/// can express.
+pub(crate) const MAX_LIMIT: u64 = 1 << 30;
 /// Records of a checkpoint.
 pub(crate) const CHECKPOINT_BYTES: usize = RECORD_HEADER + MAX_CHECKPOINT;
 
 /// What a request for `bytes` of records is charged: the batch that takes
 /// its group may add padding.
 const fn charge(bytes: usize) -> u64 {
-    bytes as u64 + MAX_PADDING as u64
+    (bytes as u64).saturating_add(MAX_PADDING as u64)
 }
 
 /// Bytes of one segment that records can surely use: the filler at its end
@@ -87,6 +90,9 @@ pub(crate) struct Credit {
     next: u64,
     /// The last attempt to create a segment found the disk full.
     full: bool,
+    /// The last request made before that attempt failed. Later ones are
+    /// not refused before another attempt.
+    failed_at: Ticket,
 }
 
 impl Credit {
@@ -94,9 +100,12 @@ impl Credit {
     /// * `limit` - limit of the log buffer in bytes.
     ///
     /// # Panics
-    /// If `limit` is below [`MIN_LIMIT`].
+    /// If `limit` is not from [`MIN_LIMIT`] to [`MAX_LIMIT`].
     pub(crate) fn new(geometry: Geometry, limit: u64) -> Self {
-        assert!(limit >= MIN_LIMIT, "the WAL buffer is too small");
+        assert!(
+            (MIN_LIMIT..=MAX_LIMIT).contains(&limit),
+            "invalid limit of the WAL buffer"
+        );
         Self {
             geometry,
             limit,
@@ -106,6 +115,7 @@ impl Credit {
             decided: BTreeMap::new(),
             next: 0,
             full: false,
+            failed_at: Ticket(0),
         }
     }
 
@@ -116,21 +126,14 @@ impl Credit {
 
     /// Queues a request for `bytes` of records.
     ///
-    /// # Arguments
-    /// * `headroom` - the space now: a request that finds too little on a
-    ///   full disk causes one new attempt to create a segment.
-    ///
     /// # Errors
     /// [`WalError::TooLarge`] if it could never be granted.
-    pub(crate) fn request(&mut self, bytes: usize, headroom: u64) -> Result<Ticket, WalError> {
+    pub(crate) fn request(&mut self, bytes: usize) -> Result<Ticket, WalError> {
         if charge(bytes) > self.limit {
             return Err(WalError::TooLarge {
                 bytes,
                 limit: usize::try_from(self.limit).unwrap_or(usize::MAX) - MAX_PADDING,
             });
-        }
-        if headroom < self.floor() {
-            self.full = false;
         }
         let waiting = self.waiting(bytes);
         let ticket = waiting.ticket;
@@ -142,11 +145,8 @@ impl Credit {
     ///
     /// # Panics
     /// If another one waits: checkpoints run one at a time.
-    pub(crate) fn request_checkpoint(&mut self, headroom: u64) -> Ticket {
+    pub(crate) fn request_checkpoint(&mut self) -> Ticket {
         assert!(self.checkpoint.is_none(), "two checkpoints at a time");
-        if headroom < self.outstanding + charge(CHECKPOINT_BYTES) {
-            self.full = false;
-        }
         let waiting = self.waiting(CHECKPOINT_BYTES);
         let ticket = waiting.ticket;
         self.checkpoint = Some(waiting);
@@ -163,8 +163,13 @@ impl Credit {
     }
 
     /// Grants or refuses what can be decided now. To be called after every
-    /// request, release, completed batch, new or removed segment and failed
-    /// creation.
+    /// request, cancellation, release, completed batch, new or removed
+    /// segment and failed creation. Afterwards [`Credit::wants_segment`] may
+    /// have changed.
+    ///
+    /// On a full disk a request that finds too little log space is refused
+    /// only if an attempt to create a segment has failed since it was made.
+    /// Otherwise it waits, and causes that attempt.
     ///
     /// # Arguments
     /// * `space` - what is free now.
@@ -185,7 +190,9 @@ impl Credit {
             // Charges that are placed may still make room for it; a disk
             // that stays full will not.
             let hopeless = self.full && space.headroom < c.charge;
-            if (fits || hopeless)
+            if hopeless && c.ticket > self.failed_at {
+                self.full = false;
+            } else if (fits || hopeless)
                 && let Some(c) = self.checkpoint.take()
             {
                 let outcome = if fits {
@@ -199,8 +206,14 @@ impl Credit {
         let enough_log = space.headroom >= self.floor();
         while let Some(head) = self.queue.front() {
             let fits = enough_log && head.charge + self.outstanding + space.undurable <= self.limit;
-            if !fits && (enough_log || !self.full) {
-                break;
+            if !fits {
+                if enough_log || !self.full {
+                    break;
+                }
+                if head.ticket > self.failed_at {
+                    self.full = false;
+                    break;
+                }
             }
             let Some(head) = self.queue.pop_front() else {
                 break;
@@ -298,6 +311,7 @@ impl Credit {
     /// The disk was full when a segment was to be created.
     pub(crate) const fn creation_failed(&mut self) {
         self.full = true;
+        self.failed_at = Ticket(self.next);
     }
 
     /// Segments were removed: another attempt may succeed.
@@ -369,9 +383,9 @@ mod tests {
     fn first_in_first_out() {
         let mut c = credit();
         let half = 30_000;
-        let a = c.request(half, u64::MAX).unwrap();
-        let big = c.request(half, u64::MAX).unwrap();
-        let small = c.request(0, u64::MAX).unwrap();
+        let a = c.request(half).unwrap();
+        let big = c.request(half).unwrap();
+        let small = c.request(0).unwrap();
         for t in [a, big, small] {
             assert!(poll(&mut c, t).is_pending());
         }
@@ -397,13 +411,13 @@ mod tests {
         let mut c = credit();
         let limit = usize::try_from(MIN_LIMIT).unwrap() - MAX_PADDING;
         assert_eq!(
-            c.request(limit + 1, 0),
+            c.request(limit + 1),
             Err(WalError::TooLarge {
                 bytes: limit + 1,
                 limit
             })
         );
-        let t = c.request(limit, 0).unwrap();
+        let t = c.request(limit).unwrap();
         settle(&mut c, PLENTY);
         assert_eq!(poll(&mut c, t), Poll::Ready(Ok(MIN_LIMIT)));
     }
@@ -413,7 +427,7 @@ mod tests {
     fn disk_full() {
         let mut c = credit();
         let end = TestLog::start();
-        let t = c.request(100, SHORT.headroom).unwrap();
+        let t = c.request(100).unwrap();
         assert_eq!(settle(&mut c, SHORT), 0);
         assert!(c.wants_segment(end, 1) && !c.space_short(end, 1));
         c.creation_failed();
@@ -421,13 +435,13 @@ mod tests {
         settle(&mut c, SHORT);
         assert_eq!(poll(&mut c, t), FULL);
         // Enough headroom: nothing is refused and no attempt is caused.
-        let t = c.request(100, PLENTY.headroom).unwrap();
+        let t = c.request(100).unwrap();
         settle(&mut c, PLENTY);
         assert!(matches!(poll(&mut c, t), Poll::Ready(Ok(_))));
         assert!(!c.wants_segment(end, 1));
-        let t = c.request(100, SHORT.headroom).unwrap();
-        assert!(c.wants_segment(end, 1));
+        let t = c.request(100).unwrap();
         settle(&mut c, SHORT);
+        assert!(c.wants_segment(end, 1));
         assert!(poll(&mut c, t).is_pending());
         c.creation_failed();
         // Nothing to free in the first segment, but from the second one on.
@@ -447,14 +461,14 @@ mod tests {
             headroom,
             undurable: 0,
         };
-        let t = c.request(1000, PLENTY.headroom).unwrap();
+        let t = c.request(1000).unwrap();
         settle(&mut c, PLENTY);
         let Poll::Ready(Ok(ordinary)) = poll(&mut c, t) else {
             panic!("there is plenty");
         };
         // Past waiting requests, but not at the cost of what is granted.
-        let queued = c.request(100, 0).unwrap();
-        let cp = c.request_checkpoint(need);
+        let queued = c.request(100).unwrap();
+        let cp = c.request_checkpoint();
         c.creation_failed();
         settle(&mut c, space(need + ordinary - 1));
         assert_eq!(poll(&mut c, queued), FULL);
@@ -465,9 +479,9 @@ mod tests {
         c.release(need);
         // Too little even alone: one attempt, then refused.
         c.creation_failed();
-        let cp = c.request_checkpoint(need - 1);
-        assert!(c.wants_segment(TestLog::start(), 1));
+        let cp = c.request_checkpoint();
         settle(&mut c, space(need - 1));
+        assert!(c.wants_segment(TestLog::start(), 1));
         assert!(poll(&mut c, cp).is_pending());
         c.creation_failed();
         settle(&mut c, space(need - 1));
@@ -476,28 +490,43 @@ mod tests {
     }
 
     #[test]
+    fn extreme_parameters() {
+        let mut c = Credit::new(Geometry::new(1 << 30).unwrap(), MAX_LIMIT);
+        assert!(matches!(
+            c.request(usize::MAX),
+            Err(WalError::TooLarge { .. })
+        ));
+        let t = c.request(1 << 29).unwrap();
+        settle(&mut c, PLENTY);
+        assert!(matches!(poll(&mut c, t), Poll::Ready(Ok(_))));
+        for bad in [0, MIN_LIMIT - 1, MAX_LIMIT + 1, u64::MAX] {
+            assert!(std::panic::catch_unwind(|| Credit::new(SMALL, bad)).is_err());
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "two checkpoints")]
     fn one_checkpoint_at_a_time() {
         let mut c = credit();
-        c.request_checkpoint(0);
-        c.request_checkpoint(0);
+        c.request_checkpoint();
+        c.request_checkpoint();
     }
 
     #[test]
     fn cancelled_requests_return_everything() {
         let mut c = credit();
-        let waiting = c.request(100, u64::MAX).unwrap();
+        let waiting = c.request(100).unwrap();
         c.cancel(waiting);
-        let granted = c.request(100, u64::MAX).unwrap();
-        let cp = c.request_checkpoint(u64::MAX);
+        let granted = c.request(100).unwrap();
+        let cp = c.request_checkpoint();
         settle(&mut c, PLENTY);
         assert_eq!(c.outstanding(), charge(100) + charge(CHECKPOINT_BYTES));
         c.cancel(granted);
         c.cancel(cp);
         assert_eq!(c.outstanding(), 0);
-        let cp = c.request_checkpoint(0);
+        let cp = c.request_checkpoint();
         c.cancel(cp);
-        let refused = c.request(100, 0).unwrap();
+        let refused = c.request(100).unwrap();
         c.creation_failed();
         settle(&mut c, SHORT);
         c.cancel(refused);
@@ -515,7 +544,7 @@ mod tests {
     #[should_panic(expected = "was fetched before")]
     fn an_outcome_is_fetched_once() {
         let mut c = credit();
-        let t = c.request(1, u64::MAX).unwrap();
+        let t = c.request(1).unwrap();
         settle(&mut c, PLENTY);
         let _ = poll(&mut c, t);
         let _ = poll(&mut c, t);
@@ -524,8 +553,8 @@ mod tests {
     #[test]
     fn refusing_all_and_running_out_of_memory() {
         let mut c = credit();
-        let a = c.request(1, 0).unwrap();
-        let b = c.request_checkpoint(0);
+        let a = c.request(1).unwrap();
+        let b = c.request_checkpoint();
         assert!(poll(&mut c, a).is_pending() && poll(&mut c, b).is_pending());
         assert_eq!(c.refuse_all(&WalError::Closed).len(), 2);
         for t in [a, b] {
@@ -538,8 +567,8 @@ mod tests {
             limit: 1,
             used: 1,
         };
-        let a = c.request(20_000, 0).unwrap();
-        let b = c.request(100, 0).unwrap();
+        let a = c.request(20_000).unwrap();
+        let b = c.request(100).unwrap();
         let mut asked = Vec::new();
         let space = Space {
             undurable: 7,
@@ -624,7 +653,7 @@ mod tests {
         }
 
         fn request(&mut self, n: usize) {
-            let t = self.credit.request(n, self.headroom()).unwrap();
+            let t = self.credit.request(n).unwrap();
             self.waiting.push((t, n));
         }
 
@@ -720,7 +749,7 @@ mod tests {
         }
 
         fn checkpoint(&mut self) {
-            let t = self.credit.request_checkpoint(self.headroom());
+            let t = self.credit.request_checkpoint();
             self.waiting.push((t, CHECKPOINT_BYTES));
         }
     }
@@ -785,6 +814,299 @@ mod tests {
             m.drain();
             prop_assert_eq!(m.waiting.len(), 0);
             prop_assert_eq!(m.credit.outstanding(), 0);
+        }
+    }
+
+    /// A disk whose room changes for reasons outside the log.
+    struct S4Model {
+        g: Geometry,
+        limit: u64,
+        credit: Credit,
+        buffer: LogBuffer,
+        batch: Option<Batch>,
+        ready: u64,
+        room: u64,
+        waiting: Vec<(Ticket, usize)>,
+        granted: Vec<(u64, usize)>,
+        refused: usize,
+        /// Failed attempts to create a segment.
+        failed: usize,
+    }
+
+    impl S4Model {
+        fn new(g: Geometry, limit: u64, room: u64) -> Self {
+            let log = crate::segment::LogId { geometry: g, ..LOG };
+            Self {
+                g,
+                limit,
+                credit: Credit::new(g, limit),
+                buffer: LogBuffer::new(&log, g.segment_start(1).unwrap(), 0),
+                batch: None,
+                ready: 1,
+                room,
+                waiting: Vec::new(),
+                granted: Vec::new(),
+                refused: 0,
+                failed: 0,
+            }
+        }
+        fn headroom(&self) -> u64 {
+            headroom(self.g, self.buffer.cut_end(), self.ready)
+        }
+        fn settle(&mut self) {
+            let space = Space {
+                headroom: self.headroom(),
+                undurable: self.buffer.undurable(),
+            };
+            settle(&mut self.credit, space);
+            for (t, n) in std::mem::take(&mut self.waiting) {
+                match poll(&mut self.credit, t) {
+                    Poll::Ready(Ok(c)) => self.granted.push((c, n)),
+                    Poll::Ready(Err(_)) => self.refused += 1,
+                    Poll::Pending => self.waiting.push((t, n)),
+                }
+            }
+            assert!(
+                self.headroom() >= self.credit.outstanding(),
+                "overcommitted"
+            );
+        }
+        fn request(&mut self, n: usize) {
+            let t = if n == CHECKPOINT_BYTES {
+                self.credit.request_checkpoint()
+            } else {
+                self.credit.request(n).unwrap()
+            };
+            self.waiting.push((t, n));
+            self.settle();
+        }
+        /// Records that waste as much as possible at a segment's end.
+        fn place(&mut self, i: usize, mut seed: u64) {
+            if self.granted.is_empty() {
+                return;
+            }
+            let (c, n) = self.granted.swap_remove(i % self.granted.len());
+            if n == CHECKPOINT_BYTES {
+                self.buffer
+                    .place(Group::checkpoint(&[1; MAX_CHECKPOINT]).unwrap());
+            } else if n >= RECORD_HEADER {
+                let header = RecordHeader {
+                    rm: 1,
+                    ..RecordHeader::OPEN
+                };
+                let mut group = Group::new(n);
+                let mut left = n & !7;
+                while left >= RECORD_HEADER {
+                    let most = left.min(MAX_RECORD) - RECORD_HEADER;
+                    let body = if seed.trailing_zeros() >= 2 {
+                        usize::try_from(seed >> 8).unwrap() % (most + 1)
+                    } else {
+                        most
+                    };
+                    seed = seed.rotate_right(7);
+                    let before = left;
+                    group.append(&header, &vec![1; body]).unwrap();
+                    left = before - header.record_len(body).unwrap();
+                }
+                self.buffer.place(group);
+            }
+            self.credit.release(c);
+            self.settle();
+        }
+        fn cut(&mut self) {
+            if self.batch.is_none() {
+                self.batch = self.buffer.cut();
+            }
+            self.settle();
+        }
+        fn write(&mut self) {
+            if let Some(mut b) = self.batch.take() {
+                while let Some(p) = b.next_piece() {
+                    assert!(p.segment <= self.ready, "segment {} is missing", p.segment);
+                }
+                self.buffer.complete(b);
+            }
+            self.settle();
+        }
+        fn create(&mut self) -> bool {
+            let wants = self.credit.wants_segment(self.buffer.cut_end(), self.ready);
+            if wants && self.room > 0 {
+                self.room -= 1;
+                self.ready += 1;
+            } else if wants {
+                self.failed += 1;
+                self.credit.creation_failed();
+            }
+            self.settle();
+            wants
+        }
+        /// The process dies; the log ends at `at`, and an open record and its
+        /// padding are written there without credit.
+        fn reopen(&mut self) -> bool {
+            let log = crate::segment::LogId {
+                geometry: self.g,
+                ..LOG
+            };
+            let (segment, offset) = self.g.locate(self.buffer.position());
+            if segment > self.ready {
+                return false;
+            }
+            let end = offset + 32;
+            let gap = end.next_multiple_of(4096) - end;
+            let end = end + gap + if gap > 0 && gap < 24 { 4096 } else { 0 };
+            let start = self.g.segment_start(segment).unwrap().get();
+            let at = self.g.normalize(Lsn::new(start + end as u64 - 4096));
+            self.buffer = LogBuffer::new(&log, at, 0);
+            self.credit = Credit::new(self.g, self.limit);
+            self.batch = None;
+            self.waiting.clear();
+            self.granted.clear();
+            self.settle();
+            true
+        }
+        fn drain(&mut self) {
+            loop {
+                let moved =
+                    self.create() || !self.granted.is_empty() || self.buffer.undurable() > 0;
+                self.place(0, u64::MAX);
+                self.write();
+                self.cut();
+                if !moved {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn s4_geometry(kib: u32) -> Geometry {
+        Geometry::new(kib << 10).unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(300))]
+
+        #[test]
+        fn s4_granted_space_exists(
+            kib in prop_oneof![Just(128u32), Just(132), Just(160), Just(256), Just(1024), Just(3072)],
+            limit in prop_oneof![Just(64u64 << 10), Just((64 << 10) + 1), Just(200 << 10), Just(1 << 20)],
+            room in 0u64..40,
+            steps in proptest::collection::vec((0u8..24, any::<u64>()), 1..100),
+            hold in any::<u8>(),
+        ) {
+            let mut m = S4Model::new(s4_geometry(kib), limit, room);
+            let most = usize::try_from(limit).unwrap() - MAX_PADDING;
+            for (what, n) in steps {
+                let i = usize::try_from(n % 1_000_003).unwrap();
+                match what {
+                    0..=5 => m.request(match i % (most + 1) { CHECKPOINT_BYTES => 1, k => k }),
+                    6 => m.request(most),
+                    7..=12 => m.place(i, n),
+                    13..=15 => m.cut(),
+                    16 | 17 => m.write(),
+                    18..=20 => { m.create(); }
+                    21 => if !m.waiting.iter().any(|w| w.1 == CHECKPOINT_BYTES) { m.request(CHECKPOINT_BYTES) },
+                    22 => if n % 8 == 0 { m.reopen(); },
+                    _ => if let Some(&(t, _)) = m.waiting.get(i % m.waiting.len().max(1)) {
+                        m.waiting.retain(|w| w.0 != t);
+                        m.credit.cancel(t);
+                        m.settle();
+                    },
+                }
+            }
+            // The disk is full. Use everything down to the floor, keep the last
+            // grants, and let checkpoints use up the reserve under them.
+            m.room = 0;
+            m.drain();
+            m.refused = 0;
+            let part = most / (1 + usize::from(hold % 4));
+            while m.refused == 0 {
+                for _ in 0..=hold % 4 {
+                    m.request(part - part % 8);
+                }
+                m.create();
+                if m.headroom() >= m.credit.floor() + limit {
+                    m.drain();
+                    continue;
+                }
+                let held = std::mem::take(&mut m.granted);
+                loop {
+                    m.request(CHECKPOINT_BYTES);
+                    m.create();
+                    if m.granted.is_empty() {
+                        break;
+                    }
+                    m.place(0, 1);
+                    m.cut();
+                    m.write();
+                }
+                m.granted = held;
+                while !m.granted.is_empty() {
+                    m.place(0, if hold & 64 == 0 { u64::MAX } else { u64::from(hold) << 5 });
+                    m.cut();
+                    m.write();
+                }
+                break;
+            }
+            m.drain();
+            prop_assert_eq!((m.waiting.len(), m.credit.outstanding()), (0, 0));
+        }
+    }
+
+    /// Question 6: a spare could not be created, but there was plenty of
+    /// headroom. Then the disk gets room. A request that comes after that
+    /// must not be refused without an attempt.
+    #[test]
+    fn s4_a_request_is_not_refused_without_an_attempt() {
+        for (kib, limit, room) in [(1024, 1 << 20, 2), (64 << 10, 16 << 20, 1)] {
+            let big = limit / 10 * 6;
+            let mut m = S4Model::new(s4_geometry(kib), limit as u64, room);
+            let floor = m.credit.floor();
+            while m.failed == 0 || m.headroom() >= floor + limit as u64 / 5 {
+                m.request(30_000);
+                m.place(0, 1);
+                m.cut();
+                m.write();
+                m.create();
+            }
+            m.drain();
+            assert!(m.headroom() >= floor && m.refused == 0 && m.failed == 1);
+            m.room = 100; // somebody frees the disk
+            m.request(big);
+            m.request(big); // waits for the buffer, not for the disk
+            assert_eq!((m.granted.len(), m.waiting.len()), (1, 1));
+            m.drain();
+            assert_eq!(
+                m.refused,
+                0,
+                "{kib} KiB: refused; attempts since it came: {}",
+                100 - m.room + m.failed as u64 - 1
+            );
+        }
+    }
+
+    /// Question 8: after ordinary requests are refused, two checkpoints and
+    /// 25 openings must fit, also in a log that never got a second segment
+    /// (one opening fewer there with the smallest segments).
+    #[test]
+    fn s4_the_reserve_exists_in_a_new_log() {
+        for kib in [1024, 164, 160, 132, 128] {
+            for room in 0..8 {
+                let mut m = S4Model::new(s4_geometry(kib), MIN_LIMIT, room);
+                assert!(m.reopen(), "the creation's open record");
+                while m.refused == 0 {
+                    m.request(5000);
+                    m.drain();
+                }
+                for _ in 0..2 {
+                    m.request(CHECKPOINT_BYTES);
+                    m.drain();
+                }
+                assert_eq!(m.refused, 1, "{kib} KiB, room {room}: no checkpoint");
+                let opened = (0..25).take_while(|_| m.reopen()).count();
+                // The smallest first segment is itself below limit and reserve.
+                let want = if (kib, room) == (128, 0) { 24 } else { 25 };
+                assert_eq!(opened, want, "{kib} KiB, room {room}: openings");
+            }
         }
     }
 }

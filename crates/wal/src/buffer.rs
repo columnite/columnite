@@ -60,6 +60,8 @@ impl Group {
         }
         let mut group = Self::new(RECORD_HEADER + MAX_CHECKPOINT);
         group.push(&RecordHeader::CHECKPOINT, body)?;
+        // The record ends its group, so nothing may follow it.
+        group.limit = group.bytes.len();
         Ok(group)
     }
 
@@ -529,6 +531,13 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "exceeds its credit of 32")]
+    fn nothing_follows_a_checkpoint() {
+        let mut g = Group::checkpoint(&[0; 8]).unwrap();
+        let _ = g.append(&HEADER, b"");
+    }
+
+    #[test]
     #[should_panic(expected = "without records")]
     fn an_empty_group_cannot_be_placed() {
         new_buffer().place(Group::new(100));
@@ -767,6 +776,216 @@ mod tests {
             prop_assert_eq!(buffer.durable(), model.position());
             assert_same_files(&log, &model);
             prop_assert!(scan(&model, TestLog::start(), model.position()).is_ok());
+        }
+    }
+
+    /// CRC32C, bit by bit.
+    fn s4_crc(parts: &[&[u8]]) -> u32 {
+        let mut c = !0u32;
+        for b in parts.iter().copied().flatten() {
+            c ^= u32::from(*b);
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0x82F6_3B78 & (c & 1).wrapping_neg());
+            }
+        }
+        !c
+    }
+
+    /// A writer made from `docs/format/wal.md` alone.
+    struct S4Writer {
+        data: u64,
+        at: u64,
+        durable: u64,
+        prev: u32,
+        out: Vec<u8>,
+        first: u64,
+    }
+
+    impl S4Writer {
+        fn left(&self) -> u64 {
+            self.data - self.at % self.data
+        }
+        fn raw(&mut self, rm: u8, kind: u8, flag: u8, body: &[u8], len: u64) -> u32 {
+            let mut r = vec![0u8; usize::try_from(len).unwrap()];
+            r[..4].copy_from_slice(&u32::try_from(len).unwrap().to_le_bytes());
+            r[8..12].copy_from_slice(&self.prev.to_le_bytes());
+            let back = u32::try_from((self.at - self.durable) / 8).unwrap();
+            r[12..16].copy_from_slice(&back.to_le_bytes());
+            r[16..19].copy_from_slice(&[rm, kind, flag]);
+            r[24..24 + body.len()].copy_from_slice(body);
+            let crc = s4_crc(&[
+                &LOG.cluster_id,
+                &1u64.to_le_bytes(),
+                &self.at.to_le_bytes(),
+                &r[..4],
+                &r[8..],
+            ]);
+            r[4..8].copy_from_slice(&crc.to_le_bytes());
+            self.out.extend_from_slice(&r);
+            self.at += len;
+            if self.left() < 32 {
+                self.at += self.left();
+            }
+            self.out
+                .resize(usize::try_from(self.at - self.first).unwrap(), 0);
+            self.prev = crc;
+            crc
+        }
+        fn record(&mut self, rm: u8, kind: u8, flag: u8, body: &[u8]) -> (u64, u32) {
+            let len = (24 + body.len() as u64).div_ceil(8) * 8;
+            if len > self.left() {
+                self.raw(0, 0, 0, &[], self.left());
+            }
+            let crc = self.raw(rm, kind, flag, body, len);
+            (self.at, crc)
+        }
+        fn flush(&mut self) {
+            // Segment data starts at a block boundary of the file.
+            let used = self.at % self.data % 4096;
+            if used != 0 {
+                let gap = 4096 - used;
+                self.raw(0, 0, 0, &[], if gap < 24 { gap + 4096 } else { gap });
+            }
+            self.durable = self.at;
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(150))]
+
+        /// Byte equality with a writer made from the specification, for
+        /// several segment sizes, sizes that aim at block and segment ends,
+        /// and any interleaving of place, cut, pieces and complete. Then the
+        /// reader accepts the log from a checkpoint's R on.
+        #[test]
+        fn s4_bytes_follow_the_specification(
+            size in prop_oneof![Just(128u32 << 10), Just(132 << 10), Just((1 << 20) + 4096), Just((1 << 20) + 8192)],
+            steps in proptest::collection::vec((0u8..12, 0usize..6, 0usize..=32_744), 1..70),
+        ) {
+            let log = LogId { geometry: Geometry::new(size).unwrap(), ..LOG };
+            let first = log.geometry.segment_start(1).unwrap();
+            let data = log.geometry.data_len();
+            let mut buffer = LogBuffer::new(&log, first, 0);
+            let mut spec = S4Writer {
+                data, at: first.get(), durable: first.get(), prev: 0, out: Vec::new(), first: first.get(),
+            };
+            let mut disk: Vec<u8> = Vec::new();
+            let mut batch: Option<Batch> = None;
+            let mut last_cut = first;
+            // The specification's writer runs a batch at its cut.
+            let mut pending: Vec<Vec<(u8, Vec<u8>)>> = Vec::new();
+            let mut ends: Vec<Lsn> = Vec::new();
+            let mut anchors: Vec<(Lsn, CheckpointEnd)> = Vec::new();
+            let mut redos: Vec<Lsn> = Vec::new();
+            let mut want: Vec<CheckpointEnd> = Vec::new();
+            let mut tail = steps.clone();
+            tail.extend([(9, 0, 0), (8, 0, 0), (9, 0, 0)]);
+            for (what, many, n) in tail {
+                match what {
+                    0..=5 => {
+                        let mut g = Group::new(usize::MAX);
+                        let mut bodies = Vec::new();
+                        for k in 0..=many % 4 {
+                            // Aim: leave 0 to 40 bytes before a block's or a segment's end.
+                            let pos = buffer.position().get() % data;
+                            let gap = if what < 2 { 4096 - pos % 4096 } else { data - pos };
+                            let aim = usize::try_from(gap).unwrap().checked_sub(24 + n % 6 * 8);
+                            let len = match aim {
+                                Some(a) if what < 4 && k == 0 && a <= 32_744 => a,
+                                // Leave room for a checkpoint that ends there.
+                                Some(a) if what == 4 && k == 0 && (8000..39_000).contains(&a) => a - 7000,
+                                _ if what == 5 => n,
+                                _ => n % 300,
+                            };
+                            let body = vec![0xA0 | what; len];
+                            g.append(&HEADER, &body).unwrap();
+                            bodies.push((1u8, body));
+                        }
+                        ends.extend(buffer.place(g));
+                        pending.push(bodies);
+                    }
+                    6 | 7 => {
+                        redos.push(buffer.position());
+                        let left = usize::try_from(data - buffer.position().get() % data).unwrap();
+                        let aim = left.checked_sub(24 + many * 8);
+                        let body = vec![0xCC; aim.filter(|a| *a <= 8192).unwrap_or(n % 8193)];
+                        ends.extend(buffer.place(Group::checkpoint(&body).unwrap()));
+                        pending.push(vec![(2, body)]);
+                    }
+                    8 | 10 => {
+                        let flying = batch.is_some();
+                        if let Some(b) = buffer.cut() {
+                            prop_assert!(!flying);
+                            last_cut = buffer.durable();
+                            batch = Some(b);
+                            for g in pending.drain(..) {
+                                let last = g.len() - 1;
+                                for (i, (kind, body)) in g.iter().enumerate() {
+                                    let rm = if *kind == 2 { 0 } else { 9 };
+                                    let (end, crc) = spec.record(rm, *kind, u8::from(i == last), body);
+                                    prop_assert_eq!(ends.remove(0).get(), end);
+                                    if *kind == 2 {
+                                        want.push(CheckpointEnd { end: Lsn::new(end), crc });
+                                    }
+                                }
+                            }
+                            spec.flush();
+                        }
+                    }
+                    _ => {
+                        if let Some(b) = &mut batch {
+                            if let Some(p) = b.next_piece() {
+                                let at = (p.segment - 1) * data + p.offset - 4096;
+                                prop_assert_eq!(at, disk.len() as u64, "a gap or a block written twice");
+                                disk.extend_from_slice(p.bytes);
+                                if what == 11 { continue; }
+                            }
+                            while let Some(p) = b.next_piece() {
+                                let at = (p.segment - 1) * data + p.offset - 4096;
+                                prop_assert_eq!(at, disk.len() as u64);
+                                disk.extend_from_slice(p.bytes);
+                            }
+                            let found = buffer.complete(batch.take().unwrap());
+                            prop_assert_eq!(&found, &want);
+                            want.clear();
+                            for f in found { anchors.push((redos.remove(0), f)); }
+                            prop_assert_eq!(buffer.durable().get(), spec.durable);
+                            prop_assert!(disk == spec.out, "bytes differ");
+                        }
+                    }
+                }
+            }
+            prop_assert_eq!(disk.len(), spec.out.len());
+            prop_assert_eq!(buffer.durable(), buffer.position());
+            if disk.is_empty() { return Ok(()); }
+            // Every checkpoint is an anchor that the reader accepts.
+            let data = usize::try_from(data).unwrap();
+            let files: Vec<Vec<u8>> = disk.chunks(data).enumerate().map(|(i, c)| {
+                let mut f = crate::segment::SegmentHeader::new(log, i as u64 + 1).unwrap().encode();
+                f.extend_from_slice(c);
+                f.resize(size as usize, 0);
+                f
+            }).collect();
+            let all = anchors.iter().map(|(redo, e)| crate::scan::Anchor { redo: *redo, end: e.end, crc: e.crc })
+                .chain([crate::scan::Anchor::new_log(first)]);
+            for anchor in all {
+                let mut s = crate::scan::LogScanner::new(log, anchor).unwrap();
+                let mut before = s.progress();
+                while let Some(f) = usize::try_from(s.next_segment() - 1).ok().and_then(|i| files.get(i)) {
+                    s.segment(s.next_segment(), f, &mut |_| {}).unwrap();
+                    let now = s.progress();
+                    prop_assert!(now.end >= before.end && now.durable >= before.durable);
+                    prop_assert!(now.durable <= now.end);
+                    before = now;
+                }
+                let end = s.finish().unwrap();
+                prop_assert_eq!(end.end, buffer.durable());
+                prop_assert_eq!((before.end, before.prev_crc, before.durable.max(anchor.end)),
+                                (end.end, end.prev_crc, end.durable));
+                prop_assert_eq!(end.prev_crc, spec.prev);
+                // Exactly what was durable when the last batch was cut.
+                prop_assert_eq!(end.durable, last_cut.max(anchor.end));
+            }
         }
     }
 }
