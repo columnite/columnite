@@ -203,4 +203,4 @@ Brief: [`manifest-files-s4.md`](../manifest-files-s4.md).
 | 2026-12-13 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A | `d49efa5` | `d49efa5` | yes, but its context showed five commit titles of `main` | yes | 3 (Q9 to Q11, of lens B) | `reject` | [Claude lens A](2026-12-13-claude-opus-5.5-manifest-files-lens-a.md) | F1: the limit of two copies is stated in P1-D12 and P1-A18. F2: a newer copy with the lower *M* is refused. F3: test added; the other read-back is marked as a precaution. F4: the hint first asks for the other copy to be checked, and only for errors of the device. F5: text. The exhaustive model and two of the directed tests kept |
 
 **S4 status:** review pending (ADR 0021). Lens B by another model family and the follow-up of lens A come with
-the review of Phase 1.
+the review of Phase 1. Creation (`crates/storage/src/create.rs`, fifth part) has had no review yet.

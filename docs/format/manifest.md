@@ -1,7 +1,7 @@
 # Manifest format, version 1
 
 Status: the format is implemented in `columnite_storage::manifest`, reading, repairing and updating
-the two files in `columnite_storage::manifests`; creation follows. Decided in
+the two files in `columnite_storage::manifests`, creation in `columnite_storage::create`. Decided in
 [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-A18. Every integer is unsigned and
 little-endian; checksums are CRC32C (see the [README](README.md)).
 

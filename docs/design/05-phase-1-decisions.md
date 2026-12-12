@@ -971,6 +971,8 @@ starts with a mark and ends by consuming it:
 | `wal/` or `pages/` only | the manifests are lost, `XX001` | refuses |
 | anything else | no database, `55000` | refuses: not empty |
 
+- **`create` can answer "exists" for a database whose rename is not durable yet:** an attempt before was
+  killed right after it. The opening that follows syncs the root.
 - **Opening never creates,** and creation never opens. An empty directory may be a file system that
   was not mounted. The server's and the embedded API's way to ask for creation come with them.
 - **Starting again** syncs the root first, so that the mark it found is durable. Then it lists all
