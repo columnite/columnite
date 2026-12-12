@@ -153,8 +153,8 @@ signed off on 2026-12-12.
 **S4 status:** both lenses approve `701042d`. Lens B was first reviewed by another model family
 (Gemini, `reject`, all findings handled); its follow-ups, like those of lens A, are by the author's
 model family. `6ae637d` came after that and was not reviewed again: it changes the simulator's checker,
-tests, comments and the wording of the design note, not the code of the log. The maintainer's
-sign-off is missing.
+tests, comments and the wording of the design note, not the code of the log. The maintainer
+signed off on 2026-12-12.
 
 ## Maintainer checklist, per report
 
