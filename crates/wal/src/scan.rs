@@ -14,7 +14,7 @@ use columnite_base::id::Lsn;
 
 use crate::record::{RECORD_ALIGN, Record, RuleError, Seed};
 use crate::segment::{
-    FIRST_SEGMENT, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name,
+    FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name,
 };
 use crate::u32_at;
 
@@ -58,6 +58,25 @@ impl Anchor {
             end: start,
             crc: 0,
         }
+    }
+
+    /// `true` if a checkpoint, or the creation of the log, can have left this
+    /// anchor: both positions are normal, multiples of 8 and in segments that
+    /// can exist, and the end is above `redo`, except in a new log.
+    #[must_use]
+    pub fn is_possible(&self, geometry: Geometry) -> bool {
+        let valid = |at: Lsn| {
+            at == geometry.normalize(at)
+                && at.get().is_multiple_of(RECORD_ALIGN as u64)
+                && geometry.segment_start(geometry.locate(at).0).is_some()
+        };
+        // In a new log nothing lies between: the first record links to 0.
+        let ordered = if self.redo == self.end {
+            Some(self.redo) == geometry.segment_start(FIRST_SEGMENT) && self.crc == 0
+        } else {
+            self.redo < self.end
+        };
+        ordered && valid(self.redo) && valid(self.end)
     }
 }
 
@@ -131,35 +150,17 @@ impl LogScanner {
     /// * `anchor` - the last checkpoint, from the manifest.
     ///
     /// # Errors
-    /// [`LogError::BadAnchor`] if no checkpoint can have left this anchor:
-    /// positions that are not normal, not multiples of 8 or before segment 1, or an
-    /// end that is not above `redo` (except [`Anchor::new_log`]).
+    /// [`LogError::BadAnchor`] if not [`Anchor::is_possible`].
     pub fn new(log: LogId, anchor: Anchor) -> Result<Self, LogError> {
-        let redo = log.geometry.normalize(anchor.redo);
-        let end = log.geometry.normalize(anchor.end);
-        let first = log.geometry.segment_start(FIRST_SEGMENT);
-        // A manifest holds normal positions only.
-        let valid = |given: Lsn, normal: Lsn| {
-            given == normal && given.get().is_multiple_of(RECORD_ALIGN as u64)
-        };
-        // In a new log nothing lies between: the first record links to 0.
-        let anchored = redo == end;
-        let possible = if anchored {
-            Some(redo) == first && anchor.crc == 0
-        } else {
-            Some(redo) >= first && redo < end
-        };
-        if !(possible && valid(anchor.redo, redo) && valid(anchor.end, end)) {
+        if !anchor.is_possible(log.geometry) {
             return Err(LogError::BadAnchor(anchor));
         }
+        let redo = anchor.redo;
+        let anchored = redo == anchor.end;
         Ok(Self {
             log,
             seed: Seed::new(&log),
-            anchor: Anchor {
-                redo,
-                end,
-                crc: anchor.crc,
-            },
+            anchor,
             anchored,
             next_segment: log.geometry.locate(redo).0,
             next: Some(redo),
@@ -556,7 +557,6 @@ impl SqlError for LogError {
 mod tests {
     use super::*;
     use crate::record::{MAX_RECORD, RECORD_HEADER, RecordHeader, append_filler, stamp};
-    use crate::segment::Geometry;
     use crate::testlog::{LOG, SMALL, TestLog, rec, scan};
     use proptest::prelude::*;
 
