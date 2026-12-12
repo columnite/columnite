@@ -284,7 +284,7 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         }
         Err(_) => {}
     }
-    // With a codec, the status line says it.
+    // With a codec, the status line says it if the checksum holds.
     let reserved = check_reserved(bytes);
     if let (Err(_), Err(e)) = (codec, &reserved) {
         let _ = writeln!(out, "note: {e}; page file format 1 requires zeros");
@@ -1137,6 +1137,61 @@ mod dump_tests {
             assert!(
                 out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
                 "{out}"
+            );
+        }
+    }
+
+    // ---- From the second S4 lens A follow-up review (format 0) ----
+
+    /// File format 0 is damage, not a newer release: like any damaged slot 0
+    /// it leaves the given cluster ID in force, and without one the page is
+    /// not judged but its reserved bytes are still mentioned, once.
+    #[test]
+    fn file_format_zero_is_treated_as_a_damaged_header() {
+        let id = "ab".repeat(16);
+        let with = ["dump-page", "f", "1", "--cluster-id", &id];
+        for reserved in [0u8, 1] {
+            let mut f = file();
+            f[8..12].fill(0);
+            let crc = columnite_base::crc32c::crc32c(&f[..32]);
+            f[32..36].copy_from_slice(&crc.to_le_bytes());
+            f[PAGE_SIZE + 16_350] = reserved;
+            force_seal(&mut f[PAGE_SIZE..]);
+            let (out, _, _) = exec_bytes(&with, &f);
+            assert!(!out.contains("checksum not checked"), "{out}");
+            assert_eq!(out.ends_with("status: ok\n"), reserved == 0, "{out}");
+            assert_eq!(out.matches("reserved bytes").count(), usize::from(reserved));
+            let (out, _, _) = exec_bytes(&with[..3], &f);
+            assert!(
+                out.contains("file header unusable (unknown page file format 0)"),
+                "{out}"
+            );
+            assert_eq!(out.matches("reserved bytes").count(), usize::from(reserved));
+        }
+    }
+
+    // ---- From the second S4 lens B follow-up review ----
+
+    /// Without a codec the reserve is a note, never a
+    /// verdict; with one it is the status, ahead of every header fault.
+    #[test]
+    fn reserve_is_a_note_without_a_codec_and_the_status_with_one() {
+        for (at, v) in [(4usize, 6u8), (6, 2), (6, 0), (5, 0)] {
+            let mut p = file()[PAGE_SIZE..].to_vec();
+            p[at] = v;
+            p[16_383] = 1;
+            force_seal(&mut p);
+            let with = dump_page(Some(Slot::MIN), &p, &Ok(PageCodec::new(ID)));
+            assert!(
+                with.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "{with}"
+            );
+            assert!(!with.contains("note:"), "{with}");
+            let without = dump_page(Some(Slot::MIN), &p, &Err("why".into()));
+            assert!(without.contains("note: reserved bytes"), "{without}");
+            assert!(
+                without.ends_with("status: checksum not checked: why\n"),
+                "{without}"
             );
         }
     }

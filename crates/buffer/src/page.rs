@@ -1878,4 +1878,140 @@ mod tests {
             assert_eq!(code_err.sqlstate(), spec_state);
         }
     }
+
+    // ---- From the second S4 lens A follow-up review (order, format 0) ----
+
+    /// Every format value under every combination of the file format's own
+    /// faults: a newer release is named only for an otherwise sound page, and
+    /// format 0 never.
+    #[test]
+    fn only_a_sound_page_is_ever_called_newer() {
+        let h = sample();
+        for format in 0..=u16::MAX {
+            for faults in 0u8..8 {
+                // Faults at the edges, every format without one.
+                if faults != 0 && !matches!(format, 0..=2 | 256 | u16::MAX) {
+                    continue;
+                }
+                let mut p = vec![0u8; PAGE_SIZE];
+                h.write_to(&mut p);
+                p[6..8].copy_from_slice(&format.to_le_bytes());
+                if faults & 1 != 0 {
+                    p[16_320] = 0x80;
+                }
+                if faults & 2 != 0 {
+                    p[4] = 6;
+                }
+                if faults & 4 != 0 {
+                    p[24..28].copy_from_slice(&INDEX_BIT.to_le_bytes());
+                }
+                force_seal(&mut p);
+                let want = match (faults.trailing_zeros(), format) {
+                    (0, _) => Err(PageError::ReservedBytes),
+                    (1, _) => Err(PageError::BadType(6)),
+                    (2, _) => Err(PageError::BadOwner(INDEX_BIT)),
+                    (_, 1) => Ok(h),
+                    _ => Err(PageError::UnknownFormat {
+                        page_type: h.page_type,
+                        format,
+                    }),
+                };
+                let got = codec().verify(SLOT, &p, h.page_id);
+                assert_eq!(got, want, "format {format}, faults {faults:#b}");
+                if let Err(e) = got {
+                    let newer = faults == 0 && format >= 2;
+                    assert_eq!(e.is_unsupported(), newer, "{e}");
+                    let state = if newer { "0A000" } else { "XX001" };
+                    assert_eq!(e.sqlstate().to_string(), state);
+                    assert_eq!(e.hint().contains("backup"), !newer);
+                }
+            }
+        }
+    }
+
+    // ---- From the second S4 lens B follow-up review ----
+
+    /// The exact first failure, its SQLSTATE and the decoded
+    /// fields against a model written from `page.md` only, for type bytes at every edge
+    /// combined with format, owner, reserve and page ID faults; then the same
+    /// for slot 0.
+    #[test]
+    fn first_failure_matches_the_specification() {
+        for t in (0..=8u8).chain([0x50, 255]) {
+            for format in [0u16, 1, 2, 0x0100, u16::MAX] {
+                for owner in [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, u32::MAX] {
+                    for reserve in [None, Some(16_320usize), Some(16_383)] {
+                        let mut p = vec![0u8; 16_384];
+                        p[4] = t;
+                        p[5] = 0xFF;
+                        p[6..8].copy_from_slice(&format.to_le_bytes());
+                        p[16..24].copy_from_slice(&77u64.to_le_bytes());
+                        p[24..28].copy_from_slice(&owner.to_le_bytes());
+                        p[28..32].copy_from_slice(&[0x34, 0x12, 0x78, 0x56]);
+                        p[16_319] = 0xFF;
+                        if let Some(at) = reserve {
+                            p[at] = 0x10;
+                        }
+                        spec_seal_page(CLUSTER, 9, &mut p);
+                        for id in [77u64, 78] {
+                            let want = if reserve.is_some() {
+                                Some(("reserved bytes at", "XX001"))
+                            } else if !matches!(t, 1 | 3 | 4 | 5 | 7) {
+                                Some(("invalid page type", "XX001"))
+                            } else if owner == 0x8000_0000 {
+                                Some(("invalid owner", "XX001"))
+                            } else if format == 0 {
+                                Some(("unknown", "XX001"))
+                            } else if format != 1 {
+                                Some(("unknown", "0A000"))
+                            } else if id != 77 {
+                                Some(("slot holds page 77", "XX001"))
+                            } else {
+                                None
+                            };
+                            let got = codec().verify(SLOT, &p, PageId::new(id));
+                            let ctx = format!("{t} {format} {owner:#x} {reserve:?} {id}: {got:?}");
+                            match (want, got) {
+                                (None, Ok(h)) => {
+                                    assert_eq!((h.page_type as u8, h.flags), (t, 0xFF));
+                                    assert_eq!((h.count, h.free), (0x1234, 0x5678));
+                                    assert_eq!(h.owner.raw(), owner);
+                                }
+                                (Some((text, state)), Err(e)) => {
+                                    assert!(e.to_string().starts_with(text), "{ctx}");
+                                    assert_eq!(e.sqlstate().as_str(), state, "{ctx}");
+                                    assert_eq!(e.hint().contains("release"), state == "0A000");
+                                }
+                                _ => panic!("{ctx}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for format in [0u32, 1, 2, 0x0001_0000, u32::MAX] {
+            for size in [16_384u32, 8192] {
+                for pad in [0u8, 1] {
+                    let mut s = vec![0u8; 16_384];
+                    s[..8].copy_from_slice(b"CLMNPAGE");
+                    s[8..12].copy_from_slice(&format.to_le_bytes());
+                    s[12..16].copy_from_slice(&size.to_le_bytes());
+                    let crc = spec_crc32c(&s[..32]);
+                    s[32..36].copy_from_slice(&crc.to_le_bytes());
+                    s[16_383] = pad;
+                    let want = match (format, size, pad) {
+                        (1, 16_384, 0) => None,
+                        (0, ..) | (1, 16_384, _) => Some("XX001"),
+                        _ => Some("0A000"),
+                    };
+                    let got = FileHeader::decode(&s).err().map(|e| e.sqlstate());
+                    assert_eq!(
+                        got.as_ref().map(SqlState::as_str),
+                        want,
+                        "{format} {size} {pad}"
+                    );
+                }
+            }
+        }
+    }
 }

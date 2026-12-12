@@ -504,8 +504,9 @@ bytes. Decided here, reviewed by `egm-design`, `egm-inventive-catalyst`, `egm-zo
 - **A set byte is corruption (`XX001`), even if the checksum holds.** Nothing that writes format 1
   sets one, so it is a writer's defect, not a newer format. What the file format fixes (reserved
   bytes, type, owner) is checked before the type's own format, so such a defect is never reported
-  as a newer release; nor is format 0, which was never issued (S4 review, lens B). It is a function of its own, so
-  that `dump-page` still shows the header of the page that fails.
+  as a newer release; nor is format 0, which was never issued (S4 review, lens B). The check of the
+  reserved bytes is a function of its own, so that `dump-page` still shows the header of a page
+  that fails it.
 - **Page types use the constant `page::BODY`** (32..16320), not `PAGE_SIZE`; "the end" in P1-D8
   and P1-D10 is the end of the body. A mapping page has (16320 − 32) / 16 = 1,018 entries and no
   byte left over, so whatever else a node needs goes into the common header or the page ID. Four
@@ -517,6 +518,7 @@ bytes. Decided here, reviewed by `egm-design`, `egm-inventive-catalyst`, `egm-zo
 
 So the defect has to be stopped before it is logged. Duties of later steps:
 
+- **Step 3b:** the WAL reader treats format 0 as corruption too, for the same reason.
 - **Step 3b and 5:** the flusher sees a group only after the `with_write` closure has returned. A
   panic in the closure (P1-D7) then comes before the change is durable, and a restart is clean.
   Today one worker and synchronous closures give this; with more workers (Phase 3) it must be kept.
@@ -555,6 +557,7 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
 9. **`columnite-types` and key encoding** (independent; may run in parallel at any point).
 10. **Hot row page, system root, row ID tree, indexes and the table.**
 11. **`columnitectl check`, micro-benchmarks, the gate report**, then the billion-key and
-    ten-million-seed runs with the first measurement round on Google Cloud.
+    ten-million-seed runs with the first measurement round on Google Cloud. Also: `dump-page`
+    shows the common header of a page whose type format is newer (S4 review of P1-A16).
 
 The hardware CRC (ADR 0019) was written before this revision.

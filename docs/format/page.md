@@ -165,12 +165,16 @@ A page read for logical page *p* is accepted only if, in this order:
 6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
 Checks 2 to 4 are rules of the file format, so they hold for pages of every type format and come
-first. A failure of check 5 means the page is intact but written by a newer release: SQLSTATE
-`0A000`, with the advice to use a release that supports the format. The same holds for an unknown
-file format or page size in slot 0. Format 0, of a page type or of the file, was never issued and
-is corruption. The page ID is compared last: it tests the mapping, not the page. Any other failure is corruption, SQLSTATE `XX001`. The decoder
-names the check; the reader that called it adds the file, the slot and the page ID. During
-recovery, pages that redo re-initialises or restores from a full image are not read first.
+first. The page ID is compared last: it tests the mapping, not the page.
+
+A failure of check 5 with a format above 1 means the page is intact but written by a newer
+release: SQLSTATE `0A000`, with the advice to use a release that supports the format. The same
+holds for a file format above 1 in slot 0, and for another page size there: no release has written
+one, but the file is intact, and the size is a field so that a later release can. Any other failure is corruption, SQLSTATE
+`XX001`; that includes format 0, of a page type or of the file, which was never issued.
+
+The decoder names the check; the reader that called it adds the file, the slot and the page ID.
+During recovery, pages that redo re-initialises or restores from a full image are not read first.
 
 ## LSN convention
 
@@ -185,9 +189,11 @@ the page may be written to this file only when the WAL is durable up to `page_ls
 a slot's header fields and verification status without modifying the file. It checks the
 checksum with the cluster ID from the file's own header, or the one given. It reports the
 checksum as not checked when slot 0 is unusable and no ID is given, and always when slot 0 is
-intact but has an unknown format or another page size: the fields are then read as if the file
-had format 1, which may be wrong. An all-zero slot is reported as never written in every case, with a note if
-slot 0 is unusable. For slot 0 itself, a given ID is compared with the header's.
+intact but has a format above 1 or another page size: the fields are then read as if the file
+had format 1, which may be wrong. With a damaged slot 0 (format 0 included) a given ID is used, and
+the status is that of the requested slot only. An all-zero slot is reported as never written in
+every case, with a note if slot 0 is unusable. For slot 0 itself, a given ID is compared with the
+header's.
 
 ## Changes
 
