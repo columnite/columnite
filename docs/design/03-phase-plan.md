@@ -343,7 +343,7 @@ Goal: make the engine operable in production and complete the capabilities that 
 5. **Multiple databases and resource groups.** Per-database CPU weight, memory share, storage and connection limits; integrated with the scheduler and memory budget.
 6. **Metering stream.** `sys.metering` and an outbound event stream; definition of billing units (CPU seconds, bytes scanned, byte-hours stored).
 7. **Scale-to-zero trial.** Clean shutdown when idle, startup on first connection; measurement and improvement of cold start time.
-8. **Encryption at rest.** At page, WAL and cold block level; key rotation.
+8. **Encryption at rest.** At page, WAL and cold block level; key rotation. Rules: [ADR 0020](../adr/0020-cryptography-policy.md).
 9. **Row-level security.** Policy definitions and embedding them in the planner; a prerequisite for subscriptions.
 10. **In-place upgrade.** Format migration framework; cross-version upgrade tests.
 11. **Multi-node simulation.** Replication checkers under network partitions, latency, message loss and node crashes.

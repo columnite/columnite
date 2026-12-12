@@ -37,7 +37,8 @@ the [prompt](../review/unsafe-review-prompt.md) apply them to `unsafe` code. The
    merges.
 2. **Scope.** This applies to a category only once its brief and prompt exist in
    `docs/review/`. Today that is `unsafe` code. Persistent formats and transaction logic get
-   their own briefs before their first S4 review (Phase 1).
+   their own briefs before their first S4 review (Phase 1). Cryptography was added to rule
+   S4 by [ADR 0020](0020-cryptography-policy.md); its brief comes with the first such code (Phase 2).
 3. **Independence.**
    - Each AI review runs in a fresh session. It works in its own checkout of the reviewed
      commit, made before any report is committed.
