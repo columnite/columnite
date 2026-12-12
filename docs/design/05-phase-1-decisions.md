@@ -374,7 +374,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   | WAL | torn tail | tolerated: unacknowledged records dropped |
   | WAL | bit rot or lost write before a later durable record | detected (`XX001`) |
   | WAL | lost write of the last durable batch | out of scope (an invariant, P1-D4) |
-  | manifest | torn, lost or misdirected write, read error or bit rot of one copy | tolerated: the other copy, or the misdirected one itself (P1-A18). A copy of another database, misdirected from there: detected (`XX001`), the error names both cluster IDs. Out of scope: a lost write that reads hide until the power fails, followed by a torn one |
+  | manifest | torn, lost or misdirected write, read error or bit rot of one copy | tolerated: the other copy, or the misdirected one itself (P1-A18). A copy of another database, misdirected from there: detected (`XX001`), the error names both cluster IDs. If a file stays unreadable or cannot be written, the operator has to move it away. Out of scope: a lost write that reads hide until the power fails, followed by a torn one or during a creation |
   | any | fsync or write error | engine stops; recovery on restart |
   | any | disk full | writes refused; reads continue |
 
@@ -818,7 +818,7 @@ position below which log segments may be removed. Copy *n* is the one with seque
 | 16 | 16 | cluster ID | random at creation |
 | 32 | 4 | header checksum | CRC32C of bytes 0..32 |
 | 36 | 4 | checkpoint CRC | *C* |
-| 40 | 8 | sequence | 1 at creation, one more with every write of a new copy |
+| 40 | 8 | sequence | 1 at creation, one more with every update |
 | 48 | 8 | segment size | 64 MiB in real databases, smaller in the simulator |
 | 56 | 8 | timeline | 1 |
 | 64 | 8 | redo LSN | *R* |
@@ -828,7 +828,7 @@ position below which log segments may be removed. Copy *n* is the one with seque
 
 - Bytes 0..12 and 32..36 keep their place and meaning in every later format of the manifest, so any
   release can tell a newer manifest from a damaged one.
-- **The name of the file says nothing about the copy in it.** A new copy always goes to the file that
+- **The name of the file says nothing about the copy in it.** An update always goes to the file that
   does not hold the copy in use. If the device puts it on the other file, it is still an intact copy
   and the newest one.
 - **Dropped from P1-D5:** mapping root, next logical page ID, high-water mark and the checkpoint
@@ -856,11 +856,17 @@ another one. The result is one of three:
 
 Two valid copies must agree in cluster ID, segment size and timeline, and the newer one must not
 have the lower *R*; otherwise opening is refused. The one with the higher sequence is used, in
-whichever file it is. If the sequences are equal, so must be the bytes; either is used, and the other
-counts as unusable. **The older one counts as
-unusable if its sequence is not *n* − 1, or if the segment that holds its *R* does not exist.** The
-device has then lost an update, and the log that the older copy needs is gone. The first condition
-alone is not enough: the loss of the *last* update leaves consecutive numbers.
+whichever file it is. **If the sequences are equal, the bytes must be too;** the one in
+`.a` is used, and the first update goes to `.b`. Two
+different copies with one number cannot come from a single fault, only from faults that reading back
+did not show or from a file put back by hand. Opening is then refused before anything is written, and
+the error gives file, sequence, *R* and *M* of both.
+
+**The other copy is a fallback if it is older and the segment that holds its *R* exists.** Segments
+are removed lowest first, so all later ones exist too, and it has its whole log whatever its number is.
+(The file system must make changes of names durable in their order, as all accepted ones do.) A gap in
+the numbers means that the device lost or misplaced an update; that is reported, but no reason to give
+up a good copy. An older copy without that segment counts as unusable.
 
 **The segment that holds the *R* of the copy in use must exist too;** otherwise opening is refused,
 and there is no fallback to the older copy: its log would end early without a sign. The log's opening
@@ -868,7 +874,8 @@ finds the missing segment as well, but only after the other file has been overwr
 the copy, the segment and why the other copy was not used.
 
 So a *misdirected* update needs no rule of its own. Copy 5, meant for `.a`, lands on `.b` and destroys
-copy 4; `.a` still holds copy 3. Copy 5 is used, copy 3 is not *n* − 1 and is replaced by copy 6.
+copy 4; `.a` still holds copy 3. Copy 5 is used, and copy 3 is the fallback or, if its log is gone,
+replaced by a second copy 5.
 
 A read that fails is tried once more. Otherwise one transient error on the newer copy would replace
 it with the older anchor for good.
@@ -882,47 +889,54 @@ The rule behind everything else: **a copy may be overwritten, and log segments m
 when the other copy is durable and has all its log.** After choosing copy *n*, and before the log
 is opened:
 
-- **The other copy is valid** (*n* − 1): write the bytes of *n* again and fsync them. A process
-  that was killed between the write and the fsync of *n* leaves a copy that can be read but may vanish
-  at the next power failure; overwriting *n* − 1 after that could leave nothing. An fsync alone
-  proves nothing after a failed one. If the rewrite is torn, *n* − 1 is still there.
-- **The other copy is unusable:** fsync *n*, do not rewrite it, and write *n* + 1 *with the same
-  anchor* to the other file. A missing file is created under its own name and its name synced, a
-  wrong length is corrected; while it is incomplete it is merely still unusable.
+1. **fsync the file of *n*, before any write.** A process that was killed between the write and the
+   fsync of *n* leaves a copy that can be read but may vanish at the next power failure. If the device
+   then puts one of the writes below on the wrong file, both copies would be in doubt at once.
+2. **If the other copy is no fallback** (unusable, or also *n*): write *the same bytes* to the other
+   file, fsync it and read it back. A missing file is created under its own name and its name synced,
+   a wrong length is corrected; while it is incomplete it is merely still unusable.
+3. Write the bytes of *n* again to its own file and fsync it, because the fsync of step 1 proves
+   nothing if an earlier one failed.
+4. **Read both files.** They must hold what they should; otherwise opening fails. A rewrite that landed
+   on the fallback would leave a wrong idea of what the files hold, and of *K*.
+
+Steps 2 and 3 also overwrite a copy with its own bytes. That is safe because a write that a power
+failure tears leaves old or new data in every 512 bytes; the log relies on the same (`wal.md`). With
+two copies *n* the order could not help: nobody knows which of them is durable.
 
 So `open` returns with two durable copies, and *K* is the lower *R* of the two. The draft repaired
 at the first checkpoint instead and set *K* = *R* at once. One transient read error, a kill and a
 power failure then lost everything: the segments of the copy that could not be read were removed,
 and the copy came back.
 
-What the repair wrote is read back once. If the repair fails, opening fails and names the file, so
-that the operator can move one away that cannot be written; a missing file is then created on other
-blocks. A disk without 4 KiB for a missing file is `53100`.
+**A repair repeats a copy and never numbers one.** A file that cannot be read may still hold a copy
+*n* + 1, so every number that a repair could choose might be taken. The same bytes can be written any
+number of times, and if the device puts them on the file that holds *n*, nothing changes: reading back
+fails, and the next opening finds what this one found. If the unreadable file held *n* + 1, its anchor
+is given up for the older one, which has its whole log: a longer redo, no loss.
 
-**Open, to be decided with the implementation:** a file that could not be *read* may still hold a
-copy *n* + 1. If the repair's own *n* + 1 is then misdirected onto *n*, two different copies have one
-number, and every later opening is refused although the newest copy is intact. It takes two
-independent faults and fails safely. Writing *n* + 2 instead is not a free answer: the next opening
-would count the good copy *n* as unusable and overwrite it after an fsync of *n* + 2 alone.
-
-**The largest sequence number has no successor.** A repair or update that would need one fails with
-an error; the number never wraps. Only a forged file gets there.
+If the repair fails, opening fails and names the file. One that can never be written has to be moved
+out of the data directory by the operator; the missing file is then created on other blocks. A disk
+without 4 KiB for it is `53100`.
 
 #### Update
 
-`update(anchor)` writes *n* + 1 to the other file and fsyncs it. Segments below the new *K* are
+`update(anchor)` writes *n* + 1 to the other file and fsyncs it. If the number has no successor, it
+fails; only a forged file gets there. Segments below the new *K* are
 removed after that.
 
-- **First it reads copy *n* back.** If that is not what was written, the device has lost the write,
-  and *n* is written again and read again before *n* − 1 is touched; if it is still wrong, the update
-  fails. Otherwise one lost write and, a checkpoint
-  later, an ordinary torn one would leave *n* − 1, whose log is gone. This costs one 4 KiB read per
-  checkpoint. A device that goes on answering from its cache until the power fails is not found out;
-  that case is out of scope (P1-D12).
+- **First it reads copy *n* back.** If that is not what was written, the device has lost or misplaced
+  the write, and *n* is written again, **fsynced** and read again before the other file is touched; if
+  that fails or it is still wrong, the update fails. Otherwise one lost write and, a checkpoint later,
+  an ordinary torn one would leave only *n* − 2, whose log is gone. Reading back without the fsync
+  would prove nothing: the copy could vanish with the same power failure that tears *n* + 1. This
+  costs one 4 KiB read per checkpoint. A device that goes on answering from its cache until the power
+  fails is not found out; that case is out of scope (P1-D12).
 - Neither *R* nor *M* may go down. This is checked before any I/O.
 - `update` never creates a file and needs no space, so a checkpoint can free a full disk (P1-A17).
 - After an error, or if the future was dropped, no further update is accepted, and the caller stops
-  the log. The next opening decides by what is on disk.
+  the log. The next opening decides by what is on disk, after every write in flight has ended: in
+  another process the lock sees to that, in the same one the caller has to wait.
 
 #### Creation
 
@@ -933,11 +947,14 @@ starts with a mark and ends by consuming it:
 1. Create `MANIFEST.new`, empty, and sync the root.
 2. Create `wal/` and `pages/` and sync the root. Create segment 1 (`wal::create`) and
    `pages/main.db`, 16 KiB, with its file header; fsync it and sync `pages/`.
-3. Write sequence 1 with the anchor of a new log to `MANIFEST.new`, fsync, **rename it to
+3. Write sequence 1 with the anchor of a new log to `MANIFEST.new`, fsync, read it back (a lost write
+   would otherwise give a manifest that neither `open` nor `create` accepts), **rename it to
    `MANIFEST.a`**, sync the root. This is the commit, one atomic step, after which the mark does not
    exist any more.
 4. Make both copies good, as at every opening. If this fails, the error says that the database
-   exists; the next opening finishes the work.
+   exists; the next opening finishes the work. Out of scope: a write in step 3 whose loss reads hide,
+   and a power failure before step 4 is done. The creation has not returned, so the operator can
+   delete the directory.
 
 | Found in the directory | `open` | `create` |
 | --- | --- | --- |
@@ -1009,7 +1026,7 @@ finish a write after a process was killed, and it must not land after the next p
   - A new entry needs a local file system on which the tests of the backend have passed. There is no
     switch to go around the list.
   - **`wal/` and `pages/` must be real directories on the same mount** as the root. Otherwise a link
-    could put the log on NFS, or a copy of the directory could share its log. The third pull request
+    could put the log on NFS, or a copy of the directory could share its log. The sixth pull request
     makes the backend refuse links and other mounts below the root.
   - The server warns at every start on tmpfs and overlayfs (the step that adds the server's start).
 - **Measured** on Linux 7.0.12 (aarch64, ext4), with a 4 MiB direct write slowed to 1 MB/s and the
@@ -1055,7 +1072,7 @@ impl<E: Env> Manifests<E> {
     pub fn log(&self) -> LogId;
     pub fn anchor(&self) -> Anchor;
     pub fn keep(&self) -> Lsn;                               // K
-    pub fn repaired(&self) -> Option<&CopyError>;            // the copy that was not valid, and why
+    pub fn repaired(&self) -> Option<&Repaired>;             // what was wrong with the other copy
     pub async fn update(&mut self, anchor: Anchor) -> Result<(), ManifestError>;
 }
 pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
@@ -1074,20 +1091,26 @@ pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
 - Format: every flipped bit is noticed, every refusal has a test, `decode` never panics.
 - **Scenario `manifest`:** creations, openings and updates, ended by a crash, a kill or an error at
   any I/O, with torn and lost writes, read errors and rot in one copy. The model holds the last
-  acknowledged anchor and a *floor*, raised to *K* when segments may be removed. Opening must give
-  the last acknowledged anchor or a later one that was begun, and **no copy that is chosen may have
-  its *R* below the floor**. A creation that returned must be found; one that did not must be found
-  or be repeatable. What is allowed is judged by the bytes on disk before each opening.
+  acknowledged anchor and the *floor*: the first byte of the lowest log segment on disk. Opening must
+  use the newest copy that it can read and that is valid on the disk; one older than the last
+  acknowledged anchor needs an injected fault that explains it, and the model goes on from there. **No
+  copy that is chosen may have its *R* below the floor.** A creation that returned must be found; one
+  that did not must be found or be repeatable.
 - The simulator gets a second kind of lost write, where reads return the old contents at once.
   Today's kind is visible until the power fails, so reading back would find nothing. For that kind
   the oracle excuses exactly one case: update *n* lost, then *n* + 1 torn.
-- The simulator misdirects only inside a file, so it gets a fault that puts a write of one manifest file
-  on the other, for updates and for both writes of the repair.
+- The simulator misdirects only inside a file, so it gets a fault that puts the next write of one file
+  on another, and records where it landed. It is used for updates and for both writes of the repair.
 - Directed tests: each row of the directory table; a misdirected update after which segments were
-  removed; a misdirected repair; the files swapped, or one copied over the other; a database without manifests is never created
+  removed; a misdirected repair, once and repeated, of a file that becomes readable again and holds
+  *n* + 1; a repair whose fsync failed, then an opening, an update and a power failure; a kill between
+  the write and the fsync of *n*, then a misdirected step 3 and a power failure; an update lost or
+  misdirected, segments removed, and a power failure in the next one; a lost write of `MANIFEST.new`; two different
+  copies with one number; the files swapped, or one copied over the other; a database without manifests is never created
   over and its log stays as it was; a full disk; a newer format with another length; a lost update
   followed by a torn one; the sequence of events that broke the draft.
-- Deliberate bugs, each to be noticed a minimum number of times: no rewrite at opening, *K* = *R*
+- Deliberate bugs, each to be noticed a minimum number of times: no fsync before the first write
+  and no rewrite at opening, no fsync after the rewrite in an update, *K* = *R*
   before the repair, no sync of the root, no reading back, the floor raised before the fsync, the
   newest copy overwritten, no mark, the mark removed first.
 - The lock: a second runtime; release after a clean end and after `kill -9`, with an immediate
@@ -1100,8 +1123,15 @@ pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
 1. The lock, the device errors and a generator seeded with its full state (the cluster ID would
    otherwise have only 64 random bits): `columnite-sys`.
 2. The format: `encode`, `decode`, `docs/format/manifest.md`, `dump-manifest`, the fuzz target.
-3. `Manifests`, `create`, no links or mounts below the root, the new kind of lost write and the
-   scenario. The scenario `wal` then uses the real manifest.
+3. The simulator: the second kind of lost write, the misdirection between files. The loops for whole
+   blocks move from `wal::files` to `columnite-sys`.
+4. `Manifests` and the check of slot 0, with the scenario `manifest` for openings and updates.
+5. `create`, with creations in the scenario.
+6. No links or mounts below the root: independent of the others, `unsafe`, so with S4 reviews. It
+   amends P1-A12, which put this off to Phase 3, and first decides what exactly is checked.
+
+The scenario `wal` uses the real manifest from step 6 of the order of work on, which combines the
+calls.
 
 The configuration keys for checkpoints move to step 6, their first user.
 
@@ -1143,6 +1173,15 @@ The configuration keys for checkpoints move to step 6, their first user.
   one; two independently proposed to let the contents decide. Also from them: the missing segment is
   looked for before anything is written, the simulator's fault, and the steps of a format upgrade in
   `manifest.md`.
+- Before `Manifests` was written, the same three read the case of an unreadable file that still holds
+  a newer copy. The draft let the higher *M* win between two copies with one number; `egm-design`
+  found a way to lose both copies and one to a lasting refusal, `egm-zoom-out` preferred to refuse.
+  `egm-inventive-catalyst` removed the case: the repair repeats the copy. Also from `egm-zoom-out`:
+  the existing segment as the only condition for a fallback, and four pull requests instead of one.
+- `egm-design`, second look at the repair by the same bytes: two ways to lose both copies by one
+  misplaced or lost write and a power failure (the fsync before the first write at opening, the fsync
+  after the rewrite in an update), a creation that could neither be opened nor repeated, the rule of
+  the oracle, and the number of a copy in a new format.
 - `egm-design`, second look at the rewritten text: the loss of the last update, the mark that comes
   back, and a simulator that could not have shown a loss found by reading back.
 
@@ -1159,7 +1198,7 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
 3. **WAL** (P1-A15): a. the format and its reader: segments, records, atomic groups, chained CRCs,
    the corruption look-ahead; `dump-wal`; `docs/format/wal.md`. b. the writer, in three pull
    requests (P1-A17): group commit, credit, segment creation, opening; the simulator's process kill.
-4. **Manifest, creation and the directory lock** (P1-A18), in three pull requests;
+4. **Manifest, creation and the directory lock** (P1-A18), in six pull requests;
    `docs/format/manifest.md`.
 5. **Buffer manager** (`unsafe`, S4): `Sync` core, latches, closure API, I/O part.
 6. **Recovery and checkpoints** over a test resource manager (fixed-slot key-value pages),

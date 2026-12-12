@@ -22,6 +22,7 @@ pub mod buf;
 mod contract;
 mod env;
 mod error;
+pub mod io;
 mod path;
 pub mod rng;
 pub mod sim;

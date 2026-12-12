@@ -935,6 +935,7 @@ fn lost_write_survives_fsync_but_not_a_crash() {
             sector: 0,
             sectors: 1,
             landed: None,
+            landed_in: None,
         }
     );
 }
@@ -985,12 +986,182 @@ fn misdirected_write_lands_elsewhere() {
                     sector: 2,
                     sectors: 1,
                     landed: Some(s),
+                    landed_in: None,
                 })
             );
             seen = true;
         }
     }
     assert!(seen);
+}
+
+/// Reading back finds it, unlike a lost write.
+#[test]
+fn dropped_write_is_visible_at_once() {
+    let e = env_with(1, DiskFaults::default());
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let f = d.create("f").await.unwrap();
+        d.write_at(f, 0, sector(1)).await.0.unwrap();
+        e2.sim_disk().set_faults(DiskFaults {
+            dropped_write_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        assert_eq!(d.write_at(f, 0, sector(2)).await.0, Ok(ALIGN));
+        assert_eq!(d.write_at(f, ALIGN as u64, sector(2)).await.0, Ok(ALIGN));
+        d.fsync(f).await.unwrap();
+        assert_eq!(d.len(f).await, Ok(2 * ALIGN as u64));
+        assert_eq!(read_sector(d, f, 0).await.1, vec![1; ALIGN]);
+        assert_eq!(read_sector(d, f, 1).await.1, vec![0; ALIGN]);
+    })
+    .unwrap();
+    let kinds: Vec<_> = e.sim_disk().injected().iter().map(|f| f.kind).collect();
+    assert_eq!(kinds, [FaultKind::DroppedWrite; 2]);
+}
+
+/// The third write of `a` after arming lands in `b`. It is durable with the
+/// `fsync` of `a`, and open to any fate before that.
+#[test]
+fn a_write_can_land_in_another_file() {
+    let mut fates = std::collections::BTreeSet::new();
+    for seed in 0..60 {
+        let synced = seed % 2 == 0;
+        let e = env_with(seed, DiskFaults::default());
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let a = d.create("a").await.unwrap();
+            let b = d.create("b").await.unwrap();
+            d.write_at(a, 0, sector(1)).await.0.unwrap();
+            d.write_at(b, 0, sector(2)).await.0.unwrap();
+            d.fsync(a).await.unwrap();
+            d.fsync(b).await.unwrap();
+            d.sync_dir("").await.unwrap();
+            e2.sim_disk().misdirect_write("a", "b", 2);
+            d.write_at(b, 0, sector(3)).await.0.unwrap();
+            d.fsync(b).await.unwrap();
+            d.write_at(a, 0, sector(9)).await.0.unwrap();
+            d.write_at(a, 0, sector(4)).await.0.unwrap();
+            // The second sector would lie beyond the end of `b`.
+            let two = AlignedBuf::from_slice(&[5; 2 * ALIGN]);
+            assert_eq!(d.write_at(a, 0, two).await.0, Ok(2 * ALIGN));
+            assert_eq!(read_sector(d, a, 0).await.1, vec![4; ALIGN]);
+            assert_eq!(read_sector(d, a, 1).await.1, vec![0; ALIGN]);
+            assert_eq!(read_sector(d, b, 0).await.1, vec![5; ALIGN]);
+            assert_eq!(d.len(b).await, Ok(ALIGN as u64));
+            d.set_len(b, 2 * ALIGN as u64).await.unwrap();
+            assert_eq!(read_sector(d, b, 1).await.1, vec![0; ALIGN]);
+            if synced {
+                d.fsync(a).await.unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            e.sim_disk().injected(),
+            [InjectedFault {
+                kind: FaultKind::MisdirectedWrite,
+                path: Some("a".into()),
+                sector: 0,
+                sectors: 2,
+                landed: Some(0),
+                landed_in: Some("b".into()),
+            }]
+        );
+        e.crash();
+        let e2 = e.clone();
+        let (a, b) = e
+            .block_on(async move {
+                let d = e2.disk();
+                let a = d.open("a").await.unwrap();
+                let b = d.open("b").await.unwrap();
+                // It happens once.
+                d.write_at(a, ALIGN as u64, sector(6)).await.0.unwrap();
+                assert_eq!(read_sector(d, a, 1).await.1, vec![6; ALIGN]);
+                (
+                    read_sector(d, a, 0).await.1[0],
+                    read_sector(d, b, 0).await.1[0],
+                )
+            })
+            .unwrap();
+        if synced {
+            assert_eq!((a, b), (4, 5));
+        } else {
+            fates.insert(b);
+        }
+    }
+    assert_eq!(fates.into_iter().collect::<Vec<_>>(), [3, 5]);
+}
+
+/// The `fsync` of `a` makes what it put into `b` durable, and nothing else
+/// of `b`: neither a write that completed meanwhile, nor one after a crash.
+#[test]
+fn a_stray_write_does_not_sync_the_other_file() {
+    for crash_between in [false, true] {
+        let mut fates = std::collections::BTreeSet::new();
+        for seed in 0..100 {
+            let e = env_with(seed, DiskFaults::default());
+            let e2 = e.clone();
+            e.block_on(async move {
+                let d = e2.disk();
+                let a = d.create("a").await.unwrap();
+                let b = d.create("b").await.unwrap();
+                for f in [a, b] {
+                    d.write_at(f, 0, sector(1)).await.0.unwrap();
+                    d.fsync(f).await.unwrap();
+                }
+                d.sync_dir("").await.unwrap();
+                for byte in [2, 3] {
+                    e2.sim_disk().misdirect_write("a", "b", 0);
+                    d.write_at(a, 0, sector(byte)).await.0.unwrap();
+                }
+            })
+            .unwrap();
+            if crash_between {
+                e.crash();
+            }
+            let e2 = e.clone();
+            let write_first = e
+                .block_on(async move {
+                    let d = e2.disk();
+                    let a = d.open("a").await.unwrap();
+                    let b = d.open("b").await.unwrap();
+                    if crash_between {
+                        d.write_at(b, 0, sector(4)).await.0.unwrap();
+                        d.fsync(a).await.unwrap();
+                        return true;
+                    }
+                    let e3 = e2.clone();
+                    let write = e2.spawn(async move {
+                        e3.disk().write_at(b, 0, sector(4)).await.0.unwrap();
+                        e3.now()
+                    });
+                    d.fsync(a).await.unwrap();
+                    let synced = e2.now();
+                    write.await < synced
+                })
+                .unwrap();
+            e.crash();
+            let e2 = e.clone();
+            let b = e
+                .block_on(async move {
+                    let d = e2.disk();
+                    let b = d.open("b").await.unwrap();
+                    read_sector(d, b, 0).await.1[0]
+                })
+                .unwrap();
+            if write_first {
+                fates.insert(b);
+            }
+        }
+        // Not durable: some crashes lose it.
+        let want: &[u8] = if crash_between {
+            &[1, 2, 3, 4]
+        } else {
+            &[3, 4]
+        };
+        assert_eq!(fates.into_iter().collect::<Vec<_>>(), want);
+    }
 }
 
 #[test]

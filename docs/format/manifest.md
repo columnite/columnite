@@ -12,10 +12,10 @@ and *C* its checksum. The three together are an *anchor*.
 ## Files
 
 `MANIFEST.a` and `MANIFEST.b` in the data directory, each exactly 4096 bytes, each a whole copy.
-Every new copy has a higher sequence number than the copy in use and goes to the file that does not
-hold the copy in use, so the two take turns. **A reader must not conclude anything from the name:**
-a copy that is found in the other file, because the device misdirected a write or somebody copied a
-file, is as good as any.
+Every update has the next sequence number and goes to the file that does not hold the copy in use, so
+the two take turns. A repair repeats the copy in use byte for byte in the other file. **A reader must
+not conclude anything from the name:** a copy that is found in the other file, because the device
+misdirected a write or somebody copied a file, is as good as any.
 
 `MANIFEST.new` is the mark of a creation that has not finished. It is not a copy, whatever it
 contains: the creation ends by renaming it to `MANIFEST.a`.
@@ -30,7 +30,7 @@ contains: the creation ends by renaming it to `MANIFEST.a`.
 | 16 | 16 | cluster ID | 16 bytes, no integer: random at creation; equal in the page file and every WAL segment |
 | 32 | 4 | header checksum | CRC32C of bytes 0..32 |
 | 36 | 4 | checkpoint checksum | *C*; 0 in a new database |
-| 40 | 8 | sequence | 1 at creation, higher with every new copy; never 0 |
+| 40 | 8 | sequence | 1 at creation, one more with every update; never 0 |
 | 48 | 8 | segment size | *S*: a multiple of 4 KiB, 128 KiB to 1 GiB; 64 MiB in every real database |
 | 56 | 8 | timeline | 1 until Phase 7 defines promotion |
 | 64 | 8 | redo LSN | *R* |
@@ -59,8 +59,9 @@ change in any other file that an older release would not itself refuse.
 
 **Upgrading.** A release that raises the format first makes both copies good in the old format, as
 at every opening (P1-A18): otherwise the copy in use may be one that a power failure still takes
-away. Then it writes the new format to the file that does not hold the copy in use, fsyncs it and
-reads it back, and after that to the other file in the same way. Nothing outside the two files is
+away. Then it writes copy *n* + 1 in the new format to the file that does not
+hold the copy in use, *n*, fsyncs it and reads it back, and after that the same bytes to the other
+file in the same way. Nothing outside the two files is
 written before both are done. Until then it accepts one copy of each format. One new copy alone
 would not do: if it is damaged later, an older release falls back to the other one and overwrites
 what it does not understand. Every later format keeps the names of the two files.
@@ -97,7 +98,7 @@ makes no sense at all is reported as not supported too, as in the page file: its
 so some program wrote it on purpose.
 
 Of two valid copies that agree in cluster ID, segment size and timeline, the one with the higher
-sequence is used. Copies that contradict each other are refused. The exact rules, when each copy may
+sequence is used; if it is equal, so must be all bytes. Copies that contradict each other are refused. The exact rules, when each copy may
 be overwritten and how a database is created are described in P1-A18 and will move here with their
 implementation.
 

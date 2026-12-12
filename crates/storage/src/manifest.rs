@@ -54,7 +54,7 @@ const CRC_AT: usize = MANIFEST_SIZE - 4;
 pub struct Manifest {
     /// Identity of the log, and with it of the database.
     pub log: LogId,
-    /// 1 at creation, higher with every new copy.
+    /// 1 at creation, one more with every update.
     pub sequence: u64,
     /// The last checkpoint.
     pub anchor: Anchor,
@@ -520,7 +520,7 @@ mod tests {
         let mut m = sample();
         m.sequence = 4;
         let mut next = m;
-        next.sequence = 5; // a repair: the same anchor
+        next.sequence = 5; // only the number differs
         let mut last = next;
         last.sequence = 6;
         last.anchor = Anchor {
