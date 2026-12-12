@@ -98,6 +98,14 @@ handled. Since `a65801a`, `abc50ea` changes two sentences of `page.md` as both r
 and extends one test; no reviewer has seen that diff. The maintainer signed
 off on 2026-12-12, knowing this.
 
+## Persistent formats: write-ahead log (`docs/format/wal.md`)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `a34b258` | `a34b258` | yes | yes | 0 | `reject` | [lens A](2026-12-12-claude-opus-5.5-wal-lens-a.md) | All in `c0b3b84`. F1 fixed after a review by `egm-design`: the manifest holds the checkpoint record's CRC, and the reader requires it. The second suggestion (a wrong link with a claim equal to the end) was not needed. F2 fixed in the specification. F3: the unused bytes are specified as ignored. F4: candidates that break a rule are refused first, and the comment states the cost. F5: the specification follows the code's order; another segment size is now corruption. F6: clarified. The tests and the crash simulator were kept. The reviewer saw five commit subjects and one table row outside the reading list |
+
+**S4 status:** open. Lens B by another model family and the follow-ups are missing.
+
 ## Maintainer checklist, per report
 
 - [ ] Independence is recorded: fresh session, own checkout, the prompt passed verbatim, and the
