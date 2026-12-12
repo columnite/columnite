@@ -136,8 +136,8 @@ signed off on 2026-12-12, on the condition that the reviews are clean.
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, second follow-up | `e104369` (diff since `d43346b`) | `d43346b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [Claude lens B, second follow-up](2026-12-12-claude-opus-5.5-wal-buffer-lens-b-followup-2.md) | G1 and G2 are the same two points, corrected in `5e3d399`. One of its two tests was kept, the other repeats one of lens A |
 
 **S4 status:** both lenses approve `e104369`. `5e3d399` came after that and was not reviewed again: it
-changes two statements of the design note and tests, no other code. The maintainer's sign-off is
-missing.
+changes two statements of the design note and tests, no other code. The maintainer, told of this,
+signed off on 2026-12-12.
 
 ## Maintainer checklist, per report
 
