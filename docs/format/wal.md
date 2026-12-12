@@ -27,7 +27,7 @@ The end of one segment's data is the start of the next one's. LSN 0 is never a p
 segment 0 does not exist; it means "none". Records start at multiples of 8.
 
 **Normal positions.** When fewer than 32 bytes (8, 16 or 24) are left in a segment,
-they stay unused (zero since the segment was created, ignored by readers), and that position *is* the start of the next segment. Every position
+they stay unused (they may hold bytes of an earlier run; readers ignore them), and that position *is* the start of the next segment. Every position
 that is stored or compared (record starts, durable LSN, redo LSN, end of log) is in this normal
 form. Without the rule, a batch that ends 16 bytes before a segment's end would have two ends,
 and recovery could take a healthy log for a corrupt one. The limit is 32 bytes, not the 24 of a
@@ -163,7 +163,7 @@ starts there, or a filler that stands between groups. The writer of the manifest
 a reader cannot check it.
 
 The manifest also says which log this is: the cluster ID, the segment size and the timeline (at
-least 1), which every segment header must match.
+least 1), which every segment header must match until Phase 7 defines promotion.
 
 1. Remove `.tmp` files and sync `wal/`. The sync is needed even if there were none: a process that
    died between a rename and its sync leaves a name that could still disappear.
