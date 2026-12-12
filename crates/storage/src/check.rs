@@ -25,16 +25,46 @@ pub struct Summary {
     pub pages: u64,
 }
 
+/// A set of small numbers.
+#[derive(Default)]
+pub(crate) struct Bits {
+    words: Vec<u64>,
+    pub(crate) len: u64,
+}
+
+impl Bits {
+    fn place(n: u64) -> (usize, u64) {
+        (usize::try_from(n / 64).unwrap_or(usize::MAX), 1 << (n % 64))
+    }
+
+    pub(crate) fn contains(&self, n: u64) -> bool {
+        let (at, bit) = Self::place(n);
+        self.words.get(at).is_some_and(|word| word & bit != 0)
+    }
+
+    /// Returns `false` if it is there already.
+    pub(crate) fn insert(&mut self, n: u64) -> bool {
+        let (at, bit) = Self::place(n);
+        if at >= self.words.len() {
+            self.words.resize(at + 1, 0);
+        }
+        let new = self.words[at] & bit == 0;
+        self.words[at] |= bit;
+        self.len += u64::from(new);
+        new
+    }
+}
+
 const fn fault<X>(page: PageId, problem: &'static str) -> Stopped<X> {
     Stopped::Fault(Fault { page, problem })
 }
 
 /// Checks the system root, all trees and all pages of rows: each one alone,
-/// that the row IDs of a table have no gaps, and that every index has as many
-/// entries as the table has rows.
+/// that the row IDs of a table have no gaps, and that every index has exactly
+/// one entry for each row.
 ///
-/// Whether an entry agrees with its row needs the schema, which is not known
-/// here.
+/// Whether the key of an entry agrees with its row needs the schema, which is
+/// not known here.
 ///
 /// # Arguments
 /// * `read` - reads a page that was verified.
@@ -45,7 +75,8 @@ const fn fault<X>(page: PageId, problem: &'static str) -> Stopped<X> {
 /// The first fault, or the error of `read`.
 ///
 /// # Complexity
-/// Reads every page once. Memory for the IDs of the row pages of a table.
+/// Reads every page once. Memory for the IDs of the row pages of a table, and
+/// two bits for each of its row IDs.
 pub async fn check<X>(
     mut read: impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
     mut visit: impl FnMut(PageId),
@@ -79,7 +110,7 @@ pub async fn check<X>(
         if let Some(id) = unknown {
             return Err(fault(id, "an entry of the row ID tree is damaged"));
         }
-        let (mut next, mut rows) = (FIRST_ROW, 0);
+        let (mut next, mut live) = (FIRST_ROW, Bits::default());
         for (base, id) in targets {
             let bytes = read(id).await.map_err(Stopped::Read)?;
             let page = Page::from_bytes(&bytes).ok_or_else(|| fault(id, "not a page"))?;
@@ -93,21 +124,39 @@ pub async fn check<X>(
             if hot.base() != base || base != next {
                 return Err(fault(id, "it has the wrong row IDs"));
             }
+            for slot in 0..hot.count() {
+                if hot.state(slot) == Some(Some(State::Live)) {
+                    live.insert(next.get() + slot as u64);
+                }
+            }
             next = (next.get() + hot.count() as u64).into();
-            let live = |&slot: &usize| hot.state(slot) == Some(Some(State::Live));
-            rows += (0..hot.count()).filter(live).count() as u64;
             seen(id);
         }
         for &(index, root) in &table.indexes {
             let owner = Owner::index(index).unwrap_or(Owner::SYSTEM);
-            let found = check_tree(root, owner, &mut read, |id, _| seen(id)).await?;
-            if found.entries != rows {
-                return Err(fault(root, "the index has not one entry per row"));
+            let (mut rows, mut wrong) = (Bits::default(), None);
+            let found = check_tree(root, owner, &mut read, |id, node| {
+                seen(id);
+                for index in (0..node.count()).filter(|_| node.level() == 0) {
+                    let entry = node.entry(index).map(|entry| node.bytes(entry.key));
+                    let row = entry.as_deref().and_then(<[u8]>::last_chunk::<8>);
+                    let row = row.map(|id| u64::from_be_bytes(*id));
+                    if !row.is_some_and(|row| live.contains(row) && rows.insert(row)) {
+                        wrong = Some(id);
+                    }
+                }
+            })
+            .await?;
+            if let Some(id) = wrong {
+                return Err(fault(id, "an entry of the index belongs to no row"));
+            }
+            if found.entries != live.len {
+                return Err(fault(root, "the index lacks the entry of a row"));
             }
         }
         summary.tables += 1;
         summary.indexes += table.indexes.len() as u64;
-        summary.rows += rows;
+        summary.rows += live.len;
     }
     Ok(summary)
 }

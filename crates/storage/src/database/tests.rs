@@ -461,7 +461,14 @@ fn contradictions_between_pages() {
         let Err(Stopped::Fault(fault)) = checked(&db).await else {
             panic!("not noticed");
         };
-        assert_eq!(fault.problem, "the index has not one entry per row");
+        assert_eq!(fault.problem, "the index lacks the entry of a row");
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, b"another12345678", &[]).await.unwrap();
+        let Err(Stopped::Fault(fault)) = checked(&db).await else {
+            panic!("not noticed");
+        };
+        assert_eq!(fault.problem, "an entry of the index belongs to no row");
+        drop(permit);
         // The operation that meets it changes nothing.
         let answer = table.delete(8.into()).await;
         assert!(matches!(answer, Err(TableError::Damaged(_))));
