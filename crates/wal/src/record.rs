@@ -352,8 +352,8 @@ impl<'a> Record<'a> {
         if bits & !flags::ALL != 0 {
             return Err(RuleError::UnknownFlags(bits));
         }
-        if bits & flags::TXN != 0 && h.txn.is_none() {
-            return Err(RuleError::NoRoomForTxn);
+        if bits & flags::TXN != 0 {
+            return Err(RuleError::ReservedTxn);
         }
         if h.space != 0 {
             return Err(RuleError::UnknownSpace(h.space));
@@ -389,8 +389,8 @@ fn framed(bytes: &[u8]) -> Option<&[u8]> {
 pub enum RuleError {
     /// Flag bits that format 1 does not define.
     UnknownFlags(u16),
-    /// The transaction flag on a record too short for the fields.
-    NoRoomForTxn,
+    /// Transaction fields, which are reserved until a later format.
+    ReservedTxn,
     /// A page space other than 0, which this format does not have.
     UnknownSpace(u32),
     /// A filler with flags or a body other than zeros.
@@ -409,7 +409,7 @@ impl fmt::Display for RuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownFlags(b) => write!(f, "unknown record flags {b:#06x}"),
-            Self::NoRoomForTxn => f.write_str("record too short for its transaction fields"),
+            Self::ReservedTxn => f.write_str("transaction fields, which this format reserves"),
             Self::UnknownSpace(space) => write!(f, "unknown page space {space}"),
             Self::BadFiller => f.write_str("malformed filler record"),
             Self::BadOpen => f.write_str("malformed open record"),
@@ -479,7 +479,7 @@ mod tests {
 
         let d = Record::decode(Seed::new(&LOG), &r, Lsn::new(4096)).unwrap();
         assert_eq!(d.header(), h);
-        assert_eq!(d.check(), Err(RuleError::UnknownSpace(0x0102_0304)));
+        assert_eq!(d.check(), Err(RuleError::ReservedTxn));
         assert_eq!(d.body(), b"abc\0\0\0\0\0");
         assert_eq!((d.start().get(), d.end().get()), (4096, 4144));
         assert_eq!(d.prev_crc(), 0xA1B2_C3D4);
@@ -617,7 +617,7 @@ mod tests {
             (edit(&open, 20, 1), RuleError::UnknownSpace(1)),
             (edit(&plain, 18, 8), RuleError::UnknownFlags(8)),
             (edit(&plain, 19, 1), RuleError::UnknownFlags(0x101)),
-            (edit(&plain, 18, 2), RuleError::NoRoomForTxn),
+            (edit(&plain, 18, 2), RuleError::ReservedTxn),
             (
                 check(&|r| {
                     RecordHeader::OPEN.append_to(&[7; 9], r).unwrap();
@@ -672,7 +672,11 @@ mod tests {
             prop_assert_eq!(Some(r.len()), h.record_len(body.len()));
             let d = Record::decode(Seed::new(&LOG), &r, Lsn::new(at * 8)).unwrap();
             prop_assert_eq!(d.header(), h);
-            let rule = if space == 0 { Ok(()) } else { Err(RuleError::UnknownSpace(space)) };
+            let rule = match (txn, space) {
+                (Some(_), _) => Err(RuleError::ReservedTxn),
+                (None, 0) => Ok(()),
+                (None, n) => Err(RuleError::UnknownSpace(n)),
+            };
             prop_assert_eq!(d.check(), rule);
             prop_assert_eq!(&d.body()[..body.len()], &body[..]);
             prop_assert!(d.body()[body.len()..].iter().all(|&b| b == 0));

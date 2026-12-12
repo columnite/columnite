@@ -96,21 +96,24 @@ impl LogScanner {
     ///
     /// # Errors
     /// [`LogError::BadAnchor`] if no checkpoint can have left this anchor:
-    /// positions that are not multiples of 8 or lie before segment 1, or an
+    /// positions that are not normal, not multiples of 8 or before segment 1, or an
     /// end that is not above `redo` (except [`Anchor::new_log`]).
     pub fn new(log: LogId, anchor: Anchor) -> Result<Self, LogError> {
         let redo = log.geometry.normalize(anchor.redo);
         let end = log.geometry.normalize(anchor.end);
         let first = log.geometry.segment_start(FIRST_SEGMENT);
-        let aligned = |lsn: Lsn| lsn.get().is_multiple_of(RECORD_ALIGN as u64);
+        // A manifest holds normal positions only.
+        let valid = |given: Lsn, normal: Lsn| {
+            given == normal && given.get().is_multiple_of(RECORD_ALIGN as u64)
+        };
         // In a new log nothing lies between: the first record links to 0.
         let anchored = redo == end;
         let possible = if anchored {
             Some(redo) == first && anchor.crc == 0
         } else {
-            aligned(redo) && aligned(end) && Some(redo) >= first && redo < end
+            Some(redo) >= first && redo < end
         };
-        if !possible {
+        if !(possible && valid(anchor.redo, redo) && valid(anchor.end, end)) {
             return Err(LogError::BadAnchor(anchor));
         }
         Ok(Self {
@@ -159,6 +162,9 @@ impl LogScanner {
     /// 8-byte position is tried, and one that looks like a record costs a
     /// checksum of its length. Contents that look like records everywhere
     /// cost O(segment size · record size): about 0.4 s per MiB.
+    ///
+    /// Memory: the records of a group are copied until it ends, so a log
+    /// whose groups never end is held in memory whole.
     pub fn segment(
         &mut self,
         number: u64,
@@ -516,18 +522,12 @@ mod tests {
             let next = Lsn::new(2 * DATA);
             assert_eq!(full, next, "{left}");
             log.group(&[&[1; 5000]]);
-            let first = log.position();
             log.group(&[b"intact, and claims the end of the batch before"]);
             log.flush();
             let mut torn = log.clone();
             torn.zero(next.get(), 4096);
             let end = scan(&torn, TestLog::start(), TestLog::start()).unwrap().0;
             assert_eq!(end.end, next, "{left}");
-            // The position before the gap is the same position.
-            let before = Lsn::new(next.get() - left);
-            if left < 32 {
-                assert_eq!(scan(&log, before, first).unwrap().1.len(), 2);
-            }
         }
     }
 
@@ -789,19 +789,9 @@ mod tests {
     fn other_geometries() {
         let g = Geometry::new(256 << 10).unwrap();
         let log = LogId { geometry: g, ..LOG };
-        // The last 8 bytes of a segment are the next one's start.
-        let end = g.segment_start(5).unwrap();
-        let redo = Lsn::new(end.get() - 8);
-        let far = Lsn::new(end.get() + 64);
-        let s = LogScanner::new(
-            log,
-            Anchor {
-                redo,
-                end: far,
-                crc: 1,
-            },
-        )
-        .unwrap();
+        let redo = g.segment_start(5).unwrap();
+        let end = Lsn::new(redo.get() + 64);
+        let s = LogScanner::new(log, Anchor { redo, end, crc: 1 }).unwrap();
         assert_eq!(s.next_segment(), 5);
     }
 
@@ -901,6 +891,8 @@ mod tests {
             (a, at(end, 4), good.crc),
             (Lsn::ZERO, end, good.crc), // segment 0 does not exist
             (Lsn::new(start.get() - 40), end, good.crc),
+            (Lsn::new(start.get() - 8), end, good.crc), // not normal
+            (a, Lsn::new(2 * DATA - 24), good.crc),
         ] {
             let bad = Anchor { redo, end, crc };
             assert_eq!(run(bad), Err(LogError::BadAnchor(bad)));
@@ -1061,5 +1053,67 @@ mod tests {
         let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
         let e = s.segment(1, &f, &mut |_| {}).unwrap_err();
         assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
+    }
+
+    /// S4 lens A: groups of three records over a segment's end, with every amount
+    /// of room left there: whole, or absent if the next segment's block is lost.
+    #[test]
+    fn s4_groups_over_a_segment_end() {
+        for room in (24u64..=200).step_by(8) {
+            for body in [0usize, 8, 16, 40, 100] {
+                let mut log = TestLog::new();
+                log.open(1);
+                log.fill_segment_leaving(4096);
+                let d = log.flush();
+                log.fill_segment_leaving(room);
+                let b = vec![9; body];
+                log.group(&[&b, &b, &b]);
+                let end = log.position();
+                log.flush();
+                let (got, bodies) = scan(&log, d, end).unwrap();
+                assert!(got.end >= end, "{room} {body}");
+                assert_eq!(bodies.len(), 4, "{room} {body}");
+                let mut cut = log.clone();
+                if cut.segments() == 2 && cut.zero(2 * DATA, 4096) {
+                    let (got, bodies) = scan(&cut, TestLog::start(), d).unwrap();
+                    assert!(
+                        bodies.iter().filter(|x| x.first() != Some(&7)).count() % 3 == 1,
+                        "{room} {body}"
+                    );
+                    // Opening there leaves a log that is read to its end.
+                    cut.resume(&got);
+                    cut.open(2);
+                    cut.flush();
+                    cut.group(&[b"next"]);
+                    let all = cut.flush();
+                    assert_eq!(
+                        scan(&cut, TestLog::start(), d).unwrap().0.end,
+                        all,
+                        "{room} {body}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// S4 lens A: R is the insert position when the checkpoint starts. If the
+    /// flusher pads the batch before the next group is appended, a filler
+    /// starts at R, not a group.
+    #[test]
+    fn s4_a_filler_at_redo() {
+        let mut log = TestLog::new();
+        log.open(1);
+        log.group(&[b"appended, not yet flushed"]);
+        let redo = log.position();
+        log.flush();
+        log.group(&[b"checkpoint"]);
+        let minimum = log.position();
+        let all = log.flush();
+        let mut s = LogScanner::new(LOG, log.anchor(redo, minimum)).unwrap();
+        s.segment(1, log.file(0), &mut |_| {}).unwrap();
+        assert_eq!(s.finish().unwrap().end, all);
+        let (_, offset) = SMALL.locate(redo);
+        let first = Record::decode(Seed::new(&LOG), &log.file(0)[offset..], redo);
+        assert!(first.unwrap().is_filler());
     }
 }

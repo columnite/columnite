@@ -228,8 +228,8 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
 ## P1-D5. Manifest
 
 - **`MANIFEST.a` and `MANIFEST.b`, 4 KiB each:** magic, format version, cluster ID (128-bit,
-  random at creation), sequence number, page and segment size, checkpoint record LSN, its end and
-  its CRC (P1-A15), redo LSN,
+  random at creation), sequence number, page and segment size, WAL timeline, checkpoint record LSN,
+  its end and its CRC (P1-A15), redo LSN,
   mapping root slot, next logical page ID, file high-water mark, CRC32C.
 - **Update:** overwrite the copy with the lower sequence number with the next sequence number,
   `fsync`. **Open:** use the valid copy with the higher sequence; if its WAL from the redo LSN
@@ -450,7 +450,8 @@ names of a position near a segment's end. Decided:
   verifies everything from the redo LSN on. Storing the link expected at the redo LSN would also
   have worked, but would not prove that the record at the end is the checkpoint. The writer (3b)
   must return that record's own CRC; the manifest decoder (step 4) must refuse an end at or below
-  the redo LSN, except in a new database.
+  the redo LSN, except in a new database, positions that are not normal, and timeline 0. Recovery
+  (step 6) must refuse resource managers and kinds it does not know.
 - `durable_back` is exact or the writer stops. P1-D4 said "saturating", which would claim too much
   and make a healthy log look corrupt.
 - Record checksums are seeded with the cluster ID and the timeline (the open question of P1-A13).

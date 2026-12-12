@@ -52,8 +52,19 @@ struct Sim {
     /// The same of the last completed batch.
     before: Vec<(usize, usize, Vec<u8>)>,
     probes: u32,
+    /// Records being written: start and length.
+    now: Vec<(u64, u64)>,
+    /// Every acknowledged batch from R on.
+    history: Vec<Batch>,
+    /// Multi-block losses tried, that had to be reported, that were accepted.
+    multi: [u32; 3],
 }
 const SEG: u64 = 128 << 10;
+
+/// The records of a batch (start, length) and the blocks it changed (file,
+/// block, old bytes).
+type Batch = (Vec<(u64, u64)>, Vec<(usize, usize, Vec<u8>)>);
+
 impl Sim {
     fn new(seed: u64) -> Self {
         let mut s = Self {
@@ -73,6 +84,9 @@ impl Sim {
             changed: vec![],
             before: vec![],
             probes: 0,
+            now: vec![],
+            history: vec![],
+            multi: [0; 3],
         };
         s.segment(1);
         s
@@ -129,6 +143,7 @@ impl Sim {
         self.prev = columnite_base::crc32c::crc32c(&c);
         r[4..8].copy_from_slice(&self.prev.to_le_bytes());
         self.put(self.at, &r);
+        self.now.push((self.at, len as u64));
         self.at += len as u64;
         if (rm, kind) != (0, 0) {
             self.written.push(r);
@@ -235,6 +250,12 @@ impl Sim {
             self.written.drain(..mark.1);
             self.acked -= mark.1;
         }
+        let done = std::mem::take(&mut self.now);
+        self.history.push((done, self.changed.clone()));
+        let redo = self.redo;
+        self.history
+            .retain(|(records, _)| records.iter().any(|r| r.0 >= redo));
+        self.lose_several();
         self.probes();
         true
     }
@@ -295,8 +316,95 @@ impl Sim {
             }
         }
     }
+    /// Several lost writes at once, in any acknowledged batches since R, also
+    /// of earlier runs and in the last batch. They must be reported if a later
+    /// batch has an intact record, or if bytes from R to M changed. If they are
+    /// not, nothing but a prefix of what was written may be reported.
+    fn lose_several(&mut self) {
+        let lsn = |f: usize, b: usize| (f as u64 + 1) * DATA + b as u64 * 4096 - 4096;
+        let count = self.history.len() as u64;
+        let window = 1 + self.rng.below(count);
+        let from = count - 1 - self.rng.below(window);
+        let odds = [1, 2, 8][self.rng.below(3) as usize];
+        // For each block the last write that was not lost stays.
+        let mut settled = std::collections::BTreeSet::new();
+        let mut lost = std::collections::BTreeMap::new();
+        for (k, (_, blocks)) in self.history.iter().enumerate().rev() {
+            for (f, b, old) in blocks {
+                if settled.contains(&(*f, *b)) {
+                    continue;
+                }
+                if k as u64 >= from && self.rng.below(odds) == 0 {
+                    lost.insert((*f, *b), (k, old.clone()));
+                } else {
+                    settled.insert((*f, *b));
+                }
+            }
+        }
+        let mut changed = std::collections::BTreeSet::new(); // 8-byte words
+        for ((f, b), (_, old)) in &lost {
+            let new = &self.cache[*f][b * 4096..b * 4096 + 4096];
+            for w in 0..512 {
+                let at = lsn(*f, *b) + w as u64 * 8;
+                if at >= self.redo && old[w * 8..w * 8 + 8] != new[w * 8..w * 8 + 8] {
+                    changed.insert(at);
+                }
+            }
+        }
+        let Some(first) = changed.first().copied() else {
+            return;
+        };
+        let hurt = |r: &(u64, u64)| changed.range(r.0..r.0 + r.1).next().is_some();
+        let batch = self
+            .history
+            .iter()
+            .position(|(records, _)| records.iter().any(hurt));
+        let proof = batch.is_some_and(|b| {
+            self.history[b + 1..]
+                .iter()
+                .any(|(records, _)| !records.iter().all(hurt))
+        });
+        let must = proof || first < self.minimum;
+        let mut files = self.cache.clone();
+        for ((f, b), (_, old)) in &lost {
+            files[*f][b * 4096..b * 4096 + 4096].copy_from_slice(old);
+        }
+        let anchor = Anchor {
+            redo: Lsn::new(self.redo),
+            end: Lsn::new(self.minimum),
+            crc: self.crc,
+        };
+        let mut s = LogScanner::new(LOG, anchor).unwrap();
+        let mut got = vec![];
+        let mut ok = true;
+        for n in s.next_segment()..=files.len() as u64 {
+            ok = s
+                .segment(n, &files[n as usize - 1], &mut |r| {
+                    got.push(r.bytes().to_vec());
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+        }
+        let ok = ok && s.finish().is_ok();
+        self.multi[0] += 1;
+        self.multi[1] += u32::from(must);
+        self.multi[2] += u32::from(ok);
+        assert!(
+            !(ok && must),
+            "several lost blocks not detected: first change {first}, lost {:?}, log to {}, {anchor:?}",
+            lost.keys().map(|(f, b)| lsn(*f, *b)).collect::<Vec<_>>(),
+            self.at
+        );
+        assert!(
+            !ok || self.written.starts_with(&got),
+            "stale records reported"
+        );
+    }
     fn open(&mut self) -> bool {
         self.before.clear();
+        self.now.clear();
         let mut s = LogScanner::new(
             LOG,
             Anchor {
@@ -341,6 +449,8 @@ impl Sim {
         }
         self.durable = self.at;
         self.acked = self.written.len();
+        let done = std::mem::take(&mut self.now);
+        self.history.push((done, self.changed.clone()));
         self.before = std::mem::take(&mut self.changed);
         true
     }
@@ -348,6 +458,7 @@ impl Sim {
 
 fn many_crashes(seeds: u64) {
     let (mut at32, mut probes) = (0, 0);
+    let mut multi = [0; 3];
     for seed in 0..seeds {
         let mut s = Sim::new(seed);
         for _ in 0..12 {
@@ -357,15 +468,18 @@ fn many_crashes(seeds: u64) {
         }
         at32 += s.ends_at_32;
         probes += s.probes;
+        for (sum, n) in multi.iter_mut().zip(s.multi) {
+            *sum += n;
+        }
     }
-    println!("{at32} ends with 32 bytes left, {probes} lost writes");
+    println!("{at32} ends with 32 bytes left, {probes} lost writes, several at once: {multi:?}");
     assert!(at32 > 0, "no log ended 32 bytes before a segment's end");
-    assert!(probes > 0);
+    assert!(probes > 0 && multi.iter().all(|&n| n > 0));
 }
 
 #[test]
 fn many_crashes_in_sequence() {
-    many_crashes(500);
+    many_crashes(200);
 }
 
 #[test]

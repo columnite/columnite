@@ -27,7 +27,7 @@ The end of one segment's data is the start of the next one's. LSN 0 is never a p
 segment 0 does not exist; it means "none". Records start at multiples of 8.
 
 **Normal positions.** When fewer than 32 bytes (8, 16 or 24) are left in a segment,
-they stay unused (written as zero, ignored by readers), and that position *is* the start of the next segment. Every position
+they stay unused (zero since the segment was created, ignored by readers), and that position *is* the start of the next segment. Every position
 that is stored or compared (record starts, durable LSN, redo LSN, end of log) is in this normal
 form. Without the rule, a batch that ends 16 bytes before a segment's end would have two ends,
 and recovery could take a healthy log for a corrupt one. The limit is 32 bytes, not the 24 of a
@@ -69,8 +69,8 @@ other failure is corruption.
 | 17 | 1 | `kind` | operation |
 | 18 | 2 | `flags` | bit 0 ends an atomic group; bit 1 transaction fields follow; bit 2 contains page images; others zero |
 | 20 | 4 | `space` | page space, 0 |
-| 24 | 8 | `txn` | transaction ID; only with flag bit 1 |
-| 32 | 8 | `prev` | start LSN of the transaction's previous record, 0 if none; only with flag bit 1 |
+| 24 | 8 | `txn` | transaction ID; only with flag bit 1, reserved |
+| 32 | 8 | `prev` | start LSN of the transaction's previous record, 0 if none; only with flag bit 1, reserved |
 | 24 or 40 | — | body | defined by `rm` and `kind`, zero-padded to a multiple of 8 |
 
 A record's **durable claim** is its start LSN − 8 × `durable_back`: the writer knew that everything
@@ -84,10 +84,16 @@ authentication: someone who knows the cluster ID can compute it. The timeline is
 a segment, so there is one seed per segment.
 
 A record with a valid checksum that breaks a rule of this table is corruption, not the end of the
-log: an unknown flag, a `space` other than 0, flag bit 1 with `len` below 40. No release that
-writes format 1 sets flag bit 1. A release that begins to use it, a new flag, another `space` or a
-new kind of `rm` 0 raises the format number, so that older releases refuse the log instead of
-replaying it without understanding it.
+log: an unknown flag, a `space` other than 0, or flag bit 1, which format 1 reserves together with
+its fields for Phase 2.
+
+**When the format number is raised.** A release that begins to write anything an older one could
+not replay raises it: one of the reserved fields, a new flag, a new resource manager or kind, or
+a changed body. Older releases then refuse the log (`0A000`) instead of replaying it without
+understanding it. So in a format that a release knows, an unknown resource manager or kind is
+corruption. Recovery checks that, because the reader of the log does not know them. The
+format changes only at the start of a segment. How a release continues a log of an older format
+is specified together with the first new format.
 
 Records of the log itself (`rm` 0):
 
@@ -134,7 +140,7 @@ sequenceDiagram
   record of batch N+1 claims the end of batch N.
 - Each batch is padded to a 4 KiB boundary with a filler, or, when fewer
   than 24 bytes are left before it, to the boundary after it. Near a segment's end the rule of
-  normal positions comes first: with fewer than 32 bytes left nothing is written, because the
+  normal positions comes first: with fewer than 32 bytes left there is no filler, because the
   batch already ends at the start of the next segment. Durable bytes are therefore never written again,
   except as described under Opening.
 - After an error from `write_at` or `fsync` nothing more is written or acknowledged.
@@ -151,8 +157,13 @@ Input, from one copy of the manifest, never mixed between copies:
 Also *K*, the redo LSN of the older manifest copy: segments wholly below *K* are no longer needed
 and may be removed, those between *K* and *R* are kept and not read. A new database has *R* = *M* =
 *K* = the start of segment 1 and *C* = 0, and its first opening writes the first open record. In
-every other manifest *R* < *M*, both are multiples of 8 and at or above the start of segment 1, and
-*R* is the start of a group; anything else is a corrupt manifest.
+every other manifest *R* < *M*, and both are normal positions, multiples of 8 and at or above the
+start of segment 1; anything else is a corrupt manifest. *R* lies between two groups: a group
+starts there, or a filler that stands between groups. The writer of the manifest guarantees this;
+a reader cannot check it.
+
+The manifest also says which log this is: the cluster ID, the segment size and the timeline (at
+least 1), which every segment header must match.
 
 1. Remove `.tmp` files and sync `wal/`. The sync is needed even if there were none: a process that
    died between a rename and its sync leaves a name that could still disappear.
@@ -161,7 +172,8 @@ every other manifest *R* < *M*, both are multiples of 8 and at or above the star
    have the checksum *C*, otherwise the log is corrupt. Each `crc` covers the `prev_crc` before it,
    so *C* verifies every record from *R* to *M*. Without it, if the device lost a write at *R*, an
    intact block of an earlier run in its place would be taken for the log.
-3. Stop at the first record that is not valid, or at a segment that does not exist. *E* is the
+3. Stop at the first record that is not valid, or at a segment that does not exist (but the
+   segment that holds *R* must exist, even in a new database). *E* is the
    end of the last complete group, or of the last of the fillers directly after it (there can be
    two: a batch's padding, then a segment's end). A filler inside an incomplete
    group does not move *E*. A record with a valid checksum and chain that breaks a rule of this

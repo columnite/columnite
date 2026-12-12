@@ -186,7 +186,7 @@ mod tests {
              first_lsn: 126976\n\
              segment_size: 131072\n\
              lsn 126976 offset 4096 len 32 rm 0 kind 1 open durable 126976 group-end\n\
-             lsn 127008 offset 4128 len 48 rm 3 kind 2 durable 126976 txn 77 prev 9 space 5 page-images group-end [unknown page space 5]\n\
+             lsn 127008 offset 4128 len 48 rm 3 kind 2 durable 126976 txn 77 prev 9 space 5 page-images group-end [transaction fields, which this format reserves]\n\
              lsn 127056 offset 4176 len 4016 rm 0 kind 0 filler durable 126976\n\
              offset 8192..131072: zero\n\
              records: 3\n"
