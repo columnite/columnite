@@ -25,16 +25,19 @@ use columnite_base::id::{Lsn, PageId, Slot};
 use columnite_base::memory::{MemoryBudget, MemoryReservation, OutOfBudget};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::{read_all, write_all};
-use columnite_sys::{Disk, Env, FileId, JoinHandle};
+use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
 use columnite_wal::record::Record;
 use columnite_wal::writer::{Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
 use crate::change::{Apply, Base, Change, IMAGE, decode, encode, header};
+use crate::mapping::{COUNTERS, INIT, RM_MAPPING, SET};
 use crate::page::{PAGE_SIZE, PageCodec, slot_offset};
 
 mod error;
+mod mapping;
 pub use error::PoolError;
+pub use mapping::{ALLOCATION_PINS, Allocation, MAX_NEW};
 
 /// Frames that the pool grows by.
 pub const CHUNK: usize = 128;
@@ -54,7 +57,10 @@ pub struct Config {
     pub budget: MemoryBudget,
     /// The most frames, at least 1.
     pub max_frames: usize,
-    /// Applies the records of all resource managers.
+    /// Bytes that the file grows by, a multiple of [`PAGE_SIZE`].
+    pub grow_by: u64,
+    /// Applies the records of all resource managers but the log and the
+    /// mapping.
     pub apply: Apply,
 }
 
@@ -133,8 +139,21 @@ impl Queue {
 struct Flush {
     id: u64,
     below: Lsn,
+    /// Its fsync has begun.
     syncing: bool,
     done: bool,
+    waiting: Option<Waker>,
+}
+
+/// The length of the page file.
+#[derive(Default)]
+struct Growth {
+    /// What an fsync of this pool has made durable. What the file system says
+    /// may be lost in a crash.
+    durable: u64,
+    wanted: Option<u64>,
+    /// The disk was full.
+    failed: bool,
     waiting: Option<Waker>,
 }
 
@@ -184,6 +203,13 @@ struct State<E: Env> {
     writers: Vec<Waker>,
     flush: Option<Flush>,
     flushes: u64,
+    /// An fsync is under way. There is only one at a time, because the system
+    /// may report an error to one of them only.
+    syncing: bool,
+    /// Somebody allocates pages.
+    allocating: bool,
+    turns: Queue,
+    growth: Growth,
     /// Reads under way.
     reads: usize,
     error: Option<PoolError>,
@@ -342,7 +368,7 @@ impl<E: Env> State<E> {
     }
 
     fn wake_all(&mut self) {
-        for queue in [&mut self.permits, &mut self.frames_wanted] {
+        for queue in [&mut self.permits, &mut self.frames_wanted, &mut self.turns] {
             self.wake.extend(queue.waiting.iter().map(|w| w.1.clone()));
         }
         for frame in &mut self.frames {
@@ -351,7 +377,13 @@ impl<E: Env> State<E> {
         self.wake.append(&mut self.writers);
         self.wake
             .extend(self.flush.as_mut().and_then(|f| f.waiting.take()));
+        self.wake.extend(self.growth.waiting.take());
         self.wake.extend(self.closer.take());
+    }
+
+    fn begin_fsync(&mut self) {
+        assert!(!self.syncing, "two fsyncs at a time");
+        self.syncing = true;
     }
 
     /// What a writer does next; `None` if there is nothing.
@@ -361,10 +393,19 @@ impl<E: Env> State<E> {
             && !flush.syncing
         {
             below = flush.below;
-            if self.dirty.first().is_none_or(|d| d.0 >= below) {
+            if !self.syncing && self.dirty.first().is_none_or(|d| d.0 >= below) {
                 flush.syncing = true;
-                return Some(Work::Fsync(flush.id));
+                let id = flush.id;
+                self.begin_fsync();
+                return Some(Work::Fsync(id));
             }
+        }
+        if !self.syncing
+            && let Some(len) = self.growth.wanted.take()
+            && len > self.growth.durable
+        {
+            self.begin_fsync();
+            return Some(Work::Grow(self.growth.durable, len));
         }
         let wanted =
             !self.frames_wanted.waiting.is_empty() && self.evictable == 0 && self.free.is_empty();
@@ -400,6 +441,8 @@ enum Work {
     Write(usize),
     /// For the flush with this number.
     Fsync(u64),
+    /// The file, from a length to a length.
+    Grow(u64, u64),
 }
 
 struct Inner<E: Env> {
@@ -535,12 +578,54 @@ impl<E: Env> Pool<E> {
         credit: WalCredit<E>,
         f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
     ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
+        self.write_group(pins, None, credit, f)
+    }
+
+    /// Like [`Pool::with_write`], with new pages. They follow `pins` in the
+    /// numbering of [`Writer`]. If anything is changed, `f` has to
+    /// initialise all of them; what the mapping needs is added.
+    ///
+    /// # Arguments
+    /// * `credit` - of [`Pool::credit_new`].
+    ///
+    /// # Errors
+    /// Those of [`Pool::with_write`].
+    ///
+    /// # Panics
+    /// As [`Pool::with_write`], and if a new page was not initialised.
+    pub fn with_new<T, X>(
+        &self,
+        pins: &[&Pin<E>],
+        new: Allocation<E>,
+        credit: WalCredit<E>,
+        f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
+    ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
+        let done = self.write_group(pins, Some(&new), credit, f);
+        drop(new);
+        done
+    }
+
+    fn write_group<T, X>(
+        &self,
+        pins: &[&Pin<E>],
+        new: Option<&Allocation<E>>,
+        credit: WalCredit<E>,
+        f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
+    ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
         let wal = self.wal();
+        let mut pins = pins.to_vec();
+        pins.extend(new.iter().flat_map(|new| &new.pages));
+        // The closure does not see those of the mapping.
+        let visible = pins.len();
+        if let Some(new) = new {
+            pins.push(&new.space);
+            pins.extend(new.nodes.iter().map(|node| &node.pin));
+        }
         self.with(|state| {
             state.check()?;
             let group = wal.begin(credit).map_err(PoolError::Log)?;
             let mut pages = Vec::with_capacity(pins.len());
-            for pin in pins {
+            for pin in &pins {
                 let lsn = state.page(pin.frame).page_lsn();
                 let frame = &mut state.frames[pin.frame];
                 let fresh = frame.contents == Contents::Fresh;
@@ -553,17 +638,24 @@ impl<E: Env> Pool<E> {
                     last: None,
                 });
             }
+            let hidden = pages.split_off(visible);
             let mut writer = Writer {
                 pages,
                 group,
                 apply: self.0.config.apply,
             };
             let result = f(&mut writer);
+            let changed = writer.pages.iter().any(|p| p.last.is_some());
+            assert!(result.is_ok() || !changed, "an error after a change");
+            writer.pages.extend(hidden);
+            if let Some(new) = new
+                && changed
+            {
+                writer.map(new, visible);
+            }
             let Writer {
                 mut pages, group, ..
             } = writer;
-            let changed = pages.iter().any(|p| p.last.is_some());
-            assert!(result.is_ok() || !changed, "an error after a change");
             let mut end = None;
             if changed {
                 // Before `finish`: at or above the redo LSN of every
@@ -571,14 +663,14 @@ impl<E: Env> Pool<E> {
                 let start = wal.insert_position();
                 let ends = group.finish();
                 end = Some(ends.last());
-                for (page, pin) in pages.iter_mut().zip(pins) {
+                for (page, pin) in pages.iter_mut().zip(&pins) {
                     if let Some(last) = page.last {
                         PageMut::new(&mut page.buf).set_lsn(ends.of(last));
                         state.changed(pin.frame, start);
                     }
                 }
             }
-            for (page, pin) in pages.into_iter().zip(pins) {
+            for (page, pin) in pages.into_iter().zip(&pins) {
                 state.frames[pin.frame].buf = Some(page.buf);
             }
             Ok(result.map(|r| (r, end)))
@@ -706,6 +798,24 @@ impl<E: Env> Pool<E> {
         write_all(disk, &|| self.file(), &failed, slot_offset(slot), buf).await
     }
 
+    /// The fsync of [`State::syncing`].
+    ///
+    /// # Returns
+    /// `false` if it failed; the pool has stopped then.
+    async fn fsync(&self) -> bool {
+        let synced = self.0.env.disk().fsync(self.0.config.file).await;
+        if let Err(cause) = synced {
+            let operation = "fsync";
+            self.stop(PoolError::Io { operation, cause });
+            return false;
+        }
+        self.with(|state| {
+            state.syncing = false;
+            state.wake.append(&mut state.writers);
+        });
+        true
+    }
+
     async fn run_writer(self) {
         let mut buf = AlignedBuf::zeroed(PAGE_SIZE);
         loop {
@@ -742,12 +852,7 @@ impl<E: Env> Pool<E> {
                     }
                 }
                 Some(Work::Fsync(id)) => {
-                    let synced = self.0.env.disk().fsync(self.0.config.file).await;
-                    if let Err(cause) = synced {
-                        self.stop(PoolError::Io {
-                            operation: "fsync",
-                            cause,
-                        });
+                    if !self.fsync().await {
                         return;
                     }
                     self.with(|state| {
@@ -758,6 +863,24 @@ impl<E: Env> Pool<E> {
                             state.wake.extend(flush.waiting.take());
                         }
                     });
+                }
+                Some(Work::Grow(from, to)) => {
+                    let disk = self.0.env.disk();
+                    let grown = disk.allocate(self.0.config.file, from, to - from).await;
+                    match grown {
+                        Ok(()) if !self.fsync().await => return,
+                        Ok(()) => self.with(|state| state.growth.durable = to),
+                        Err(SysError::NoSpace) => self.with(|state| {
+                            state.syncing = false;
+                            state.growth.failed = true;
+                            state.wake.append(&mut state.writers);
+                        }),
+                        Err(cause) => {
+                            let operation = "allocate";
+                            return self.stop(PoolError::Io { operation, cause });
+                        }
+                    }
+                    self.with(|state| state.wake.extend(state.growth.waiting.take()));
                 }
             }
         }
@@ -843,9 +966,10 @@ impl<E: Env + Clone + 'static> Pool<E> {
     /// * `log_end` - where the log ended. All of it is durable.
     ///
     /// # Panics
-    /// If the configuration allows no frame.
+    /// If the configuration allows no frame or no growth.
     pub fn start(env: &E, config: Config, redo: Lsn, log_end: Lsn) -> Self {
         assert!(config.max_frames > 0, "a pool without frames");
+        assert!(config.grow_by > 0, "a file that cannot grow");
         let pool = Self(Rc::new(Inner {
             env: env.clone(),
             config,
@@ -865,6 +989,10 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 writers: Vec::new(),
                 flush: None,
                 flushes: 0,
+                syncing: false,
+                allocating: false,
+                turns: Queue::default(),
+                growth: Growth::default(),
                 reads: 0,
                 error: None,
                 closing: false,
@@ -928,13 +1056,21 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 kind: h.kind,
                 body,
             };
-            if !(self.0.config.apply)(change, &mut page) {
+            if !apply(self.0.config.apply, change, &mut page) {
                 return Err(corrupt());
             }
             page.set_lsn(record.end());
             state.changed(pin.frame, record.start());
             Ok(())
         })
+    }
+}
+
+fn apply(others: Apply, change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    if change.rm == RM_MAPPING {
+        crate::mapping::apply(change, page)
+    } else {
+        others(change, page)
     }
 }
 
@@ -1106,7 +1242,7 @@ impl<E: Env> Permit<E> {
     ///
     /// # Panics
     /// If the permit has no pin left.
-    pub async fn create(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
+    pub(crate) async fn create(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
         let share = self.share();
         let (frame, _) = self.occupy(id, slot, Contents::Fresh).await?;
         self.0.pool.with(|state| {
@@ -1132,7 +1268,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
     /// # Panics
     /// If the permit has no pin left, or the page is in memory from another
     /// slot.
-    pub async fn load(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
+    pub(crate) async fn load(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
         let share = self.share();
         let pool = &self.0.pool;
         let (frame, new) = self.occupy(id, slot, Contents::Loading).await?;
@@ -1215,7 +1351,7 @@ impl<E: Env> Writer<E> {
         Page::new(&self.pages[index].buf)
     }
 
-    /// Makes a page that was created with [`Permit::create`] a real one.
+    /// Makes a new page a real one.
     ///
     /// # Panics
     /// If it is one already, or as [`Writer::change`] does.
@@ -1243,6 +1379,22 @@ impl<E: Env> Writer<E> {
         self.record(index, Change { rm, kind, body });
     }
 
+    /// Logs what an allocation changes in the mapping, whose pages are those
+    /// from `at` on.
+    fn map(&mut self, new: &Allocation<E>, at: usize) {
+        let fresh = self.pages[..at].iter().any(|page| page.fresh);
+        assert!(!fresh, "a new page was not initialised");
+        self.change(at, RM_MAPPING, COUNTERS, &new.counters);
+        for (index, node) in (at + 1..).zip(&new.nodes) {
+            if node.fresh {
+                self.init(index, RM_MAPPING, INIT, &[]);
+            }
+            for run in &node.runs {
+                self.change(index, RM_MAPPING, SET, run);
+            }
+        }
+    }
+
     fn record(&mut self, index: usize, change: Change<'_>) {
         let page = &mut self.pages[index];
         let base = if page.fresh {
@@ -1260,7 +1412,7 @@ impl<E: Env> Writer<E> {
         }
         page.image = false;
         assert!(
-            (self.apply)(change, &mut PageMut::new(&mut page.buf)),
+            apply(self.apply, change, &mut PageMut::new(&mut page.buf)),
             "change {}/{} does not fit to {:?}",
             change.rm,
             change.kind,

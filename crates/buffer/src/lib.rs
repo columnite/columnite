@@ -8,6 +8,7 @@
 //! | --- | --- |
 //! | [`access`] | Typed access to the contents of a page |
 //! | [`change`] | The records that change pages (`docs/format/wal.md`) |
+//! | [`mapping`] | From page IDs to slots: pages and records (`docs/format/mapping.md`, P1-A20) |
 //! | [`page`] | The page file format: page header, verification, file header (P1-D2) |
 //! | [`pool`] | The pages in memory: reading, changing, writing (P1-A19) |
 
@@ -15,5 +16,6 @@
 
 pub mod access;
 pub mod change;
+pub mod mapping;
 pub mod page;
 pub mod pool;

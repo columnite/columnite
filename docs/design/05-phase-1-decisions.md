@@ -1300,6 +1300,58 @@ permit per operation; whole-page write loops; one `apply`; `try_pin`; worst-case
 version counter. Cut: a second read after a failed check, writing ahead of demand, reads of several pages at once.
 Each defect found is a deliberate bug in the tests.
 
+### P1-A20. The page mapping, reviewed before implementation
+
+Replaces, where they differ: P1-D3; the body of the checkpoint record in P1-D6; P1-A14 and P1-A18 on where the mapping's root,
+the next page ID and the high-water mark are kept. Format: `docs/format/mapping.md`. Code: `columnite-buffer`,
+modules `mapping` and `pool::mapping`.
+
+**The counters are in a page.** P1-D6 kept them in the checkpoint record and let recovery apply later records on top,
+which needs a record body, an analysis pass and state outside of pages. The space page in slot 1 is logged, imaged
+and recovered like any other, so recovery learns nothing new and the checkpoint record is empty. They cannot be in the
+root: 1,018 entries fill it.
+
+**Creation writes the space page and the root** with the file header, before the manifest. So they always exist, and
+their absence is always damage.
+
+**The ID of a mapping page follows from the IDs it covers.** A page that is in memory is found without the mapping. A miss
+starts at the lowest mapping page in memory, mostly the leaf. Entries never change in Phase 1, so a slot stays
+right after the mapping page was released, and finding a page needs one pin in all.
+
+**Allocation.** `permit.allocate(n)`, then `pool.credit_new`, then `pool.with_new`:
+
+- One operation at a time allocates, in order, until `with_new` returns or the allocation is dropped. It does not wait for
+  durability, so group commit stays. An operation allocates once, for everything: a second time it would wait
+  for itself. Order: permit before the turn, the turn before credit. Pins may be held while waiting, because a B+tree learns
+  only after its descent that it must split; their versions must be checked again.
+- The page IDs are consecutive, and so are the slots. At most 64 pages; the permit needs 6 pins more.
+- `with_new` adds the records of the mapping itself, and panics if a new page was not initialised. Creating or
+  loading a page by slot is private to the crate. So neither an entry without a page nor a page without an entry is possible.
+- **The file grows before anything is logged,** in steps of `grow_by`, by `allocate` and fsync. A full disk is an error of this
+  operation only (`53100`).
+- **The length that the file system reports is not trusted.** After a kill between `allocate` and fsync the file is
+  long, but not after a power loss. So the pool counts only what its own fsync has made durable, starts at 0 at each
+  opening, and repeats `allocate` from there. Assumption: after a failed fsync and a new opening, `allocate` over the whole range
+  followed by fsync makes the length durable.
+- **One fsync of the page file at a time.** The system may report an error to one of two only, and a checkpoint must not
+  end while the growth has received the error for its pages.
+
+**For later steps:**
+
+- Step 8: the minimum log buffer (64 KiB) does not hold the images of a split, which changes up to three pages of the
+  mapping besides its own. Decide the largest operation and check the limit at opening. Splits as groups of their own
+  would bound it (amends P1-D8; needs its own review).
+- Step 10: the first allocation is the system root. An opening that finds the next page ID 1 must make it.
+- Step 11: `check` walks the mapping with the pure functions of `mapping`.
+- When entries can change (freeing, copy-on-write): look at the entry again after loading the page. Phase 6 also needs
+  the branch in the key of the pool's table, because IDs of mapping pages are the same in each.
+- Growing in the background, if the wait every `grow_by` bytes is measurable.
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` read a draft. Two found independently that the length of the
+file was trusted. Adopted as well: creation instead of a first group; one fsync at a time; the relaxed order; enforced
+initialisation; credit of an allocation; a limit of *n*; no field for the root's slot; no second way to grow on a nearly full
+disk; tests with counters near the edges instead of smaller pages. Not adopted: using fewer pages than allocated (no user yet).
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its

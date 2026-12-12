@@ -6,6 +6,9 @@
 use std::future::Future;
 
 use columnite_base::memory::Limit;
+use columnite_buffer::change::change_len;
+use columnite_buffer::page::{Owner, PAGE_SIZE, PageType};
+use columnite_buffer::pool::ALLOCATION_PINS;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 
 use super::*;
@@ -17,6 +20,7 @@ fn config() -> Config {
         log_buffer: 128 << 10,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: 8,
+        grow_by: 1 << 16,
         apply: |_, _| false,
     }
 }
@@ -89,6 +93,77 @@ fn errors_at_any_time() {
     }
     // There are no pages here, so only the fsync of their file can fail.
     assert!(kinds[..3].iter().all(|&n| n > 0), "{kinds:?}");
+}
+
+/// Allocates a page and waits until it is durable.
+async fn allocate(store: &Store<SimEnv>) -> Result<(), StoreError> {
+    let pool = store.pool();
+    let permit = pool.permit(1 + ALLOCATION_PINS).await?;
+    let new = permit.allocate(1).await?;
+    let bytes = change_len(0).unwrap();
+    let credit = pool.credit_new(bytes, 0, &new).await?;
+    let done = pool.with_new(&[], new, credit, |w| {
+        w.init(0, 9, 1, &[]);
+        Ok::<_, ()>(())
+    })?;
+    let ((), end) = done.unwrap();
+    store.wal().wait_durable(end.unwrap()).await?;
+    Ok(())
+}
+
+/// A process is killed at each I/O while the page file grows. The next one
+/// finds it long, but must not trust that: after a power loss it would be
+/// shorter than the log says.
+#[test]
+fn a_length_that_is_not_durable_is_not_trusted() {
+    let mut long = 0;
+    for seed in 0..240 {
+        // The simulator picks the length that is left after a power loss, so
+        // every point is tried with many seeds.
+        let crash = 1 + seed % 12;
+        let env = SimEnv::new(seed, SimConfig::default());
+        let config = Config {
+            max_frames: 20,
+            apply: |_, page| {
+                page.set_kind(PageType::HotRow, Owner::SYSTEM);
+                true
+            },
+            ..config()
+        };
+        let (e, c) = (env.clone(), config.clone());
+        env.block_on(async move {
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let store = Store::open(e.clone(), c).await.unwrap();
+            e.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(e.sim_disk().io_count() + crash),
+                ..DiskFaults::default()
+            });
+            let _ = allocate(&store).await;
+            let _ = store.close().await;
+        })
+        .unwrap();
+        env.kill();
+        env.sim_disk().set_faults(DiskFaults::default());
+        let (e, c) = (env.clone(), config.clone());
+        let len = env.block_on(async move {
+            let file = e.disk().open(PAGE_FILE).await.unwrap();
+            let len = e.disk().len(file).await.unwrap();
+            e.disk().close(file).await.unwrap();
+            let store = Store::open(e.clone(), c).await.unwrap();
+            allocate(&store).await.unwrap();
+            len
+        });
+        long += u32::from(len.unwrap() > 3 * PAGE_SIZE as u64);
+        env.crash();
+        let e = env.clone();
+        let len = env.block_on(async move {
+            let file = e.disk().open(PAGE_FILE).await.unwrap();
+            e.disk().len(file).await.unwrap()
+        });
+        // Three of the creation, a leaf and its parent, and a page.
+        assert!(len.unwrap() >= 6 * PAGE_SIZE as u64, "{seed}");
+    }
+    assert!(long > 40, "{long}");
 }
 
 #[test]

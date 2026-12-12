@@ -37,6 +37,16 @@ fn run<F: Future<Output = ()> + 'static>(seed: u64, f: impl FnOnce(SimEnv) -> F)
 }
 
 async fn start(e: &SimEnv, max_frames: usize, budget: MemoryBudget) -> (Pool<SimEnv>, Wal<SimEnv>) {
+    start_at(e, max_frames, budget, 1).await
+}
+
+/// A pool whose mapping gives out the IDs from `first` on.
+async fn start_at(
+    e: &SimEnv,
+    max_frames: usize,
+    budget: MemoryBudget,
+    first: u64,
+) -> (Pool<SimEnv>, Wal<SimEnv>) {
     let geometry = Geometry::new(128 << 10).unwrap();
     let log = LogId {
         cluster_id: [3; 16],
@@ -56,11 +66,16 @@ async fn start(e: &SimEnv, max_frames: usize, budget: MemoryBudget) -> (Pool<Sim
     let opening = Opening::start(e.clone(), config, anchor, anchor.redo, &mut visit);
     let opening = opening.await.unwrap();
     let file = e.disk().create(FILE).await.unwrap();
+    let pages = crate::mapping::initial(&PageCodec::new([3; 16]), first);
+    let buf = AlignedBuf::from_slice(&pages);
+    let written = write_all(e.disk(), &|| Ok(file), &|e| e, PAGE_SIZE as u64, buf).await;
+    written.0.unwrap();
     let config = Config {
         file,
         codec: PageCodec::new([3; 16]),
         budget,
         max_frames,
+        grow_by: 4 * PAGE_SIZE as u64,
         apply,
     };
     let pool = Pool::start(e, config, anchor.redo, opening.end());
@@ -337,6 +352,179 @@ fn a_flush_that_is_given_up() {
     });
 }
 
+/// Allocates pages, each with its ID in its body.
+async fn grow(pool: &Pool<SimEnv>, count: usize) -> Result<u64, PoolError> {
+    let permit = pool.permit(count + ALLOCATION_PINS).await?;
+    let new = permit.allocate(count).await?;
+    let first = new.first().get();
+    let bytes = count * 2 * change_len(8).unwrap();
+    let credit = pool.credit_new(bytes, 0, &new).await?;
+    let done = pool.with_new(&[], new, credit, |w| {
+        for i in 0..count {
+            w.init(i, 9, 1, &[]);
+            w.change(i, 9, 2, &(first + i as u64).to_le_bytes());
+        }
+        Ok::<_, ()>(())
+    })?;
+    done.unwrap();
+    Ok(first)
+}
+
+async fn mapped(pool: &Pool<SimEnv>, id: u64) -> Result<u64, PoolError> {
+    let permit = pool.permit(1).await?;
+    permit.page(PageId::new(id)).await?.read(|p| p.u64_at(32))
+}
+
+/// The tree grows at the edges of leaves and inner pages. One pin is enough
+/// to find a page, also when nothing is in memory.
+#[test]
+fn pages_are_mapped_on_all_levels() {
+    use crate::mapping::{END, FANOUT};
+    let square = FANOUT * FANOUT;
+    for first in [1, FANOUT - 2, square - 2, 5 * square + 3 * FANOUT - 1] {
+        run(first, move |e| async move {
+            let (pool, wal) = start_at(&e, 11, unlimited(), first).await;
+            for n in 0..40 {
+                assert_eq!(grow(&pool, 5).await, Ok(first + 5 * n));
+            }
+            let all = pool.permit(11).await.unwrap();
+            drop(all);
+            for id in (first..first + 200).rev() {
+                assert_eq!(mapped(&pool, id).await, Ok(id));
+            }
+            for id in [
+                0,
+                first - 1,
+                first + 200,
+                first + FANOUT,
+                END - 1,
+                END,
+                1 << 63,
+            ] {
+                let error = PoolError::Unmapped(PageId::new(id));
+                assert_eq!(mapped(&pool, id).await, Err(error));
+            }
+            close(pool, wal).await;
+        });
+    }
+}
+
+#[test]
+fn the_last_page_ids() {
+    let end = crate::mapping::END;
+    run(1, move |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), end - 3).await;
+        assert_eq!(grow(&pool, 4).await, Err(PoolError::Full));
+        assert_eq!(grow(&pool, 2).await, Ok(end - 3));
+        assert_eq!(grow(&pool, 2).await, Err(PoolError::Full));
+        assert_eq!(grow(&pool, 1).await, Ok(end - 1));
+        assert_eq!(grow(&pool, 1).await, Err(PoolError::Full));
+        assert_eq!(mapped(&pool, end - 1).await, Ok(end - 1));
+        close(pool, wal).await;
+    });
+}
+
+/// A full disk is noticed before anything is logged, and stops nothing.
+#[test]
+fn growing_on_a_full_disk() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        assert_eq!(grow(&pool, 1).await, Ok(1));
+        // The log creates its spare segment meanwhile.
+        e.sleep(Duration::from_millis(100)).await;
+        let segments = e.disk().list("wal").await.unwrap().len() as u64;
+        let full = DiskFaults {
+            capacity: Some((segments * 128 + 64) << 10),
+            ..DiskFaults::default()
+        };
+        e.sim_disk().set_faults(full);
+        let end = wal.insert_position();
+        for _ in 0..2 {
+            assert_eq!(grow(&pool, 9).await, Err(PoolError::Full));
+        }
+        assert_eq!(wal.insert_position(), end);
+        e.sim_disk().set_faults(DiskFaults::default());
+        assert_eq!(grow(&pool, 9).await, Ok(2));
+        close(pool, wal).await;
+    });
+}
+
+/// Allocations take turns. One that is given up at any point leaves nothing.
+#[test]
+fn allocations_that_are_given_up() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 30, unlimited()).await;
+        for n in 0..60 {
+            let p = pool.clone();
+            let next = {
+                let mut gone = Box::pin(grow(&pool, 2));
+                let waits = poll_fn(|cx| Poll::Ready(gone.as_mut().poll(cx).is_pending()));
+                let waits = waits.await;
+                let next = e.spawn(async move { grow(&p, 1).await });
+                e.sleep(Duration::from_micros(5 * n)).await;
+                drop(gone);
+                assert!(waits || n > 0);
+                next
+            };
+            next.await.unwrap();
+        }
+        // The IDs that were given out have no gaps.
+        let last = grow(&pool, 1).await.unwrap();
+        for id in 1..=last {
+            assert_eq!(mapped(&pool, id).await, Ok(id));
+        }
+        assert!(pool.with(|state| !state.allocating && state.permitted == 0));
+        close(pool, wal).await;
+    });
+}
+
+/// Damage inside the mapping that a checksum does not show.
+#[test]
+fn a_mapping_that_contradicts_itself() {
+    use crate::mapping::{SPACE, node};
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 30, unlimited()).await;
+        grow(&pool, 1).await.unwrap();
+        let permit = pool.permit(1).await.unwrap();
+        let spoil = |id, at: usize, value| {
+            let pin = permit.try_pin(id).unwrap();
+            pool.with(|state| {
+                let page = state.frames[pin.frame].buf.as_mut().unwrap();
+                std::mem::replace(&mut page[at], value)
+            })
+        };
+        // The entry of ID 2 is in use.
+        let entry = 32 + 2 * 16;
+        spoil(node(1, 0), entry + 6, 1);
+        spoil(node(1, 0), entry, 77);
+        let damaged = PoolError::Mapping(node(1, 0));
+        assert_eq!(grow(&pool, 1).await, Err(damaged.clone()));
+        // Reserved bits.
+        spoil(node(1, 0), entry + 4, 1);
+        assert_eq!(mapped(&pool, 2).await, Err(damaged));
+        spoil(SPACE, 32, 0);
+        assert_eq!(grow(&pool, 1).await, Err(PoolError::Mapping(SPACE)));
+        drop(permit);
+        close(pool, wal).await;
+    });
+}
+
+#[test]
+#[should_panic(expected = "a new page was not initialised")]
+fn a_new_page_that_is_forgotten() {
+    run(1, |e| async move {
+        let (pool, _wal) = start(&e, 20, unlimited()).await;
+        let permit = pool.permit(10).await.unwrap();
+        let new = permit.allocate(2).await.unwrap();
+        let credit = pool.credit_new(1000, 0, &new).await.unwrap();
+        std::mem::forget(permit);
+        let _ = pool.with_new(&[], new, credit, |w| {
+            w.init(0, 9, 1, &[]);
+            Ok::<_, ()>(())
+        });
+    });
+}
+
 fn misuse(f: impl FnOnce(&mut Writer<SimEnv>) -> Result<(), ()> + 'static) {
     run(1, |e| async move {
         let (pool, _wal) = start(&e, 4, unlimited()).await;
@@ -439,6 +627,27 @@ fn texts_states_and_hints() {
             PoolError::TooManyPins(3),
             "needs 3 pages",
             SqlState::OUT_OF_MEMORY,
+            false,
+            true,
+        ),
+        (
+            PoolError::Unmapped(id),
+            "page 7 does not exist",
+            SqlState::DATA_CORRUPTED,
+            false,
+            true,
+        ),
+        (
+            PoolError::Mapping(crate::mapping::node(1, 2)),
+            "mapping page 0x8100000000000002",
+            SqlState::DATA_CORRUPTED,
+            false,
+            true,
+        ),
+        (
+            PoolError::Full,
+            "no space for new pages",
+            SqlState::DISK_FULL,
             false,
             true,
         ),
