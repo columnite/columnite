@@ -81,7 +81,7 @@ Phase 1 item (amendment A6).
 | 7 `uring` backend | One ring, one thread (A2) |
 | 8 Simulation runner | Done; shrinking deferred (A4) |
 | 9 Measurement harness and baselines | Deferred (A1) |
-| 10 Name reservation | Done: GitHub organization `columnite`, domain `columnite.com`, crates.io `columnite` (placeholder 0.0.0 linking to the repository). The project was renamed from Kars first (ADR 0016) |
+| 10 Name reservation | Done: GitHub organization `columnite`, domain `columnite.com`, crates.io `columnite` (placeholder 0.0.0 linking to the repository). See ADR 0016 |
 
 ## Before the gate can close
 
