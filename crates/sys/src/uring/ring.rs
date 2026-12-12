@@ -48,7 +48,7 @@ pub(crate) const OPCODES: [(u8, &str); 13] = [
     (opcode::Write::CODE, "write"),
     (opcode::Fsync::CODE, "fsync"),
     (opcode::Fallocate::CODE, "fallocate"),
-    (opcode::OpenAt::CODE, "openat"),
+    (opcode::OpenAt2::CODE, "openat2"),
     (opcode::Statx::CODE, "statx"),
     (opcode::UnlinkAt::CODE, "unlinkat"),
     (opcode::RenameAt::CODE, "renameat"),
@@ -81,6 +81,8 @@ pub(crate) enum Owned {
     Buf(AlignedBuf),
     /// A socket buffer.
     Bytes(Vec<u8>),
+    /// How to open (one element), with the path.
+    Open(Vec<types::OpenHow>, Vec<u8>),
     /// One NUL-terminated path.
     Path(Vec<u8>),
     /// Two NUL-terminated paths (rename).
