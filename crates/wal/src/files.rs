@@ -6,9 +6,10 @@
 //! or none: a file gets the name `.wal` only after all of it is durable.
 
 use columnite_sys::buf::AlignedBuf;
+use columnite_sys::io::{read_all, write_all};
 use columnite_sys::{Disk, FileId, SysError};
 
-use crate::buffer::{BLOCK, PIECE};
+use crate::buffer::PIECE;
 use crate::error::WalError;
 use crate::scan::LogError;
 use crate::segment::{
@@ -35,57 +36,6 @@ pub(crate) fn failed(operation: &'static str, file: &str) -> impl Fn(SysError) -
         file: file.to_owned(),
         cause,
     }
-}
-
-/// How far a transfer of `n` bytes brings us: direct I/O continues at a
-/// block boundary.
-///
-/// # Errors
-/// [`SysError::Io`] for 0 bytes, or if it ends within the first block for the
-/// second time in a row: the device makes no progress.
-fn whole_blocks(n: usize, stalled: &mut bool) -> Result<usize, SysError> {
-    let done = n - n % BLOCK;
-    if n == 0 || (done == 0 && *stalled) {
-        return Err(SysError::Io);
-    }
-    *stalled = done == 0;
-    Ok(done)
-}
-
-/// Writes all of `buf`, whole blocks, at `offset`.
-///
-/// # Arguments
-/// * `file` - asked before every operation, also before the rest of a short
-///   write, so that its error keeps the next one from starting.
-/// * `failed` - makes the error of a failed operation.
-///
-/// # Returns
-/// The buffer, with unspecified contents and length, to be used again.
-pub(crate) async fn write_all<D: Disk>(
-    disk: &D,
-    file: &dyn Fn() -> Result<FileId, WalError>,
-    failed: &dyn Fn(SysError) -> WalError,
-    mut offset: u64,
-    mut buf: AlignedBuf,
-) -> (Result<(), WalError>, AlignedBuf) {
-    let mut stalled = false;
-    while !buf.is_empty() {
-        let file = match file() {
-            Ok(file) => file,
-            Err(e) => return (Err(e), buf),
-        };
-        let (result, back) = disk.write_at(file, offset, buf).await;
-        buf = back;
-        let done = match result.and_then(|n| whole_blocks(n, &mut stalled)) {
-            Ok(done) => done,
-            Err(e) => return (Err(failed(e)), buf),
-        };
-        let left = buf.len() - done;
-        buf.copy_within(done.., 0);
-        buf.set_len(left);
-        offset += done as u64;
-    }
-    (Ok(()), buf)
 }
 
 /// Creates a segment and makes it durable.
@@ -235,23 +185,9 @@ pub(crate) async fn read_segment<D: Disk>(
     } else {
         len.min(SEGMENT_HEADER)
     };
-    into.clear();
-    let mut stalled = false;
-    while into.len() < wanted {
-        let mut buf = std::mem::replace(io, AlignedBuf::zeroed(0));
-        // Reads are whole blocks, also where the file ends within one.
-        let blocks = (wanted - into.len()).next_multiple_of(BLOCK);
-        buf.set_len(buf.capacity().min(blocks));
-        let (result, back) = disk.read_at(file, into.len() as u64, buf).await;
-        *io = back;
-        let n = result.map_err(failed("read", &path))?;
-        let n = if into.len() + n >= wanted {
-            wanted - into.len()
-        } else {
-            whole_blocks(n, &mut stalled).map_err(failed("read", &path))?
-        };
-        into.extend_from_slice(&io[..n]);
-    }
+    read_all(disk, file, 0, wanted, io, into)
+        .await
+        .map_err(failed("read", &path))?;
     if len == size {
         return Ok(());
     }
@@ -279,6 +215,7 @@ pub(crate) async fn remove_segments<D: Disk>(disk: &D, numbers: &[u64]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::BLOCK;
     use crate::testlog::{LOG, SMALL};
     use columnite_sys::Env;
     use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
@@ -509,16 +446,6 @@ mod tests {
             r.unwrap();
             assert_eq!(read(&e, 1).await, corrupt(SegmentError::UnknownFormat(2)));
         });
-    }
-
-    #[test]
-    fn a_transfer_without_progress_is_an_error() {
-        let mut stalled = false;
-        assert_eq!(whole_blocks(0, &mut stalled), Err(SysError::Io));
-        assert_eq!(whole_blocks(512, &mut stalled), Ok(0));
-        assert_eq!(whole_blocks(5000, &mut stalled), Ok(4096));
-        assert_eq!(whole_blocks(4095, &mut stalled), Ok(0));
-        assert_eq!(whole_blocks(4095, &mut stalled), Err(SysError::Io));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::ops::Range;
 use columnite_base::id::Lsn;
 use columnite_base::memory::{MemoryBudget, MemoryReservation};
 use columnite_sys::buf::AlignedBuf;
+use columnite_sys::io::write_all;
 use columnite_sys::{Disk, Env, FileId, SysError};
 
 use crate::buffer::{BLOCK, Batch, Group, LogBuffer, PIECE};
@@ -20,7 +21,7 @@ use crate::credit::check_limit;
 use crate::error::WalError;
 use crate::files::{
     clean, create_segment, creation_memory, failed, open_segment, path, read_segment,
-    remove_segments, write_all,
+    remove_segments,
 };
 use crate::record::Record;
 use crate::scan::{Anchor, LogEnd, LogError, LogScanner, Piece};
