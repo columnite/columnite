@@ -1,6 +1,6 @@
 # ADR 0020: Cryptography policy
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-12
 - **Source:** maintainer question: which cryptography can Columnite rely on, given quantum
   computers and recent attacks found by AI, if it is to serve blockchain (web3) uses later?
