@@ -1,7 +1,8 @@
 # Write-ahead log format, version 1
 
-Status: the format and its reader are implemented in `columnite_wal`; the writer is not yet.
-Decided in [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1, P1-D4, P1-D6 and P1-A15. Every integer is
+Status: the format, its reader and the writer's log buffer are implemented in `columnite_wal`; the
+writer's I/O is not yet. Decided in [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1,
+P1-D4, P1-D6, P1-A15 and P1-A17. Every integer is
 little-endian; checksums are CRC32C (see the [README](README.md)).
 
 ## Files
@@ -54,8 +55,8 @@ the cluster ID, the segment number, the timeline. The format comes before the le
 later format may have files of another length.
 
 Frozen across formats: the magic, the format, and at 56..60 the CRC32C of bytes 0..56. A header
-that is intact but has an unknown format is refused as unsupported (`0A000`), not as corrupt. Every
-other failure is corruption.
+that is intact but has a format above 1 is refused as unsupported (`0A000`), not as corrupt. Every
+other failure is corruption, also format 0, which no version writes.
 
 ## Record
 
@@ -101,6 +102,7 @@ Records of the log itself (`rm` 0):
 | --- | --- | --- |
 | 0 | filler | zeros; belongs to no group, has no flags |
 | 1 | open | 8-byte random nonce, so `len` is 32; a group of its own: `flags` is 1. Written each time the log is opened for writing, the first time at creation |
+| 2 | checkpoint | at most 8,192 bytes, specified with recovery (step 6); a group of its own: `flags` is 1 |
 
 A record never crosses the end of a segment. If it does not fit, the rest of the segment is one
 filler (or nothing, if fewer than 32 bytes are left). A group may continue in the
@@ -178,7 +180,7 @@ least 1), which every segment header must match until Phase 7 defines promotion.
    two: a batch's padding, then a segment's end). A filler inside an incomplete
    group does not move *E*. A record with a valid checksum and chain that breaks a rule of this
    format (an unknown flag or log kind, a filler inside a group anywhere but at a segment's end, an
-   open record inside a group) is corruption, not the end of the log.
+   open or checkpoint record inside a group) is corruption, not the end of the log.
 4. If *E* < *M*: corruption.
 5. **Look ahead.** Records read after *E* (an incomplete group) and records found after the
    stopping point, in the rest of its segment and in every later segment, are checked for their

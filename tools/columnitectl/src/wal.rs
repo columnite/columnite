@@ -92,10 +92,14 @@ fn write_record(
         h.rm,
         h.kind
     )?;
-    let name = match (r.is_filler(), r.is_open()) {
-        (true, _) => " filler",
-        (_, true) => " open",
-        _ => "",
+    let name = if r.is_filler() {
+        " filler"
+    } else if r.is_open() {
+        " open"
+    } else if r.is_checkpoint() {
+        " checkpoint"
+    } else {
+        ""
     };
     write!(out, "{name} durable {}", r.durable_claim())?;
     if let Some(t) = h.txn {

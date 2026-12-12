@@ -145,6 +145,18 @@ impl LogScanner {
         self.next_segment
     }
 
+    /// Where the log would end if no segment followed: what
+    /// [`LogScanner::finish`] would return, without its checks and without
+    /// raising `durable` to the end of the checkpoint.
+    ///
+    /// Whoever will continue the log uses it to decide which bytes to keep:
+    /// those from `durable`, or from the checkpoint's end if that is
+    /// higher, on. Neither field ever moves down.
+    #[must_use]
+    pub const fn progress(&self) -> LogEnd {
+        self.end
+    }
+
     /// Reads one segment.
     ///
     /// # Arguments
@@ -257,8 +269,13 @@ impl LogScanner {
             }
             return Ok(());
         }
-        if record.is_open() && !self.group.is_empty() {
-            return Err(broken(RuleError::OpenInGroup));
+        if !self.group.is_empty() {
+            if record.is_open() {
+                return Err(broken(RuleError::OpenInGroup));
+            }
+            if record.is_checkpoint() {
+                return Err(broken(RuleError::CheckpointInGroup));
+            }
         }
         if !record.header().group_end {
             let from = self.bytes.len();
@@ -639,9 +656,15 @@ mod tests {
             RecordHeader::OPEN.append_to(&[9; 8], &mut r).unwrap();
             r
         };
+        let checkpoint = || {
+            let mut r = Vec::new();
+            RecordHeader::CHECKPOINT.append_to(b"c", &mut r).unwrap();
+            r
+        };
         for (record, want) in [
             (filler(), RuleError::FillerInGroup),
             (open(), RuleError::OpenInGroup),
+            (checkpoint(), RuleError::CheckpointInGroup),
             (
                 {
                     let mut r = rec(b"", true);
@@ -658,6 +681,32 @@ mod tests {
             let e = scan(&log, TestLog::start(), TestLog::start()).unwrap_err();
             assert_eq!(e, LogError::Rule { at, rule: want });
         }
+    }
+
+    #[test]
+    fn a_checkpoint_is_a_group_of_its_own() {
+        let mut log = TestLog::new();
+        log.group(&[b"before"]);
+        let mut r = Vec::new();
+        RecordHeader::CHECKPOINT.append_to(b"c", &mut r).unwrap();
+        log.raw(r, None);
+        log.group(&[b"after"]);
+        log.flush();
+        let (_, bodies) = scan(&log, TestLog::start(), TestLog::start()).unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[1][0], b'c');
+    }
+
+    /// An incomplete group's claim does not count: the bytes from the claim
+    /// of the last complete one on are still needed.
+    #[test]
+    fn progress_ignores_an_incomplete_group() {
+        let (mut log, _, b, c) = three_batches();
+        log.raw(rec(b"half", false), None);
+        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+        assert_eq!(s.progress().end, TestLog::start());
+        s.segment(1, log.file(0), &mut |_| {}).unwrap();
+        assert_eq!((s.progress().end, s.progress().durable), (c, b));
     }
 
     #[test]
