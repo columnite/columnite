@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Pages, log and manifest together: concurrent operations, checkpoints,
+//! crashes and recovery (P1-D12, P1-A19).
+//!
+//! The pages hold cells with numbers. Several tasks change a few pages at a
+//! time, or create one, in a pool that holds only some of them. A checkpoint
+//! runs now and then. A round ends with a crash, a kill, an I/O error or a
+//! clean end; then the database is opened again. The checker demands:
+//!
+//! 1. every read sees the pages as the last operations left them;
+//! 2. after an opening all pages are in the state after some prefix of the
+//!    operations, which includes every acknowledged one;
+//! 3. an opening fails only because of an I/O error in this round.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::time::Duration;
+
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::id::{Lsn, PageId, Slot};
+use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_buffer::access::{Page, PageMut};
+use columnite_buffer::change::{Change, change_len};
+use columnite_buffer::page::{Owner, PageType};
+use columnite_buffer::pool::{Pin, PoolError};
+use columnite_storage::create::create;
+use columnite_storage::store::{Config, Store, StoreError};
+use columnite_sys::rng::Rng;
+use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+use columnite_sys::{Env, SysError};
+use columnite_wal::error::WalError;
+use columnite_wal::segment::Geometry;
+
+use crate::Failure;
+
+const SCENARIO: &str = "pages";
+const SEGMENT: u32 = 128 << 10;
+/// Numbers on a page, spread over all of it, so that a torn page shows.
+const CELLS: usize = 8;
+const RM: u8 = 9;
+const INIT: u8 = 1;
+const SET: u8 = 2;
+
+type Cells = [u64; CELLS];
+type Store_ = Store<SimEnv>;
+
+/// Scenario parameters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Params {
+    /// Seed of the environment.
+    pub seed: u64,
+    /// Rounds before the last one, which has no faults.
+    pub rounds: u32,
+    /// Tasks that change pages at the same time.
+    pub tasks: u64,
+    /// Most operations of a task in a round.
+    pub ops: u32,
+}
+
+impl Params {
+    /// Default parameters for `seed`.
+    pub const fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            rounds: 4,
+            tasks: 4,
+            ops: 12,
+        }
+    }
+}
+
+/// Counts of what happened, to prove that the scenario reaches it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coverage {
+    /// Openings that succeeded.
+    pub opened: u32,
+    /// Openings that failed.
+    pub not_opened: u32,
+    /// Operations acknowledged.
+    pub acked: u32,
+    /// Operations that had to start again.
+    pub restarted: u32,
+    /// Checkpoints completed.
+    pub checkpoints: u32,
+    /// Operations that an opening did not find.
+    pub lost: u32,
+}
+
+fn cell(index: usize) -> usize {
+    // The first and the last lie at the ends of the body.
+    32 + index * ((16_320 - 32 - 8) / 7 / 8 * 8)
+}
+
+fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    let number = |at: usize| {
+        let b = change.body.get(at..at + 8)?;
+        Some(b.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)))
+    };
+    match (change.rm, change.kind) {
+        (RM, INIT) => page.set_kind(PageType::HotRow, Owner::SYSTEM),
+        (RM, SET) if page.as_page().page_type() == Some(PageType::HotRow) => {
+            let (Some(index), Some(value)) = (number(0), number(8)) else {
+                return false;
+            };
+            let index = index_of(index);
+            if index >= CELLS {
+                return false;
+            }
+            page.put_u64(cell(index), value);
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn index_of(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(0)
+}
+
+fn cells(page: Page<'_>) -> Cells {
+    std::array::from_fn(|i| page.u64_at(cell(i)))
+}
+
+/// What an operation did: the pages that changed, with all their cells.
+struct Operation {
+    end: Lsn,
+    pages: Vec<(u64, Cells)>,
+}
+
+struct World {
+    env: SimEnv,
+    config: Config,
+    /// The pages after all operations so far.
+    now: RefCell<BTreeMap<u64, Cells>>,
+    /// The pages as the last opening found them.
+    base: RefCell<BTreeMap<u64, Cells>>,
+    /// Operations since then, in the order of the log.
+    since: RefCell<Vec<Operation>>,
+    /// End of the last acknowledged one.
+    acked: Cell<Lsn>,
+    values: Cell<u64>,
+    coverage: Cell<Coverage>,
+}
+
+impl World {
+    fn count(&self, f: impl FnOnce(&mut Coverage)) {
+        let mut c = self.coverage.get();
+        f(&mut c);
+        self.coverage.set(c);
+    }
+
+    /// Opens the database and compares it with the model.
+    async fn open(&self, may_fail: bool) -> Result<Option<Store_>, String> {
+        let store = match Store::open(self.env.clone(), self.config.clone()).await {
+            Ok(store) => store,
+            Err(e) if may_fail && e.sqlstate() == SqlState::IO_ERROR => {
+                self.count(|c| c.not_opened += 1);
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("did not open: {e}")),
+        };
+        self.count(|c| c.opened += 1);
+        // Here an I/O error means that the page was never written.
+        let disk = self.env.sim_disk();
+        let faults = disk.faults();
+        disk.set_faults(DiskFaults {
+            io_error_ppm: 0,
+            ..faults.clone()
+        });
+        let compared = self.compare(&store).await;
+        disk.set_faults(faults);
+        match compared {
+            Ok(()) => Ok(Some(store)),
+            Err(Trouble::Io) if may_fail => {
+                let _ = store.close().await;
+                Ok(None)
+            }
+            Err(Trouble::Io) => Err("pages cannot be read without faults".into()),
+            Err(Trouble::Wrong(e)) => Err(e),
+        }
+    }
+
+    async fn compare(&self, store: &Store_) -> Result<(), Trouble> {
+        // Candidates: the state after each prefix that has all that was
+        // acknowledged.
+        let mut state = self.base.borrow().clone();
+        let mut states = vec![state.clone()];
+        let mut first = 0;
+        for (n, operation) in self.since.borrow().iter().enumerate() {
+            state.extend(operation.pages.iter().copied());
+            states.push(state.clone());
+            if operation.end <= self.acked.get() {
+                first = n + 1;
+            }
+        }
+        // Which pages exist is known from the model only: later ones of a
+        // longer prefix may be missing or never written.
+        let mut found = BTreeMap::new();
+        for &id in state.keys() {
+            let permit = store.pool().permit(1).await?;
+            match permit.load(PageId::new(id), slot(id)).await {
+                Ok(pin) => {
+                    found.insert(id, pin.read(cells)?);
+                }
+                Err(PoolError::Page { .. }) => {}
+                Err(PoolError::Io {
+                    cause: SysError::Io,
+                    ..
+                }) if !states[first].contains_key(&id) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let matching = states.iter().rposition(|s| {
+            // A page of a lost creation may be in the file only if its
+            // records were durable, so it must not be there.
+            *s == found
+        });
+        match matching {
+            Some(n) if n >= first => {
+                let lost = u32::try_from(states.len() - 1 - n).unwrap_or(0);
+                self.count(|c| c.lost += lost);
+                self.since.borrow_mut().clear();
+                self.base.borrow_mut().clone_from(&found);
+                *self.now.borrow_mut() = found;
+                self.acked.set(Lsn::ZERO);
+                Ok(())
+            }
+            Some(n) => Err(Trouble::Wrong(format!(
+                "{first} operations were acknowledged, the pages are as after {n}"
+            ))),
+            None => Err(Trouble::Wrong(format!(
+                "the pages are as after no prefix: {found:?}, expected {:?}",
+                states[first]
+            ))),
+        }
+    }
+
+    /// One operation: changes one to three pages, or creates one as well.
+    async fn operate(&self, store: &Store_) -> Result<(), Trouble> {
+        let env = &self.env;
+        let pool = store.pool();
+        loop {
+            let permit = pool.permit(4).await?;
+            let mut pins: Vec<Pin<SimEnv>> = Vec::new();
+            let mut ids = Vec::new();
+            let mut seen = Vec::new();
+            let count = self.now.borrow().len() as u64;
+            for _ in 0..=env.below(2) {
+                let id = 1 + env.below(count.max(1));
+                if id > count || ids.contains(&id) {
+                    continue;
+                }
+                let pin = match permit.try_pin(PageId::new(id)) {
+                    Some(pin) => pin,
+                    None => match permit.load(PageId::new(id), slot(id)).await {
+                        // Somebody with an old count creates it again, and
+                        // will notice before the change.
+                        Err(PoolError::InUse(_)) => continue,
+                        loaded => loaded?,
+                    },
+                };
+                // No wait in between: the model is in step with the page.
+                let (found, lsn) = pin.read(|page| (cells(page), page.page_lsn()))?;
+                let expected = self.now.borrow().get(&id).copied();
+                if expected != Some(found) {
+                    return Err(Trouble::Wrong(format!(
+                        "page {id} has {found:?} instead of {expected:?}"
+                    )));
+                }
+                seen.push(lsn);
+                ids.push(id);
+                pins.push(pin);
+            }
+            let existing = pins.len();
+            if existing == 0 || count < 24 && env.below(4) == 0 {
+                let id = count + 1;
+                match permit.create(PageId::new(id), slot(id)).await {
+                    Ok(pin) => pins.push(pin),
+                    Err(PoolError::InUse(_)) => {
+                        drop(pins);
+                        drop(permit);
+                        self.count(|c| c.restarted += 1);
+                        env.sleep(Duration::from_micros(50)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                ids.push(id);
+            }
+            let record = change_len(16).unwrap_or(0);
+            let credit = pool.credit(record * 3 * pins.len(), existing).await?;
+            let refs: Vec<_> = pins.iter().collect();
+            let done = pool.with_write(&refs, credit, |w| {
+                if (0..existing).any(|i| w.page(i).page_lsn() != seen[i]) {
+                    return Err(());
+                }
+                // Others may have created this page since `count` was read.
+                if pins.len() > existing && self.now.borrow().len() as u64 != count {
+                    return Err(());
+                }
+                let mut pages = Vec::new();
+                for (i, &id) in ids.iter().enumerate() {
+                    if i >= existing {
+                        w.init(i, RM, INIT, &[]);
+                    }
+                    for _ in 0..=env.below(1 + u64::from(i == 0)) {
+                        self.values.set(self.values.get() + 1);
+                        let mut body = [0; 16];
+                        body[..8].copy_from_slice(&env.below(CELLS as u64).to_le_bytes());
+                        body[8..].copy_from_slice(&self.values.get().to_le_bytes());
+                        w.change(i, RM, SET, &body);
+                    }
+                    pages.push((id, cells(w.page(i))));
+                }
+                Ok(pages)
+            })?;
+            drop(pins);
+            let Ok((pages, Some(end))) = done else {
+                self.count(|c| c.restarted += 1);
+                continue;
+            };
+            self.now.borrow_mut().extend(pages.iter().copied());
+            self.since.borrow_mut().push(Operation { end, pages });
+            drop(permit);
+            store
+                .wal()
+                .wait_durable(end)
+                .await
+                .map_err(PoolError::Log)?;
+            self.acked.set(self.acked.get().max(end));
+            self.count(|c| c.acked += 1);
+            return Ok(());
+        }
+    }
+
+    /// The faults of one round.
+    fn faults(&self) -> DiskFaults {
+        let env = &self.env;
+        let chance = |ppm| if env.below(5) == 0 { ppm } else { 0 };
+        let crash = (env.below(4) != 0).then(|| env.sim_disk().io_count() + 1 + env.below(400));
+        DiskFaults {
+            crash_after_io: crash,
+            torn_ppm: 600_000,
+            short_io_ppm: chance(100_000),
+            fsync_error_ppm: chance(20_000),
+            io_error_ppm: chance(5_000),
+            ..DiskFaults::default()
+        }
+    }
+}
+
+/// Why an operation ended.
+enum Trouble {
+    /// An error that the faults explain.
+    Io,
+    /// A violation.
+    Wrong(String),
+}
+
+impl From<PoolError> for Trouble {
+    fn from(e: PoolError) -> Self {
+        match e.sqlstate() {
+            SqlState::IO_ERROR => Self::Io,
+            _ => Self::Wrong(format!("an operation failed: {e}")),
+        }
+    }
+}
+
+fn slot(id: u64) -> Slot {
+    Slot::new(id).unwrap_or(Slot::MIN)
+}
+
+/// Opens the database, works with it and closes it.
+async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Result<(), String> {
+    let env = world.env.clone();
+    let may_fail = faults.is_some();
+    env.sim_disk().set_faults(faults.unwrap_or_default());
+    let Some(store) = world.open(may_fail).await? else {
+        return Ok(());
+    };
+    let store = Rc::new(store);
+    let mut tasks = Vec::new();
+    for _ in 0..p.tasks {
+        let (world, store) = (Rc::clone(&world), Rc::clone(&store));
+        let ops = world.env.below(u64::from(p.ops) + 1);
+        tasks.push(env.spawn(async move {
+            for _ in 0..ops {
+                match world.operate(&store).await {
+                    Ok(()) => {}
+                    Err(Trouble::Io) if may_fail => return Ok(()),
+                    Err(Trouble::Io) => return Err("an I/O error without faults".into()),
+                    Err(Trouble::Wrong(e)) => return Err(e),
+                }
+            }
+            Ok(())
+        }));
+    }
+    for _ in 0..env.below(4) {
+        env.sleep(Duration::from_micros(env.below(3000))).await;
+        match store.checkpoint().await {
+            Ok(()) => world.count(|c| c.checkpoints += 1),
+            Err(e) if may_fail && e.sqlstate() == SqlState::IO_ERROR => break,
+            Err(e) => return Err(format!("checkpoint: {e}")),
+        }
+    }
+    for task in tasks {
+        task.await?;
+    }
+    let Ok(store) = Rc::try_unwrap(store) else {
+        return Err("a task still holds the database".into());
+    };
+    match store.close().await {
+        Err(e) if !may_fail => Err(format!("close: {e}")),
+        Err(StoreError::Log(WalError::Corrupt(e))) => Err(format!("close: {e}")),
+        _ => Ok(()),
+    }
+}
+
+/// Runs the scenario for one seed.
+///
+/// # Errors
+/// The violation found.
+pub fn run(p: &Params) -> Result<(), Failure> {
+    run_counted(p).map(|_| ())
+}
+
+/// Like [`run`], and tells what happened.
+///
+/// # Errors
+/// The violation found.
+pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
+    let env = SimEnv::new(p.seed, SimConfig::default());
+    let fail = |message: String| Failure {
+        scenario: SCENARIO,
+        seed: p.seed,
+        ops: p.ops,
+        message,
+    };
+    let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
+    let geometry = Geometry::new(SEGMENT).ok_or_else(|| fail("bad segment size".into()))?;
+    let world = Rc::new(World {
+        env: env.clone(),
+        config: Config {
+            geometry,
+            log_buffer: 128 << 10,
+            budget: MemoryBudget::root("pages", Limit::Unlimited),
+            max_frames: 4 + index_of(env.below(12)),
+            apply,
+        },
+        now: RefCell::default(),
+        base: RefCell::default(),
+        since: RefCell::default(),
+        acked: Cell::new(Lsn::ZERO),
+        values: Cell::new(0),
+        coverage: Cell::default(),
+    });
+    let (e, budget) = (env.clone(), world.config.budget.clone());
+    let created = env.block_on(async move { create(e, geometry, &budget).await });
+    created.map_err(stuck)?.map_err(|e| fail(e.to_string()))?;
+    for n in 0..=p.rounds {
+        let faults = (n < p.rounds).then(|| world.faults());
+        let ended = env.block_on(round(Rc::clone(&world), p.clone(), faults));
+        ended
+            .map_err(stuck)?
+            .map_err(|e| fail(format!("round {n}: {e}")))?;
+        if env.below(3) == 0 {
+            env.kill();
+        } else {
+            env.crash();
+        }
+        env.sim_disk().set_faults(DiskFaults::default());
+    }
+    Ok(world.coverage.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_survive_and_every_case_is_reached() {
+        let mut sum = Coverage::default();
+        for seed in 0..300 {
+            let c = run_counted(&Params::new(seed)).unwrap_or_else(|f| panic!("{f}"));
+            sum.opened += c.opened;
+            sum.not_opened += c.not_opened;
+            sum.acked += c.acked;
+            sum.restarted += c.restarted;
+            sum.checkpoints += c.checkpoints;
+            sum.lost += c.lost;
+        }
+        println!("{sum:?}");
+        assert!(sum.opened > 900 && sum.acked > 5000, "{sum:?}");
+        assert!(sum.not_opened > 20 && sum.restarted > 100, "{sum:?}");
+        assert!(sum.checkpoints > 200 && sum.lost > 50, "{sum:?}");
+    }
+}

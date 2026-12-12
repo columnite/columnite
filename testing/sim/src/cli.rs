@@ -6,6 +6,7 @@
 //! columnite-sim crash-durability [--from S] [--seeds N] [--threads T]
 //! columnite-sim wal              [--from S] [--seeds N] [--threads T]
 //! columnite-sim manifest         [--from S] [--seeds N] [--threads T]
+//! columnite-sim pages            [--from S] [--seeds N] [--threads T]
 //! columnite-sim determinism      [--from S] [--seeds N] [--threads T] [--cross-process K]
 //! columnite-sim trace --from S          # prints "<hash> <events>" for one seed
 //! ```
@@ -39,7 +40,7 @@ pub struct Options {
 }
 
 /// Usage text.
-pub const USAGE: &str = "usage: columnite-sim <crash-durability|wal|manifest|determinism|trace> [--from S] [--seeds N] \
+pub const USAGE: &str = "usage: columnite-sim <crash-durability|wal|manifest|pages|determinism|trace> [--from S] [--seeds N] \
 [--threads T] [--cross-process K] [--record FILE]";
 
 /// Parses arguments (without the program name).
@@ -122,6 +123,7 @@ pub fn execute(o: &Options, out: &mut dyn Write) -> u8 {
         "determinism" => "determinism",
         "wal" => "wal",
         "manifest" => "manifest",
+        "pages" => "pages",
         other => {
             let _ = writeln!(out, "unknown command `{other}`\n{USAGE}");
             return 2;

@@ -10,9 +10,11 @@
 //! | [`create`] | Creating a database |
 //! | [`manifest`] | The format of the manifest's copies |
 //! | [`manifests`] | The two files: opening, repair, update |
+//! | [`store`] | The open database: recovery, checkpoints |
 
 #![forbid(unsafe_code)]
 
 pub mod create;
 pub mod manifest;
 pub mod manifests;
+pub mod store;

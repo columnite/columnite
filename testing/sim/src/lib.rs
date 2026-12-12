@@ -5,6 +5,7 @@
 //! * [`durability`] — the "write, fsync, crash, read" scenario and checker.
 //! * [`wal`] — the write-ahead log under crashes, kills and disk errors.
 //! * [`manifest`] — the two files of the manifest, also with one silent fault.
+//! * [`pages`] — pages, log and manifest: concurrent changes, checkpoints, recovery.
 //! * [`determinism`] — the same seed must yield the same trace.
 //! * [`oracle`] — the storage checker's reference model and fault oracle
 //!   (Phase 1, P1-D12).
@@ -21,6 +22,7 @@ pub mod determinism;
 pub mod durability;
 pub mod manifest;
 pub mod oracle;
+pub mod pages;
 pub mod shrink;
 pub mod wal;
 
@@ -184,6 +186,7 @@ pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
         "determinism" => determinism::in_process(seed),
         "wal" => wal::run(&wal::Params::new(seed)),
         "manifest" => manifest::run(&manifest::Params::new(seed)),
+        "pages" => pages::run(&pages::Params::new(seed)),
         _ => Err(Failure {
             scenario: "unknown",
             seed,
