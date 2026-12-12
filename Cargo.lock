@@ -307,6 +307,8 @@ name = "columnite-sim"
 version = "0.0.1"
 dependencies = [
  "columnite-base",
+ "columnite-buffer",
+ "columnite-storage",
  "columnite-sys",
  "columnite-wal",
 ]
@@ -320,6 +322,7 @@ dependencies = [
  "columnite-buffer",
  "columnite-cold",
  "columnite-hot",
+ "columnite-sys",
  "columnite-txn",
  "columnite-wal",
  "proptest",

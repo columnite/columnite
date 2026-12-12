@@ -124,6 +124,9 @@ impl Geometry {
     }
 }
 
+/// Directory of the segments in the data directory.
+pub const DIRECTORY: &str = "wal";
+
 /// File name of a segment inside `wal/`.
 #[must_use]
 pub fn file_name(number: u64) -> String {

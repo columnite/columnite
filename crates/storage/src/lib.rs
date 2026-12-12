@@ -8,7 +8,9 @@
 //! | Module | Contents |
 //! | --- | --- |
 //! | [`manifest`] | The format of the manifest's copies |
+//! | [`manifests`] | The two files: opening, repair, update |
 
 #![forbid(unsafe_code)]
 
 pub mod manifest;
+pub mod manifests;

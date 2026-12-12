@@ -114,6 +114,7 @@ dependencies = [
  "columnite-buffer",
  "columnite-cold",
  "columnite-hot",
+ "columnite-sys",
  "columnite-txn",
  "columnite-wal",
 ]

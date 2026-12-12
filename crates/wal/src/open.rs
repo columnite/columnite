@@ -568,8 +568,8 @@ impl Groups<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::DIR;
     use crate::record::{MAX_RECORD, RECORD_HEADER, RecordHeader};
+    use crate::segment::DIRECTORY as DIR;
     use crate::segment::file_name;
     use crate::testlog::{LOG, SMALL};
     use columnite_base::memory::Limit;

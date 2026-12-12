@@ -13,11 +13,9 @@ use crate::buffer::PIECE;
 use crate::error::WalError;
 use crate::scan::LogError;
 use crate::segment::{
-    Geometry, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name, parse_file_name,
+    DIRECTORY as DIR, Geometry, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name,
+    parse_file_name,
 };
-
-/// Directory of the segments.
-pub(crate) const DIR: &str = "wal";
 
 /// Path of a segment.
 pub(crate) fn path(number: u64) -> String {

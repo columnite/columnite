@@ -746,10 +746,10 @@ impl GroupEnds {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::DIR;
     use crate::open::{Opening, create};
     use crate::record::{MAX_CHECKPOINT, Record};
     use crate::scan::Anchor;
+    use crate::segment::DIRECTORY as DIR;
     use crate::testlog::{LOG, SMALL};
     use columnite_base::memory::{Limit, MemoryBudget};
     use columnite_sys::rng::Rng;
