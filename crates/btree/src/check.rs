@@ -32,7 +32,7 @@ pub struct Fault {
 
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "B+tree page {}: {}", self.page.get(), self.problem)
+        write!(f, "page {}: {}", self.page.get(), self.problem)
     }
 }
 
@@ -60,7 +60,7 @@ struct Expected {
 ///
 /// # Arguments
 /// * `read` - reads a page that was verified.
-/// * `visit` - sees the ID of each page.
+/// * `visit` - sees each page, the leaves in key order.
 ///
 /// # Errors
 /// The first fault, or the error of `read`.
@@ -71,7 +71,7 @@ pub async fn check<X>(
     root: PageId,
     owner: Owner,
     mut read: impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
-    mut visit: impl FnMut(PageId),
+    mut visit: impl FnMut(PageId, &Node<'_>),
 ) -> Result<Summary, Stopped<X>> {
     let mut summary = Summary::default();
     // For each level the sibling of the last node seen.
@@ -116,7 +116,7 @@ pub async fn check<X>(
         }
         *last = node.sibling();
         summary.nodes += 1;
-        visit(next.id);
+        visit(next.id, &node);
         if level == 0 {
             summary.entries += node.count() as u64;
             continue;
