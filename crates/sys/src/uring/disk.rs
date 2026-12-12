@@ -282,6 +282,11 @@ impl Disk for UringDisk {
             self.on_file(fd, entry).await
         } else {
             // Linux before 6.9 has no ring opcode; metadata-only and rare.
+            // Past the ring, so nothing else refuses it after the runtime
+            // has given up the lock of the directory.
+            if self.rt.closed.get() {
+                return Err(super::errno(libc::ECANCELED));
+            }
             // SAFETY: plain system call on a descriptor this handle owns.
             let r = unsafe { libc::ftruncate(fd.raw(), len.cast_signed()) };
             if r == 0 {

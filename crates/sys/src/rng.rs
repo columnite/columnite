@@ -92,6 +92,30 @@ impl Xoshiro256 {
         }
     }
 
+    /// Uses `bytes` as the whole state, so that 256 random bits stay 256.
+    /// They must be random: a regular pattern gives regular numbers at first.
+    /// The all-zero state, which the generator can never leave, is replaced
+    /// by that of seed 0.
+    ///
+    /// # Examples
+    /// ```
+    /// use columnite_sys::rng::{Rng, Xoshiro256};
+    /// let (a, b) = ([7; 32], [8; 32]);
+    /// let first = |seed| Xoshiro256::from_bytes(seed).next_u64();
+    /// assert_eq!(first(&a), first(&a));
+    /// assert_ne!(first(&a), first(&b));
+    /// ```
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        let mut s = [0; 4];
+        for (word, b) in s.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*b);
+        }
+        if s == [0; 4] {
+            return Self::seed(0);
+        }
+        Self { s: Cell::new(s) }
+    }
+
     /// Derives an independent stream identified by `stream` from `seed`.
     pub fn stream(seed: u64, stream: u64) -> Self {
         let mut sm = SplitMix64::new(seed ^ stream.wrapping_mul(0xD1B5_4A32_D192_ED03));
@@ -118,6 +142,16 @@ impl Rng for Xoshiro256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bytes_are_the_whole_state() {
+        let mut bytes = [0; 32];
+        bytes[8] = 1;
+        assert_eq!(Xoshiro256::from_bytes(&bytes).s.get(), [0, 1, 0, 0]);
+        // All zeros would give zeros for ever.
+        let zero = Xoshiro256::from_bytes(&[0; 32]);
+        assert_eq!(zero.s.get(), Xoshiro256::seed(0).s.get());
+    }
 
     #[test]
     fn splitmix_reference_values() {

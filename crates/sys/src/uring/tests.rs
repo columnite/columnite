@@ -143,6 +143,7 @@ fn every_setup_step_reports_its_failure() {
     let ring_steps = [
         "io_uring_setup",
         "ring features (EXT_ARG, NODROP)",
+        "register data directory",
         "probe",
         "read",
         "recv",
@@ -168,6 +169,205 @@ fn every_setup_step_reports_its_failure() {
     FAIL_STEP.with(|f| f.set(None));
     assert!(!e.io_uring);
     assert!(require(false).is_err());
+}
+
+// ---- lock of the data directory ----------------------------------------------
+
+/// Sets how long this test waits for a lock that is held.
+fn lock_wait(wait: Duration) {
+    TEST_LOCK_WAIT.with(|w| w.set(Some(wait)));
+}
+
+fn assert_in_use(dir: &std::path::Path) {
+    let e = UringRuntime::new(dir).unwrap_err();
+    assert_eq!(e.step, "lock data directory");
+    assert_eq!(e.source.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!e.io_uring);
+    assert!(e.to_string().contains("already in use"), "{e}");
+}
+
+#[test]
+fn a_directory_has_one_runtime_at_a_time() {
+    lock_wait(Duration::ZERO);
+    let (rt, d) = runtime();
+    assert_in_use(&d.0);
+    let other = TestDir::new();
+    drop(UringRuntime::new(&other.0).unwrap());
+    // A handle that outlives the runtime does not keep the lock.
+    let env = rt.env();
+    drop(rt);
+    for _ in 0..50 {
+        drop(UringRuntime::new(&d.0).unwrap());
+    }
+    drop(env);
+}
+
+/// With the lock gone, an old handle must not change a file any more, also
+/// not on kernels where `ftruncate` goes past the ring.
+#[test]
+fn no_file_changes_after_the_runtime_is_dropped() {
+    for through_ring in [true, false] {
+        let (rt, d) = runtime();
+        let env = rt.env();
+        let inner = Rc::clone(&rt.rt);
+        let f = rt
+            .block_on(async move { env.disk().create("f").await.unwrap() })
+            .unwrap();
+        let env = rt.env();
+        drop(rt);
+        inner.ring_ftruncate.set(through_ring);
+        let set_len = pin!(env.disk().set_len(f, 4096));
+        assert!(matches!(poll_once(set_len), Poll::Ready(Err(_))));
+        let write = pin!(env.disk().write_at(f, 0, AlignedBuf::zeroed(ALIGN)));
+        assert!(matches!(poll_once(write), Poll::Ready((Err(_), _))));
+        assert_eq!(std::fs::metadata(d.0.join("f")).unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn a_bad_sector_is_an_io_error() {
+    for code in [libc::EIO, libc::ENODATA, libc::EILSEQ, libc::EREMOTEIO] {
+        assert_eq!(errno(code), SysError::Io);
+    }
+    // These say nothing about the device.
+    for code in [libc::EACCES, libc::EMFILE] {
+        assert_eq!(errno(code), SysError::Os(code));
+    }
+}
+
+#[test]
+fn a_failed_start_gives_the_lock_back() {
+    lock_wait(Duration::ZERO);
+    let d = TestDir::new();
+    for name in ["register data directory", "enable ring", "io_uring_enter"] {
+        FAIL_STEP.with(|f| f.set(Some(name)));
+        assert_eq!(UringRuntime::new(&d.0).unwrap_err().step, name);
+        FAIL_STEP.with(|f| f.set(None));
+        drop(UringRuntime::new(&d.0).unwrap());
+    }
+}
+
+#[test]
+fn a_held_lock_is_waited_for() {
+    let (rt, d) = runtime();
+    let dir = d.0.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiting = std::thread::spawn(move || {
+        tx.send(()).unwrap();
+        UringRuntime::new(&dir).map(drop).map_err(|e| e.to_string())
+    });
+    rx.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!waiting.is_finished());
+    drop(rt);
+    assert_eq!(waiting.join().unwrap(), Ok(()));
+}
+
+/// The ring alone keeps the lock: after the process is gone, only its
+/// requests are left, and they hold the ring.
+#[test]
+fn the_ring_holds_the_lock_without_the_descriptor() {
+    let d = TestDir::new();
+    let file = std::fs::File::open(&d.0).unwrap();
+    let root = Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(file)));
+    lock(&root, Duration::ZERO).unwrap();
+    let (mut ring, _) = create_ring(&root).unwrap();
+    // As if the ring could not drain: nobody unlocks.
+    drop(ring.forget_lock());
+    assert_eq!(Rc::strong_count(&root), 1);
+    drop(root);
+    lock_wait(Duration::ZERO);
+    assert_in_use(&d.0);
+    drop(ring);
+    lock_wait(LOCK_WAIT);
+    drop(UringRuntime::new(&d.0).unwrap());
+}
+
+/// Run by the tests below in a process of its own: writes until it is
+/// killed. `COLUMNITE_LOCK_CHILD` names the directory.
+#[test]
+#[ignore = "helper process of the lock tests"]
+fn lock_child() {
+    let dir = std::env::var_os("COLUMNITE_LOCK_CHILD").unwrap();
+    let rt = UringRuntime::new(std::path::Path::new(&dir)).unwrap();
+    let env = rt.env();
+    rt.block_on(async move {
+        let disk = env.disk();
+        let f = disk.open("data").await.unwrap();
+        let mut buf = AlignedBuf::zeroed(LOCK_WRITE);
+        buf.fill(0xAB);
+        let mut write = pin!(disk.write_at(f, 0, buf));
+        assert!(poll_once(write.as_mut()).is_pending());
+        // One more turn of the runtime submits the write.
+        env.sleep(Duration::from_millis(1)).await;
+        std::fs::write(std::path::Path::new(&dir).join("ready"), b"").unwrap();
+        let _ = write.await;
+        std::future::pending::<()>().await;
+    })
+    .unwrap();
+}
+
+/// Size of the helper's write.
+const LOCK_WRITE: usize = 4 << 20;
+
+/// Starts the helper, waits until its write is submitted and kills it.
+fn kill_while_writing(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join("ready"));
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "uring::tests::lock_child", "--ignored"])
+        .env("COLUMNITE_LOCK_CHILD", dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    while !dir.join("ready").exists() {
+        assert!(child.try_wait().unwrap().is_none(), "the helper failed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_killed_process_can_be_replaced_at_once() {
+    let d = TestDir::new();
+    std::fs::write(d.0.join("data"), vec![0; LOCK_WRITE]).unwrap();
+    for _ in 0..10 {
+        kill_while_writing(&d.0);
+        drop(UringRuntime::new(&d.0).unwrap());
+    }
+}
+
+/// P1-A18: the lock of a killed process is not released before its last
+/// write is on the disk. Needs a device with slow writes
+/// (`docker/lock-test.sh`), otherwise there is nothing to see.
+#[test]
+#[ignore = "needs a throttled device: docker/lock-test.sh"]
+fn the_lock_outlives_a_delayed_write() {
+    let d = TestDir::new();
+    for run in 0..3 {
+        let data = std::fs::File::create(d.0.join("data")).unwrap();
+        (&data).write_all(&vec![0; LOCK_WRITE]).unwrap();
+        data.sync_all().unwrap();
+        // The device has a budget to make up for after that.
+        std::thread::sleep(Duration::from_secs(6));
+        kill_while_writing(&d.0);
+        let killed = std::time::Instant::now();
+        let rt = UringRuntime::new(&d.0).unwrap();
+        let waited = killed.elapsed();
+        let env = rt.env();
+        let missing = rt
+            .block_on(async move {
+                let f = env.disk().open("data").await.unwrap();
+                let buf = AlignedBuf::zeroed(LOCK_WRITE);
+                let (n, buf) = env.disk().read_at(f, 0, buf).await;
+                assert_eq!(n.unwrap(), LOCK_WRITE);
+                buf.iter().position(|&b| b != 0xAB)
+            })
+            .unwrap();
+        println!("run {run}: waited {waited:?} for the lock, first byte missing: {missing:?}");
+        assert!(waited > Duration::from_secs(1), "the device is not slow");
+        assert_eq!(missing, None, "the lock came before the last byte");
+    }
 }
 
 #[test]

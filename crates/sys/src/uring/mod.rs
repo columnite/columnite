@@ -71,6 +71,14 @@ const ENTRIES: u32 = 256;
 /// Largest single transfer: 1 GiB, keeping lengths in `u32` and aligned.
 const MAX_IO: usize = 1 << 30;
 
+/// Pause between two attempts to lock the data directory.
+const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+/// How long a locked data directory is waited for. The kernel releases the
+/// lock of a killed process only after its last write (P1-A18), and whoever
+/// supervises the server restarts it at once.
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
 /// Why the runtime could not start.
 #[derive(Debug)]
 pub struct SetupError {
@@ -110,6 +118,45 @@ impl std::error::Error for SetupError {
 thread_local! {
     /// Test hook: the setup step that should fail (decision D8).
     static FAIL_STEP: Cell<Option<&'static str>> = const { Cell::new(None) };
+    /// Test hook: how long to wait for the lock instead of [`LOCK_WAIT`].
+    static TEST_LOCK_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Locks the data directory for this process and its requests (P1-A18).
+///
+/// # Arguments
+/// * `wait` - how long to go on trying while somebody else holds the lock.
+///
+/// # Errors
+/// [`std::io::ErrorKind::WouldBlock`] if it is still held after `wait`;
+/// [`std::io::ErrorKind::Unsupported`] if the file system cannot lock a
+/// directory (NFS); otherwise the error of `flock(2)`.
+fn lock(dir: &Fd, wait: Duration) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let start = std::time::Instant::now();
+    loop {
+        let error = match dir.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        match error.raw_os_error() {
+            Some(libc::EWOULDBLOCK) if start.elapsed() < wait => std::thread::sleep(LOCK_RETRY),
+            Some(libc::EWOULDBLOCK) => {
+                return Err(Error::new(
+                    ErrorKind::WouldBlock,
+                    "it is already in use, or a process that was killed still has writes in flight",
+                ));
+            }
+            Some(libc::EINTR) => {}
+            Some(libc::EBADF | libc::ENOLCK | libc::EOPNOTSUPP) => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "the file system cannot lock a directory; use a local one",
+                ));
+            }
+            _ => return Err(error),
+        }
+    }
 }
 
 fn step<T>(
@@ -140,12 +187,17 @@ fn require(ok: bool) -> std::io::Result<()> {
     }
 }
 
-/// Creates the ring disabled, probes and restricts it, enables it, and
-/// makes one round trip through the kernel.
+/// Creates the ring disabled, registers the data directory, probes and
+/// restricts the ring, enables it, and makes one round trip through the
+/// kernel.
+///
+/// The directory is registered only for its lock: the kernel keeps the
+/// registered files of a ring until the last request has completed, also if
+/// the process was killed. A request itself holds only the file it uses.
 ///
 /// # Returns
 /// The ring and whether `ftruncate` can go through it.
-fn create_ring() -> std::result::Result<(Ring, bool), SetupError> {
+fn create_ring(root: &Rc<Fd>) -> std::result::Result<(Ring, bool), SetupError> {
     let uring = step(
         "io_uring_setup",
         true,
@@ -161,6 +213,12 @@ fn create_ring() -> std::result::Result<(Ring, bool), SetupError> {
         require(params.is_feature_ext_arg() && params.is_feature_nodrop()),
     )?;
     let submitter = uring.submitter();
+    // Before the restrictions, which forbid every later `register`.
+    step(
+        "register data directory",
+        true,
+        submitter.register_files(&[root.raw()]),
+    )?;
     let mut probe = register::Probe::new();
     step("probe", true, submitter.register_probe(&mut probe))?;
     let mut restrictions = Vec::new();
@@ -178,7 +236,7 @@ fn create_ring() -> std::result::Result<(Ring, bool), SetupError> {
         submitter.register_restrictions(&mut restrictions),
     )?;
     step("enable ring", true, submitter.register_enable_rings())?;
-    let mut ring = Ring::new(uring);
+    let mut ring = Ring::new(uring, Some(Rc::clone(root)));
     step("io_uring_enter", true, ring.round_trip())?;
     Ok((ring, ftruncate))
 }
@@ -428,7 +486,9 @@ pub(crate) fn errno(code: i32) -> SysError {
             SysError::InvalidInput("not a regular file or not a directory")
         }
         libc::EBADF => SysError::BadHandle,
-        libc::EIO => SysError::Io,
+        // How the block layer reports a sector that cannot be read (medium
+        // error, failed integrity check, error of the target).
+        libc::EIO | libc::ENODATA | libc::EILSEQ | libc::EREMOTEIO => SysError::Io,
         libc::ENOSPC | libc::EDQUOT => SysError::NoSpace,
         libc::ECONNRESET | libc::EPIPE => SysError::ConnectionReset,
         libc::ECONNREFUSED => SysError::ConnectionRefused,
@@ -467,7 +527,14 @@ pub struct UringRuntime {
 }
 
 impl UringRuntime {
-    /// Opens `data_dir` (which must exist) and starts a ring.
+    /// Opens and locks `data_dir` (which must exist) and starts a ring.
+    ///
+    /// Only one runtime can use a directory at a time, in this process or
+    /// any other on this machine. The lock is released when the runtime is
+    /// dropped. If the process is killed, the kernel releases it after the
+    /// last write that was in flight. A lock that is held is waited for, for
+    /// up to ten seconds, which blocks the thread. A child process must not
+    /// be forked without `exec`: it would keep the lock.
     ///
     /// # Errors
     /// A [`SetupError`] explaining why `io_uring` or the directory is
@@ -485,19 +552,30 @@ impl UringRuntime {
             }),
         )?;
         let root = Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(dir)));
-        let mut seed = [0u8; 8];
-        // SAFETY: the buffer is valid for 8 writable bytes.
+        #[cfg(test)]
+        let wait = TEST_LOCK_WAIT.with(Cell::get).unwrap_or(LOCK_WAIT);
+        #[cfg(not(test))]
+        let wait = LOCK_WAIT;
+        step("lock data directory", false, lock(&root, wait))?;
+        // The whole state, not one word of it: the cluster ID is drawn from
+        // this generator.
+        let mut seed = [0u8; 32];
+        // SAFETY: the buffer is valid for `seed.len()` writable bytes.
         let got = unsafe { libc::getrandom(seed.as_mut_ptr().cast(), seed.len(), 0) };
         step(
             "getrandom",
             false,
-            if got == 8 {
+            if got == 32 {
                 Ok(())
             } else {
                 Err(std::io::Error::last_os_error())
             },
         )?;
-        let (ring, ring_ftruncate) = create_ring()?;
+        let (ring, ring_ftruncate) = create_ring(&root).inspect_err(|_| {
+            // No request has used the directory yet, and the kernel would
+            // release the lock of the closed ring only some time later.
+            let _ = root.unlock();
+        })?;
         Ok(Self {
             rt: Rc::new(Runtime {
                 ring: RefCell::new(Some(ring)),
@@ -507,7 +585,7 @@ impl UringRuntime {
                 timer_seq: Cell::new(0),
                 running: Cell::new(false),
                 closed: Cell::new(false),
-                rng: Xoshiro256::seed(u64::from_le_bytes(seed)),
+                rng: Xoshiro256::from_bytes(&seed),
                 start: std::time::Instant::now(),
                 root,
                 files: RefCell::new(FxHashMap::default()),
