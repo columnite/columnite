@@ -124,6 +124,21 @@ reviewer has seen that diff. The maintainer signed off on 2026-12-12, knowing th
 This covers the format and the reader. The writer (step 3b) gets its own reviews. The maintainer
 signed off on 2026-12-12, on the condition that the reviews are clean.
 
+## Persistent formats: log buffer, credit and format additions (step 3b-2)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `b90e883` | `b90e883` | yes | yes | 0 | `reject` | [lens A](2026-12-12-claude-opus-5.5-wal-buffer-lens-a.md) | All in `1a96744`. F1 fixed as proposed, also for checkpoints: a request made after a failed attempt is refused only after another one. F2: the exception is documented. F3: a checkpoint's group has no room for another record. F4: sizes saturate, and the buffer limit has an upper bound. `cancel` is in the list of events that need `settle`. The tests were kept. The reviewer saw five commit subjects before reading the rule |
+| 2026-12-12 | Gemini 4 Carbon, high effort, run by the maintainer | Claude Opus 5.5 | B | `b90e883` | `b90e883` | yes | yes | 0 | `reject` | [Gemini lens B](2026-12-12-gemini-4-carbon-wal-buffer-lens-b.md) | F1, F5 and the sizes in F2 were fixed before in `1a96744` (lens A found them too). The rest in `d43346b`. F2: a start in no possible segment is refused. F3: `keep_until` instead of more state in `progress`. F4: the reserve is 144 KiB; the log of one 128 KiB segment is the documented exception. F6: only formats above 1 are unsupported; running out of segment numbers is specified for step 3b-3. Four of the seven tests were kept, changed to the new interface. The other three repeat tests of lens A or of these fixes |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A, follow-up | `d43346b` (diff since `b90e883`) | `d43346b` | yes | yes, but its startup context showed five commit titles | 0 | `reject`, on the wording of one exception | [Claude lens A, follow-up](2026-12-12-claude-opus-5.5-wal-buffer-lens-a-followup.md) | No defect in the code. F1 (exception for a log with one segment), F2 (memory of the opener) and F3 (rustdoc) are corrected in `c193be8`; all five tests were kept, the two that failed now check the corrected statements |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | B, follow-up | `d43346b` (diff since `b90e883`) | `d43346b` | yes | yes, but its startup context showed five commit titles | 0 | `reject`, on the wording of the same exception | [Claude lens B, follow-up](2026-12-12-claude-opus-5.5-wal-buffer-lens-b-followup.md) | No defect in the code. F1 (the exception, also found by lens A) was corrected in `c193be8`, its numbers in `e104369`, like F2 to F5 (design note and rustdoc). One test was kept and now checks the corrected numbers, and one was added for F2; the other two repeat tests of lens A |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, second follow-up | `e104369` (diff since `d43346b`) | `d43346b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [Claude lens A, second follow-up](2026-12-12-claude-opus-5.5-wal-buffer-lens-a-followup-2.md) | N1 (fillers in the memory estimate) and N2 (the reserve with a checkpoint under way) are corrected in `5e3d399`. Its three tests were kept; one replaces a computed test |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, second follow-up | `e104369` (diff since `d43346b`) | `d43346b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [Claude lens B, second follow-up](2026-12-12-claude-opus-5.5-wal-buffer-lens-b-followup-2.md) | G1 and G2 are the same two points, corrected in `5e3d399`. One of its two tests was kept, the other repeats one of lens A |
+
+**S4 status:** both lenses approve `e104369`. `5e3d399` came after that and was not reviewed again: it
+changes two statements of the design note and tests, no other code. The maintainer, told of this,
+signed off on 2026-12-12.
+
 ## Maintainer checklist, per report
 
 - [ ] Independence is recorded: fresh session, own checkout, the prompt passed verbatim, and the

@@ -79,7 +79,7 @@ impl Geometry {
     }
 
     /// Bytes of records in one segment.
-    const fn data_len(self) -> u64 {
+    pub(crate) const fn data_len(self) -> u64 {
         self.segment_size as u64 - SEGMENT_HEADER as u64
     }
 
@@ -313,10 +313,11 @@ pub enum SegmentError {
 }
 
 impl SegmentError {
-    /// `true` if the file is intact but this version cannot read it.
+    /// `true` if the file is intact but of a newer format. No
+    /// version writes format 0, so a file that claims it is corrupt.
     #[must_use]
     pub const fn is_unsupported(&self) -> bool {
-        matches!(self, Self::UnknownFormat(_))
+        matches!(self, Self::UnknownFormat(v) if *v > FORMAT)
     }
 }
 
@@ -464,6 +465,9 @@ mod tests {
         };
         assert_eq!(with(8, &[2]), E::UnknownFormat(2));
         assert!(with(8, &[2]).is_unsupported());
+        assert_eq!(with(8, &[0]), E::UnknownFormat(0));
+        assert!(!with(8, &[0]).is_unsupported());
+        assert!(!E::UnknownFormat(FORMAT).is_unsupported());
         assert_eq!(with(12, &[8]), E::SegmentSize((128 << 10) + 8));
         // Another valid size, with the first LSN that belongs to it.
         let other = LogId {

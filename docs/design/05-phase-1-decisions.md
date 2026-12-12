@@ -627,7 +627,7 @@ A short write continues from the last whole 4 KiB block; a write of 0 bytes is a
 
 #### Space
 
-*L* is the buffer limit (16 MiB; a parameter, at least 64 KiB). *V* is the reserve, 128 KiB. A
+*L* is the buffer limit (16 MiB; a parameter, 64 KiB to 1 GiB). *V* is the reserve, 144 KiB. A
 request for *n* bytes is charged *n* + 4,112 until its group is placed.
 
 *cut_end* is the position at which the log would continue if a batch were cut now. The **headroom**
@@ -640,9 +640,9 @@ segment at *cut_end* does not exist, *H* is 0.
   refused as too large (amends P1-A15, "granted alone"); step 8 derives the largest group and sets
   *L*.
 - **Checkpoint record:** one at a time, outside the queue, granted if *H* less all outstanding
-  charges covers its charge. If it does not fit, it waits for the charges to be placed and causes
-  one attempt to create a segment; if *H* alone does not cover it after that attempt failed for
-  lack of space, it fails with `53100`, and a shutdown goes on without a checkpoint. Its body is at
+  charges covers its charge. If only the outstanding charges are in the way, it waits until they
+  are placed. If *H* alone does not cover it, it causes one attempt to create a segment; if that
+  fails for lack of space, it fails with `53100`, and a shutdown goes on without a checkpoint. Its body is at
   most 8 KiB, and the closure builds it at the moment it is placed, so that its fields are current
   (P1-D6).
 - **Why it holds:** placing a group moves *cut_end* by at most its charge, besides the fillers that
@@ -666,21 +666,29 @@ One task does all creations and removals, one at a time, so that a dropped `remo
 - It keeps *H* ≥ *L* + *V* after the current segment is full: ⌈(*L* + *V*) / usable size⌉ spare
   segments, one in real databases. The segment at *cut_end* comes first if it is missing.
 - **Disk full** (`NoSpace` before the rename): the `.tmp` file is closed and removed, the log is
-  marked full, and every ordinary request that waits for log space fails with `53100`. The mark is
-  cleared by a removal, or by the next request, which causes one new attempt. Every other error
-  stops the log.
+  marked full, and every ordinary request that waits for log space and was made before the attempt
+  ended fails with `53100`. A later request that finds too little log space, now or when its turn
+  comes, clears the mark and causes one new attempt first. A removal clears the mark too. Every
+  other error stops the log. If no segment number is left (positions are 64 bits), that counts as a
+  full disk as well.
 - Removal goes from the lowest number up, closes the file first (an open file keeps its space), and
   ends with one `sync_dir`.
 - **The reserve** pays for what frees space. Segments go only below the *older* manifest copy's
   redo LSN, so that can take two checkpoints (2 × 12,328 bytes). Opening writes its block without
-  credit.
+  credit. The reserve exists once an ordinary request was granted. Before that, if the disk fills
+  while the log has only its first segment, what is left of that segment serves as the reserve;
+  with segments below 168 KiB (tests only) the two checkpoints fit only after fewer than 25 openings
+  (15 with 128 KiB, one more for every 4 KiB). It does no harm, because such a log has nothing to free. A periodic checkpoint
+  that is granted together with the last ordinary request, with its *R* still in the old segment,
+  frees nothing and uses the reserve too; the size allows for one.
 - `space_short()` resolves, also right after opening, when the log is marked full *and* a whole
   segment lies below the one at *cut_end*. Step 6 then takes checkpoints until none is left. If the
   log has nothing to free, because something else filled the disk, no checkpoint is taken for space
   and the reserve is kept.
 - A process that crashes in every round between its checkpoint record and the manifest uses up to
-  16 KiB a round, so the reserve covers 8 such rounds, or about 30 openings alone. After that,
-  opening fails with `53100` until space is freed on the disk.
+  16 KiB a round, so the reserve covers at least 7 such rounds, or 29 openings, before the two
+  checkpoints that free space (6 or 26 if a checkpoint beside the last ordinary request used it
+  too). Once the log space is used up, opening fails with `53100` until space is freed on the disk.
 
 #### Stopping and closing
 
@@ -708,10 +716,15 @@ One task does all creations and removals, one at a time, so that a dropped `remo
 
 - Steps 2 and 5 write the bytes that were verified, not bytes read a second time, which could
   differ. So the reader gets `progress() -> LogEnd`: the end and the claim that `finish` would use
-  if the log ended here, so without claims of an incomplete group, and the opener keeps everything
-  from the block of the larger of claim and *M* on.
+  if the log ended here, so without claims of an incomplete group. The opener keeps everything
+  from the block of the larger of claim and *M* up to `keep_until()`: the end of the segment just
+  read while the chain of records goes on, otherwise the end of the log. So a group that crosses
+  segments stays whole, and spare segments after the end cost no memory.
 - The memory is reserved from the budget: one segment, plus the bytes kept, plus the reader's copy
-  of an open group. The last two are each about one batch, at most *L* in a healthy log.
+  of an open group. In a healthy log the bytes kept are up to 2 *L* plus the segment-end fillers,
+  because the claim of the last batch counts only once its first group is complete, and the
+  reader's copy is up to *L*. The opener reserves for the bytes that it really keeps, not by this
+  estimate: with the small segments of the tests the fillers add much.
 - `replay` reads from *R* again, with the open record as the anchor, so it fails if the second read
   differs from the first. Nothing can be appended before `into_wal`.
 - Existing segments after *E* are reused as they are (`wal.md`, Opening).

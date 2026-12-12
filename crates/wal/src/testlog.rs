@@ -234,8 +234,19 @@ pub fn scan(log: &TestLog, redo: Lsn, minimum: Lsn) -> Result<(LogEnd, Vec<Vec<u
         s.segment(number, log.file(index), &mut |r| {
             bodies.push(r.body().to_vec());
         })?;
+        let next = SMALL.segment_start(number + 1).unwrap();
+        assert!(s.keep_until() == next || s.keep_until() == s.progress().end);
     }
-    Ok((s.finish()?, bodies))
+    let progress = s.progress();
+    let end = s.finish()?;
+    assert_eq!(
+        end,
+        LogEnd {
+            durable: progress.durable.max(SMALL.normalize(minimum)),
+            ..progress
+        }
+    );
+    Ok((end, bodies))
 }
 
 const _: () = assert!(SEGMENT_HEADER == 4096);

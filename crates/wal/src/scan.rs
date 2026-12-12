@@ -145,6 +145,35 @@ impl LogScanner {
         self.next_segment
     }
 
+    /// Where the log would end if no segment followed: what
+    /// [`LogScanner::finish`] would return, without its checks and without
+    /// raising `durable` to the end of the checkpoint.
+    ///
+    /// Whoever will continue the log uses it to decide which bytes to keep:
+    /// those from the 4 KiB block that holds `durable`, or the checkpoint's
+    /// end if that is higher, up to [`LogScanner::keep_until`]. Neither field ever moves
+    /// down.
+    #[must_use]
+    pub const fn progress(&self) -> LogEnd {
+        self.end
+    }
+
+    /// The end of the bytes that may still belong to the log: that of the
+    /// segment just read if the chain of records goes on after it, even if
+    /// the last group is not complete, otherwise `progress().end`.
+    ///
+    /// Moves down to `progress().end` when an incomplete group turns out to
+    /// be the end of the log. Segments after that add nothing to keep. If
+    /// there is no next segment, only [`LogScanner::finish`] finds that out,
+    /// so what was kept must be cut at the end that it returns.
+    #[must_use]
+    pub const fn keep_until(&self) -> Lsn {
+        match self.next {
+            Some(next) => next,
+            None => self.end.end,
+        }
+    }
+
     /// Reads one segment.
     ///
     /// # Arguments
@@ -257,8 +286,13 @@ impl LogScanner {
             }
             return Ok(());
         }
-        if record.is_open() && !self.group.is_empty() {
-            return Err(broken(RuleError::OpenInGroup));
+        if !self.group.is_empty() {
+            if record.is_open() {
+                return Err(broken(RuleError::OpenInGroup));
+            }
+            if record.is_checkpoint() {
+                return Err(broken(RuleError::CheckpointInGroup));
+            }
         }
         if !record.header().group_end {
             let from = self.bytes.len();
@@ -639,9 +673,15 @@ mod tests {
             RecordHeader::OPEN.append_to(&[9; 8], &mut r).unwrap();
             r
         };
+        let checkpoint = || {
+            let mut r = Vec::new();
+            RecordHeader::CHECKPOINT.append_to(b"c", &mut r).unwrap();
+            r
+        };
         for (record, want) in [
             (filler(), RuleError::FillerInGroup),
             (open(), RuleError::OpenInGroup),
+            (checkpoint(), RuleError::CheckpointInGroup),
             (
                 {
                     let mut r = rec(b"", true);
@@ -658,6 +698,32 @@ mod tests {
             let e = scan(&log, TestLog::start(), TestLog::start()).unwrap_err();
             assert_eq!(e, LogError::Rule { at, rule: want });
         }
+    }
+
+    #[test]
+    fn a_checkpoint_is_a_group_of_its_own() {
+        let mut log = TestLog::new();
+        log.group(&[b"before"]);
+        let mut r = Vec::new();
+        RecordHeader::CHECKPOINT.append_to(b"c", &mut r).unwrap();
+        log.raw(r, None);
+        log.group(&[b"after"]);
+        log.flush();
+        let (_, bodies) = scan(&log, TestLog::start(), TestLog::start()).unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[1][0], b'c');
+    }
+
+    /// An incomplete group's claim does not count: the bytes from the claim
+    /// of the last complete one on are still needed.
+    #[test]
+    fn progress_ignores_an_incomplete_group() {
+        let (mut log, _, b, c) = three_batches();
+        log.raw(rec(b"half", false), None);
+        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+        assert_eq!(s.progress().end, TestLog::start());
+        s.segment(1, log.file(0), &mut |_| {}).unwrap();
+        assert_eq!((s.progress().end, s.progress().durable), (c, b));
     }
 
     #[test]
@@ -1115,5 +1181,279 @@ mod tests {
         let (_, offset) = SMALL.locate(redo);
         let first = Record::decode(Seed::new(&LOG), &log.file(0)[offset..], redo);
         assert!(first.unwrap().is_filler());
+    }
+
+    /// After segment 1, a log that ended there and one whose group goes on
+    /// in segment 2 have the same progress. `keep_until` tells them apart, so
+    /// that an opener keeps the rest of segment 1 only in the second case.
+    #[test]
+    fn s4_opener_memory_with_progress_across_segments() {
+        let geom = Geometry::new(1 << 20).unwrap(); // 1 MiB segments, L = 64 KiB
+        let log_id = LogId {
+            geometry: geom,
+            ..LOG
+        };
+        let start1 = geom.segment_start(1).unwrap();
+        let make_seg = |n: u64| {
+            let mut f = SegmentHeader::new(log_id, n).unwrap().encode();
+            f.resize(geom.segment_size(), 0);
+            f
+        };
+
+        // Build Log A: one 4 KiB group `[4,096..8,192)` in Segment 1, empty spare Segment 2.
+        let hdr = RecordHeader {
+            rm: 9,
+            kind: 1,
+            group_end: false,
+            page_images: false,
+            space: 0,
+            txn: None,
+        };
+        let mut files_a = [make_seg(1), make_seg(2)];
+        let mut buf_a = crate::buffer::LogBuffer::new(&log_id, start1, 0);
+        let mut g1_a = crate::buffer::Group::new(4096);
+        g1_a.append(&hdr, &[0xAA; 4096 - RECORD_HEADER]).unwrap();
+        buf_a.place(g1_a);
+        let mut b_a = buf_a.cut().unwrap();
+        while let Some(p) = b_a.next_piece() {
+            let off = usize::try_from(p.offset).unwrap();
+            files_a[usize::try_from(p.segment - 1).unwrap()][off..off + p.bytes.len()]
+                .copy_from_slice(p.bytes);
+        }
+        buf_a.complete(b_a);
+
+        // Build Log B: same `g1` (`[4,096..8,192)`), followed in the same batch
+        // (so `durable` stays `start1`) by one multi-record atomic group that
+        // spans `[8,192 .. 1 MiB)` of Segment 1 (ending with a 24,576-byte
+        // segment-end filler inside the group) and finishes in Segment 2.
+        let mut files_b = [make_seg(1), make_seg(2)];
+        let mut buf_b = crate::buffer::LogBuffer::new(&log_id, start1, 0);
+        let mut g1_b = crate::buffer::Group::new(4096);
+        g1_b.append(&hdr, &[0xAA; 4096 - RECORD_HEADER]).unwrap();
+        buf_b.place(g1_b);
+
+        let mut g_span = crate::buffer::Group::new(2 << 20);
+        // Segment 1 has `1,048,576 - 8,192 = 1,040,384` bytes left (`31 * 32,768 + 24,576`).
+        // Append 31 records of 32,768 bytes, leaving 24,576 bytes in Segment 1,
+        // then one 32,768-byte record, which forces a 24,576-byte segment-end
+        // filler inside the group and lands in Segment 2!
+        for _ in 0..32 {
+            g_span
+                .append(&hdr, &vec![0xBB; MAX_RECORD - RECORD_HEADER])
+                .unwrap();
+        }
+        buf_b.place(g_span);
+        let mut b_b = buf_b.cut().unwrap();
+        while let Some(p) = b_b.next_piece() {
+            let off = usize::try_from(p.offset).unwrap();
+            files_b[usize::try_from(p.segment - 1).unwrap()][off..off + p.bytes.len()]
+                .copy_from_slice(p.bytes);
+        }
+        buf_b.complete(b_b);
+
+        // Scan Segment 1 of both logs and record EVERYTHING `LogScanner` exposes.
+        let mut sa = LogScanner::new(log_id, Anchor::new_log(start1)).unwrap();
+        let mut sb = LogScanner::new(log_id, Anchor::new_log(start1)).unwrap();
+        let (mut va, mut vb) = (Vec::new(), Vec::new());
+        sa.segment(1, &files_a[0], &mut |r| va.push(r.bytes().to_vec()))
+            .unwrap();
+        sb.segment(1, &files_b[0], &mut |r| vb.push(r.bytes().to_vec()))
+            .unwrap();
+
+        assert_eq!(va, vb);
+        assert_eq!(sa.progress(), sb.progress());
+        let start2 = geom.segment_start(2).unwrap();
+        assert_eq!(sa.keep_until(), sa.progress().end);
+        assert_eq!(sb.keep_until(), start2);
+        // An empty spare segment adds nothing to keep.
+        sa.segment(2, &files_a[1], &mut |_| {}).unwrap();
+        assert_eq!(sa.keep_until(), sa.progress().end);
+        // The group is complete, or it never will be.
+        let mut torn = LogScanner::new(log_id, Anchor::new_log(start1)).unwrap();
+        torn.segment(1, &files_b[0], &mut |_| {}).unwrap();
+        torn.segment(2, &make_seg(2), &mut |_| {}).unwrap();
+        assert_eq!(torn.keep_until(), sa.progress().end);
+        sb.segment(2, &files_b[1], &mut |_| {}).unwrap();
+        assert_eq!(sb.keep_until(), buf_b.durable());
+    }
+
+    /// What an opener that follows P1-A17 keeps in memory.
+    #[derive(Default)]
+    struct S4Kept {
+        from: u64,
+        to: u64,
+        peak: u64,
+    }
+
+    /// Reads segment by segment and keeps only what `progress` and
+    /// `keep_until` say. Bytes dropped once cannot come back.
+    fn s4_open(log: LogId, anchor: Anchor, files: &[Vec<u8>]) -> (LogEnd, S4Kept) {
+        let g = log.geometry;
+        let mut s = LogScanner::new(log, anchor).unwrap();
+        let mut k = S4Kept::default();
+        while let Some(f) = files.get(usize::try_from(s.next_segment() - 1).unwrap()) {
+            let n = s.next_segment();
+            s.segment(n, f, &mut |_| {}).unwrap();
+            let from = s.progress().durable.max(anchor.end).get();
+            let from = from - from % g.data_len() % 4096;
+            let to = s.keep_until().get();
+            let (lo, hi) = (n * g.data_len(), (n + 1) * g.data_len());
+            if k.from == k.to {
+                (k.from, k.to) = (lo, lo);
+            }
+            if k.to == lo {
+                k.to = hi; // the segment just read can be added
+            }
+            k.to = k.to.min(to);
+            k.from = k.from.max(from).min(k.to);
+            k.peak = k.peak.max(k.to - k.from);
+        }
+        (s.finish().unwrap(), k)
+    }
+
+    fn s4_write(files: &mut Vec<Vec<u8>>, log: LogId, b: &mut crate::buffer::Batch) {
+        while let Some(p) = b.next_piece() {
+            while files.len() < usize::try_from(p.segment).unwrap() {
+                let n = files.len() as u64 + 1;
+                let mut f = SegmentHeader::new(log, n).unwrap().encode();
+                f.resize(log.geometry.segment_size(), 0);
+                files.push(f);
+            }
+            let at = usize::try_from(p.offset).unwrap();
+            files[usize::try_from(p.segment).unwrap() - 1][at..at + p.bytes.len()]
+                .copy_from_slice(p.bytes);
+        }
+    }
+
+    const S4_HEADER: RecordHeader = RecordHeader {
+        rm: 9,
+        ..RecordHeader::OPEN
+    };
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(400))]
+
+        /// The last batch is torn at any position, spare segments follow or
+        /// the file of the rest is missing. What the opener kept must be
+        /// all that steps 6 and 7 write again.
+        #[test]
+        fn s4_the_opener_kept_what_it_must_rewrite(
+            batches in proptest::collection::vec(
+                (proptest::collection::vec((1usize..9, 0usize..=32_744), 1..5), any::<bool>()), 1..7),
+            tear in any::<u64>(),
+            spares in 0usize..3,
+            drop_files in any::<bool>(),
+        ) {
+            let g = SMALL;
+            let start = g.segment_start(1).unwrap();
+            let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+            let mut files = Vec::new();
+            let mut anchor = Anchor::new_log(start);
+            let mut last = start;
+            for (groups, checkpoint) in &batches {
+                for (records, n) in groups {
+                    let mut group = crate::buffer::Group::new(usize::MAX);
+                    for i in 0..*records {
+                        group.append(&S4_HEADER, &vec![7; (n * (i + 1)) % 32_745]).unwrap();
+                    }
+                    buf.place(group);
+                }
+                let redo = buf.position();
+                if *checkpoint {
+                    buf.place(crate::buffer::Group::checkpoint(&[1; 99]).unwrap());
+                }
+                last = buf.durable();
+                let mut b = buf.cut().unwrap();
+                s4_write(&mut files, LOG, &mut b);
+                if let Some(c) = buf.complete(b).first() {
+                    anchor = Anchor { redo, end: c.end, crc: c.crc };
+                }
+            }
+            // Tear: nothing from `cut` on reached the disk.
+            let low = last.max(anchor.end).get();
+            let cut = low + tear % (buf.durable().get() - low + 1) / 8 * 8;
+            for (i, f) in files.iter_mut().enumerate() {
+                let first = (i as u64 + 1) * g.data_len();
+                let keep = usize::try_from(cut.saturating_sub(first).min(g.data_len())).unwrap();
+                f[SEGMENT_HEADER + keep..].fill(0);
+            }
+            if drop_files {
+                let n = usize::try_from(g.locate(Lsn::new(cut)).0).unwrap();
+                files.truncate(n.max(1));
+            } else {
+                for _ in 0..spares {
+                    let mut f = SegmentHeader::new(LOG, files.len() as u64 + 1).unwrap().encode();
+                    f.resize(g.segment_size(), 0);
+                    files.push(f);
+                }
+            }
+            let (end, kept) = s4_open(LOG, anchor, &files);
+            prop_assert!(end.end >= last.max(anchor.end));
+            let from = end.durable.get() - end.durable.get() % g.data_len() % 4096;
+            if from < end.end.get() {
+                prop_assert!(kept.from <= from && kept.to >= end.end.get(),
+                    "kept {}..{}, needed {}..{}", kept.from, kept.to, from, end.end.get());
+            }
+        }
+    }
+
+    /// P1-A17, Opening: the bytes kept are up to two batches, because the
+    /// claim of the second counts only once its first group is complete.
+    /// Here each batch is one group that is charged exactly the limit.
+    #[test]
+    fn s4_bytes_kept_are_at_most_two_batches() {
+        let limit = 1usize << 20;
+        let start = SMALL.segment_start(1).unwrap();
+        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+        let mut files = Vec::new();
+        for _ in 0..2 {
+            let most = limit - crate::buffer::MAX_PADDING;
+            let mut group = crate::buffer::Group::new(most);
+            for _ in 0..most / 8192 {
+                group
+                    .append(&S4_HEADER, &[7; 8192 - RECORD_HEADER])
+                    .unwrap();
+            }
+            buf.place(group);
+            let mut b = buf.cut().unwrap();
+            s4_write(&mut files, LOG, &mut b);
+            buf.complete(b);
+        }
+        let (_, kept) = s4_open(LOG, Anchor::new_log(start), &files);
+        assert!(
+            (limit as u64 * 3 / 2..=limit as u64 * 2).contains(&kept.peak),
+            "kept {} of L = {limit}",
+            kept.peak
+        );
+    }
+
+    /// The same two batches, of records that leave long fillers at the
+    /// segment ends. The bytes kept are two batches and those fillers.
+    #[test]
+    fn s4_bytes_kept_with_long_fillers() {
+        let limit = 1usize << 20;
+        let start = SMALL.segment_start(1).unwrap();
+        let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0);
+        let mut files = Vec::new();
+        for _ in 0..2 {
+            let most = limit - crate::buffer::MAX_PADDING;
+            let mut group = crate::buffer::Group::new(most);
+            for _ in 0..most / MAX_RECORD {
+                group
+                    .append(&S4_HEADER, &vec![7; MAX_RECORD - RECORD_HEADER])
+                    .unwrap();
+            }
+            buf.place(group);
+            let mut b = buf.cut().unwrap();
+            s4_write(&mut files, LOG, &mut b);
+            buf.complete(b);
+        }
+        let fillers = (files.len() * MAX_RECORD) as u64;
+        let (_, kept) = s4_open(LOG, Anchor::new_log(start), &files);
+        assert!(
+            (limit as u64 * 2..=limit as u64 * 2 + fillers).contains(&kept.peak),
+            "kept {} of L = {limit}",
+            kept.peak
+        );
     }
 }

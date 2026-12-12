@@ -42,6 +42,10 @@ pub const RM_LOG: u8 = 0;
 pub const KIND_FILLER: u8 = 0;
 /// [`RM_LOG`] kind: the log was opened for writing; the body is a nonce.
 pub const KIND_OPEN: u8 = 1;
+/// [`RM_LOG`] kind: a checkpoint; recovery defines the body.
+pub const KIND_CHECKPOINT: u8 = 2;
+/// Largest body of a checkpoint record.
+pub const MAX_CHECKPOINT: usize = 8 * 1024;
 
 /// Start of every record checksum of one log: the CRC32C of the cluster ID
 /// and the timeline.
@@ -100,6 +104,12 @@ impl RecordHeader {
         page_images: false,
         space: 0,
         txn: None,
+    };
+
+    /// A checkpoint record.
+    pub const CHECKPOINT: Self = Self {
+        kind: KIND_CHECKPOINT,
+        ..Self::OPEN
     };
 
     /// Length of a record with a body of `body` bytes, padding included.
@@ -311,6 +321,12 @@ impl<'a> Record<'a> {
         self.bytes[16] == RM_LOG && self.bytes[17] == KIND_OPEN
     }
 
+    /// `true` for a checkpoint record.
+    #[must_use]
+    pub fn is_checkpoint(&self) -> bool {
+        self.bytes[16] == RM_LOG && self.bytes[17] == KIND_CHECKPOINT
+    }
+
     /// The fields the operation chose. Meaningful if [`Record::check`]
     /// passes.
     #[must_use]
@@ -366,6 +382,12 @@ impl<'a> Record<'a> {
             KIND_FILLER => Err(RuleError::BadFiller),
             KIND_OPEN if h == RecordHeader::OPEN && self.body().len() == 8 => Ok(()),
             KIND_OPEN => Err(RuleError::BadOpen),
+            KIND_CHECKPOINT
+                if h == RecordHeader::CHECKPOINT && self.body().len() <= MAX_CHECKPOINT =>
+            {
+                Ok(())
+            }
+            KIND_CHECKPOINT => Err(RuleError::BadCheckpoint),
             k => Err(RuleError::UnknownLogKind(k)),
         }
     }
@@ -397,12 +419,16 @@ pub enum RuleError {
     BadFiller,
     /// An open record with other fields or a body other than a nonce.
     BadOpen,
+    /// A checkpoint record with other fields or too long a body.
+    BadCheckpoint,
     /// A log record of a kind that format 1 does not define.
     UnknownLogKind(u8),
     /// A filler inside an atomic group that does not end the segment.
     FillerInGroup,
     /// An open record inside an atomic group.
     OpenInGroup,
+    /// A checkpoint record inside an atomic group.
+    CheckpointInGroup,
 }
 
 impl fmt::Display for RuleError {
@@ -413,9 +439,11 @@ impl fmt::Display for RuleError {
             Self::UnknownSpace(space) => write!(f, "unknown page space {space}"),
             Self::BadFiller => f.write_str("malformed filler record"),
             Self::BadOpen => f.write_str("malformed open record"),
+            Self::BadCheckpoint => f.write_str("malformed checkpoint record"),
             Self::UnknownLogKind(k) => write!(f, "unknown log record kind {k}"),
             Self::FillerInGroup => f.write_str("filler inside an atomic group"),
             Self::OpenInGroup => f.write_str("the log was opened inside an atomic group"),
+            Self::CheckpointInGroup => f.write_str("checkpoint inside an atomic group"),
         }
     }
 }
@@ -598,6 +626,11 @@ mod tests {
             RecordHeader::OPEN.append_to(&[7; 8], r).unwrap();
         };
         assert_eq!(check(&open), Ok(()));
+        let checkpoint = |r: &mut Vec<u8>| {
+            let body = [7; MAX_CHECKPOINT];
+            RecordHeader::CHECKPOINT.append_to(&body, r).unwrap();
+        };
+        assert_eq!(check(&checkpoint), Ok(()));
         let edit = |base: &dyn Fn(&mut Vec<u8>), at: usize, v: u8| {
             check(&|r| {
                 base(r);
@@ -612,7 +645,17 @@ mod tests {
             (edit(&filler, 18, 1), RuleError::BadFiller),
             (edit(&filler, 20, 1), RuleError::UnknownSpace(1)),
             (edit(&filler, 39, 1), RuleError::BadFiller),
-            (edit(&filler, 17, 2), RuleError::UnknownLogKind(2)),
+            (edit(&filler, 17, 3), RuleError::UnknownLogKind(3)),
+            (edit(&checkpoint, 18, 0), RuleError::BadCheckpoint),
+            (edit(&checkpoint, 18, 5), RuleError::BadCheckpoint),
+            (edit(&checkpoint, 20, 1), RuleError::UnknownSpace(1)),
+            (
+                check(&|r| {
+                    let body = [7; MAX_CHECKPOINT + 1];
+                    RecordHeader::CHECKPOINT.append_to(&body, r).unwrap();
+                }),
+                RuleError::BadCheckpoint,
+            ),
             (edit(&open, 18, 0), RuleError::BadOpen),
             (edit(&open, 20, 1), RuleError::UnknownSpace(1)),
             (edit(&plain, 18, 8), RuleError::UnknownFlags(8)),
