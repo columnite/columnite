@@ -139,6 +139,14 @@ signed off on 2026-12-12, on the condition that the reviews are clean.
 changes two statements of the design note and tests, no other code. The maintainer, told of this,
 signed off on 2026-12-12.
 
+## Persistent formats: log files, opening and the writer (step 3b-3)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A | `7c7cb51` | `7c7cb51` | yes | yes | 2 (Q10, Q11, both of lens B) | `approve with findings` | [lens A](2026-12-12-claude-opus-5.5-wal-writer-lens-a.md) | All in `ea36bc4`. F1 and F2 fixed as proposed; a fault still counts for ever, which is now documented. F3: some openings use the older manifest copy; ignoring *K* now fails 890 of 20,000 seeds. F4: a unit test for the directory sync in `clean` instead of a rarer scenario; the nonce has one. F5: comment and design note corrected. F6: a refusal is accepted only where the format asks for one. All four tests were kept. The reviewer saw five commit subjects before reading the rule |
+
+**S4 status:** open. Lens B (Gemini) and the follow-ups are missing.
+
 ## Maintainer checklist, per report
 
 - [ ] Independence is recorded: fresh session, own checkout, the prompt passed verbatim, and the
