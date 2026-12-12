@@ -23,7 +23,7 @@ use crate::buffer::{Batch, Group, LogBuffer, PIECE};
 use crate::credit::{CHECKPOINT_BYTES, Credit, Space, Ticket, headroom};
 use crate::error::WalError;
 use crate::files::{create_segment, failed, path, remove_segments};
-use crate::open::{Config, Segments, close_all, write_batch};
+use crate::open::{Config, Segments, close_all, io_memory, write_batch};
 use crate::record::RecordHeader;
 use crate::segment::Geometry;
 
@@ -117,9 +117,10 @@ impl State {
                 undurable: self.buffer.undurable(),
             };
             let memory = &mut self.memory;
+            let io = io_memory(self.geometry);
             let mut reserve = |bytes: u64| {
                 let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-                let needed = bytes.saturating_add(PIECE);
+                let needed = bytes.saturating_add(io);
                 memory.try_grow(needed.saturating_sub(memory.size()))
             };
             self.wake.extend(self.credit.settle(space, &mut reserve));
@@ -265,6 +266,9 @@ impl<E: Env> Wal<E> {
 
     /// Position of the next group. A checkpoint that starts now takes it as
     /// its redo LSN.
+    ///
+    /// Whether a group needs full page images depends on the redo LSN. Who
+    /// decides that must finish the group before anybody can call this.
     pub fn insert_position(&self) -> Lsn {
         self.with(|state| state.buffer.position())
     }
@@ -401,6 +405,8 @@ impl<E: Env> Wal<E> {
             close_all(self.0.env.disk(), &mut segments).await;
             self.with(|state| {
                 state.phase = Phase::Closed;
+                state.buffer.release();
+                state.memory.shrink(state.memory.size());
                 state.wake.append(&mut state.closers);
             });
         }
@@ -565,13 +571,17 @@ enum Work {
     Remove(Vec<(u64, Option<FileId>)>),
 }
 
+/// Closes and removes segments. Every file is closed, also after an error:
+/// nobody else knows them any more.
 async fn remove<D: Disk>(disk: &D, old: &[(u64, Option<FileId>)]) -> Result<(), WalError> {
+    let mut outcome = Ok(());
     for &(number, file) in old {
         if let Some(file) = file {
             let closed = disk.close(file).await;
-            closed.map_err(failed("close", &path(number)))?;
+            outcome = outcome.and(closed.map_err(failed("close", &path(number))));
         }
     }
+    outcome?;
     let numbers: Vec<u64> = old.iter().map(|&(number, _)| number).collect();
     remove_segments(disk, &numbers).await
 }
@@ -765,7 +775,9 @@ mod tests {
         run(&env, |e| async move {
             e.disk().create_dir(DIR).await.unwrap();
             e.disk().sync_dir("").await.unwrap();
-            create(&e, &LOG).await.unwrap();
+            create(&e, &LOG, &MemoryBudget::root("wal", Limit::Unlimited))
+                .await
+                .unwrap();
         });
         env
     }
@@ -1311,5 +1323,385 @@ mod tests {
                 o.close().await;
             }
         });
+    }
+
+    /// A closed log holds no memory, even if somebody still has a handle.
+    #[test]
+    fn closing_gives_the_memory_back() {
+        let env = new_env(51);
+        run(&env, |e| async move {
+            let config = config(1 << 30);
+            let budget = config.budget.clone();
+            let keep = new_log().redo;
+            let opening = Opening::start(e.clone(), config, new_log(), keep, &mut |_| {}).await;
+            let wal = opening.unwrap().into_wal();
+            let end = append(&wal, 1, 30_000).await.unwrap();
+            wal.wait_durable(end).await.unwrap();
+            assert!(budget.used() >= io_memory(SMALL) + 30_000);
+            wal.close().await.unwrap();
+            assert_eq!(budget.used(), 0);
+            assert!(wal.insert_position() > end);
+        });
+    }
+
+    #[derive(Clone)]
+    struct FaultEnv {
+        sim: SimEnv,
+        disk: FaultDisk,
+    }
+
+    #[derive(Clone)]
+    struct FaultDisk {
+        sim: SimEnv,
+        fail_next_close: Rc<std::cell::Cell<bool>>,
+        fail_sync_if_empty: Rc<std::cell::Cell<bool>>,
+    }
+
+    impl FaultEnv {
+        fn new(seed: u64) -> Self {
+            let sim = new_env(seed);
+            Self {
+                sim: sim.clone(),
+                disk: FaultDisk {
+                    sim,
+                    fail_next_close: Rc::default(),
+                    fail_sync_if_empty: Rc::default(),
+                },
+            }
+        }
+    }
+
+    impl Rng for FaultEnv {
+        fn next_u64(&self) -> u64 {
+            self.sim.next_u64()
+        }
+    }
+
+    impl Env for FaultEnv {
+        type Disk = FaultDisk;
+        type Net = <SimEnv as Env>::Net;
+
+        fn disk(&self) -> &FaultDisk {
+            &self.disk
+        }
+        fn net(&self) -> &Self::Net {
+            self.sim.net()
+        }
+        fn now(&self) -> columnite_sys::time::Instant {
+            self.sim.now()
+        }
+        fn sleep(&self, d: Duration) -> impl Future<Output = ()> + 'static {
+            self.sim.sleep(d)
+        }
+        fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+        where
+            F: Future + 'static,
+            F::Output: 'static,
+        {
+            self.sim.spawn(fut)
+        }
+    }
+
+    impl Disk for FaultDisk {
+        async fn create_dir(&self, path: &str) -> columnite_sys::Result<()> {
+            self.sim.disk().create_dir(path).await
+        }
+        async fn create(&self, path: &str) -> columnite_sys::Result<FileId> {
+            self.sim.disk().create(path).await
+        }
+        async fn open(&self, path: &str) -> columnite_sys::Result<FileId> {
+            self.sim.disk().open(path).await
+        }
+        async fn close(&self, file: FileId) -> columnite_sys::Result<()> {
+            let res = self.sim.disk().close(file).await;
+            if self.fail_next_close.replace(false) {
+                return Err(SysError::Io);
+            }
+            res
+        }
+        async fn read_at(
+            &self,
+            file: FileId,
+            offset: u64,
+            buf: AlignedBuf,
+        ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+            self.sim.disk().read_at(file, offset, buf).await
+        }
+        async fn write_at(
+            &self,
+            file: FileId,
+            offset: u64,
+            buf: AlignedBuf,
+        ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+            self.sim.disk().write_at(file, offset, buf).await
+        }
+        async fn fsync(&self, file: FileId) -> columnite_sys::Result<()> {
+            self.sim.disk().fsync(file).await
+        }
+        async fn set_len(&self, file: FileId, len: u64) -> columnite_sys::Result<()> {
+            self.sim.disk().set_len(file, len).await
+        }
+        async fn allocate(&self, file: FileId, offset: u64, len: u64) -> columnite_sys::Result<()> {
+            self.sim.disk().allocate(file, offset, len).await
+        }
+        async fn len(&self, file: FileId) -> columnite_sys::Result<u64> {
+            self.sim.disk().len(file).await
+        }
+        async fn remove(&self, path: &str) -> columnite_sys::Result<()> {
+            self.sim.disk().remove(path).await
+        }
+        async fn rename(&self, from: &str, to: &str) -> columnite_sys::Result<()> {
+            self.sim.disk().rename(from, to).await
+        }
+        async fn list(&self, dir: &str) -> columnite_sys::Result<Vec<String>> {
+            self.sim.disk().list(dir).await
+        }
+        async fn sync_dir(&self, dir: &str) -> columnite_sys::Result<()> {
+            if self.fail_sync_if_empty.get()
+                && dir == DIR
+                && self.sim.disk().list(DIR).await?.is_empty()
+            {
+                return Err(SysError::Io);
+            }
+            self.sim.disk().sync_dir(dir).await
+        }
+    }
+
+    /// Adversarial test (Q8): when `Disk::close` fails on the first segment
+    /// in a multi-segment removal, the remaining `FileId` handles taken out
+    /// of `state.segments` must still be closed before or during `Wal::close`.
+    #[test]
+    fn s4_failed_close_on_removal_still_closes_remaining_handles() {
+        let fenv = FaultEnv::new(10);
+        let sim = fenv.sim.clone();
+        sim.block_on(async move {
+            let opening = Opening::start(
+                fenv.clone(),
+                config(1 << 30),
+                new_log(),
+                new_log().redo,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+            let wal = opening.into_wal();
+            for id in 0..16u64 {
+                let credit = wal
+                    .credit(HEADER.record_len(30_000).unwrap())
+                    .await
+                    .unwrap();
+                let mut group = wal.begin(credit).unwrap();
+                let mut body = vec![0; 30_000];
+                body[..8].copy_from_slice(&id.to_le_bytes());
+                group.append(&HEADER, &body).unwrap();
+                let end = group.finish().last();
+                wal.wait_durable(end).await.unwrap();
+            }
+            let redo = wal.insert_position();
+            assert!(SMALL.locate(redo).0 >= 4);
+            let handles: Vec<FileId> = (1..=3).map(|n| wal.file(n).unwrap()).collect();
+
+            fenv.disk.fail_next_close.set(true);
+            let err = wal.remove_below(redo).await;
+            assert!(matches!(err, Err(WalError::Stopped { .. })));
+            let _ = wal.close().await;
+
+            for (idx, handle) in handles.into_iter().enumerate() {
+                assert_eq!(
+                    fenv.disk().len(handle).await,
+                    Err(SysError::BadHandle),
+                    "segment {} handle {handle:?} leaked open after Wal::close",
+                    idx + 1
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    /// Adversarial test (Q7, Q9): when `durable()` reaches `segment_start(ready + 1)`
+    /// before segment `ready + 1` exists (e.g. on a full disk after opening in the
+    /// last block of segment `ready`), `remove_below` must not delete segment `ready`
+    /// (leaving `wal/` empty and spinning in `manage_segments` with `oldest() == 0`).
+    #[test]
+    fn s4_remove_below_at_segment_end_keeps_last_existing_segment() {
+        let fenv = FaultEnv::new(11);
+        let sim = fenv.sim.clone();
+        sim.block_on(async move {
+            // Fill segment 1 up to its last 4 KiB block (offset 124 KiB).
+            let wal = open_new(&fenv.sim).await;
+            for id in 0..29u64 {
+                let end = append(&wal, id, 4096 - 24).await.unwrap();
+                wal.wait_durable(end).await.unwrap();
+            }
+            assert_eq!(
+                wal.durable().get(),
+                SMALL.segment_start(2).unwrap().get() - 4096
+            );
+            wal.close().await.unwrap();
+
+            // Remove preallocated spare segments >= 2 and cap disk at 1 segment.
+            let spares: Vec<u64> = fenv
+                .disk()
+                .list(DIR)
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|n| crate::segment::parse_file_name(n))
+                .filter(|&n| n > 1)
+                .collect();
+            crate::files::remove_segments(fenv.disk(), &spares)
+                .await
+                .unwrap();
+            fenv.sim.sim_disk().set_faults(DiskFaults {
+                capacity: Some(SMALL.segment_size() as u64),
+                ..DiskFaults::default()
+            });
+
+            // Reopen: the open record fills the last 4 KiB block of segment 1,
+            // so `durable() == segment_start(2)` while only segment 1 exists.
+            let opening = Opening::start(
+                fenv.clone(),
+                config(1 << 30),
+                new_log(),
+                new_log().redo,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(opening.durable(), SMALL.segment_start(2).unwrap());
+            let wal = opening.into_wal();
+
+            // Abort `sync_dir` if `wal/` becomes empty so the subsequent
+            // synchronous `Work::Remove(vec![])` spin loop cannot hang the test.
+            fenv.disk.fail_sync_if_empty.set(true);
+            let _ = wal.remove_below(Lsn::new(u64::MAX)).await;
+            let _ = wal.close().await;
+
+            let remaining = fenv.disk().list(DIR).await.unwrap();
+            assert_eq!(
+                remaining,
+                vec![crate::segment::file_name(1)],
+                "remove_below deleted the only existing WAL segment"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Adversarial test (Q8, Q9, Q10, Q11): drops every cancellable future at
+    /// each poll stage (including `Wal::checkpoint` at its second `.await`
+    /// while its record is already buffered, followed by another checkpoint in
+    /// the same batch) and recovers a full disk after 25 consecutive openings.
+    #[test]
+    fn s4_drop_at_every_poll_and_recover_full_disk_after_25_openings() {
+        let env = new_env(12);
+        let budget = MemoryBudget::root("wal", Limit::Bytes(1 << 30));
+        let cfg = Config {
+            log: LOG,
+            buffer_limit: LIMIT,
+            budget: budget.clone(),
+        };
+        run(&env, {
+            let cfg = cfg.clone();
+            move |e| async move {
+                let opening =
+                    Opening::start(e.clone(), cfg, new_log(), new_log().redo, &mut |_| {})
+                        .await
+                        .unwrap();
+                let wal = opening.into_wal();
+                e.sleep(Duration::from_millis(50)).await;
+
+                // Put batch 1 in flight so a placed checkpoint waits at await #2.
+                let first = append(&wal, 1, 100).await.unwrap();
+                e.sleep(Duration::from_nanos(1)).await;
+                let mut ck1 = Box::pin(wal.checkpoint(|| vec![1; 16]));
+                assert!(poll_once(&mut ck1).is_pending());
+                // `ck1` already placed its record and is now waiting in `durable`.
+                assert!(!wal.with(|s| s.durable.is_empty()));
+                drop(ck1);
+                assert!(wal.with(|s| !s.checkpointing && s.durable.is_empty()));
+
+                // A second checkpoint placed right away shares the next batch with `ck1`.
+                let ck2 = wal.checkpoint(|| vec![2; 16]).await.unwrap();
+                assert!(ck2.end > first && wal.durable() >= ck2.end);
+
+                // Drop `space_short` and `remove_below` futures after polling.
+                let mut sp = Box::pin(wal.space_short());
+                assert!(poll_once(&mut sp).is_pending());
+                drop(sp);
+                let mut rm = Box::pin(wal.remove_below(Lsn::ZERO));
+                let _ = poll_once(&mut rm);
+                drop(rm);
+                assert_eq!(wal.with(|s| s.credit.outstanding()), 0);
+                wal.close().await.unwrap();
+            }
+        });
+        assert_eq!(budget.used(), 0);
+
+        // Fill a 5-segment disk, reopen 25 times in a row, then free via 2 checkpoints.
+        env.sim_disk().set_faults(DiskFaults {
+            capacity: Some(5 * SMALL.segment_size() as u64),
+            ..DiskFaults::default()
+        });
+        let state = run(&env, {
+            let cfg = cfg.clone();
+            move |e| async move {
+                let opening =
+                    Opening::start(e.clone(), cfg, new_log(), new_log().redo, &mut |_| {})
+                        .await
+                        .unwrap();
+                let wal = opening.into_wal();
+                let mut id = 100u64;
+                loop {
+                    match append(&wal, id, 20_000).await {
+                        Ok(end) => {
+                            wal.wait_durable(end).await.unwrap();
+                            id += 1;
+                        }
+                        Err(WalError::DiskFull) => break,
+                        Err(other) => panic!("unexpected error: {other}"),
+                    }
+                }
+                wal.close().await.unwrap();
+                new_log()
+            }
+        });
+        for round in 0..25 {
+            run(&env, {
+                let cfg = cfg.clone();
+                move |e| async move {
+                    let opening = Opening::start(e, cfg, state, state.redo, &mut |_| {})
+                        .await
+                        .unwrap_or_else(|err| panic!("opening {round} failed: {err}"));
+                    opening.close().await;
+                }
+            });
+            if round % 2 == 0 {
+                env.crash();
+            } else {
+                env.kill();
+            }
+        }
+        run(&env, {
+            let cfg = cfg.clone();
+            move |e| async move {
+                let opening = Opening::start(e, cfg, state, state.redo, &mut |_| {})
+                    .await
+                    .unwrap();
+                let wal = opening.into_wal();
+                // `space_short` must resolve right after opening without new append calls.
+                wal.space_short().await.unwrap();
+                let mut older = state.redo;
+                for _ in 0..2 {
+                    let redo = wal.insert_position();
+                    wal.checkpoint(|| vec![0; MAX_CHECKPOINT]).await.unwrap();
+                    wal.remove_below(older).await.unwrap();
+                    older = redo;
+                }
+                let end = append(&wal, 999, 8000).await.unwrap();
+                wal.wait_durable(end).await.unwrap();
+                wal.close().await.unwrap();
+            }
+        });
+        assert_eq!(budget.used(), 0);
     }
 }

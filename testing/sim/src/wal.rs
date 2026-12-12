@@ -41,6 +41,7 @@ use std::future::Future;
 use std::rc::Rc;
 use std::time::Duration;
 
+use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Lsn;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_sys::buf::AlignedBuf;
@@ -263,16 +264,21 @@ struct Group {
     records: Vec<(u8, Vec<u8>)>,
 }
 
-/// Collects the groups of a read. Open records are the log's own.
-#[derive(Default)]
+/// Collects the groups of a read.
+#[derive(Default, PartialEq, Eq)]
 struct Reader {
     groups: Vec<Group>,
+    /// The group that is being read.
     open: Vec<(u8, Vec<u8>)>,
+    /// Open records are the log's own: the model does not know them, but
+    /// both reads must find the same.
+    of_the_log: Vec<(Lsn, Vec<u8>)>,
 }
 
 impl Reader {
     fn record(&mut self, geometry: Geometry, r: &Record<'_>) {
         if r.is_open() {
+            self.of_the_log.push((r.start(), r.body().to_vec()));
             return;
         }
         let header = r.header();
@@ -417,7 +423,7 @@ impl World {
         let mut verdict = Verdict::default();
         for (&number, file) in on_disk.range(geometry.locate(redo).0..) {
             let want = contents(number).map(|w| &w[..SEGMENT_HEADER]);
-            if want != file.get(..SEGMENT_HEADER) {
+            if want != file.get(..SEGMENT_HEADER) || file.len() != geometry.segment_size() {
                 verdict.header = true;
                 self.explain(number, 0, 1)?;
             }
@@ -457,9 +463,8 @@ impl World {
             }
         }
         verdict.end = end;
-        let damaged = records.iter().find(|r| r.start < durable && !r.intact);
-        if let Some(d) = damaged {
-            verdict.first = Some(d.start);
+        for d in records.iter().filter(|r| r.start < durable && !r.intact) {
+            verdict.first.get_or_insert(d.start);
             let (number, offset) = geometry.locate(d.start);
             let len = index(d.end.get() - d.start.get());
             let last = (offset + len - 1).min(geometry.segment_size() - 1) / SECTOR;
@@ -569,14 +574,17 @@ impl World {
                 self.count(|c| c.not_opened += 1);
                 // It may have cut the log at the damage and begun to write
                 // there: a loss that could not be noticed has happened now.
-                if verdict.first.is_some() && !verdict.proof {
+                if verdict.first.is_some() && !verdict.header && !verdict.proof {
                     let m = &mut *self.model.borrow_mut();
                     m.durable = m.durable.min(verdict.end);
                     m.silent_loss = true;
                 }
                 return Ok(Opened::NotNow);
             }
-            Err(WalError::Corrupt(_)) if verdict.header || verdict.proof => {
+            Err(WalError::Corrupt(e))
+                if (verdict.header || verdict.proof)
+                    && e.sqlstate() == SqlState::DATA_CORRUPTED =>
+            {
                 self.count(|c| c.corrupt += 1);
                 return Ok(Opened::Corrupt);
             }
@@ -599,7 +607,7 @@ impl World {
             Ok::<(), WalError>(())
         };
         match read.await {
-            Ok(()) if second.groups == first.groups => {}
+            Ok(()) if second == first => {}
             Ok(()) => return Err("the second read differs from the first".into()),
             Err(WalError::Stopped { .. }) if may_fail => {
                 opening.close().await;
@@ -607,6 +615,7 @@ impl World {
             }
             // A write of the opening itself can have been misdirected.
             Err(WalError::Corrupt(_)) if self.silent && self.judge().await?.damaged() => {
+                opening.close().await;
                 self.count(|c| c.corrupt += 1);
                 return Ok(Opened::Corrupt);
             }
@@ -1080,7 +1089,9 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         // Not through the bug: the database's own directory is durable.
         env.sim.disk().create_dir("wal").await?;
         env.sim.disk().sync_dir("").await?;
-        create(&env, &log).await.map_err(|_| SysError::Io)
+        create(&env, &log, &MemoryBudget::root("wal", Limit::Unlimited))
+            .await
+            .map_err(|_| SysError::Io)
     });
     match made {
         Ok(Ok(())) => {}
@@ -1230,7 +1241,9 @@ mod tests {
         let w = Rc::clone(&world);
         sim.block_on(async move {
             env.sim.disk().create_dir("wal").await.unwrap();
-            create(&env, &log).await.unwrap();
+            create(&env, &log, &MemoryBudget::root("wal", Limit::Unlimited))
+                .await
+                .unwrap();
             let path = format!("wal/{}", file_name(1));
             let file = env.disk().open(&path).await.unwrap();
             let lose = DiskFaults {
@@ -1252,5 +1265,195 @@ mod tests {
             assert!(w.explain(1, 7, 8).is_err(), "the sector behind");
         })
         .unwrap();
+    }
+
+    async fn seed_three_batches(world: Rc<World>, env: BugEnv, log: LogId) {
+        env.sim.disk().create_dir("wal").await.unwrap();
+        env.sim.disk().sync_dir("").await.unwrap();
+        create(&env, &log, &MemoryBudget::root("wal", Limit::Unlimited))
+            .await
+            .unwrap();
+        let Opened::Log(wal) = world.open(false).await.unwrap() else {
+            panic!("expected open log");
+        };
+        let header = RecordHeader {
+            rm: 9,
+            kind: 1,
+            ..RecordHeader::OPEN
+        };
+        // g1: durable without faults.
+        let c1 = wal.credit(header.record_len(100).unwrap()).await.unwrap();
+        let mut grp1 = wal.begin(c1).unwrap();
+        grp1.append(&header, &[1; 100]).unwrap();
+        let e1 = grp1.finish().last();
+        wal.wait_durable(e1).await.unwrap();
+        world.model.borrow_mut().groups.push(Group {
+            end: e1,
+            records: vec![(9, padded(vec![1; 100]))],
+        });
+        world.acknowledge(e1);
+
+        // g2: acknowledged, but its write suffers a LostWrite (visible in OS
+        // cache across `kill`, lost upon a later `crash`).
+        env.sim.sim_disk().set_faults(DiskFaults {
+            lost_write_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let c2 = wal.credit(header.record_len(100).unwrap()).await.unwrap();
+        let mut grp2 = wal.begin(c2).unwrap();
+        grp2.append(&header, &[2; 100]).unwrap();
+        let e2 = grp2.finish().last();
+        wal.wait_durable(e2).await.unwrap();
+        world.model.borrow_mut().groups.push(Group {
+            end: e2,
+            records: vec![(9, padded(vec![2; 100]))],
+        });
+        world.acknowledge(e2);
+
+        // g3: unacknowledged to `world.model`, 2 records of 4096 bytes each;
+        // both claim `e2`! Durable on disk (`lost_write_ppm = 0`).
+        env.sim.sim_disk().set_faults(DiskFaults::default());
+        let body = vec![3; 4096 - 24];
+        let c3 = wal
+            .credit(2 * header.record_len(body.len()).unwrap())
+            .await
+            .unwrap();
+        let mut grp3 = wal.begin(c3).unwrap();
+        grp3.append(&header, &body).unwrap();
+        grp3.append(&header, &body).unwrap();
+        let e3 = grp3.finish().last();
+        wal.wait_durable(e3).await.unwrap();
+    }
+
+    /// Adversarial test (Q12): checks two blind spots in `World::judge` and
+    /// `World::explain`:
+    /// 1. `World::explain` uses `<=` instead of `<` on half-open sector ranges,
+    ///    falsely explaining damage in sector `s + 1` from a 1-sector fault on `s`.
+    /// 2. `World::judge` only walks the latest `prev_crc`-linked chain in
+    ///    `BugDisk::written`, missing intact look-ahead proof records left on
+    ///    disk after an interrupted opening overwrote an earlier unsynced block.
+    #[test]
+    fn s4_checker_detects_stale_lookahead_proof_and_adjacent_sector_damage() {
+        let sim = SimEnv::new(99, SimConfig::default());
+        let env = BugEnv {
+            sim: sim.clone(),
+            disk: BugDisk {
+                sim: sim.clone(),
+                bug: Bug::None,
+                fsyncs: Rc::default(),
+                written: Rc::default(),
+            },
+        };
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let log = LogId {
+            cluster_id: [0x5A; 16],
+            timeline: 1,
+            geometry,
+        };
+        let start = geometry.segment_start(1).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            log,
+            silent: true,
+            model: RefCell::new(Model {
+                groups: Vec::new(),
+                durable: start,
+                anchor: Anchor::new_log(start),
+                older: Anchor::new_log(start),
+                silent_loss: false,
+            }),
+            coverage: Cell::default(),
+        });
+
+        sim.block_on(seed_three_batches(Rc::clone(&world), env.clone(), log))
+            .unwrap();
+
+        // Process is killed (OS cache keeps g2 at file offset 12288..16384, sector 3).
+        // Tear the first block of g3 (file offset 16384..20480, sector 4), leaving
+        // g3's second record `R_old` intact at file offset 20480..24576 (sector 5)
+        // claiming `e2`.
+        sim.kill();
+        let seg1 = format!("wal/{}", file_name(1));
+        assert!(sim.sim_disk().corrupt(&seg1, 16_384, 0));
+
+        // Count segments so `crash_after_io` hits Step 7's `fsync` right after
+        // Step 7's `write_at` overwrites `BugDisk::written` at file offset 16384:
+        // 1=sync_dir, N*read_at, 1=rewrite write_at, N*rewrite fsync,
+        // 1=open record write_at, 1=open record fsync (crash here = 2*N + 4).
+        let n_segs = sim
+            .block_on({
+                let env = env.clone();
+                async move { env.sim.disk().list("wal").await.unwrap().len() as u64 }
+            })
+            .unwrap();
+        sim.sim_disk().set_faults(DiskFaults {
+            lost_write_ppm: 1_000_000,
+            crash_after_io: Some(sim.sim_disk().io_count() + 2 * n_segs + 4),
+            ..DiskFaults::default()
+        });
+        sim.block_on({
+            let env = env.clone();
+            let anchor = world.model.borrow().anchor;
+            async move {
+                let cfg = Config {
+                    log,
+                    buffer_limit: 64 << 10,
+                    budget: MemoryBudget::root("wal", Limit::Unlimited),
+                };
+                let res = Opening::start(env, cfg, anchor, anchor.redo, &mut |_| {}).await;
+                assert!(matches!(res, Err(WalError::Stopped { .. })));
+            }
+        })
+        .unwrap();
+
+        // Power loss (`crash`): g2's LostWrite (sector 3 = file offset 12288..16384)
+        // and the unsynced open record (sector 4 = 16384..20480) revert on disk,
+        // while `R_old` at sector 5 (file offset 20480..24576) remains intact on disk
+        // with `durable_claim == e2 > e1`, proving that g2 was durable!
+        sim.sim_disk().set_faults(DiskFaults::default());
+        sim.crash();
+
+        // Confirm `Opening::start` itself detects the corruption via `look_ahead`.
+        sim.block_on({
+            let env = env.clone();
+            let anchor = world.model.borrow().anchor;
+            async move {
+                let cfg = Config {
+                    log,
+                    buffer_limit: 64 << 10,
+                    budget: MemoryBudget::root("wal", Limit::Unlimited),
+                };
+                let err = Opening::start(env, cfg, anchor, anchor.redo, &mut |_| {})
+                    .await
+                    .err();
+                assert!(
+                    matches!(
+                        err,
+                        Some(WalError::Corrupt(
+                            columnite_wal::scan::LogError::Lost { .. }
+                        ))
+                    ),
+                    "expected LogError::Lost from look-ahead, got {err:?}"
+                );
+            }
+        })
+        .unwrap();
+
+        // Check 1: before the interrupted opening's LostWrite on sector 4, test
+        // `World::explain` on sector 6 (`[6, 7)`), or here after faults on sectors 3
+        // and 4 (`[3, 4)` and `[4, 5)`), `World::explain` must NOT explain damage in
+        // adjacent sector 5 (`[5, 6)`), where no fault was ever injected!
+        let adjacent_explained = world.explain(1, 5, 6).is_ok();
+
+        // Check 2: `World::judge` must report `verdict.proof == true` so the
+        // checker rejects any broken `look_ahead` that would open and lose g2.
+        let verdict = sim
+            .block_on(async move { world.judge().await })
+            .unwrap()
+            .unwrap();
+        assert!(
+            !adjacent_explained && verdict.proof,
+            "checker blind spots: adjacent_explained={adjacent_explained} (expected false), verdict={verdict:?} (expected proof=true)"
+        );
     }
 }

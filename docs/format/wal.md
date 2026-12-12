@@ -1,7 +1,6 @@
 # Write-ahead log format, version 1
 
-Status: the format, its reader and the writer's log buffer are implemented in `columnite_wal`; the
-writer's I/O is not yet. Decided in [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1,
+Status: the format, its reader and the writer are implemented in `columnite_wal`. Decided in [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1,
 P1-D4, P1-D6, P1-A15 and P1-A17. Every integer is
 little-endian; checksums are CRC32C (see the [README](README.md)).
 

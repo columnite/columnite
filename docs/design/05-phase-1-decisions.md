@@ -568,7 +568,7 @@ flowchart LR
 #### Interface
 
 ```rust
-create(&env, log_id).await?;                     // segment 1; `wal/` exists (step 4 makes it)
+create(&env, log_id, &budget).await?;            // segment 1; `wal/` exists (step 4 makes it)
 let opening = Opening::start(env, config, anchor, k, &mut analysis).await?; // steps 1 to 7
 opening.end();                                   // E, for "page_lsn above the end of the log"
 opening.durable();                               // for page writes during redo
@@ -655,6 +655,8 @@ segment at *cut_end* does not exist, *H* is 0.
   also one already granted but not polled, returns everything.
 - **Rule for callers:** credit is the last thing taken before the synchronous part (P1-D7). Nobody
   awaits `credit` or `checkpoint` while holding credit; that could deadlock.
+- An open log keeps 2 MiB reserved for its I/O: a piece of a batch, and the zeros of a new segment.
+  `close` gives all memory back.
 - The memory for the group and for its place in the log buffer is reserved from the budget at the
   grant, up to the highest need so far. If that fails, the request fails with `53200`.
 
@@ -723,12 +725,14 @@ One task does all creations and removals, one at a time, so that a dropped `remo
   read while the chain of records goes on, otherwise the end of the log. So a group that crosses
   segments stays whole, and spare segments after the end cost no memory.
 - The memory is reserved from the budget: one segment, plus the bytes kept, plus the reader's copy
-  of an open group. In a healthy log the bytes kept are up to 2 *L* plus the segment-end fillers,
+  of an open group. The reader copies what a group has in a segment only when the group goes on in
+  the next one, in one step whose size is known, so it is reserved first. In a healthy log the bytes kept are up to 2 *L* plus the segment-end fillers,
   because the claim of the last batch counts only once its first group is complete, and the
   reader's copy is up to *L*. The opener reserves for the bytes that it really keeps, not by this
   estimate: with the small segments of the tests the fillers add much.
 - `replay` reads from *R* again, with the open record as the anchor, so it fails if the second read
-  differs from the first. Nothing can be appended before `into_wal`.
+  differs from the first. It reports the groups up to *E*, the same as the first read: not the open
+  record just written, nor anything that might follow it. Nothing can be appended before `into_wal`.
 - Existing segments after *E* are reused as they are (`wal.md`, Opening).
 - `start` closes its files if it fails; `Opening::close` does so after a failed `replay`.
 - These futures must be awaited to the end, like the disk operations they contain.

@@ -12,7 +12,7 @@ use crate::buffer::{BLOCK, PIECE};
 use crate::error::WalError;
 use crate::scan::LogError;
 use crate::segment::{
-    LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name, parse_file_name,
+    Geometry, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name, parse_file_name,
 };
 
 /// Directory of the segments.
@@ -117,6 +117,11 @@ pub(crate) async fn create_segment<D: Disk>(
     Err(error)
 }
 
+/// Memory that [`create_segment`] needs. The caller reserves it.
+pub(crate) fn creation_memory(geometry: Geometry) -> usize {
+    PIECE.min(geometry.segment_size())
+}
+
 /// Writes a new segment's header and zeros, so that later writes change
 /// neither its size nor its extents, and fsyncs it.
 async fn fill<D: Disk>(
@@ -135,7 +140,7 @@ async fn fill<D: Disk>(
     disk.allocate(file, 0, size as u64)
         .await
         .map_err(failed("allocate"))?;
-    let mut buf = AlignedBuf::zeroed(PIECE.min(size));
+    let mut buf = AlignedBuf::zeroed(creation_memory(header.log.geometry));
     buf[..SEGMENT_HEADER].copy_from_slice(&header.encode());
     let mut offset = 0;
     while offset < size {
@@ -263,7 +268,6 @@ pub(crate) async fn remove_segments<D: Disk>(disk: &D, numbers: &[u64]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::segment::Geometry;
     use crate::testlog::{LOG, SMALL};
     use columnite_sys::Env;
     use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};

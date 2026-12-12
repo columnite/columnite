@@ -19,10 +19,11 @@ use crate::buffer::{BLOCK, Batch, Group, LogBuffer, PIECE};
 use crate::credit::check_limit;
 use crate::error::WalError;
 use crate::files::{
-    clean, create_segment, failed, open_segment, path, read_segment, remove_segments, write_all,
+    clean, create_segment, creation_memory, failed, open_segment, path, read_segment,
+    remove_segments, write_all,
 };
 use crate::record::Record;
-use crate::scan::{Anchor, LogEnd, LogError, LogScanner};
+use crate::scan::{Anchor, LogEnd, LogError, LogScanner, Piece};
 use crate::segment::{FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER};
 use crate::u32_at;
 use crate::writer::Wal;
@@ -38,6 +39,12 @@ pub struct Config {
     pub budget: MemoryBudget,
 }
 
+/// Memory that a log reserves for its I/O as long as it is open: one piece
+/// of a batch, and the creation of a segment.
+pub(crate) fn io_memory(geometry: Geometry) -> usize {
+    PIECE + creation_memory(geometry)
+}
+
 /// The segments that exist, with the files that are open.
 pub(crate) type Segments = BTreeMap<u64, Option<FileId>>;
 
@@ -48,11 +55,12 @@ pub(crate) type Segments = BTreeMap<u64, Option<FileId>>;
 /// creation left is removed first.
 ///
 /// # Errors
-/// [`WalError::DiskFull`]; [`WalError::Stopped`] after an I/O error, or if
-/// there are segments that no creation can have left: they are somebody's
-/// log.
-pub async fn create<E: Env>(env: &E, log: &LogId) -> Result<(), WalError> {
+/// [`WalError::DiskFull`]; [`WalError::OutOfMemory`]; [`WalError::Stopped`]
+/// after an I/O error, or if there are segments that no creation can have
+/// left: they are somebody's log.
+pub async fn create<E: Env>(env: &E, log: &LogId, budget: &MemoryBudget) -> Result<(), WalError> {
     let disk = env.disk();
+    let _memory = reserve(budget, creation_memory(log.geometry))?;
     let found = clean(disk).await?;
     if let Some(&number) = found.iter().find(|&&n| n != FIRST_SEGMENT) {
         return Err(failed("create", &path(number))(SysError::AlreadyExists));
@@ -152,6 +160,7 @@ impl Kept {
         if from > self.from {
             let gone = span(self.from, from).min(self.bytes.len());
             self.bytes.drain(..gone);
+            self.bytes.shrink_to_fit();
             self.from = from;
         }
         self.end()..until
@@ -168,6 +177,10 @@ impl Kept {
 }
 
 /// A log that was opened and cannot be appended to yet.
+///
+/// Its files stay open until [`Opening::close`], or [`Wal::close`] after
+/// [`Opening::into_wal`].
+#[must_use = "its files are closed only by `close`"]
 pub struct Opening<E: Env> {
     env: E,
     config: Config,
@@ -175,8 +188,8 @@ pub struct Opening<E: Env> {
     segments: Segments,
     end: Lsn,
     buffer: LogBuffer,
-    /// For the writer's transfers, so that [`Opening::into_wal`] cannot
-    /// fail.
+    /// For the writer's I/O ([`io_memory`]), so that [`Opening::into_wal`]
+    /// cannot fail.
     memory: MemoryReservation,
 }
 
@@ -262,13 +275,13 @@ impl<E: Env> Opening<E> {
             fixed,
             io: AlignedBuf::zeroed(PIECE),
             segment: Vec::new(),
-            carried: Vec::new(),
             opening: self,
         })
     }
 
     /// Ends the opening: from now on groups can be appended. Redo must be
     /// over, because the second read is not possible any more.
+    #[must_use = "its files are closed only by `close`"]
     pub fn into_wal(self) -> Wal<E>
     where
         E: Clone + 'static,
@@ -293,7 +306,7 @@ impl<E: Env> Opening<E> {
 ///
 /// # Returns
 /// The end of the log, the buffer that continues after the open record, and
-/// a reservation of [`PIECE`] bytes.
+/// a reservation of [`io_memory`].
 async fn open<E: Env>(
     env: &E,
     config: &Config,
@@ -309,7 +322,7 @@ async fn open<E: Env>(
     for number in clean(disk).await? {
         segments.insert(number, None);
     }
-    let fixed = geometry.segment_size() + PIECE;
+    let fixed = geometry.segment_size() + io_memory(geometry);
     let mut memory = reserve(&config.budget, fixed)?;
     let mut io = AlignedBuf::zeroed(PIECE);
 
@@ -328,7 +341,7 @@ async fn open<E: Env>(
         let file = open_segment(disk, number).await?;
         *slot = Some(file);
         read_segment(disk, file, log, number, &mut io, &mut bytes).await?;
-        let verdict = scanner.segment(number, &bytes, analysis);
+        let verdict = scanner.read(number, &bytes, analysis);
         verdict.map_err(WalError::Corrupt)?;
         let from = scanner.progress().durable.max(anchor.end);
         let missing = kept.narrow(from, scanner.keep_until());
@@ -338,15 +351,15 @@ async fn open<E: Env>(
         let until = missing.end.min(Lsn::new(start.get() + geometry.data_len()));
         let more = span(missing.start, until);
         debug_assert!(more == 0 || missing.start >= start, "a gap in what is kept");
-        // What the scanner copied is at most this segment, and reserved
-        // only now.
-        let needed = fixed + kept.bytes.len() + more + scanner.held();
+        let copies = scanner.held() + scanner.pending();
+        let needed = fixed + kept.bytes.len() + more + copies;
         memory.try_resize(needed).map_err(WalError::OutOfMemory)?;
         if more > 0 {
             let at = SEGMENT_HEADER + span(start, missing.start);
             kept.bytes.reserve_exact(more);
             kept.bytes.extend_from_slice(&bytes[at..at + more]);
         }
+        scanner.carry(&bytes);
     }
     drop(bytes);
     let end = scanner.finish().map_err(WalError::Corrupt)?;
@@ -368,7 +381,7 @@ async fn open<E: Env>(
         missing.insert(Some(create_segment(disk, log, current).await?));
     }
     let buffer = write_open_record(env, log, end, &kept, segments, &mut io).await?;
-    memory.shrink(memory.size() - PIECE);
+    memory.shrink(memory.size() - io_memory(geometry));
     Ok((end.end, buffer, memory))
 }
 
@@ -448,8 +461,6 @@ pub struct Replay<'a, E: Env> {
     fixed: usize,
     io: AlignedBuf,
     segment: Vec<u8>,
-    /// Records of the segments before, whose group ended in this one.
-    carried: Vec<(Lsn, Vec<u8>)>,
 }
 
 impl<E: Env> Replay<'_, E> {
@@ -457,44 +468,42 @@ impl<E: Env> Replay<'_, E> {
     ///
     /// # Returns
     /// The groups that end in it, possibly none; `None` after the last
-    /// segment. The caller must read to the end: only then is it certain
+    /// segment. They are the groups that [`Opening::start`] reported, without
+    /// the open record that it wrote and whatever may follow that. The caller must read to the end: only then is it certain
     /// that this read saw the same log as the first.
     ///
     /// # Errors
     /// [`WalError::Corrupt`] if the file now has other contents;
     /// [`WalError::OutOfMemory`]; [`WalError::Stopped`] after an I/O error.
     pub async fn next(&mut self) -> Result<Option<Groups<'_>>, WalError> {
-        let Some(scanner) = &mut self.scanner else {
+        let Some(number) = self.scanner.as_ref().map(LogScanner::next_segment) else {
             return Ok(None);
         };
         let opening = self.opening;
         let log = &opening.config.log;
-        let number = scanner.next_segment();
         let start = log.geometry.segment_start(number);
         let Some(start) = start.filter(|&start| start < opening.durable()) else {
             let end = self.scanner.take().map(LogScanner::finish);
             return end.transpose().map_err(WalError::Corrupt).map(|_| None);
         };
+        let Some(scanner) = &mut self.scanner else {
+            return Ok(None); // not reached: it was there above
+        };
         let file = open_file(&opening.segments, number)?;
         let (io, segment) = (&mut self.io, &mut self.segment);
         read_segment(opening.env.disk(), file, log, number, io, segment).await?;
-        self.carried.clear();
-        let carried = &mut self.carried;
-        let before = scanner.held();
-        let verdict = scanner.segment(number, segment, &mut |record| {
-            if record.start() < start {
-                carried.push((record.start(), record.bytes().to_vec()));
-            }
-        });
+        let verdict = scanner.read(number, segment, &mut |_| {});
         verdict.map_err(WalError::Corrupt)?;
-        let resized = self.memory.try_resize(self.fixed + before + scanner.held());
+        let copies = scanner.held() + scanner.pending();
+        let resized = self.memory.try_resize(self.fixed + copies);
         resized.map_err(WalError::OutOfMemory)?;
+        scanner.carry(segment);
         Ok(Some(Groups {
             geometry: log.geometry,
-            carried: &self.carried,
+            crossed: scanner.crossed(),
             segment: &self.segment,
             from: start.max(opening.redo),
-            end: scanner.progress().end,
+            end: scanner.progress().end.min(opening.end),
         }))
     }
 }
@@ -502,7 +511,8 @@ impl<E: Env> Replay<'_, E> {
 /// Complete groups, in the order of the log.
 pub struct Groups<'a> {
     geometry: Geometry,
-    carried: &'a [(Lsn, Vec<u8>)],
+    /// What the first group has in the segments before.
+    crossed: &'a [Piece],
     segment: &'a [u8],
     /// The records from here to `end` lie in the segment.
     from: Lsn,
@@ -512,8 +522,7 @@ pub struct Groups<'a> {
 impl Groups<'_> {
     /// The records. The last one of each group has `group_end` set.
     pub fn records(&self) -> impl Iterator<Item = Record<'_>> {
-        let carried = self.carried.iter();
-        let carried = carried.map(|(at, bytes)| Record::from_decoded(bytes, *at));
+        let crossed = self.crossed.iter().flat_map(Piece::records);
         let mut at = self.from;
         let here = std::iter::from_fn(move || {
             if at >= self.end {
@@ -525,7 +534,7 @@ impl Groups<'_> {
             at = self.geometry.normalize(record.end());
             Some(record)
         });
-        carried.chain(here.filter(|r| !r.is_filler()))
+        crossed.chain(here.filter(|r| !r.is_filler()))
     }
 }
 
@@ -562,7 +571,9 @@ mod tests {
         run(&env, |e| async move {
             e.disk().create_dir(DIR).await.unwrap();
             e.disk().sync_dir("").await.unwrap();
-            create(&e, &LOG).await.unwrap();
+            create(&e, &LOG, &MemoryBudget::root("wal", Limit::Unlimited))
+                .await
+                .unwrap();
         });
         env
     }
@@ -899,11 +910,16 @@ mod tests {
     fn creation_does_not_touch_an_existing_log() {
         run(&new_env(4), |e| async move {
             // What an interrupted creation left is replaced.
-            create(&e, &LOG).await.unwrap();
+            create(&e, &LOG, &MemoryBudget::root("wal", Limit::Unlimited))
+                .await
+                .unwrap();
             let (opening, _) = three_segments(&e).await;
             opening.close().await;
             let error = failed("create", &path(2))(SysError::AlreadyExists);
-            assert_eq!(create(&e, &LOG).await, Err(error));
+            assert_eq!(
+                create(&e, &LOG, &MemoryBudget::root("wal", Limit::Unlimited)).await,
+                Err(error)
+            );
             assert_eq!(e.disk().list(DIR).await.unwrap().len(), 3);
         });
     }
@@ -934,7 +950,8 @@ mod tests {
     fn every_open_record_is_different() {
         run(&new_env(6), |e| async move {
             let mut nonces = Vec::new();
-            for _ in 0..3 {
+            // The record of the last opening itself is not reported.
+            for _ in 0..4 {
                 let (opening, _) = start(&e, new_log(), new_log().redo).await;
                 let mut replay = opening.replay().unwrap();
                 nonces.clear();
@@ -949,6 +966,39 @@ mod tests {
             nonces.sort();
             nonces.dedup();
             assert_eq!(nonces.len(), 3);
+        });
+    }
+
+    /// What a group has in the segments before is copied, and the budget
+    /// knows it in both reads.
+    #[test]
+    fn copies_of_a_long_group_are_reserved() {
+        run(&new_env(9), |e| async move {
+            let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+            // About 120 KB of it lie in segment 1. The first read has them
+            // twice: as part of the group, and as bytes to write again.
+            let group = vec![vec![5u8; 29_000]; 5];
+            write(&e, &mut opening, &[group]).await.unwrap();
+            opening.close().await;
+
+            let config = config(1 << 30);
+            let budget = config.budget.clone();
+            let keep = new_log().redo;
+            let opened = Opening::start(e, config, new_log(), keep, &mut |_| {}).await;
+            let opening = opened.unwrap();
+            let fixed = SMALL.segment_size() + io_memory(SMALL);
+            assert!(budget.peak() >= fixed + 2 * 110_000, "{}", budget.peak());
+
+            let before = budget.used();
+            let mut replay = opening.replay().unwrap();
+            let mut most = 0;
+            while replay.next().await.unwrap().is_some() {
+                most = most.max(budget.used() - before);
+            }
+            assert!(most >= SMALL.segment_size() + PIECE + 110_000, "{most}");
+            drop(replay);
+            opening.close().await;
+            assert_eq!(budget.used(), 0);
         });
     }
 
@@ -1068,5 +1118,138 @@ mod tests {
             }
         }
         assert!(runs > 1000 && extra > 0);
+    }
+
+    /// Adversarial test (Q6): `Opening::replay` must report the exact same
+    /// complete groups as `Opening::start` (`analysis`), or fail if the
+    /// segment on disk now contains extra chained groups after the opening.
+    #[test]
+    fn s4_second_read_matches_first_read_groups_and_rejects_extra_tail() {
+        run(&new_env(8), |e| async move {
+            let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+            write(&e, &mut opening, &[vec![vec![0xAB; 16]]])
+                .await
+                .unwrap();
+            opening.close().await;
+
+            // Collect every complete group reported by the first read (`analysis`).
+            let mut first: Vec<Vec<(u8, u8, Vec<u8>)>> = Vec::new();
+            let mut cur: Vec<(u8, u8, Vec<u8>)> = Vec::new();
+            let opening = Opening::start(
+                e.clone(),
+                config(1 << 30),
+                new_log(),
+                new_log().redo,
+                &mut |r| {
+                    cur.push((r.header().rm, r.header().kind, r.body().to_vec()));
+                    if r.header().group_end {
+                        first.push(std::mem::take(&mut cur));
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+            // 1. Even on an untouched disk, compare all groups of `replay` vs `analysis`.
+            let mut second_untouched: Vec<Vec<(u8, u8, Vec<u8>)>> = Vec::new();
+            let mut replay = opening.replay().unwrap();
+            while let Some(groups) = replay.next().await.unwrap() {
+                for r in groups.records() {
+                    cur.push((r.header().rm, r.header().kind, r.body().to_vec()));
+                    if r.header().group_end {
+                        second_untouched.push(std::mem::take(&mut cur));
+                    }
+                }
+            }
+            drop(replay);
+
+            // 2. Now place a valid chained user group (`rm = 9`) on disk right at
+            // `opening.durable()` in segment 1 (e.g. post-open disk modification or
+            // 1-in-2^32 CRC collision on leftover tail bytes) and run `replay` again.
+            let tail_at = opening.durable();
+            let (seg_no, offset) = SMALL.locate(tail_at);
+            assert_eq!(seg_no, 1);
+            let prev_crc = opening.buffer.prev_crc().unwrap();
+            let mut extra = Vec::new();
+            let h = RecordHeader {
+                group_end: true,
+                ..HEADER
+            };
+            h.append_to(&[0xCD; 8], &mut extra).unwrap();
+            crate::record::stamp(
+                crate::record::Seed::new(&LOG),
+                &mut extra,
+                tail_at,
+                prev_crc,
+                tail_at,
+            );
+            let mut block = vec![0u8; BLOCK];
+            block[..extra.len()].copy_from_slice(&extra);
+            let file = open_file(&opening.segments, 1).unwrap();
+            let (res, _) = write_all(
+                e.disk(),
+                file,
+                offset as u64,
+                AlignedBuf::from_slice(&block),
+            )
+            .await;
+            res.unwrap();
+
+            let mut second_user_only = Seen::default();
+            let mut replay = opening.replay().unwrap();
+            let mut tail_result = Ok(());
+            while let Some(step) = replay.next().await.transpose() {
+                match step {
+                    Ok(groups) => groups.records().for_each(|r| second_user_only.record(&r)),
+                    Err(err) => {
+                        tail_result = Err(err);
+                        break;
+                    }
+                }
+            }
+            drop(replay);
+            opening.close().await;
+
+            assert!(
+                tail_result.is_err() || second_user_only.0.len() == 1,
+                "replay silently yielded an extra user group past opening.durable(): {:?}",
+                second_user_only.0
+            );
+            assert_eq!(
+                second_untouched, first,
+                "replay yielded groups that the first read (`analysis`) never reported"
+            );
+        });
+    }
+
+    /// Adversarial test (Q11): when a group spans three segments without ending
+    /// in the middle segment, `Replay::next` holds zero bytes in `carried` and
+    /// `S1 + S2` bytes in `scanner.held()`, so it must not double-count `S1`
+    /// via `before + scanner.held()` and spuriously fail with `OutOfMemory`.
+    #[test]
+    fn s4_replay_does_not_double_count_three_segment_group_memory() {
+        run(&new_env(9), |e| async move {
+            let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+            // 10 records of 25 KB = 250 KB in one group: 4 in seg 1, 5 in seg 2, 1 in seg 3.
+            let one_big_group = vec![vec![5u8; 25_000 - RECORD_HEADER]; 10];
+            write(&e, &mut opening, &[one_big_group]).await.unwrap();
+            assert!(opening.segments.keys().max().copied().unwrap() >= 3);
+            opening.close().await;
+
+            let (opening, _) = start(&e, new_log(), new_log().redo).await;
+            // `Opening` holds `io_memory`; `Replay` needs `fixed` (`segment_size + PIECE`)
+            // plus at most one copy of the 250 KB group (`265 KB` headroom).
+            let allow = io_memory(SMALL) + (SMALL.segment_size() + PIECE) + 265_000;
+            opening.config.budget.set_limit(Limit::Bytes(allow));
+
+            let mut replay = opening.replay().unwrap();
+            while let Some(_groups) = replay
+                .next()
+                .await
+                .expect("replay double-counted multi-segment group memory")
+            {}
+            drop(replay);
+            opening.close().await;
+        });
     }
 }

@@ -311,6 +311,11 @@ impl LogBuffer {
         batch.checkpoints
     }
 
+    /// Frees the memory. Nothing can be placed or cut any more.
+    pub(crate) fn release(&mut self) {
+        (self.bytes, self.spare, self.prefix) = (Vec::new(), Vec::new(), 0);
+    }
+
     /// Length of the filler that cutting a batch now would add.
     fn padding(&self) -> usize {
         let offset = self.geometry.locate(self.at).1;
