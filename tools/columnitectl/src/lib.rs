@@ -6,7 +6,8 @@
 //! own parser ([`columnite_base::config::Config`]); `dump-page` decodes one
 //! slot of a page file with the engine's own decoder
 //! ([`columnite_buffer::page`]); `dump-wal` lists the records of a WAL segment
-//! ([`columnite_wal`]). Data directory checks, backups and
+//! ([`columnite_wal`]); `dump-manifest` decodes a copy of the manifest
+//! ([`columnite_storage::manifest`]). Data directory checks, backups and
 //! gem management arrive with the phases that create those formats (see
 //! `docs/design/05-phase-1-decisions.md`, P1-D12). The dump commands read a
 //! stopped database's files and never modify them.
@@ -16,10 +17,12 @@
 
 #![forbid(unsafe_code)]
 
+mod manifest;
 mod wal;
 
 use std::process::ExitCode;
 
+pub use manifest::dump_manifest;
 pub use wal::dump_wal;
 
 use columnite_base::config::Config;
@@ -28,6 +31,7 @@ use columnite_buffer::page::{
     FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, check_reserved,
     slot_offset,
 };
+use columnite_storage::manifest::MANIFEST_SIZE;
 
 /// Text printed by `help`.
 pub const USAGE: &str = "\
@@ -40,6 +44,9 @@ COMMANDS:
     check-config <FILE> [--set KEY=VALUE]...
                      Validate a configuration file and print the effective
                      settings; --set applies overrides as the server would
+    dump-manifest <FILE>
+                     Decode one copy of the manifest (MANIFEST.a or .b) and
+                     say whether it is valid; never modifies the file
     dump-page <FILE> <SLOT> [--cluster-id HEX]
                      Decode one slot of a page file (pages/main.db): the file
                      header for slot 0, otherwise the page header and whether
@@ -67,6 +74,11 @@ pub enum Command {
         path: String,
         /// `KEY=VALUE` overrides, applied in order.
         overrides: Vec<String>,
+    },
+    /// Decode a copy of the manifest.
+    DumpManifest {
+        /// Path of the file.
+        path: String,
     },
     /// Decode one slot of a page file.
     DumpPage {
@@ -183,10 +195,11 @@ where
                 cluster_id,
             })
         }
-        "dump-wal" => match (args.next(), args.next()) {
+        "dump-manifest" | "dump-wal" => match (args.next(), args.next()) {
             (Some(a), _) if a.starts_with('-') => Err(format!("unknown option `{a}`")),
-            (Some(path), None) => Ok(Command::DumpWal { path }),
-            _ => Err("dump-wal needs one FILE".to_owned()),
+            (Some(path), None) if cmd == "dump-wal" => Ok(Command::DumpWal { path }),
+            (Some(path), None) => Ok(Command::DumpManifest { path }),
+            _ => Err(format!("{cmd} needs one FILE")),
         },
         other => Err(format!("unknown command `{other}`")),
     }
@@ -420,6 +433,17 @@ where
                 }
             }
         }
+        // One byte more than a copy, so that a longer file is noticed.
+        Ok(Command::DumpManifest { path }) => match read(&path, Some((0, MANIFEST_SIZE + 1))) {
+            Ok(b) => {
+                let _ = out.write_all(dump_manifest(&b).as_bytes());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                let _ = writeln!(err, "error: cannot read {path}: {e}");
+                ExitCode::from(1)
+            }
+        },
         Ok(Command::DumpWal { path }) => match read(&path, None) {
             Ok(b) => {
                 let _ = dump_wal(&b, out);
@@ -514,6 +538,8 @@ mod tests {
             (&["dump-wal"], "dump-wal needs one FILE"),
             (&["dump-wal", "a", "b"], "dump-wal needs one FILE"),
             (&["dump-wal", "--x"], "unknown option `--x`"),
+            (&["dump-manifest"], "dump-manifest needs one FILE"),
+            (&["dump-manifest", "--x"], "unknown option `--x`"),
         ] {
             let (out, err, code) = exec(args, None);
             assert!(out.is_empty());
@@ -774,6 +800,132 @@ mod dump_tests {
         assert_eq!(run(["dump-page", p, "1"]), ExitCode::SUCCESS);
         assert!(read_file(&dir.join("missing").to_string_lossy(), Some((0, 1))).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dump_manifest_reads_one_byte_more_than_a_copy() {
+        use columnite_storage::manifest::Manifest;
+        use columnite_wal::scan::Anchor;
+        use columnite_wal::segment::{Geometry, LogId};
+        let geometry = Geometry::DEFAULT;
+        let copy = Manifest {
+            log: LogId {
+                cluster_id: ID,
+                timeline: 1,
+                geometry,
+            },
+            sequence: 1,
+            anchor: Anchor::new_log(geometry.segment_start(1).unwrap()),
+        };
+        let args = ["dump-manifest", "data/MANIFEST.a"];
+        let mut file = copy.encode();
+        let (out, _, code) = exec_bytes(&args, &file);
+        assert!(out.ends_with("status: ok\n"), "{out}");
+        assert_eq!(code, ExitCode::SUCCESS);
+        file.resize(1 << 20, 0);
+        let (out, _, _) = exec_bytes(&args, &file);
+        assert_eq!(
+            out,
+            "status: unusable: wrong length: more than 4096 bytes\n"
+        );
+        let missing = |_: &str, _| Err(std::io::ErrorKind::NotFound.into());
+        let mut err = Vec::new();
+        let code = run_with(args, &missing, &mut Vec::new(), &mut err);
+        assert!(err.starts_with(b"error: cannot read data/MANIFEST.a"));
+        assert_eq!(code, ExitCode::from(1));
+    }
+
+    /// Verifies that `dump-manifest` reads at most `MANIFEST_SIZE + 1` bytes
+    /// even on huge files, still refuses a newer format of arbitrary length
+    /// whose bytes `12..32` and `36..` were redefined, and never modifies a
+    /// read-only file on disk.
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "tests of a tool use real files")]
+    fn dump_manifest_bounded_read_future_format_and_readonly() {
+        use columnite_base::crc32c::crc32c;
+        use columnite_storage::manifest::Manifest;
+        use columnite_wal::scan::Anchor;
+        use columnite_wal::segment::{Geometry, LogId};
+        use std::cell::RefCell;
+
+        let geometry = Geometry::new(128 << 10).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let make = |sequence: u64| Manifest {
+            log: LogId {
+                cluster_id: ID,
+                timeline: 1,
+                geometry,
+            },
+            sequence,
+            anchor: Anchor::new_log(start),
+        };
+
+        // 1. Spy on the exact byte range requested for a huge Format 1 file
+        //    and a huge Format 2 file (whose bytes 12..32 and 36.. are non-v1).
+        let mut huge_v1 = make(1).encode();
+        huge_v1.resize(2 << 20, 0xEE);
+
+        let mut huge_v2 = vec![0xCC; 2 << 20];
+        huge_v2[..8].copy_from_slice(b"CLMNMNFT");
+        huge_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        huge_v2[12..32].fill(0x99); // redefined in format 2
+        let hcrc = crc32c(&huge_v2[..32]);
+        huge_v2[32..36].copy_from_slice(&hcrc.to_le_bytes());
+
+        for (blob, expected) in [
+            (
+                &huge_v1[..],
+                "status: unusable: wrong length: more than 4096 bytes\n",
+            ),
+            (
+                &huge_v2[..],
+                "status: refused: manifest format 2 is not supported\n",
+            ),
+            (
+                &huge_v2[..36],
+                "status: refused: manifest format 2 is not supported\n",
+            ),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let read = |_: &str, range: Option<(u64, usize)>| {
+                calls.borrow_mut().push(range);
+                let (off, len) = range.unwrap();
+                let s = usize::try_from(off).unwrap().min(blob.len());
+                Ok(blob[s..(s + len).min(blob.len())].to_vec())
+            };
+            let code = run_with(
+                ["dump-manifest", "dir/MANIFEST.a"],
+                &read,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.is_empty());
+            assert_eq!(calls.into_inner(), vec![Some((0, MANIFEST_SIZE + 1))]);
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+
+        // 2. Read-only (0o444) real file on disk is inspected without modification.
+        let dir = std::env::temp_dir().join(format!("columnitectl-mnft-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MANIFEST.a");
+        let _ = std::fs::remove_file(&path);
+        let bytes = make(1).encode();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms.clone()).unwrap();
+        let code = run(["dump-manifest", path.to_str().unwrap()]);
+        let after = std::fs::read(&path).unwrap();
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            perms.set_readonly(false);
+        }
+        let _ = std::fs::set_permissions(&path, perms);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(after, bytes);
     }
 
     // From the S4 lens B review (Gemini).

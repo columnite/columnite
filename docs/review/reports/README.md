@@ -180,3 +180,16 @@ signed off on 2026-12-12.
 **S4 status:** complete. Both lenses approve; the first review of lens B is by another model family
 (Gemini, `reject`, all findings handled), the follow-ups are by the author's model. The small fixes
 after the follow-ups (`404f6c0`) were checked by tests only. The maintainer signed off on 2026-12-12.
+
+## The manifest format (step 4, second part)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A | `627b247` | `627b247` | yes, but its context showed five commit titles of `main` | yes | 1 (Q4, second half: the upgrade rule did not exist) | `reject` | [Claude lens A](2026-12-12-claude-opus-5.5-manifest-format-lens-a.md) | In `a8ff72d`, after EGM review. F1: the contents decide, not the name of the file. F2: no longer applies. F3: upgrade rule in `manifest.md`. F4: text fixed. Four of the five tests kept; the fifth tested the rule that is gone |
+| 2026-12-12 | Gemini 4 Carbon, high effort, run by the maintainer | Claude Opus 5.5 | B | `627b247` | `627b247` | yes | yes | 1 (Q6, second half: needs the history) | `approve with findings` | [Gemini lens B](2026-12-12-gemini-4-carbon-manifest-format-lens-b.md) | F1: gone with the rule about names (`a8ff72d`). The rest in `06c37ac`. F2: text of format 0 fixed (`a8ff72d`); impossible sizes stay `0A000`, as in the page file, and the specification says so. F3: `encode` asserts. F4, F5: done. Three of the four tests kept, without the parts about names; the fourth repeats one of lens A |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A, follow-up | `627b247..06c37ac` | `627b247` | yes, but its context showed five commit titles of `main` | yes | 0 | `approve with findings` | [Claude lens A, follow-up](2026-12-12-claude-opus-5.5-manifest-format-followup-lens-a.md) | In `1bb3d64` and `1c9920e`. F1: recorded in P1-A18 as open, to be decided with the implementation; the suggested number *n* + 2 has a fault of its own. F2, F3: text. F4: the helpers are killed when a test fails. One of the three tests kept |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | B, follow-up | `627b247..06c37ac` | `627b247` | yes, but its context showed five commit titles of `main` | yes | 0 | `approve with findings` | [Claude lens B, follow-up](2026-12-12-claude-opus-5.5-manifest-format-followup-lens-b.md) | In `1bb3d64` and `1c9920e`. F1: the upgrade rule first makes both copies good. F2, F4, F5: text. F3: rule in P1-A18, its code comes with `Manifests`. The upgrade test kept |
+
+**S4 status:** complete. Both lenses approve; the first review of lens B is by another model family (Gemini),
+the follow-ups are by the author's model. The small fixes after the follow-ups (`1bb3d64`, `1c9920e`) were checked by
+tests only. The maintainer signed off on 2026-12-12.

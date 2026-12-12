@@ -315,10 +315,14 @@ dependencies = [
 name = "columnite-storage"
 version = "0.0.1"
 dependencies = [
+ "columnite-base",
  "columnite-btree",
+ "columnite-buffer",
  "columnite-cold",
  "columnite-hot",
  "columnite-txn",
+ "columnite-wal",
+ "proptest",
 ]
 
 [[package]]
@@ -361,6 +365,7 @@ version = "0.0.1"
 dependencies = [
  "columnite-base",
  "columnite-buffer",
+ "columnite-storage",
  "columnite-wal",
 ]
 
