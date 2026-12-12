@@ -320,6 +320,16 @@ async fn wait_to_be_killed(env: &UringEnv) {
     env.sleep(Duration::from_secs(600)).await;
 }
 
+/// A helper process that does not outlive a test that fails.
+struct Helper(std::process::Child);
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Size of the helper's write.
 const LOCK_WRITE: usize = 4 << 20;
 
@@ -330,19 +340,21 @@ const LOCK_WRITE: usize = 4 << 20;
 /// take until the end of its requests to go away.
 fn kill_while_writing(dir: &std::path::Path) -> std::time::Instant {
     let _ = std::fs::remove_file(dir.join("ready"));
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "uring::tests::lock_child", "--ignored"])
-        .env("COLUMNITE_LOCK_CHILD", dir)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = Helper(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "uring::tests::lock_child", "--ignored"])
+            .env("COLUMNITE_LOCK_CHILD", dir)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     while !dir.join("ready").exists() {
-        assert!(child.try_wait().unwrap().is_none(), "the helper failed");
+        assert!(child.0.try_wait().unwrap().is_none(), "the helper failed");
         std::thread::sleep(Duration::from_millis(1));
     }
     let killed = std::time::Instant::now();
-    child.kill().unwrap();
-    std::thread::spawn(move || child.wait().unwrap());
+    child.0.kill().unwrap();
+    std::thread::spawn(move || child.0.wait().unwrap());
     killed
 }
 
@@ -2350,21 +2362,23 @@ fn the_lock_outlives_a_slow_fsync() {
     let d = TestDir::new();
     std::fs::write(d.0.join("data"), b"").unwrap();
     std::thread::sleep(Duration::from_secs(6));
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "uring::tests::fsync_child", "--ignored"])
-        .env("COLUMNITE_LOCK_CHILD", &d.0)
-        .spawn()
-        .unwrap();
+    let mut child = Helper(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "uring::tests::fsync_child", "--ignored"])
+            .env("COLUMNITE_LOCK_CHILD", &d.0)
+            .spawn()
+            .unwrap(),
+    );
     while !d.0.join("ready").exists() {
-        assert!(child.try_wait().unwrap().is_none(), "the helper failed");
+        assert!(child.0.try_wait().unwrap().is_none(), "the helper failed");
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!d.0.join("synced").exists(), "the fsync was not slow");
     let killed = std::time::Instant::now();
-    child.kill().unwrap();
+    child.0.kill().unwrap();
     // Reaped elsewhere, so that the lock is asked for at once.
     let reaper = std::thread::spawn(move || {
-        child.wait().unwrap();
+        child.0.wait().unwrap();
         killed.elapsed()
     });
     drop(UringRuntime::new(&d.0).unwrap());
@@ -2578,26 +2592,28 @@ fn a_process_killed_among_worker_requests_changes_nothing_later() {
         let probe_file = std::fs::File::open(&d.0).unwrap();
         let probe_fd = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(probe_file));
 
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "uring::tests::lock_iowq_storm_helper",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("COLUMNITE_LOCK_CHILD", &d.0)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut child = Helper(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "uring::tests::lock_iowq_storm_helper",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("COLUMNITE_LOCK_CHILD", &d.0)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut out = std::io::BufReader::new(child.0.stdout.take().unwrap());
         let mut line = String::new();
         while !line.starts_with('R') {
             line.clear();
             assert!(out.read_line(&mut line).unwrap() > 0, "storm helper failed");
         }
 
-        child.kill().unwrap();
-        let reaper = std::thread::spawn(move || child.wait().unwrap());
+        child.0.kill().unwrap();
+        let reaper = std::thread::spawn(move || child.0.wait().unwrap());
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
