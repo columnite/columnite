@@ -893,7 +893,7 @@ is opened:
    fsync of *n* leaves a copy that can be read but may vanish at the next power failure. If the device
    then puts one of the writes below on the wrong file, both copies would be in doubt at once.
 2. **If the other copy is no fallback** (unusable, or also *n*): write *the same bytes* to the other
-   file, fsync it and read it back. A missing file is created under its own name and its name synced,
+   file and fsync it. A missing file is created under its own name and its name synced,
    a wrong length is corrected; while it is incomplete it is merely still unusable.
 3. Write the bytes of *n* again to its own file and fsync it, because the fsync of step 1 proves
    nothing if an earlier one failed.
@@ -1060,7 +1060,7 @@ finish a write after a process was killed, and it must not land after the next p
 #### Interface
 
 ```rust
-// columnite-storage::manifest
+// columnite-storage::manifest (the format) and ::manifests (the two files)
 pub struct Manifest { pub log: LogId, pub sequence: u64, pub anchor: Anchor }
 impl Manifest {
     pub fn encode(&self) -> Vec<u8>;
@@ -1072,7 +1072,7 @@ impl<E: Env> Manifests<E> {
     pub fn log(&self) -> LogId;
     pub fn anchor(&self) -> Anchor;
     pub fn keep(&self) -> Lsn;                               // K
-    pub fn repaired(&self) -> Option<&Repaired>;             // what was wrong with the other copy
+    pub fn repaired(&self) -> Option<(&'static str, &Problem)>; // the other copy: its file, what was wrong
     pub async fn update(&mut self, anchor: Anchor) -> Result<(), ManifestError>;
 }
 pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
