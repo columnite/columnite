@@ -9,8 +9,8 @@ one lens below. The rest of the `unsafe` code in `columnite-sys` was reviewed be
 
 - Design: `docs/design/05-phase-1-decisions.md`, P1-A18, section "The directory lock". The rest of
   P1-A18 (the manifest, creation) is not implemented yet and is not part of this review.
-- New code: `lock` and the steps that use it in `UringRuntime::new` and `create_ring`
-  (`crates/sys/src/uring/mod.rs`); `try_lock` and `unlock` (`uring/fd.rs`); the field `locked` and
+- New code: `lock`, `open_again`, the check of the file system and the steps that use them in `UringRuntime::new` and `create_ring`
+  (`crates/sys/src/uring/mod.rs`); `try_lock` and `unlock` (`uring/fd.rs`); the field `lock` and
   `Drop for Ring` (`uring/ring.rs`); the check in `set_len` (`uring/disk.rs`); the device errors in
   `errno`; `Xoshiro256::from_bytes` (`crates/sys/src/rng.rs`).
 - Relied on: `Ring::drain` and the slots in `uring/ring.rs`, `Drop for UringRuntime`.

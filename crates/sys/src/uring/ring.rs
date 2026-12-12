@@ -220,11 +220,11 @@ pub(crate) struct Ring {
     /// reaps completions and runs wakers inside a destructor); these are
     /// queued by the next poll, blocking wait or drain.
     cancels: Vec<u64>,
-    /// The locked data directory, unlocked once the ring has drained. If it
-    /// cannot drain, the lock stays: the kernel keeps it until the last
-    /// request is done, because the directory is registered in the ring, and
-    /// a leaked slot of a request for a name keeps it until the process ends.
-    locked: Option<Rc<Fd>>,
+    /// The lock of the data directory, a descriptor that nothing else uses.
+    /// It is unlocked once the ring has drained. If the ring cannot drain,
+    /// it is only closed: it is registered in the ring too, so the kernel
+    /// keeps the lock until the last request is done.
+    lock: Option<Fd>,
 }
 
 fn is_busy(e: &std::io::Error) -> bool {
@@ -233,26 +233,28 @@ fn is_busy(e: &std::io::Error) -> bool {
 
 impl Ring {
     /// Wraps an enabled ring.
-    ///
-    /// # Arguments
-    /// * `locked` - the locked data directory, which is registered in the
-    ///   ring.
-    pub(crate) fn new(uring: IoUring, locked: Option<Rc<Fd>>) -> Self {
+    pub(crate) fn new(uring: IoUring) -> Self {
         Self {
             uring,
             slots: Vec::new(),
             free: Vec::new(),
             in_flight: 0,
             cancels: Vec::new(),
-            locked,
+            lock: None,
         }
+    }
+
+    /// Hands the ring the lock it was registered with, to be released when
+    /// the ring has drained.
+    pub(crate) fn keep_lock(&mut self, lock: Fd) {
+        self.lock = Some(lock);
     }
 
     /// Keeps [`Drop`] from unlocking the directory, as if operations were
     /// left.
     #[cfg(test)]
-    pub(crate) fn forget_lock(&mut self) -> Option<Rc<Fd>> {
-        self.locked.take()
+    pub(crate) fn forget_lock(&mut self) -> Option<Fd> {
+        self.lock.take()
     }
 
     /// The ring's descriptor, for tests that break it.
@@ -349,7 +351,7 @@ impl Ring {
             free,
             in_flight,
             cancels: _,
-            locked: _,
+            lock: _,
         } = self;
         let cq = uring.completion();
         if cq.overflow() != 0 {
@@ -681,9 +683,9 @@ impl Drop for Ring {
         // Closing the ring would release the lock as well, but only some time
         // later; a runtime that starts right away would find it taken.
         if self.in_flight == 0
-            && let Some(dir) = self.locked.take()
+            && let Some(lock) = &self.lock
         {
-            let _ = dir.unlock();
+            let _ = lock.unlock();
         }
         if let Some(panic) = first_panic {
             resume_unless_panicking(panic);

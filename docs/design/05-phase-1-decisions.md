@@ -964,13 +964,31 @@ Two processes in one directory destroy it. The lock also has to outlive the proc
 finish a write after a process was killed, and it must not land after the next process has started
 (P1-A17).
 
-- `UringRuntime::new` takes `flock(LOCK_EX | LOCK_NB)` on the **data directory's descriptor**, which
-  it holds open anyway. There is no lock file that could be copied, deleted or left over, and an
-  empty directory stays empty.
-- The descriptor is also **registered in the ring** before the restrictions are registered. `flock`
-  belongs to the open file description, and the ring keeps its registered files until its last
-  request has completed, also when the process is gone. Requests alone do not do this: they hold the
-  file they write to, not the directory.
+- `UringRuntime::new` takes `flock(LOCK_EX | LOCK_NB)` on the **data directory itself**. There is no
+  lock file that could be copied, deleted or left over, and an empty directory stays empty.
+- **The lock has a descriptor of its own,** owned by the ring and never used by a request. It is opened
+  from the first one (`openat(root, ".")`), so that both are the same directory whatever happens to
+  the path; `dup` would share the lock. With a shared descriptor the lock would last until the
+  process ends if the ring fails while a request for a name is in flight, because its slot is leaked
+  then.
+- It is also **registered in the ring** before the restrictions are registered. `flock` belongs to the
+  open file description, and the ring keeps its registered files until its last request has completed,
+  also when the process is gone. Requests alone do not do this: they hold the file they write to, not
+  the directory.
+- **Only file systems known to be local are accepted:** ext2 to ext4, XFS and Btrfs, and for tests and
+  trials tmpfs and overlayfs, where data does not survive a reboot or the container. On NFS, SMB and
+  9p an `flock` of a directory succeeds but only this machine knows of it, so two machines could use
+  one directory. This is checked before the lock, and the error names the path, the type and the way
+  out.
+  - The type is the *name* in the mount table (`/proc/self/mountinfo`, by the mount ID of the
+    descriptor), not the number from `fstatfs`: a 9p client passes on the number of the server's
+    file system, which may be that of ext4.
+  - A new entry needs a local file system on which the tests of the backend have passed. There is no
+    switch to go around the list.
+  - **`wal/` and `pages/` must be real directories on the same mount** as the root. Otherwise a link
+    could put the log on NFS, or a copy of the directory could share its log. The third pull request
+    makes the backend refuse links and other mounts below the root.
+  - The server warns at every start on tmpfs and overlayfs (the step that adds the server's start).
 - **Measured** on Linux 7.0.12 (aarch64, ext4), with a 4 MiB direct write slowed to 1 MB/s and the
   process killed 0.2 s after submitting it, three runs each:
 
@@ -981,17 +999,20 @@ finish a write after a process was killed, and it must not land after the next p
 
   This is one kernel, one file system and one direct write. An `fsync` runs in a worker thread of the
   process: there the killed process itself stayed for 3.96 s, until the `fsync` was done, and the
-  lock with it. For `fallocate` and requests for names the text rests on the kernel's design. The measurement becomes a nightly test that
-  checks the order in every run; cgroup throttling is enough for it, so no special block device is
-  needed.
+  lock with it. For `fallocate` and requests for names the text rests on the kernel's design. The
+  measurement becomes a nightly test that checks the order in every run. Cgroup throttling holds
+  requests back before the device sees them, so a lock released between the device's start and end
+  of a request would not be noticed.
 - **A held lock is tried again** every 50 ms for 10 s before "already in use" is reported: the
   kernel releases a ring some time after the process is gone, and a supervisor restarts at once.
-- **A clean shutdown unlocks explicitly** once every ring has drained. If one has not, the lock stays,
-  and the process has to exit before the directory can be opened again. After the unlock no operation may start through an old handle, also not the
-  `ftruncate` that bypasses the ring on older kernels.
+- **A clean shutdown unlocks explicitly** once every ring has drained. If one has not, its descriptor
+  is only closed, and the kernel releases the lock when the last request of the ring is done. After
+  that no operation may start through an old handle, also not the `ftruncate` that bypasses the ring
+  on older kernels.
 - Several workers need one shared descriptor; the constructor for that comes with them. A child
   process that is forked without `exec` would keep the lock, so there are none.
-- Out of scope: two hosts on one device. A file system that cannot lock a directory (NFS) is refused.
+- Out of scope: two hosts on one block device; an overlay whose upper directory is shared, since
+  overlayfs does not tell what lies under it; an overlay beside direct use of its upper directory.
 - The lock is part of the backend, not of `Disk`: the engine cannot forget it. In the simulator every
   environment has its own disk, and `kill` settles every request, which is what the lock guarantees.
 - `columnitectl dump-*` only reads and takes no lock. `check` (step 11) will take it.
@@ -1053,7 +1074,8 @@ pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
 1. The lock, the device errors and a generator seeded with its full state (the cluster ID would
    otherwise have only 64 random bits): `columnite-sys`.
 2. The format: `encode`, `decode`, `docs/format/manifest.md`, `dump-manifest`, the fuzz target.
-3. `Manifests`, `create`, the new kind of lost write and the scenario. The scenario `wal` then uses the real manifest.
+3. `Manifests`, `create`, no links or mounts below the root, the new kind of lost write and the
+   scenario. The scenario `wal` then uses the real manifest.
 
 The configuration keys for checkpoints move to step 6, their first user.
 
@@ -1066,6 +1088,10 @@ The configuration keys for checkpoints move to step 6, their first user.
 - **One manifest replaced by rename:** one damaged block would lose the database.
 - **A lock file with the process ID:** it goes stale, and the number can be reused.
 - **Locking every file that is written to:** requests for names hold no such file.
+- **A list of file systems that are refused:** it lets the next network file system through. A missing
+  entry in the list of accepted ones is only a clear error.
+- **A lock that NFS honours, or a lease:** the server can give it to another host while the first still
+  has writes in flight.
 - **Creating in a temporary directory that is renamed:** the data directory is often a mount point.
 
 #### Review record
@@ -1080,6 +1106,9 @@ The configuration keys for checkpoints move to step 6, their first user.
 - `egm-codebase-details` and `egm-implementation-readiness`: the length checked after the format;
   directories that cannot be removed when creation starts again; the geometry as a parameter; the
   error table; the floor and the missing tests.
+- After the S4 reviews of the lock, three of them (`egm-design`, `egm-inventive-catalyst`,
+  `egm-zoom-out`) read the two changes it led to, the lock's own descriptor and the list of file
+  systems: the name instead of the number; a shorter list; links and mounts below the root.
 - `egm-design`, second look at the rewritten text: the loss of the last update, the mark that comes
   back, and a simulator that could not have shown a loss found by reading back.
 

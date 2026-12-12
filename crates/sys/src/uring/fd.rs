@@ -34,8 +34,8 @@ impl Fd {
     /// ring it is registered in has finished its last request.
     ///
     /// # Errors
-    /// `EWOULDBLOCK` if another open file holds it; `EBADF` or `ENOLCK`
-    /// where the file system cannot lock this file.
+    /// `EWOULDBLOCK` if another open file holds it. Success does not mean
+    /// that other machines see the lock: see `local_file_system`.
     pub(crate) fn try_lock(&self) -> std::io::Result<()> {
         self.flock(libc::LOCK_EX | libc::LOCK_NB)
     }

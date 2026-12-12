@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::io::Write as _;
+use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -178,27 +179,16 @@ fn lock_wait(wait: Duration) {
     TEST_LOCK_WAIT.with(|w| w.set(Some(wait)));
 }
 
-#[test]
-fn a_file_system_without_directory_locks_is_refused() {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let d = TestDir::new();
-    // Such a descriptor cannot be locked either, with the same error.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH)
-        .open(&d.0)
-        .unwrap();
-    let dir = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(file));
-    let e = lock(&dir, LOCK_WAIT).unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
-}
-
 fn assert_in_use(dir: &std::path::Path) {
     let e = UringRuntime::new(dir).unwrap_err();
     assert_eq!(e.step, "lock data directory");
     assert_eq!(e.source.kind(), std::io::ErrorKind::WouldBlock);
     assert!(!e.io_uring);
-    assert!(e.to_string().contains("already in use"), "{e}");
+    let text = e.to_string();
+    assert!(
+        text.contains("already in use") && text.contains(dir.to_str().unwrap()),
+        "{text}"
+    );
 }
 
 #[test]
@@ -284,12 +274,10 @@ fn a_held_lock_is_waited_for() {
 fn the_ring_holds_the_lock_without_the_descriptor() {
     let d = TestDir::new();
     let file = std::fs::File::open(&d.0).unwrap();
-    let root = Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(file)));
+    let root = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(file));
     lock(&root, Duration::ZERO).unwrap();
-    let (mut ring, _) = create_ring(&root).unwrap();
-    // As if the ring could not drain: nobody unlocks.
-    drop(ring.forget_lock());
-    assert_eq!(Rc::strong_count(&root), 1);
+    let (ring, _) = create_ring(&root).unwrap();
+    // As after `kill -9`: the descriptor is closed and nobody unlocks.
     drop(root);
     lock_wait(Duration::ZERO);
     assert_in_use(&d.0);
@@ -326,7 +314,11 @@ fn lock_child() {
 const LOCK_WRITE: usize = 4 << 20;
 
 /// Starts the helper, waits until its write is submitted and kills it.
-fn kill_while_writing(dir: &std::path::Path) {
+///
+/// # Returns
+/// When it was killed. It is reaped on another thread, because a process can
+/// take until the end of its requests to go away.
+fn kill_while_writing(dir: &std::path::Path) -> std::time::Instant {
     let _ = std::fs::remove_file(dir.join("ready"));
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "uring::tests::lock_child", "--ignored"])
@@ -338,8 +330,10 @@ fn kill_while_writing(dir: &std::path::Path) {
         assert!(child.try_wait().unwrap().is_none(), "the helper failed");
         std::thread::sleep(Duration::from_millis(1));
     }
+    let killed = std::time::Instant::now();
     child.kill().unwrap();
-    child.wait().unwrap();
+    std::thread::spawn(move || child.wait().unwrap());
+    killed
 }
 
 #[test]
@@ -365,20 +359,25 @@ fn the_lock_outlives_a_delayed_write() {
         data.sync_all().unwrap();
         // The device has a budget to make up for after that.
         std::thread::sleep(Duration::from_secs(6));
-        kill_while_writing(&d.0);
-        let killed = std::time::Instant::now();
-        let rt = UringRuntime::new(&d.0).unwrap();
-        let waited = killed.elapsed();
-        let env = rt.env();
-        let missing = rt
-            .block_on(async move {
-                let f = env.disk().open("data").await.unwrap();
-                let buf = AlignedBuf::zeroed(LOCK_WRITE);
-                let (n, buf) = env.disk().read_at(f, 0, buf).await;
-                assert_eq!(n.unwrap(), LOCK_WRITE);
-                buf.iter().position(|&b| b != 0xAB)
-            })
+        // Everything is open before the kill, so that nothing but the read
+        // itself lies between the lock and the look at the contents.
+        let data = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(d.0.join("data"))
             .unwrap();
+        let dir = std::fs::File::open(&d.0).unwrap();
+        let dir = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(dir));
+        let mut buf = AlignedBuf::zeroed(LOCK_WRITE);
+        let killed = kill_while_writing(&d.0);
+        while let Err(e) = dir.try_lock() {
+            assert_eq!(e.raw_os_error(), Some(libc::EWOULDBLOCK));
+            assert!(killed.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let waited = killed.elapsed();
+        data.read_exact_at(&mut buf, 0).unwrap();
+        let missing = buf.iter().position(|&b| b != 0xAB);
         println!("run {run}: waited {waited:?} for the lock, first byte missing: {missing:?}");
         assert_eq!(missing, None, "the lock came before the last byte");
         assert!(waited > Duration::from_secs(1), "the device is not slow");
@@ -654,8 +653,8 @@ fn completed_but_unobserved_opens_are_closed() {
         .unwrap();
     // The runtime shuts down while the finished open is still unobserved.
     drop(rt);
-    // The ring descriptor is gone too; `env` keeps the data directory open.
-    assert_eq!(open_fds(), before - 1, "shutdown closes it");
+    // The ring and the lock are gone too; `env` keeps the directory open.
+    assert_eq!(open_fds(), before - 2, "shutdown closes it");
     assert!(matches!(poll_once(open.as_mut()), Poll::Ready(Err(_))));
 }
 
@@ -2366,4 +2365,294 @@ fn the_lock_outlives_a_slow_fsync() {
         waited > Duration::from_secs(1),
         "free during the fsync: {waited:?}"
     );
+}
+
+/// `flock(-1, LOCK_EX | LOCK_NB)` returns `EBADF`
+/// because `-1` is not an open file descriptor, never because a filesystem
+/// lacks directory locking. `lock()` must not rewrite `EBADF` into
+/// `ErrorKind::Unsupported` ("the file system cannot lock a directory").
+#[test]
+fn ebadf_from_flock_is_not_reported_as_an_unsupported_filesystem() {
+    let invalid = Fd::new(-1);
+    let err = lock(&invalid, Duration::ZERO).unwrap_err();
+    // `-1` is not an owned descriptor; do not run `Fd::drop` (`close(-1)`).
+    std::mem::forget(invalid);
+    assert_eq!(
+        err.raw_os_error(),
+        Some(libc::EBADF),
+        "EBADF from flock was misclassified as {err:?} ({err})"
+    );
+}
+
+/// Passing a named pipe (FIFO) as `data_dir` must
+/// fail immediately at `"open data directory"` with `ENOTDIR` (as `O_DIRECTORY`
+/// guarantees in `do_filp_open`), rather than blocking indefinitely inside
+/// `fifo_open` waiting for a pipe writer before `metadata().is_dir()` runs.
+#[test]
+fn opening_a_fifo_as_data_dir_does_not_block() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let d = TestDir::new();
+    let fifo = d.0.join("not-a-dir.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path owned by this frame.
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo_for_thread = fifo.clone();
+    let opener = std::thread::spawn(move || {
+        let res = UringRuntime::new(&fifo_for_thread)
+            .map(drop)
+            .map_err(|e| (e.step, e.source.raw_os_error()));
+        let _ = tx.send(res);
+    });
+
+    let outcome = rx.recv_timeout(Duration::from_millis(250));
+    if outcome.is_err() {
+        // Unblock `fifo_open(O_RDONLY)` so the helper thread terminates cleanly.
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        let wake_fd = unsafe { libc::open(c_fifo.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        if wake_fd >= 0 {
+            // SAFETY: `wake_fd` is a valid open descriptor returned by `open`.
+            unsafe { libc::close(wake_fd) };
+        }
+        let _ = opener.join();
+        panic!("UringRuntime::new blocked in open(2) on a FIFO instead of failing with ENOTDIR");
+    }
+    opener.join().unwrap();
+    assert_eq!(
+        outcome.unwrap().unwrap_err(),
+        ("open data directory", Some(libc::ENOTDIR))
+    );
+}
+
+/// When the ring fails while a request for a name is in a slot, the slot is
+/// leaked with its descriptor of the directory. The lock must not be: it is
+/// free when the ring is gone, also while a handle is still alive.
+#[test]
+fn a_failed_drain_with_a_path_request_gives_the_lock_back() {
+    let (rt, d) = runtime();
+    let env = rt.env();
+    let mut create = Box::pin(env.disk().create("never-submitted"));
+    assert!(poll_once(create.as_mut()).is_pending());
+    std::mem::forget(create);
+    let kept = break_ring(rt.rt.ring.borrow().as_ref().unwrap());
+    drop(rt);
+    lock_wait(Duration::ZERO);
+    assert_in_use(&d.0);
+    drop(kept);
+    lock_wait(LOCK_WAIT);
+    drop(UringRuntime::new(&d.0).unwrap());
+    drop(env);
+}
+
+/// What Linux calls success on these is a lock that no other machine sees.
+#[test]
+fn only_known_local_file_systems_are_accepted() {
+    for fs in [
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "9p",
+        "ceph",
+        "virtiofs",
+        "fuse.sshfs",
+        "ext",
+        "",
+    ] {
+        let e = local_file_system(fs).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+        assert!(e.to_string().contains(&format!("({fs})")), "{e}");
+    }
+    for fs in ["ext4", "xfs", "btrfs", "tmpfs", "overlay"] {
+        local_file_system(fs).unwrap();
+    }
+    // The check is wired up, and comes before the lock.
+    let e = UringRuntime::new(std::path::Path::new("/proc")).unwrap_err();
+    assert_eq!(e.step, "data directory's file system");
+    assert!(!e.io_uring);
+    let text = e.to_string();
+    assert!(
+        text.contains("/proc: ") && text.contains("(proc)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_mount_table_names_the_file_system() {
+    let fdinfo = "pos:\t0\nflags:\t02200000\nmnt_id:\t36\nino:\t2\n";
+    assert_eq!(mount_id(fdinfo), Some("36"));
+    assert_eq!(mount_id("pos:\t0\n"), None);
+    // With and without optional fields; a 9p mount whose server is on ext4;
+    // a path that looks like the separator.
+    let mounts = "3 1 0:5 / / rw - overlay overlay rw\n\
+                  36 35 98:0 /a /m\\040t rw,noatime master:1 shared:2 - ext4 /dev/sda rw\n\
+                  361 35 0:9 / /- rw - 9p ext4 rw\n\
+                  40 35 0:9 / /broken rw";
+    assert_eq!(mounted_type(mounts, "3"), Some("overlay"));
+    assert_eq!(mounted_type(mounts, "36"), Some("ext4"));
+    assert_eq!(mounted_type(mounts, "361"), Some("9p"));
+    assert_eq!(mounted_type(mounts, "40"), None);
+    assert_eq!(mounted_type(mounts, "4"), None);
+}
+
+/// Helper process: submits concurrent `O_DIRECT` writes alongside `io-wq`
+/// operations (`allocate`, `fsync`, `rename`, `sync_dir`) and signals stdout
+/// immediately so the parent can `SIGKILL` it while worker threads are active.
+#[test]
+#[ignore = "helper process of io-wq sigkill lock test"]
+fn lock_iowq_storm_helper() {
+    let dir = std::env::var_os("COLUMNITE_LOCK_CHILD").unwrap();
+    let rt = UringRuntime::new(std::path::Path::new(&dir)).unwrap();
+    let env = rt.env();
+    rt.block_on(async move {
+        let mut files = Vec::new();
+        for i in 0..8 {
+            let name = format!("seg-{i}.tmp");
+            let f = env.disk().create(&name).await.unwrap();
+            files.push((i, name, f));
+        }
+        for (i, name, f) in files {
+            let e1 = env.clone();
+            env.spawn(async move {
+                let _ = e1.disk().allocate(f, 0, 512 * 1024).await;
+                let mut buf = AlignedBuf::zeroed(512 * 1024);
+                buf.fill(u8::try_from(0xA0 + i).unwrap());
+                let _ = e1.disk().write_at(f, 0, buf).await;
+                let _ = e1.disk().fsync(f).await;
+            });
+            let e2 = env.clone();
+            let dst = format!("seg-{i}.wal");
+            env.spawn(async move {
+                let _ = e2.disk().rename(&name, &dst).await;
+                let _ = e2.disk().sync_dir("").await;
+            });
+        }
+        // Poll every spawned task once and flush all SQEs into the kernel / `io-wq`.
+        yield_now().await;
+        env.rt.ring.borrow_mut().as_mut().unwrap().poll().unwrap();
+        std::io::stdout().write_all(b"R\n").unwrap();
+        std::io::stdout().flush().unwrap();
+        std::future::pending::<()>().await;
+    })
+    .unwrap();
+}
+
+/// Snapshots every regular file's name, size and byte contents in `dir`.
+fn snapshot_dir(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut items = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let bytes = std::fs::read(entry.path()).unwrap();
+        items.push((name, bytes));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+}
+
+/// 1. Kills a child mid-storm of `write_at` + `io-wq` (`allocate`, `fsync`,
+///    `rename`, `sync_dir`) and probes `flock(LOCK_EX | LOCK_NB)` every 100 µs
+///    (500x tighter than `LOCK_RETRY = 50 ms`). The instant `flock` succeeds,
+///    snapshots the entire directory, sleeps 60 ms, and verifies not a single
+///    byte or file name changed after lock acquisition.
+/// 2. Also checks in-process that an active ring with an in-flight `io-wq`
+///    `fsync` keeps the directory locked even after user space drops `root`.
+#[test]
+fn sigkill_during_inflight_iowq_fsync_fallocate_and_rename_settles_before_unlock() {
+    use std::io::BufRead as _;
+
+    // Part A: in-process ring with an unpolled in-flight `io-wq` `fsync` keeps
+    // the lock after `root` fd is closed (fails if `register_files` is omitted).
+    {
+        let d = TestDir::new();
+        let target = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(d.0.join("sync-target"))
+            .unwrap();
+        target.sync_all().unwrap();
+        let target_fd = Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(target)));
+
+        let dir_file = std::fs::File::open(&d.0).unwrap();
+        let root = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(dir_file));
+        lock(&root, Duration::ZERO).unwrap();
+        let (mut ring, _) = create_ring(&root).unwrap();
+        drop(root);
+
+        let entry = io_uring::opcode::Fsync::new(io_uring::types::Fd(target_fd.raw())).build();
+        let sub = Submission {
+            entry,
+            owned: Owned::None,
+            fds: [Some(Rc::clone(&target_fd)), None],
+            on_abandon: Abandon::Free,
+        };
+        // SAFETY: `Fsync` holds no pointers and `sub.fds` keeps `target_fd` open.
+        let _key = unsafe { ring.submit(sub) }.ok().unwrap();
+        ring.poll().unwrap();
+
+        lock_wait(Duration::ZERO);
+        assert_in_use(&d.0);
+        drop((ring, target_fd));
+        lock_wait(LOCK_WAIT);
+        drop(UringRuntime::new(&d.0).unwrap());
+    }
+
+    // Part B: 5 rounds of `SIGKILL` mid-`io-wq` storm + 100 µs `flock` probe.
+    for _ in 0..5 {
+        let d = TestDir::new();
+        let probe_file = std::fs::File::open(&d.0).unwrap();
+        let probe_fd = Fd::new(std::os::fd::IntoRawFd::into_raw_fd(probe_file));
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "uring::tests::lock_iowq_storm_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("COLUMNITE_LOCK_CHILD", &d.0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.starts_with('R') {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "storm helper failed");
+        }
+
+        child.kill().unwrap();
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match probe_fd.try_lock() {
+                Ok(()) => break,
+                Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for killed storm helper lock"
+                    );
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                Err(e) => panic!("unexpected flock error: {e}"),
+            }
+        }
+
+        let at_acquire = snapshot_dir(&d.0);
+        std::thread::sleep(Duration::from_millis(60));
+        let after_settle = snapshot_dir(&d.0);
+        assert_eq!(
+            at_acquire, after_settle,
+            "file bytes or directory names changed AFTER flock became free!"
+        );
+        probe_fd.unlock().unwrap();
+        reaper.join().unwrap();
+    }
 }

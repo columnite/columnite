@@ -42,6 +42,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 use std::future::Future;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::pin::Pin;
@@ -123,6 +124,85 @@ thread_local! {
     static TEST_LOCK_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
+/// Refuses a file system whose directory locks other machines may not see.
+///
+/// Linux locks a directory of NFS, SMB or 9p within this machine only, and
+/// reports success. So this is a list of what is known to be local; anything
+/// else is refused, also the network file system that nobody has thought of.
+/// The list is about the lock, not about durability: tmpfs and a container's
+/// overlay are in it for tests and trials (P1-A18).
+///
+/// # Arguments
+/// * `name` - the name in the kernel's mount table. Not the number that
+///   `statfs(2)` gives: 9p passes on that of the server's own file system.
+///
+/// # Errors
+/// [`std::io::ErrorKind::Unsupported`] if `name` is not in the list.
+fn local_file_system(name: &str) -> std::io::Result<()> {
+    const LOCAL: [&str; 7] = ["ext4", "xfs", "btrfs", "ext3", "ext2", "tmpfs", "overlay"];
+    if LOCAL.contains(&name) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "its file system ({name}) is not known to be local, so another machine could use \
+             the directory at the same time. Use a directory on ext4, xfs or btrfs; with \
+             Docker, a named volume instead of a bind mount"
+        ),
+    ))
+}
+
+/// The name of the file system that `file` is on, from the mount table.
+///
+/// # Errors
+/// [`std::io::ErrorKind::Unsupported`] if `/proc` does not tell; otherwise
+/// the error of reading it.
+fn file_system(file: &Fd) -> std::io::Result<String> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.raw()))?;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let name = mount_id(&info).and_then(|id| mounted_type(&mounts, id));
+    name.map(str::to_owned).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "its mount is not in /proc/self/mountinfo, so its file system is unknown",
+        )
+    })
+}
+
+/// The mount of an open file, from its `/proc/self/fdinfo` entry.
+fn mount_id(fdinfo: &str) -> Option<&str> {
+    let mut lines = fdinfo.lines();
+    lines.find_map(|l| l.strip_prefix("mnt_id:")).map(str::trim)
+}
+
+/// The type of the mount `id`, from `/proc/self/mountinfo`: the first field
+/// behind the one that is a single `-`. Spaces in paths are escaped there.
+fn mounted_type<'a>(mountinfo: &'a str, id: &str) -> Option<&'a str> {
+    let mut lines = mountinfo.lines();
+    let line = lines.find(|l| l.split(' ').next() == Some(id))?;
+    line.split(' ').skip_while(|&field| field != "-").nth(1)
+}
+
+/// Adds the path of the data directory to an error.
+fn name(data_dir: &Path, e: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{}: {e}", data_dir.display()))
+}
+
+/// Opens the directory of `root` a second time, for the lock alone.
+///
+/// # Errors
+/// The error of `openat(2)`.
+fn open_again(root: &Fd) -> std::io::Result<Fd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: the descriptor is open and the path is a C string.
+    let raw = unsafe { libc::openat(root.raw(), c".".as_ptr(), flags) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Fd::new(raw))
+}
+
 /// Locks the data directory for this process and its requests (P1-A18).
 ///
 /// # Arguments
@@ -130,10 +210,8 @@ thread_local! {
 ///
 /// # Errors
 /// [`std::io::ErrorKind::WouldBlock`] if it is still held after `wait`;
-/// [`std::io::ErrorKind::Unsupported`] if the file system cannot lock a
-/// directory (NFS); otherwise the error of `flock(2)`.
+/// otherwise the error of `flock(2)`.
 fn lock(dir: &Fd, wait: Duration) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
     let start = std::time::Instant::now();
     loop {
         let error = match dir.try_lock() {
@@ -143,18 +221,16 @@ fn lock(dir: &Fd, wait: Duration) -> std::io::Result<()> {
         match error.raw_os_error() {
             Some(libc::EWOULDBLOCK) if start.elapsed() < wait => std::thread::sleep(LOCK_RETRY),
             Some(libc::EWOULDBLOCK) => {
-                return Err(Error::new(
-                    ErrorKind::WouldBlock,
-                    "it is already in use, or a process that was killed still has writes in flight",
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "it is already in use, or a process that was killed still has writes in \
+                         flight (waited {} s)",
+                        wait.as_secs()
+                    ),
                 ));
             }
             Some(libc::EINTR) => {}
-            Some(libc::EBADF | libc::EOPNOTSUPP) => {
-                return Err(Error::new(
-                    ErrorKind::Unsupported,
-                    "the file system cannot lock a directory; use a local one",
-                ));
-            }
             _ => return Err(error),
         }
     }
@@ -188,17 +264,16 @@ fn require(ok: bool) -> std::io::Result<()> {
     }
 }
 
-/// Creates the ring disabled, registers the data directory, probes and
+/// Creates the ring disabled, registers the lock of the data directory, probes and
 /// restricts the ring, enables it, and makes one round trip through the
 /// kernel.
 ///
-/// The directory is registered only for its lock: the kernel keeps the
-/// registered files of a ring until the last request has completed, also if
+/// The lock is registered because the kernel keeps the registered files of a ring until the last request has completed, also if
 /// the process was killed. A request itself holds only the file it uses.
 ///
 /// # Returns
 /// The ring and whether `ftruncate` can go through it.
-fn create_ring(root: &Rc<Fd>) -> std::result::Result<(Ring, bool), SetupError> {
+fn create_ring(lock: &Fd) -> std::result::Result<(Ring, bool), SetupError> {
     let uring = step(
         "io_uring_setup",
         true,
@@ -218,7 +293,7 @@ fn create_ring(root: &Rc<Fd>) -> std::result::Result<(Ring, bool), SetupError> {
     step(
         "register data directory",
         true,
-        submitter.register_files(&[root.raw()]),
+        submitter.register_files(&[lock.raw()]),
     )?;
     let mut probe = register::Probe::new();
     step("probe", true, submitter.register_probe(&mut probe))?;
@@ -237,7 +312,7 @@ fn create_ring(root: &Rc<Fd>) -> std::result::Result<(Ring, bool), SetupError> {
         submitter.register_restrictions(&mut restrictions),
     )?;
     step("enable ring", true, submitter.register_enable_rings())?;
-    let mut ring = Ring::new(uring, Some(Rc::clone(root)));
+    let mut ring = Ring::new(uring);
     step("io_uring_enter", true, ring.round_trip())?;
     Ok((ring, ftruncate))
 }
@@ -536,11 +611,12 @@ impl UringRuntime {
     /// last write that was in flight. A lock that is held is waited for, for
     /// up to ten seconds, which blocks the thread.
     ///
-    /// The lock is kept until the process ends in these cases, all of them
-    /// errors: the ring failed so that its requests could not be waited for
-    /// (the process must then exit before the directory is opened again);
-    /// the runtime was dropped by a [`Waker`], which must not touch the
-    /// runtime; a child was forked without `exec`.
+    /// Two mistakes keep the lock until the process ends: dropping the
+    /// runtime from a [`Waker`], which must not touch the runtime, and
+    /// forking a child without `exec`.
+    ///
+    /// The directory must be on a local file system that is known to this
+    /// function. On others two machines could use it at the same time.
     ///
     /// Every user who may open the directory can lock it and so keep the
     /// server from starting. Its mode should be 0700.
@@ -552,20 +628,33 @@ impl UringRuntime {
         let dir = step(
             "open data directory",
             false,
-            std::fs::File::open(data_dir).and_then(|f| {
-                if f.metadata()?.is_dir() {
-                    Ok(f)
-                } else {
-                    Err(std::io::Error::from_raw_os_error(libc::ENOTDIR))
-                }
-            }),
+            // `O_DIRECTORY`: opening a pipe would wait for its writer.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(data_dir),
         )?;
         let root = Rc::new(Fd::new(std::os::fd::IntoRawFd::into_raw_fd(dir)));
         #[cfg(test)]
         let wait = TEST_LOCK_WAIT.with(Cell::get).unwrap_or(LOCK_WAIT);
         #[cfg(not(test))]
         let wait = LOCK_WAIT;
-        step("lock data directory", false, lock(&root, wait))?;
+        // Before the lock, which may take its time to fail.
+        step(
+            "data directory's file system",
+            false,
+            file_system(&root)
+                .and_then(|fs| local_file_system(&fs))
+                .map_err(|e| name(data_dir, &e)),
+        )?;
+        // Not `root`, which requests for names hold: if the ring failed, a
+        // leaked one would keep the lock until the process ends.
+        let dir_lock = step("open data directory again", false, open_again(&root))?;
+        step(
+            "lock data directory",
+            false,
+            lock(&dir_lock, wait).map_err(|e| name(data_dir, &e)),
+        )?;
         // The whole state, not one word of it: the cluster ID is drawn from
         // this generator.
         let mut seed = [0u8; 32];
@@ -580,11 +669,12 @@ impl UringRuntime {
                 Err(std::io::Error::last_os_error())
             },
         )?;
-        let (ring, ring_ftruncate) = create_ring(&root).inspect_err(|_| {
+        let (mut ring, ring_ftruncate) = create_ring(&dir_lock).inspect_err(|_| {
             // No request has used the directory yet, and the kernel would
             // release the lock of the closed ring only some time later.
-            let _ = root.unlock();
+            let _ = dir_lock.unlock();
         })?;
+        ring.keep_lock(dir_lock);
         Ok(Self {
             rt: Rc::new(Runtime {
                 ring: RefCell::new(Some(ring)),
