@@ -135,7 +135,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
 - **Lost-write detection is deferred** (P1-A7). The expected-LSN field is reserved. The
   direction for the later design (I 3): record the LSNs of pages flushed since the last
   checkpoint into the mapping at checkpoint time, after the data fsync, writing mapping pages
-  copy-on-write so the manifest switches the root; Phase 6 branching reuses the same
+  copy-on-write so the checkpoint record switches the root; Phase 6 branching reuses the same
   mechanism.
 
 ## P1-D4. Write-ahead log
@@ -228,6 +228,8 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   background. `fsync` is used everywhere; the `Disk` trait has no `fdatasync` (C 1).
 
 ## P1-D5. Manifest
+
+*Replaced by P1-A18.*
 
 - **`MANIFEST.a` and `MANIFEST.b`, 4 KiB each:** magic, format version, cluster ID (128-bit,
   random at creation), sequence number, page and segment size, WAL timeline, checkpoint record LSN,
@@ -372,7 +374,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   | WAL | torn tail | tolerated: unacknowledged records dropped |
   | WAL | bit rot or lost write before a later durable record | detected (`XX001`) |
   | WAL | lost write of the last durable batch | out of scope (an invariant, P1-D4) |
-  | manifest | torn or lost write of one copy | tolerated: the other copy |
+  | manifest | torn or lost write, read error or bit rot of one copy | tolerated: the other copy (P1-A18). Out of scope: a lost write that reads hide until the power fails, followed by a torn one |
   | any | fsync or write error | engine stops; recovery on restart |
   | any | disk full | writes refused; reads continue |
 
@@ -432,7 +434,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
 | P1-A11 | 7 overflow pages | Values over 2 KiB are an error | Phase 2 |
 | P1-A12 | 1 read-ahead; Phase 0 `uring` hand-offs (wake queue, `statx` alignment, restriction policy, `MSG_RING`, `openat2`, `TCP_NODELAY`) | Deferred | Phase 3 (workers, scans) |
 | P1-A13 | (new, S4 review of the page format) a sealed page of another database, or of another slot holding the same logical page (copy-on-write branches), passed verification | The page checksum is seeded with the cluster ID and the slot (`docs/format/page.md`, Checksum). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`) chose this over a header tag (no bytes free) and over an opener check alone (misses a single foreign page). Recorded for later steps: the opener requires the cluster IDs of the manifest, the WAL segments and slot 0 to agree, and refuses a never-written slot 0 when a manifest exists (step 4); full page images are resealed at write-back, never copied verbatim (steps 3, 6); WAL record CRCs seeded with cluster ID and timeline is an open question (step 3); "restore as an independent database" mints a new ID and verifies, then reseals, every page (Phase 4); `check` diagnoses a failed checksum by its seed fingerprint (step 11) | Step 2 (done); the rest as listed |
-| P1-A14 | (new, S4 lens B review of the page format) the wrong-slot guarantee of P1-A13 was false above 2^32: slots *s* and *s* XOR `0x105EC76F1` give every page the same checksum, and slots were 48 to 64 bits wide | Page slots are 1 to 2^32 − 1, as the type `columnite_base::id::Slot` (64 TiB per file, four times what the mapping addresses). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`) chose this over a guarantee with an exception that every caller must know: no 32-bit checksum can tell more than 2^32 slots apart. Also from that review: only the magic, the format and the header CRC of slot 0 are frozen across formats; a new page type raises the file format; `PageError` is not an `SqlError`, so the reader must add file, slot and page ID. For later steps: the mapping root slot in the manifest and the checkpoint record decodes through `Slot` (steps 4, 6); the reader's error type, with a test of its message (step 5); slot exhaustion as `53100` (step 7) | Step 2 (done); the rest as listed |
+| P1-A14 | (new, S4 lens B review of the page format) the wrong-slot guarantee of P1-A13 was false above 2^32: slots *s* and *s* XOR `0x105EC76F1` give every page the same checksum, and slots were 48 to 64 bits wide | Page slots are 1 to 2^32 − 1, as the type `columnite_base::id::Slot` (64 TiB per file, four times what the mapping addresses). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`) chose this over a guarantee with an exception that every caller must know: no 32-bit checksum can tell more than 2^32 slots apart. Also from that review: only the magic, the format and the header CRC of slot 0 are frozen across formats; a new page type raises the file format; `PageError` is not an `SqlError`, so the reader must add file, slot and page ID. For later steps: the mapping root slot in the checkpoint record decodes through `Slot` (step 6; no longer in the manifest, P1-A18); the reader's error type, with a test of its message (step 5); slot exhaustion as `53100` (step 7) | Step 2 (done); the rest as listed |
 
 ### P1-A15. The write-ahead log, reviewed before implementation
 
@@ -795,6 +797,324 @@ additions, the reader's accessor, `WalError`, `buffer` and `credit` (S4); **3b-3
 - Commit latency while a segment is zeroed. Reusing old segments instead needs its own analysis of
   stale records first.
 
+### P1-A18. The manifest, creation and the directory lock (step 4)
+
+Reviewed by five EGM reviewers (end of this section). Replaces P1-D5.
+
+The manifest says which database this is and where its log has to be read from. Everything else
+about a database is found through it. The symbols are those of `wal.md`: *R* is the redo LSN, *M*
+the end of the checkpoint record and *C* its CRC; the three together are an *anchor*. *K* is the
+position below which log segments may be removed. Copy *n* is the one with sequence *n*.
+
+#### Format
+
+`MANIFEST.a` and `MANIFEST.b`, 4 KiB each, little-endian:
+
+| Offset | Size | Field | Value |
+| --- | --- | --- | --- |
+| 0 | 8 | magic | ASCII `CLMNMNFT` |
+| 8 | 4 | format | 1 |
+| 12 | 4 | page size | 16384 |
+| 16 | 16 | cluster ID | random at creation |
+| 32 | 4 | header checksum | CRC32C of bytes 0..32 |
+| 36 | 4 | checkpoint CRC | *C* |
+| 40 | 8 | sequence | 1 at creation; odd in `.a`, even in `.b` |
+| 48 | 8 | segment size | 64 MiB in real databases, smaller in the simulator |
+| 56 | 8 | timeline | 1 |
+| 64 | 8 | redo LSN | *R* |
+| 72 | 8 | checkpoint end | *M* |
+| 80 | 4012 | — | zero |
+| 4092 | 4 | checksum | CRC32C of bytes 0..4092 |
+
+- Bytes 0..12 and 32..36 keep their place and meaning in every later format of the manifest, so any
+  release can tell a newer manifest from a damaged one.
+- **The parity of the sequence names the file.** The next update always goes to the file with the
+  older or unusable copy, and a copy that was put under the other name is refused.
+- **Dropped from P1-D5:** mapping root, next logical page ID, high-water mark and the checkpoint
+  record's own LSN. The checkpoint record holds the first three, and recovery always reads it,
+  because the log reaches at least *M*. Two homes for a value need a rule for when they differ.
+  Step 6 takes them from the record that ends at *M* and applies later changes in log order. *R* =
+  *M* means that there is no checkpoint record yet: no mapping root, next page ID 1, high-water
+  mark one slot.
+
+#### Choosing a copy
+
+The first 4 KiB are read and checked in this order: magic, header checksum, format, file length,
+checksum, the other fields. The format comes before the length, since a newer format may have
+another one. The result is one of three:
+
+- **Valid.**
+- **Unusable:** the file does not exist, the device cannot read it, or the magic, a checksum or the
+  length is wrong. A torn, lost or interrupted update leaves this. "Cannot read" means `EIO`,
+  `ENODATA`, `EILSEQ` and `EREMOTEIO`, which the backend reports as `SysError::Io`; every other
+  error (`EACCES`, `EMFILE`) ends the opening and says nothing about the copy.
+- **Refused:** the header checksum is right but the format is unknown, or all checksums are right but the
+  page size, segment size, parity, timeline, sequence, padding or anchor is impossible. No crash
+  leaves this, so opening fails whatever the other copy says. An older release must not fall back and overwrite a newer one's
+  manifest.
+
+Two valid copies must agree in cluster ID, segment size and timeline, and the newer one must not
+have the lower *R*; otherwise opening is refused. The newer one is used. **The older one counts as
+unusable if its sequence is not *n* − 1, or if the segment that holds its *R* does not exist.** The
+device has then lost an update, and the log that the older copy needs is gone. The first condition
+alone is not enough: the loss of the *last* update leaves consecutive numbers.
+
+A read that fails is tried once more. Otherwise one transient error on the newer copy would replace
+it with the older anchor for good.
+
+A copy that is not valid is reported to the caller with its reason, who logs it, before it is
+overwritten.
+
+#### Both copies are made good at every opening
+
+The rule behind everything else: **a copy may be overwritten, and log segments may be removed, only
+when the other copy is durable and has all its log.** After choosing copy *n*, and before the log
+is opened:
+
+- **The other copy is valid** (*n* − 1): write the bytes of *n* again and fsync them. A process
+  that was killed between the write and the fsync of *n* leaves a copy that can be read but may vanish
+  at the next power failure; overwriting *n* − 1 after that could leave nothing. An fsync alone
+  proves nothing after a failed one. If the rewrite is torn, *n* − 1 is still there.
+- **The other copy is unusable:** fsync *n*, do not rewrite it, and write *n* + 1 *with the same
+  anchor* to the other file. A missing file is created under its own name and its name synced, a
+  wrong length is corrected; while it is incomplete it is merely still unusable.
+
+So `open` returns with two durable copies, and *K* is the lower *R* of the two. The draft repaired
+at the first checkpoint instead and set *K* = *R* at once. One transient read error, a kill and a
+power failure then lost everything: the segments of the copy that could not be read were removed,
+and the copy came back.
+
+What the repair wrote is read back once. If the repair fails, opening fails and names the file, so
+that the operator can move one away that cannot be written; a missing file is then created on other
+blocks. A disk without 4 KiB for a missing file is `53100`.
+
+#### Update
+
+`update(anchor)` writes *n* + 1 to the other file and fsyncs it. Segments below the new *K* are
+removed after that.
+
+- **First it reads copy *n* back.** If that is not what was written, the device has lost the write,
+  and *n* is written again and read again before *n* − 1 is touched; if it is still wrong, the update
+  fails. Otherwise one lost write and, a checkpoint
+  later, an ordinary torn one would leave *n* − 1, whose log is gone. This costs one 4 KiB read per
+  checkpoint. A device that goes on answering from its cache until the power fails is not found out;
+  that case is out of scope (P1-D12).
+- Neither *R* nor *M* may go down. This is checked before any I/O.
+- `update` never creates a file and needs no space, so a checkpoint can free a full disk (P1-A17).
+- After an error, or if the future was dropped, no further update is accepted, and the caller stops
+  the log. The next opening decides by what is on disk.
+
+#### Creation
+
+P1-D5 recognised an interrupted creation by its temporary files. That is not safe: `wal::create`
+removes segment 1, and a small database that lost its manifests looks the same. Creation therefore
+starts with a mark and ends by consuming it:
+
+1. Create `MANIFEST.new`, empty, and sync the root.
+2. Create `wal/` and `pages/` and sync the root. Create segment 1 (`wal::create`) and
+   `pages/main.db`, 16 KiB, with its file header; fsync it and sync `pages/`.
+3. Write sequence 1 with the anchor of a new log to `MANIFEST.new`, fsync, **rename it to
+   `MANIFEST.a`**, sync the root. This is the commit, one atomic step, after which the mark does not
+   exist any more.
+4. Make both copies good, as at every opening. If this fails, the error says that the database
+   exists; the next opening finishes the work.
+
+| Found in the directory | `open` | `create` |
+| --- | --- | --- |
+| nothing (`lost+found` is ignored) | no database, `55000` | creates |
+| `MANIFEST.new`, no manifest | interrupted creation, `55000` | starts again |
+| `MANIFEST.a` or `.b` | opens | refuses, `55000` |
+| `MANIFEST.new` and a manifest | refuses, `XX001` | refuses |
+| `wal/` or `pages/` only | the manifests are lost, `XX001` | refuses |
+| anything else | no database, `55000` | refuses: not empty |
+
+- **Opening never creates,** and creation never opens. An empty directory may be a file system that
+  was not mounted. The server's and the embedded API's way to ask for creation come with them.
+- **Starting again** syncs the root first, so that the mark it found is durable. Then it lists all
+  three directories and refuses, before it changes anything, if there is something that steps 1 to 3
+  do not make. It keeps the mark and the directories, replaces the files, and goes on with step 2.
+  The mark is never removed, only renamed.
+- **It also refuses, with `XX001`, if `wal/` has a segment other than 1, or segment 1 has a non-zero
+  byte in the 4 KiB after its header.** Every opening writes a record there, so this is a database
+  that was used. If the device lost the rename of step 3, the mark comes back after a power failure
+  beside a full database.
+- The data directory itself is made by the operator, mode 0700: who may open it can also lock it. The
+  server refuses another mode when it starts (the step that adds the server's start).
+
+#### Opening a database
+
+1. Take the lock (the backend, before any I/O).
+2. Classify the directory; sync the root and `pages/`. A process killed between the rename and its
+   sync leaves a database that would vanish at the next power failure, with everything committed in
+   between. (`wal/` is synced by its own opening.)
+3. Read both manifest copies and choose.
+4. Check slot 0 of `main.db` (duty of P1-A13): a missing, short, never-written or damaged one is
+   `XX001`, and so is another cluster ID. Nothing has been written up to here.
+5. Make both copies good.
+6. `wal::Opening::start` with the anchor and *K*. If it finds the log corrupt, opening is refused.
+   There is no second attempt with the older copy: it needs a longer part of the same log.
+7. Recovery (step 6 of the order of work), which also combines these calls.
+
+`Manifests::open` does steps 2 to 5. Duty for step 6: the rule about fsync after a failed one
+applies to `main.db` too. Redo must not trust a page that only looks current.
+
+#### The directory lock
+
+Two processes in one directory destroy it. The lock also has to outlive the process: the kernel can
+finish a write after a process was killed, and it must not land after the next process has started
+(P1-A17).
+
+- `UringRuntime::new` takes `flock(LOCK_EX | LOCK_NB)` on the **data directory itself**. There is no
+  lock file that could be copied, deleted or left over, and an empty directory stays empty.
+- **The lock has a descriptor of its own,** owned by the ring and never used by a request. It is opened
+  from the first one (`openat(root, ".")`), so that both are the same directory whatever happens to
+  the path; `dup` would share the lock. With a shared descriptor the lock would last until the
+  process ends if the ring fails while a request for a name is in flight, because its slot is leaked
+  then.
+- It is also **registered in the ring** before the restrictions are registered. `flock` belongs to the
+  open file description, and the ring keeps its registered files until its last request has completed,
+  also when the process is gone. Requests alone do not do this: they hold the file they write to, not
+  the directory.
+- **Only file systems known to be local are accepted:** ext4, XFS and Btrfs, and for tests and trials
+  tmpfs and overlayfs, where data does not survive a reboot or the container. ext2 and ext3 are
+  local but have no `fallocate`, which the log needs. tmpfs probably takes `O_DIRECT` only from Linux
+  6.6 on; before that the first file cannot be opened. On NFS, SMB and
+  9p an `flock` of a directory succeeds but only this machine knows of it, so two machines could use
+  one directory. This is checked before the lock, and the error names the path, the type and the way
+  out.
+  - The type is the *name* in the mount table (`/proc/self/mountinfo`, by the mount ID of the
+    descriptor), not the number from `fstatfs`: a 9p client passes on the number of the server's
+    file system, which may be that of ext4. So `/proc` must be mounted, and in a `chroot` the
+    directory or the new root must be a mount of its own, or the table does not show it.
+  - A new entry needs a local file system on which the tests of the backend have passed. There is no
+    switch to go around the list.
+  - **`wal/` and `pages/` must be real directories on the same mount** as the root. Otherwise a link
+    could put the log on NFS, or a copy of the directory could share its log. The third pull request
+    makes the backend refuse links and other mounts below the root.
+  - The server warns at every start on tmpfs and overlayfs (the step that adds the server's start).
+- **Measured** on Linux 7.0.12 (aarch64, ext4), with a 4 MiB direct write slowed to 1 MB/s and the
+  process killed 0.2 s after submitting it, three runs each:
+
+  | Directory registered | Process gone | Lock free | Last byte on disk | Lock after the last byte |
+  | --- | --- | --- | --- | --- |
+  | yes | ≤ 1 ms | 3.85 to 3.90 s | 3.82 to 3.87 s | 30, 29 and 22 ms |
+  | no | ≤ 1 ms | ≤ 1 ms | 3.81 to 3.82 s | 3.8 s too early |
+
+  This is one kernel, one file system and one direct write. An `fsync` runs in a worker thread of the
+  process: there the killed process itself stayed for 3.96 s, until the `fsync` was done, and the
+  lock with it. For `fallocate` and requests for names the text rests on the kernel's design. The
+  measurement becomes a nightly test that checks the order in every run. Cgroup throttling holds
+  requests back before the device sees them, so a lock released between the device's start and end
+  of a request would not be noticed.
+- **A held lock is tried again** every 50 ms for 10 s before "already in use" is reported: the
+  kernel releases a ring some time after the process is gone, and a supervisor restarts at once.
+- **A clean shutdown unlocks explicitly** once every ring has drained. If one has not, its descriptor
+  is only closed, and the kernel releases the lock when the last request of the ring is done. After
+  that no operation may start through an old handle, also not the `ftruncate` that bypasses the ring
+  on older kernels.
+- Several workers need one shared descriptor; the constructor for that comes with them. A child
+  process that is forked without `exec` would keep the lock, so there are none.
+- Out of scope: two hosts on one block device; an overlay whose upper directory is shared, since
+  overlayfs does not tell what lies under it; an overlay beside direct use of its upper directory.
+- The lock is part of the backend, not of `Disk`: the engine cannot forget it. In the simulator every
+  environment has its own disk, and `kill` settles every request, which is what the lock guarantees.
+- `columnitectl dump-*` only reads and takes no lock. `check` (step 11) will take it.
+
+#### Interface
+
+```rust
+// columnite-storage::manifest
+pub struct Manifest { pub log: LogId, pub sequence: u64, pub anchor: Anchor }
+impl Manifest {
+    pub fn encode(&self) -> Vec<u8>;
+    pub fn decode(file: &[u8]) -> Result<Self, CopyError>;   // any valid segment size; no parity
+}
+
+impl<E: Env> Manifests<E> {
+    pub async fn open(env: E, geometry: Geometry) -> Result<Self, ManifestError>;
+    pub fn log(&self) -> LogId;
+    pub fn anchor(&self) -> Anchor;
+    pub fn keep(&self) -> Lsn;                               // K
+    pub fn repaired(&self) -> Option<&CopyError>;            // the copy that was not valid, and why
+    pub async fn update(&mut self, anchor: Anchor) -> Result<(), ManifestError>;
+}
+pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
+    -> Result<(), CreateError>;
+```
+
+- SQLSTATEs beyond the table above: no valid copy `XX001`, or `58030` if one could not be read; a
+  newer format, or another page or segment size `0A000`; format 0 and all other refusals `XX001`;
+  disk full `53100`. I/O errors name the operation, the file and the cause.
+- `Anchor::check(geometry)` is taken out of `LogScanner::new` and used by both. The loops for whole
+  blocks in `wal::files` move to `columnite-sys`, where the manifest and `main.db` use them too.
+- `decode` is pure and shared with the new `columnitectl dump-manifest` and a fuzz target.
+
+#### Verification
+
+- Format: every flipped bit is noticed, every refusal has a test, `decode` never panics.
+- **Scenario `manifest`:** creations, openings and updates, ended by a crash, a kill or an error at
+  any I/O, with torn and lost writes, read errors and rot in one copy. The model holds the last
+  acknowledged anchor and a *floor*, raised to *K* when segments may be removed. Opening must give
+  the last acknowledged anchor or a later one that was begun, and **no copy that is chosen may have
+  its *R* below the floor**. A creation that returned must be found; one that did not must be found
+  or be repeatable. What is allowed is judged by the bytes on disk before each opening.
+- The simulator gets a second kind of lost write, where reads return the old contents at once.
+  Today's kind is visible until the power fails, so reading back would find nothing. For that kind
+  the oracle excuses exactly one case: update *n* lost, then *n* + 1 torn.
+- Directed tests: each row of the directory table; a database without manifests is never created
+  over and its log stays as it was; a full disk; a newer format with another length; a lost update
+  followed by a torn one; the sequence of events that broke the draft.
+- Deliberate bugs, each to be noticed a minimum number of times: no rewrite at opening, *K* = *R*
+  before the repair, no sync of the root, no reading back, the floor raised before the fsync, the
+  newest copy overwritten, no mark, the mark removed first.
+- The lock: a second runtime; release after a clean end and after `kill -9`, with an immediate
+  restart, in a loop; refusal while only the ring is left, which fails if the registration is
+  forgotten. Nightly: the measurement above.
+- S4: the manifest is a persistent format, the lock is `unsafe` code in `columnite-sys`.
+
+#### Pull requests
+
+1. The lock, the device errors and a generator seeded with its full state (the cluster ID would
+   otherwise have only 64 random bits): `columnite-sys`.
+2. The format: `encode`, `decode`, `docs/format/manifest.md`, `dump-manifest`, the fuzz target.
+3. `Manifests`, `create`, no links or mounts below the root, the new kind of lost write and the
+   scenario. The scenario `wal` then uses the real manifest.
+
+The configuration keys for checkpoints move to step 6, their first user.
+
+#### Rejected
+
+- **A third copy, or removing segments one generation later,** against a lost write: about one more
+  checkpoint interval of log on disk. Reading back does it with 4 KiB.
+- **Every update by a new file and a rename:** it needs space at the moment when a checkpoint has to
+  free some.
+- **One manifest replaced by rename:** one damaged block would lose the database.
+- **A lock file with the process ID:** it goes stale, and the number can be reused.
+- **Locking every file that is written to:** requests for names hold no such file.
+- **A list of file systems that are refused:** it lets the next network file system through. A missing
+  entry in the list of accepted ones is only a clear error.
+- **A lock that NFS honours, or a lease:** the server can give it to another host while the first still
+  has writes in flight.
+- **Creating in a temporary directory that is renamed:** the data directory is often a mount point.
+
+#### Review record
+
+- `egm-design`: the loss described under "Both copies are made good"; a lost update followed by a
+  torn one; the errors of a bad sector; the missing checks of slot 0; restarts refused by the
+  process's own ring.
+- `egm-inventive-catalyst`: repair at opening instead of at the first update, which removed a state
+  and two special cases; non-consecutive sequences.
+- `egm-zoom-out`: missing copies without a temporary name; configuration to step 6; the kernel's
+  behaviour measured before the design relies on it; three pull requests.
+- `egm-codebase-details` and `egm-implementation-readiness`: the length checked after the format;
+  directories that cannot be removed when creation starts again; the geometry as a parameter; the
+  error table; the floor and the missing tests.
+- After the S4 reviews of the lock, three of them (`egm-design`, `egm-inventive-catalyst`,
+  `egm-zoom-out`) read the two changes it led to, the lock's own descriptor and the list of file
+  systems: the name instead of the number; a shorter list; links and mounts below the root.
+- `egm-design`, second look at the rewritten text: the loss of the last update, the mark that comes
+  back, and a simulator that could not have shown a loss found by reading back.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its
@@ -808,7 +1128,8 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
 3. **WAL** (P1-A15): a. the format and its reader: segments, records, atomic groups, chained CRCs,
    the corruption look-ahead; `dump-wal`; `docs/format/wal.md`. b. the writer, in three pull
    requests (P1-A17): group commit, credit, segment creation, opening; the simulator's process kill.
-4. **Manifest and creation;** `docs/format/manifest.md`; config keys for checkpoints.
+4. **Manifest, creation and the directory lock** (P1-A18), in three pull requests;
+   `docs/format/manifest.md`.
 5. **Buffer manager** (`unsafe`, S4): `Sync` core, latches, closure API, I/O part.
 6. **Recovery and checkpoints** over a test resource manager (fixed-slot key-value pages),
    checked against the model with crashes at every I/O and the faults of step 1.

@@ -143,6 +143,24 @@ jobs:
           name: fuzz-artifacts
           path: testing/fuzz/artifacts
 
+  # P1-A18: the kernel keeps the lock of a killed process until its last
+  # write is done. Both architectures, since their kernels may differ.
+  lock:
+    name: lock (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86-64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: uname -r && sh docker/lock-test.sh
+
   advisories:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -176,7 +194,7 @@ jobs:
 
   report:
     if: failure() && github.event_name == 'schedule'
-    needs: [simulation, miri, loom, fuzz, advisories, bench]
+    needs: [simulation, miri, loom, fuzz, lock, advisories, bench]
     runs-on: ubuntu-24.04
     permissions:
       issues: write

@@ -27,6 +27,37 @@ impl Fd {
         self.0
     }
 
+    /// Takes the exclusive lock of the open file, without waiting.
+    ///
+    /// The lock belongs to the open file description: it lasts until
+    /// [`Fd::unlock`], or until every descriptor of it is closed and every
+    /// ring it is registered in has finished its last request.
+    ///
+    /// # Errors
+    /// `EWOULDBLOCK` if another open file holds it. Success does not mean
+    /// that other machines see the lock: see `local_file_system`.
+    pub(crate) fn try_lock(&self) -> std::io::Result<()> {
+        self.flock(libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    /// Releases the lock at once, whatever else refers to the open file.
+    /// Only for a ring that has drained: no request may still be running.
+    ///
+    /// # Errors
+    /// The error of `flock(2)`.
+    pub(crate) fn unlock(&self) -> std::io::Result<()> {
+        self.flock(libc::LOCK_UN)
+    }
+
+    fn flock(&self, operation: i32) -> std::io::Result<()> {
+        // SAFETY: plain system call on a descriptor this value owns.
+        if unsafe { libc::flock(self.0, operation) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     /// Closes the descriptor and reports the result.
     ///
     /// # Errors

@@ -220,6 +220,11 @@ pub(crate) struct Ring {
     /// reaps completions and runs wakers inside a destructor); these are
     /// queued by the next poll, blocking wait or drain.
     cancels: Vec<u64>,
+    /// The lock of the data directory, a descriptor that nothing else uses.
+    /// It is unlocked once the ring has drained. If the ring cannot drain,
+    /// it is only closed: it is registered in the ring too, so the kernel
+    /// keeps the lock until the last request is done.
+    lock: Option<Fd>,
 }
 
 fn is_busy(e: &std::io::Error) -> bool {
@@ -235,7 +240,27 @@ impl Ring {
             free: Vec::new(),
             in_flight: 0,
             cancels: Vec::new(),
+            lock: None,
         }
+    }
+
+    /// Hands the ring the lock it was registered with, to be released when
+    /// the ring has drained.
+    pub(crate) fn keep_lock(&mut self, lock: Fd) {
+        self.lock = Some(lock);
+    }
+
+    /// Keeps [`Drop`] from unlocking the directory, as if operations were
+    /// left.
+    #[cfg(test)]
+    pub(crate) fn forget_lock(&mut self) -> Option<Fd> {
+        self.lock.take()
+    }
+
+    /// The ring's descriptor, for tests that break it.
+    #[cfg(test)]
+    pub(crate) fn uring_fd(&self) -> i32 {
+        std::os::fd::AsRawFd::as_raw_fd(&self.uring)
     }
 
     /// Number of operations submitted and not yet completed.
@@ -326,6 +351,7 @@ impl Ring {
             free,
             in_flight,
             cancels: _,
+            lock: _,
         } = self;
         let cq = uring.completion();
         if cq.overflow() != 0 {
@@ -631,8 +657,8 @@ fn release(slot: &mut Slot, free: &mut Vec<u32>, index: u32, res: i32) {
 }
 
 impl Drop for Ring {
-    /// Cancels and drains every in-flight operation, then lets the fields
-    /// drop.
+    /// Cancels and drains every in-flight operation, unlocks the data
+    /// directory if none is left, then lets the fields drop.
     ///
     /// The drain runs user code: stored wakers and the destructors of
     /// abandoned values. If one panics, the drain is resumed until it
@@ -653,6 +679,13 @@ impl Drop for Ring {
                 // outside any `catch_unwind`: leak it instead.
                 std::mem::forget(panic);
             }
+        }
+        // Closing the ring would release the lock as well, but only some time
+        // later; a runtime that starts right away would find it taken.
+        if self.in_flight == 0
+            && let Some(lock) = &self.lock
+        {
+            let _ = lock.unlock();
         }
         if let Some(panic) = first_panic {
             resume_unless_panicking(panic);

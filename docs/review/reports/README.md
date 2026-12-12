@@ -167,3 +167,16 @@ signed off on 2026-12-12.
       downgraded only with a refuting test or trace.
 - [ ] Every unsure answer about memory or descriptors is resolved by a test or a trace.
 - [ ] Disagreements between the two reports are settled by cross-examination (ADR 0015, item 7).
+
+## `unsafe`: the lock of the data directory (step 4, first part)
+
+| Date | Reviewer: model and version, or human | Author model | Lens | Reviewed commit | Prompt commit | Fresh session | Tests run | Unsure answers | Verdict | Report | Findings handled |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A | `604bf89` | `604bf89` | yes | yes, but its first command showed five commit titles | 2 (Q4, Q8, both of lens B) | `approve with findings` | [Claude lens A](2026-12-12-claude-opus-5.5-directory-lock-lens-a.md) | In `9e77c38`. F1, F2: the cases in which the lock lasts until the process ends are documented. F3: test kept. F4: test kept; that `new` passes all random bytes on has no test. F5: mode 0700 documented, to be enforced when the server starts. F6: contents checked first, polling every millisecond in tests. F7: tested, `ENOLCK` is reported as it is; the message still does not name the directory |
+| 2026-12-12 | Gemini 4 Carbon, high effort, run by the maintainer | Claude Opus 5.5 | B | `604bf89` | `604bf89` | yes | yes | 0 | `reject` | [Gemini lens B](2026-12-12-gemini-4-carbon-directory-lock-lens-b.md) | In `11abe70`, after EGM review. F1: the lock has its own descriptor. F2: only known local file systems are accepted, by name; errors of `flock` are passed on as they are. F3: the clock starts before the kill, the lock is polled every 100 µs and everything is open before; that throttling acts before the device is stated in the note. F4: `O_DIRECTORY`. Four tests kept, the rest repeats kept tests of lens A |
+| 2026-12-12 | Claude Opus 5.5 (agent) | Claude Opus 5.5 | A, follow-up | `604bf89..11abe70` | `11abe70` | yes | yes | 0 | `approve with findings` | [follow-up lens A](2026-12-12-claude-opus-5.5-directory-lock-followup-lens-a.md) | In `404f6c0`. F1: a foreign mount whose path is not UTF-8 no longer stops the start. F2: errors name the file in `/proc`. F3: the comment of the test says what it checks, the part that repeated another test is gone. F4: tighter bound. F5: done. Two tests kept. Saw five commit subjects before reading rule 1 |
+| 2026-12-12 | Claude Opus 5.5 (agent) | Claude Opus 5.5 | B, follow-up | `604bf89..11abe70` | `11abe70` | yes | yes | 0 | `approve with findings` | [follow-up lens B](2026-12-12-claude-opus-5.5-directory-lock-followup-lens-b.md) | In `404f6c0`. F1: ext2 and ext3 are refused. F2: the lock is compared with the end of the process. F3: as lens A, F1. F4: the message and the note name the way out of a `chroot`. F5: as lens A, F2. F6: in the note, not verified. Saw five commit subjects before reading rule 1 |
+
+**S4 status:** complete. Both lenses approve; the first review of lens B is by another model family
+(Gemini, `reject`, all findings handled), the follow-ups are by the author's model. The small fixes
+after the follow-ups (`404f6c0`) were checked by tests only. The maintainer signed off on 2026-12-12.
