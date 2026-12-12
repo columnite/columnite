@@ -233,8 +233,9 @@ impl<'a> Record<'a> {
     }
 
     /// Like [`Record::decode`], but only if the record's durable claim is
-    /// above `end` and it keeps the format's rules. The checksum comes last,
-    /// so positions that hold no such record rarely cost one.
+    /// above `end`. The claim is tested first, so positions that hold no
+    /// such record rarely cost a checksum. A record that breaks a rule of
+    /// the format counts: its checksum shows that it was written.
     pub(crate) fn decode_claiming_above(
         seed: Seed,
         bytes: &'a [u8],
@@ -245,8 +246,7 @@ impl<'a> Record<'a> {
             bytes: framed(bytes)?,
             start,
         };
-        // Most data that resembles a record breaks a rule, too.
-        (r.durable_claim() > end && r.check().is_ok()).then_some(())?;
+        (r.durable_claim() > end).then_some(())?;
         Self::decode(seed, bytes, start)
     }
 
@@ -355,13 +355,14 @@ impl<'a> Record<'a> {
         if bits & flags::TXN != 0 && h.txn.is_none() {
             return Err(RuleError::NoRoomForTxn);
         }
+        if h.space != 0 {
+            return Err(RuleError::UnknownSpace(h.space));
+        }
         if h.rm != RM_LOG {
             return Ok(());
         }
         match h.kind {
-            KIND_FILLER if bits == 0 && h.space == 0 && self.body().iter().all(|&b| b == 0) => {
-                Ok(())
-            }
+            KIND_FILLER if bits == 0 && self.body().iter().all(|&b| b == 0) => Ok(()),
             KIND_FILLER => Err(RuleError::BadFiller),
             KIND_OPEN if h == RecordHeader::OPEN && self.body().len() == 8 => Ok(()),
             KIND_OPEN => Err(RuleError::BadOpen),
@@ -390,7 +391,9 @@ pub enum RuleError {
     UnknownFlags(u16),
     /// The transaction flag on a record too short for the fields.
     NoRoomForTxn,
-    /// A filler with flags, a space or a body other than zeros.
+    /// A page space other than 0, which this format does not have.
+    UnknownSpace(u32),
+    /// A filler with flags or a body other than zeros.
     BadFiller,
     /// An open record with other fields or a body other than a nonce.
     BadOpen,
@@ -407,6 +410,7 @@ impl fmt::Display for RuleError {
         match self {
             Self::UnknownFlags(b) => write!(f, "unknown record flags {b:#06x}"),
             Self::NoRoomForTxn => f.write_str("record too short for its transaction fields"),
+            Self::UnknownSpace(space) => write!(f, "unknown page space {space}"),
             Self::BadFiller => f.write_str("malformed filler record"),
             Self::BadOpen => f.write_str("malformed open record"),
             Self::UnknownLogKind(k) => write!(f, "unknown log record kind {k}"),
@@ -475,7 +479,7 @@ mod tests {
 
         let d = Record::decode(Seed::new(&LOG), &r, Lsn::new(4096)).unwrap();
         assert_eq!(d.header(), h);
-        assert_eq!(d.check(), Ok(()));
+        assert_eq!(d.check(), Err(RuleError::UnknownSpace(0x0102_0304)));
         assert_eq!(d.body(), b"abc\0\0\0\0\0");
         assert_eq!((d.start().get(), d.end().get()), (4096, 4144));
         assert_eq!(d.prev_crc(), 0xA1B2_C3D4);
@@ -606,11 +610,11 @@ mod tests {
         };
         for (got, want) in [
             (edit(&filler, 18, 1), RuleError::BadFiller),
-            (edit(&filler, 20, 1), RuleError::BadFiller),
+            (edit(&filler, 20, 1), RuleError::UnknownSpace(1)),
             (edit(&filler, 39, 1), RuleError::BadFiller),
             (edit(&filler, 17, 2), RuleError::UnknownLogKind(2)),
             (edit(&open, 18, 0), RuleError::BadOpen),
-            (edit(&open, 20, 1), RuleError::BadOpen),
+            (edit(&open, 20, 1), RuleError::UnknownSpace(1)),
             (edit(&plain, 18, 8), RuleError::UnknownFlags(8)),
             (edit(&plain, 19, 1), RuleError::UnknownFlags(0x101)),
             (edit(&plain, 18, 2), RuleError::NoRoomForTxn),
@@ -668,7 +672,8 @@ mod tests {
             prop_assert_eq!(Some(r.len()), h.record_len(body.len()));
             let d = Record::decode(Seed::new(&LOG), &r, Lsn::new(at * 8)).unwrap();
             prop_assert_eq!(d.header(), h);
-            prop_assert_eq!(d.check(), Ok(()));
+            let rule = if space == 0 { Ok(()) } else { Err(RuleError::UnknownSpace(space)) };
+            prop_assert_eq!(d.check(), rule);
             prop_assert_eq!(&d.body()[..body.len()], &body[..]);
             prop_assert!(d.body()[body.len()..].iter().all(|&b| b == 0));
         }

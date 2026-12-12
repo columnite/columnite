@@ -22,6 +22,13 @@ pub const FIRST_SEGMENT: u64 = 1;
 /// The header's checksum covers the bytes before this offset.
 const CRC_AT: usize = 56;
 
+/// Fewer bytes than this at a segment's end stay unused: the length of an
+/// open record. Log data can therefore always continue with an open record,
+/// whose nonce makes what follows it differ from anything an earlier run left
+/// there. With less room a filler would have to come first, and that would be
+/// the same bytes every time.
+const MIN_ROOM: u64 = RECORD_HEADER as u64 + 8;
+
 /// Size of the segment files, and with it the mapping between LSNs and
 /// positions in them.
 ///
@@ -33,8 +40,9 @@ const CRC_AT: usize = 56;
 /// let g = Geometry::DEFAULT;
 /// let start = g.segment_start(1).unwrap();
 /// assert_eq!(g.locate(start), (1, 4096));
-/// // 16 bytes before a segment's end no record fits: the next segment.
-/// let gap = Lsn::new(g.segment_start(2).unwrap().get() - 16);
+/// // The last 24 bytes of a segment are never used: the next segment.
+/// // (Likewise the last 16 or 8.)
+/// let gap = Lsn::new(g.segment_start(2).unwrap().get() - 24);
 /// assert_eq!(g.normalize(gap), g.segment_start(2).unwrap());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,9 +86,13 @@ impl Geometry {
     /// LSN of the first record of a segment.
     ///
     /// # Returns
-    /// `None` if the segment would end beyond the largest LSN.
+    /// `None` for segment 0, which does not exist, and if the segment would
+    /// end beyond the largest LSN.
     #[must_use]
     pub const fn segment_start(self, number: u64) -> Option<Lsn> {
+        if number < FIRST_SEGMENT {
+            return None;
+        }
         match number.checked_mul(self.data_len()) {
             Some(start) if start.checked_add(self.data_len()).is_some() => Some(Lsn::new(start)),
             _ => None,
@@ -98,13 +110,13 @@ impl Geometry {
         )
     }
 
-    /// The normal form of a position: where fewer bytes are left in the
-    /// segment than a record header needs, the start of the next segment.
+    /// The normal form of a position: where fewer than 32 bytes are left in
+    /// the segment, the start of the next segment.
     /// Every position that is stored or compared must be normal.
     #[must_use]
     pub const fn normalize(self, lsn: Lsn) -> Lsn {
         let left = self.data_len() - lsn.get() % self.data_len();
-        if left < RECORD_HEADER as u64 {
+        if left < MIN_ROOM {
             Lsn::new(lsn.get().saturating_add(left))
         } else {
             lsn
@@ -125,7 +137,7 @@ pub fn file_name(number: u64) -> String {
 #[must_use]
 pub fn parse_file_name(name: &str) -> Option<u64> {
     let number = u64::from_str_radix(name.strip_suffix(".wal")?, 16).ok()?;
-    (file_name(number) == name).then_some(number)
+    (number >= FIRST_SEGMENT && file_name(number) == name).then_some(number)
 }
 
 /// What all segments of one log have in common.
@@ -371,14 +383,20 @@ mod tests {
     #[test]
     fn positions() {
         let data = (128 << 10) - 4096;
-        assert_eq!(SMALL.segment_start(0), Some(Lsn::ZERO));
+        assert_eq!(SMALL.segment_start(0), None);
+        assert_eq!(parse_file_name(&file_name(0)), None);
         assert_eq!(SMALL.segment_start(2), Some(Lsn::new(2 * data)));
         assert_eq!(SMALL.segment_start(u64::MAX / data), None);
         assert!(SMALL.segment_start(u64::MAX / data - 1).is_some());
         assert_eq!(SMALL.segment_start(u64::MAX), None);
         assert_eq!(SMALL.locate(Lsn::new(2 * data + 40)), (2, 4136));
         assert_eq!(SMALL.locate(Lsn::new(2 * data - 8)), (1, (128 << 10) - 8));
-        for (left, normal) in [(8, 2 * data), (16, 2 * data), (24, 2 * data - 24)] {
+        for (left, normal) in [
+            (8, 2 * data),
+            (16, 2 * data),
+            (24, 2 * data),
+            (32, 2 * data - 32),
+        ] {
             assert_eq!(
                 SMALL.normalize(Lsn::new(2 * data - left)),
                 Lsn::new(normal),

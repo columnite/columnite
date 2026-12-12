@@ -54,7 +54,7 @@ fuzz_target!(|data: &[u8]| {
             end,
             crc,
         };
-        let mut s = LogScanner::new(log, anchor);
+        let mut s = LogScanner::new(log, anchor)?;
         s.segment(1, &file, &mut |r| assert!(r.check().is_ok()))?;
         s.finish()
     };

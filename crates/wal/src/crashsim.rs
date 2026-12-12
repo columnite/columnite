@@ -4,7 +4,10 @@
 //! model written from `docs/format/wal.md` alone, not from this crate or from
 //! `testlog`. Runs of batches end in a power loss, a process kill or a failed
 //! fsync that loses any 512-byte sectors; every opening must find a prefix of
-//! what was written that contains everything acknowledged.
+//! what was written that contains everything acknowledged. In between, one
+//! block that was acknowledged as written gets its old contents back, as if the
+//! device had lost the write: the reader must report it, except in the last
+//! batch after the checkpoint record.
 
 #![allow(clippy::cast_possible_truncation, clippy::many_single_char_names)]
 
@@ -43,7 +46,12 @@ struct Sim {
     /// End and checksum of the checkpoint record.
     minimum: u64,
     crc: u32,
-    ends_at_24: u32,
+    ends_at_32: u32,
+    /// Blocks that the last successful fsync changed: file, block, old bytes.
+    changed: Vec<(usize, usize, Vec<u8>)>,
+    /// The same of the last completed batch.
+    before: Vec<(usize, usize, Vec<u8>)>,
+    probes: u32,
 }
 const SEG: u64 = 128 << 10;
 impl Sim {
@@ -61,7 +69,10 @@ impl Sim {
             redo: DATA,
             minimum: DATA,
             crc: 0,
-            ends_at_24: 0,
+            ends_at_32: 0,
+            changed: vec![],
+            before: vec![],
+            probes: 0,
         };
         s.segment(1);
         s
@@ -87,7 +98,7 @@ impl Sim {
         DATA - self.at % DATA
     }
     fn normal(&mut self) {
-        if self.left() < 24 {
+        if self.left() < 32 {
             self.at += self.left();
         }
     }
@@ -153,6 +164,15 @@ impl Sim {
         let some = fate == 0 || fate == 2; // power loss, failed fsync
         let odds = 1 + self.rng.below(8);
         let dirty: Vec<_> = std::mem::take(&mut self.dirty).into_iter().collect();
+        self.changed.clear();
+        let mut blocks: Vec<_> = dirty.iter().map(|(f, s)| (*f, s / 8)).collect();
+        blocks.dedup();
+        for (f, b) in blocks {
+            let r = b * 4096..b * 4096 + 4096;
+            if self.disk[f][r.clone()] != self.cache[f][r.clone()] {
+                self.changed.push((f, b, self.disk[f][r].to_vec()));
+            }
+        }
         // Lose random sectors, all after a cut, or one segment's.
         let how = self.rng.below(3);
         let cut = self.rng.below(dirty.len() as u64 + 1);
@@ -179,15 +199,16 @@ impl Sim {
         let mut first = (0, 0);
         for g in 0..=self.rng.below(4) {
             self.normal();
-            // With 24 bytes left, begin a group with an empty record.
-            let at_24 = self.left() == 24;
-            let n = 1 + u64::from(at_24) + self.rng.below(4);
+            // With 32 bytes left, the least there can be, begin a group with
+            // an empty record, so that the log can end there.
+            let at_32 = self.left() == 32;
+            let n = 1 + u64::from(at_32) + self.rng.below(4);
             for k in 0..n {
                 self.normal();
                 let left = self.left();
-                let want = [0, 8, 16, 24, 24, 24, 32][self.rng.below(7) as usize];
+                let want = [0, 8, 16, 24, 32, 32, 32][self.rng.below(7) as usize];
                 let size = match self.rng.below(4) {
-                    _ if at_24 && k == 0 => 0,
+                    _ if at_32 && k == 0 => 0,
                     0 => 0,
                     1 if left >= 24 + want && left - want <= 32768 => left - want - 24,
                     1 | 2 => self.rng.below(32_700),
@@ -214,9 +235,68 @@ impl Sim {
             self.written.drain(..mark.1);
             self.acked -= mark.1;
         }
+        self.probes();
         true
     }
+    /// A lost write of one block, found after everything was acknowledged.
+    fn probe(&mut self, f: usize, b: usize, old: &[u8], what: &str) {
+        self.probes += 1;
+        let at = (f as u64 + 1) * DATA + b as u64 * 4096 - 4096;
+        let new = self.cache[f][b * 4096..b * 4096 + 4096].to_vec();
+        self.cache[f][b * 4096..b * 4096 + 4096].copy_from_slice(old);
+        let anchor = Anchor {
+            redo: Lsn::new(self.redo),
+            end: Lsn::new(self.minimum),
+            crc: self.crc,
+        };
+        let mut s = LogScanner::new(LOG, anchor).unwrap();
+        let mut got = Ok(());
+        for n in s.next_segment()..=self.cache.len() as u64 {
+            got = s.segment(n, &self.cache[n as usize - 1], &mut |_| {});
+            if got.is_err() {
+                break;
+            }
+        }
+        if got.is_ok() {
+            let end = s.finish();
+            assert!(
+                end.is_err(),
+                "{what}: lost block at {at} not detected: {end:?}, log to {}, anchor {anchor:?}",
+                self.at
+            );
+        }
+        self.cache[f][b * 4096..b * 4096 + 4096].copy_from_slice(&new);
+    }
+    fn probes(&mut self) {
+        let now = std::mem::take(&mut self.changed);
+        let before = std::mem::replace(&mut self.before, now);
+        let lsn = |f: usize, b: usize| (f as u64 + 1) * DATA + b as u64 * 4096 - 4096;
+        for (list, what) in [
+            (before, "previous batch"),
+            (self.before.clone(), "checkpoint"),
+        ] {
+            let list: Vec<_> = list
+                .into_iter()
+                .filter(|(f, b, old)| {
+                    let at = lsn(*f, *b);
+                    // Only bytes below M count in the checkpoint's own batch.
+                    let n = if what == "checkpoint" {
+                        self.minimum.saturating_sub(at).min(4096)
+                    } else {
+                        4096
+                    };
+                    at >= self.redo
+                        && old[..n as usize] != self.cache[*f][b * 4096..b * 4096 + n as usize]
+                })
+                .collect();
+            if !list.is_empty() {
+                let (f, b, old) = list[self.rng.below(list.len() as u64) as usize].clone();
+                self.probe(f, b, &old, what);
+            }
+        }
+    }
     fn open(&mut self) -> bool {
+        self.before.clear();
         let mut s = LogScanner::new(
             LOG,
             Anchor {
@@ -224,7 +304,8 @@ impl Sim {
                 end: Lsn::new(self.minimum),
                 crc: self.crc,
             },
-        );
+        )
+        .unwrap();
         let mut got = vec![];
         for n in s.next_segment()..=self.cache.len() as u64 {
             s.segment(n, &self.cache[n as usize - 1], &mut |r| {
@@ -234,19 +315,11 @@ impl Sim {
         }
         let end = s.finish().expect("healthy log");
         assert!(got.len() >= self.acked, "acknowledged records lost");
-        // The open record of an earlier opening may chain after the filler
-        // of the same 24 bytes: only the nonce differs.
-        let same = |(a, b): (&Vec<u8>, &Vec<u8>)| {
-            a == b || a[16..20] == [0, 1, 1, 0] && b[16..20] == a[16..20]
-        };
-        assert!(
-            got.iter().zip(&self.written).all(same) && got.len() <= self.written.len(),
-            "not a prefix"
-        );
+        assert!(self.written.starts_with(&got), "not a prefix");
         assert!(got.last().is_none_or(|r| r[18] & 1 == 1), "half a group");
         assert!(end.durable <= end.end);
         self.written = got;
-        self.ends_at_24 += u32::from(DATA - end.end.get() % DATA == 24);
+        self.ends_at_32 += u32::from(DATA - end.end.get() % DATA == 32);
         // Step 6.
         let mut p = end.durable.get() / 512 * 512;
         while p < end.end.get() {
@@ -268,21 +341,35 @@ impl Sim {
         }
         self.durable = self.at;
         self.acked = self.written.len();
+        self.before = std::mem::take(&mut self.changed);
         true
     }
 }
 
-#[test]
-fn many_crashes_in_sequence() {
-    let mut at24 = 0;
-    for seed in 0..1000 {
+fn many_crashes(seeds: u64) {
+    let (mut at32, mut probes) = (0, 0);
+    for seed in 0..seeds {
         let mut s = Sim::new(seed);
         for _ in 0..12 {
             if s.open() {
                 while s.batch() {}
             }
         }
-        at24 += s.ends_at_24;
+        at32 += s.ends_at_32;
+        probes += s.probes;
     }
-    assert!(at24 > 0, "no log ended 24 bytes before a segment's end");
+    println!("{at32} ends with 32 bytes left, {probes} lost writes");
+    assert!(at32 > 0, "no log ended 32 bytes before a segment's end");
+    assert!(probes > 0);
+}
+
+#[test]
+fn many_crashes_in_sequence() {
+    many_crashes(500);
+}
+
+#[test]
+#[ignore = "takes minutes; run it with --release after a change to the format"]
+fn a_great_many_crashes_in_sequence() {
+    many_crashes(100_000);
 }

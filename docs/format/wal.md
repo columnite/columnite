@@ -7,7 +7,7 @@ little-endian; checksums are CRC32C (see the [README](README.md)).
 ## Files
 
 `wal/<segment number, 16 lower-case hex digits>.wal`, each exactly *S* bytes. *S* is 64 MiB in
-every database; it is a parameter of the code (a multiple of 4 KiB, at least 128 KiB) so that the
+every database; it is a parameter of the code (a multiple of 4 KiB, 128 KiB to 1 GiB) so that the
 simulator can run millions of crashes, and it is stored in every segment header. Segment numbers
 start at 1 and have no gaps.
 
@@ -26,11 +26,12 @@ An LSN is a position in the log's data: LSN = segment number × (*S* − 4096) +
 The end of one segment's data is the start of the next one's. LSN 0 is never a position, because
 segment 0 does not exist; it means "none". Records start at multiples of 8.
 
-**Normal positions.** A record header needs 24 bytes. When 8 or 16 bytes are left in a segment,
+**Normal positions.** When fewer than 32 bytes (8, 16 or 24) are left in a segment,
 they stay unused (written as zero, ignored by readers), and that position *is* the start of the next segment. Every position
 that is stored or compared (record starts, durable LSN, redo LSN, end of log) is in this normal
 form. Without the rule, a batch that ends 16 bytes before a segment's end would have two ends,
-and recovery could take a healthy log for a corrupt one.
+and recovery could take a healthy log for a corrupt one. The limit is 32 bytes, not the 24 of a
+record header, so that an open record fits at every position (see Opening).
 
 ## Segment header (bytes 0..4096)
 
@@ -68,7 +69,8 @@ other failure is corruption.
 | 17 | 1 | `kind` | operation |
 | 18 | 2 | `flags` | bit 0 ends an atomic group; bit 1 transaction fields follow; bit 2 contains page images; others zero |
 | 20 | 4 | `space` | page space, 0 |
-| 24 | 16 | `txn`, `prev` | only with flag bit 1 (Phase 2) |
+| 24 | 8 | `txn` | transaction ID; only with flag bit 1 |
+| 32 | 8 | `prev` | start LSN of the transaction's previous record, 0 if none; only with flag bit 1 |
 | 24 or 40 | — | body | defined by `rm` and `kind`, zero-padded to a multiple of 8 |
 
 A record's **durable claim** is its start LSN − 8 × `durable_back`: the writer knew that everything
@@ -81,15 +83,21 @@ user data inside a torn record cannot easily be made to look like a record. It i
 authentication: someone who knows the cluster ID can compute it. The timeline is constant within
 a segment, so there is one seed per segment.
 
+A record with a valid checksum that breaks a rule of this table is corruption, not the end of the
+log: an unknown flag, a `space` other than 0, flag bit 1 with `len` below 40. No release that
+writes format 1 sets flag bit 1. A release that begins to use it, a new flag, another `space` or a
+new kind of `rm` 0 raises the format number, so that older releases refuse the log instead of
+replaying it without understanding it.
+
 Records of the log itself (`rm` 0):
 
 | `kind` | Name | Body |
 | --- | --- | --- |
 | 0 | filler | zeros; belongs to no group, has no flags |
-| 1 | open | 8-byte random nonce; a group of its own (flag bit 0). Written each time the log is opened for writing, the first time at creation |
+| 1 | open | 8-byte random nonce, so `len` is 32; a group of its own: `flags` is 1. Written each time the log is opened for writing, the first time at creation |
 
 A record never crosses the end of a segment. If it does not fit, the rest of the segment is one
-filler (or nothing, if fewer than 24 bytes are left). A group may continue in the
+filler (or nothing, if fewer than 32 bytes are left). A group may continue in the
 next segment, so a filler can stand inside a group there.
 
 ### Test vector
@@ -124,8 +132,10 @@ sequenceDiagram
 - A group is appended whole, so a batch always ends at the end of a group.
 - Batches are written one at a time: batch N+1 starts only after batch N is durable. So every
   record of batch N+1 claims the end of batch N.
-- Each batch is padded to a 4 KiB boundary with a filler, or to the boundary after it when fewer
-  than 24 bytes are left before the first. Durable bytes are therefore never written again,
+- Each batch is padded to a 4 KiB boundary with a filler, or, when fewer
+  than 24 bytes are left before it, to the boundary after it. Near a segment's end the rule of
+  normal positions comes first: with fewer than 32 bytes left nothing is written, because the
+  batch already ends at the start of the next segment. Durable bytes are therefore never written again,
   except as described under Opening.
 - After an error from `write_at` or `fsync` nothing more is written or acknowledged.
 
@@ -141,7 +151,8 @@ Input, from one copy of the manifest, never mixed between copies:
 Also *K*, the redo LSN of the older manifest copy: segments wholly below *K* are no longer needed
 and may be removed, those between *K* and *R* are kept and not read. A new database has *R* = *M* =
 *K* = the start of segment 1 and *C* = 0, and its first opening writes the first open record. In
-every other manifest *R* < *M*; anything else is a corrupt manifest.
+every other manifest *R* < *M*, both are multiples of 8 and at or above the start of segment 1, and
+*R* is the start of a group; anything else is a corrupt manifest.
 
 1. Remove `.tmp` files and sync `wal/`. The sync is needed even if there were none: a process that
    died between a rename and its sync leaves a name that could still disappear.
@@ -167,18 +178,18 @@ every other manifest *R* < *M*; anything else is a corrupt manifest.
    not enough: if the previous process stopped because its fsync failed, the kernel may report
    the next one as successful although the data never reached the disk.
 7. Append an open record at *E*, starting from the 4 KiB block that holds *E*, whose bytes before
-   *E* are written back as they were read. Every record of this batch claims *E*. With 24 bytes
-   left in the segment, the open record does not fit: a filler goes to *E*, and the open record to
-   the next segment with a `durable_back` of 3, not 0, because the filler is not durable yet. Fsync, separately from step 6: an open
+   *E* are written back as they were read. It always fits: at least 32 bytes are
+   left at a normal position. It claims *E*, so its `durable_back` is 0. The batch is
+   padded like every other one, so that the next batch does not touch its blocks. Fsync, separately from step 6: an open
    record that survives while the bytes before it do not would be a false claim. Only now may
    pages be written or a durable LSN be published.
 
 Writing back identical bytes is safe at any point of a crash. An incomplete group at the end is
 overwritten, not kept, so an incomplete group anywhere else is corruption. Records of an earlier
 run that remain after the open record cannot be taken for new ones: their `prev_crc` does not
-match, and their durable claims are at most *E*. One exception is harmless: the filler of step 7
-in a segment's last 24 bytes is the same in every opening, so the open record of an earlier,
-interrupted opening can follow it. Nothing follows that open record.
+match, and their durable claims are at most *E*. Nothing
+else may ever be written at *E*, such as a filler: its bytes would be the same in every opening,
+and the open record of an earlier, interrupted opening could follow it.
 
 ## What is detected
 

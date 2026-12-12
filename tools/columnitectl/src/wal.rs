@@ -25,7 +25,9 @@ use crate::hex;
 /// Only errors from `out`; problems of the file are part of the listing.
 ///
 /// # Complexity
-/// O(file size) for files written by the engine.
+/// O(file size) while records follow one another. Where none is intact, every
+/// 8-byte position is tried, at up to a checksum of 32 KiB each: O(file size ·
+/// record size) if the contents look like record lengths everywhere.
 pub fn dump_wal(file: &[u8], out: &mut dyn Write) -> std::io::Result<()> {
     let header = match SegmentHeader::decode(file) {
         Ok(h) => h,
@@ -184,7 +186,7 @@ mod tests {
              first_lsn: 126976\n\
              segment_size: 131072\n\
              lsn 126976 offset 4096 len 32 rm 0 kind 1 open durable 126976 group-end\n\
-             lsn 127008 offset 4128 len 48 rm 3 kind 2 durable 126976 txn 77 prev 9 space 5 page-images group-end\n\
+             lsn 127008 offset 4128 len 48 rm 3 kind 2 durable 126976 txn 77 prev 9 space 5 page-images group-end [unknown page space 5]\n\
              lsn 127056 offset 4176 len 4016 rm 0 kind 0 filler durable 126976\n\
              offset 8192..131072: zero\n\
              records: 3\n"

@@ -222,7 +222,7 @@ impl TestLog {
 
 /// Scans a log and returns its end and the bodies of the records read.
 pub fn scan(log: &TestLog, redo: Lsn, minimum: Lsn) -> Result<(LogEnd, Vec<Vec<u8>>), LogError> {
-    let mut s = LogScanner::new(LOG, log.anchor(redo, minimum));
+    let mut s = LogScanner::new(LOG, log.anchor(redo, minimum))?;
     let mut bodies = Vec::new();
     while let Some(index) = s
         .next_segment()

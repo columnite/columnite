@@ -187,7 +187,7 @@ Amended by P1-A15 after an EGM review before implementation; where the two diffe
   costs log space only, and no device sector-atomicity assumption is needed.
 - **Segment end:** a record never crosses a segment end; the rest of the segment is closed with
   a filler record, and the reader continues in the next segment (second review M2). When fewer
-  than 24 bytes remain in a segment, no filler is written and the reader moves on to the next
+  than 32 bytes remain in a segment (P1-A15), no filler is written and the reader moves on to the next
   segment; a flush padding to that point needs no filler either.
 - **First record after recovery** (second review M4, M8): an end-of-recovery record carrying
   a random 64-bit nonce, so no later record can be byte-identical to a stale one at the same
@@ -454,8 +454,11 @@ names of a position near a segment's end. Decided:
 - `durable_back` is exact or the writer stops. P1-D4 said "saturating", which would claim too much
   and make a healthy log look corrupt.
 - Record checksums are seeded with the cluster ID and the timeline (the open question of P1-A13).
-- **Normal positions:** where fewer than 24 bytes are left in a segment, the position *is* the
-  start of the next segment. Otherwise an ordinary crash there is reported as corruption.
+- **Normal positions:** where fewer than 32 bytes are left in a segment, the position *is* the
+  start of the next segment. Otherwise an ordinary crash there is reported as corruption. The
+  limit was 24 bytes at first. The 32-byte open record then needed a filler before it, which was
+  the same in every opening, and if the device lost a write, the open record of an interrupted
+  opening was accepted after it and an acknowledged batch was dropped (S4 lens A, follow-up).
 - Segments are numbered from 1, so LSN 0 is never a position. They are created under a temporary
   name, so a `.wal` file with a bad header is always corruption.
 - The log ends at the end of the last complete group, not at the last valid record.

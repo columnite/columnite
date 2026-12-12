@@ -13,7 +13,9 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Lsn;
 
 use crate::record::{RECORD_ALIGN, Record, RuleError, Seed};
-use crate::segment::{LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name};
+use crate::segment::{
+    FIRST_SEGMENT, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name,
+};
 
 /// Where the log ends, and what its writer needs to continue it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,8 +83,8 @@ pub struct LogScanner {
     /// Records of the group being read: positions and places in `bytes`.
     group: Vec<(Lsn, Range<usize>)>,
     bytes: Vec<u8>,
-    /// The highest durable claim among them.
-    group_claim: Lsn,
+    /// The highest durable claim read, and the record that makes it.
+    group_claim: (Lsn, Lsn),
 }
 
 impl LogScanner {
@@ -91,13 +93,27 @@ impl LogScanner {
     /// # Arguments
     /// * `log` - identity of the log, from the manifest.
     /// * `anchor` - the last checkpoint, from the manifest.
-    #[must_use]
-    pub fn new(log: LogId, anchor: Anchor) -> Self {
+    ///
+    /// # Errors
+    /// [`LogError::BadAnchor`] if no checkpoint can have left this anchor:
+    /// positions that are not multiples of 8 or lie before segment 1, or an
+    /// end that is not above `redo` (except [`Anchor::new_log`]).
+    pub fn new(log: LogId, anchor: Anchor) -> Result<Self, LogError> {
         let redo = log.geometry.normalize(anchor.redo);
         let end = log.geometry.normalize(anchor.end);
-        // Nothing lies between: the anchor is what the first record links to.
+        let first = log.geometry.segment_start(FIRST_SEGMENT);
+        let aligned = |lsn: Lsn| lsn.get().is_multiple_of(RECORD_ALIGN as u64);
+        // In a new log nothing lies between: the first record links to 0.
         let anchored = redo == end;
-        Self {
+        let possible = if anchored {
+            Some(redo) == first && anchor.crc == 0
+        } else {
+            aligned(redo) && aligned(end) && Some(redo) >= first && redo < end
+        };
+        if !possible {
+            return Err(LogError::BadAnchor(anchor));
+        }
+        Ok(Self {
             log,
             seed: Seed::new(&log),
             anchor: Anchor {
@@ -116,8 +132,8 @@ impl LogScanner {
             },
             group: Vec::new(),
             bytes: Vec::new(),
-            group_claim: Lsn::ZERO,
-        }
+            group_claim: (Lsn::ZERO, Lsn::ZERO),
+        })
     }
 
     /// Number of the segment to feed next.
@@ -190,10 +206,10 @@ impl LogScanner {
             let Some(record) = record else {
                 self.next = None;
                 // Their writer knew that bytes after the end were durable.
-                if self.group_claim > self.end.end {
+                if self.group_claim.0 > self.end.end {
                     return Err(LogError::Lost {
                         end: self.end.end,
-                        proof: self.group[0].0,
+                        proof: self.group_claim.1,
                     });
                 }
                 return Ok(Some(offset));
@@ -222,7 +238,11 @@ impl LogScanner {
         };
         record.check().map_err(broken)?;
         self.prev_crc = Some(record.crc());
-        self.group_claim = self.group_claim.max(record.durable_claim());
+        // A writer claims normal positions only; others mean the same.
+        let claim = self.log.geometry.normalize(record.durable_claim());
+        if claim > self.group_claim.0 {
+            self.group_claim = (claim, record.start());
+        }
         if record.is_filler() {
             if self.group.is_empty() {
                 self.advance(record);
@@ -253,7 +273,7 @@ impl LogScanner {
     fn advance(&mut self, record: &Record<'_>) {
         self.end.end = self.log.geometry.normalize(record.end());
         self.end.prev_crc = record.crc();
-        self.end.durable = self.end.durable.max(self.group_claim);
+        self.end.durable = self.end.durable.max(self.group_claim.0);
     }
 
     /// Searches the file from `offset` on for a record that proves that
@@ -283,10 +303,10 @@ impl LogScanner {
             return Err(LogError::MissingSegment(first));
         }
         // The segments ended while the chain, with an open group, had not.
-        if self.group_claim > self.end.end && !self.group.is_empty() {
+        if self.group_claim.0 > self.end.end {
             return Err(LogError::Lost {
                 end: self.end.end,
-                proof: self.group[0].0,
+                proof: self.group_claim.1,
             });
         }
         if self.end.end < self.anchor.end {
@@ -294,10 +314,6 @@ impl LogScanner {
                 end: self.end.end,
                 minimum: self.anchor.end,
             });
-        }
-        // Only an anchor whose end lies before its redo position gets here.
-        if !self.anchored {
-            return Err(LogError::NotTheCheckpoint(self.anchor.end));
         }
         self.end.durable = self.end.durable.max(self.anchor.end);
         Ok(self.end)
@@ -307,6 +323,8 @@ impl LogScanner {
 /// Why a log cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogError {
+    /// The manifest names a checkpoint that cannot exist.
+    BadAnchor(Anchor),
     /// A segment file has a wrong header.
     Segment {
         /// Number in the file's name.
@@ -354,6 +372,12 @@ impl fmt::Display for LogError {
                 "the WAL is damaged at or after LSN {}: the record at LSN {} shows that it was durable beyond that",
                 end.get(),
                 proof.get()
+            ),
+            Self::BadAnchor(a) => write!(
+                f,
+                "impossible checkpoint in the manifest: redo LSN {}, end LSN {}",
+                a.redo.get(),
+                a.end.get()
             ),
             Self::NotTheCheckpoint(at) => write!(
                 f,
@@ -479,12 +503,12 @@ mod tests {
         }
     }
 
-    /// EGM finding: a batch that ends 8 or 16 bytes before a segment's end
+    /// EGM finding: a batch that ends 8 to 24 bytes before a segment's end
     /// ends at the start of the next one. With two names for that position,
     /// a torn batch after it was taken for corruption.
     #[test]
     fn a_batch_that_ends_just_before_a_segment_end() {
-        for left in [8u64, 16, 24] {
+        for left in [8u64, 16, 24, 32] {
             let mut log = TestLog::new();
             log.open(1);
             log.fill_segment_leaving(left);
@@ -492,6 +516,7 @@ mod tests {
             let next = Lsn::new(2 * DATA);
             assert_eq!(full, next, "{left}");
             log.group(&[&[1; 5000]]);
+            let first = log.position();
             log.group(&[b"intact, and claims the end of the batch before"]);
             log.flush();
             let mut torn = log.clone();
@@ -500,8 +525,8 @@ mod tests {
             assert_eq!(end.end, next, "{left}");
             // The position before the gap is the same position.
             let before = Lsn::new(next.get() - left);
-            if left < 24 {
-                assert_eq!(scan(&log, before, before).unwrap().1.len(), 2);
+            if left < 32 {
+                assert_eq!(scan(&log, before, first).unwrap().1.len(), 2);
             }
         }
     }
@@ -582,17 +607,17 @@ mod tests {
         }
         log.flush();
         assert!(log.segments() >= 3);
-        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start()));
+        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
         assert_eq!(s.next_segment(), 1);
         s.segment(1, log.file(0), &mut |_| {}).unwrap();
         assert_eq!(
             s.segment(3, log.file(2), &mut |_| {}),
             Err(LogError::MissingSegment(2))
         );
-        let s = LogScanner::new(LOG, Anchor::new_log(TestLog::start()));
+        let s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
         assert_eq!(s.finish(), Err(LogError::MissingSegment(1)));
         // A segment under another's name.
-        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start()));
+        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
         assert_eq!(
             s.segment(1, log.file(1), &mut |_| {}),
             Err(LogError::Segment {
@@ -647,6 +672,7 @@ mod tests {
         for (e, text) in [
             (LogError::MissingSegment(2), "0002.wal: missing"),
             (LogError::NotTheCheckpoint(Lsn::new(44)), "LSN 44"),
+            (LogError::BadAnchor(Anchor::new_log(Lsn::new(45))), "LSN 45"),
             (
                 LogError::Rule {
                     at: Lsn::new(77),
@@ -762,10 +788,20 @@ mod tests {
     #[test]
     fn other_geometries() {
         let g = Geometry::new(256 << 10).unwrap();
+        let log = LogId { geometry: g, ..LOG };
+        // The last 8 bytes of a segment are the next one's start.
+        let end = g.segment_start(5).unwrap();
+        let redo = Lsn::new(end.get() - 8);
+        let far = Lsn::new(end.get() + 64);
         let s = LogScanner::new(
-            LogId { geometry: g, ..LOG },
-            Anchor::new_log(Lsn::new(g.segment_start(5).unwrap().get() - 8)),
-        );
+            log,
+            Anchor {
+                redo,
+                end: far,
+                crc: 1,
+            },
+        )
+        .unwrap();
         assert_eq!(s.next_segment(), 5);
     }
 
@@ -837,7 +873,7 @@ mod tests {
         log.flush();
         let good = log.anchor(a, end);
         let run = |anchor| {
-            let mut s = LogScanner::new(LOG, anchor);
+            let mut s = LogScanner::new(LOG, anchor)?;
             s.segment(1, log.file(0), &mut |_| {})?;
             s.finish()
         };
@@ -852,65 +888,178 @@ mod tests {
                 end: Lsn::new(end.get() - 8),
                 ..good
             },
-            // The end lies before the redo position, with and without records.
-            Anchor {
-                redo: end,
-                end: a,
-                ..good
-            },
-            Anchor {
-                redo: log.position(),
-                end: a,
-                ..good
-            },
         ] {
             assert_eq!(run(bad), Err(LogError::NotTheCheckpoint(bad.end)));
         }
-        // A new log's first record links to nothing.
-        assert_eq!(run(Anchor::new_log(end)).unwrap().end, end);
+        let start = TestLog::start();
+        let at = |lsn: Lsn, add: u64| Lsn::new(lsn.get() + add);
+        for (redo, end, crc) in [
+            (end, a, good.crc),        // end before redo
+            (a, a, good.crc),          // nothing between, not a new log
+            (start, start, 1),         // a new log links to 0
+            (at(a, 1), end, good.crc), // not multiples of 8
+            (a, at(end, 4), good.crc),
+            (Lsn::ZERO, end, good.crc), // segment 0 does not exist
+            (Lsn::new(start.get() - 40), end, good.crc),
+        ] {
+            let bad = Anchor { redo, end, crc };
+            assert_eq!(run(bad), Err(LogError::BadAnchor(bad)));
+        }
     }
 
-    /// E has 24 bytes left in its segment (a record without a body began a
-    /// group there; the rest was lost), so the 32-byte open record goes to the
-    /// next segment, after a filler. Then the filler is lost, the open record
-    /// is not.
-    fn open_after_24_bytes(durable_back_is_0: bool) -> Result<LogEnd, LogError> {
+    /// The shortest room for an open record: a group that began there is lost,
+    /// and the open record takes exactly the rest of the segment. With one
+    /// record less room, a filler that is the same in every opening would come
+    /// first, and the open record of an interrupted opening could follow it.
+    #[test]
+    fn s4_open_record_in_the_last_32_bytes() {
         let mut log = TestLog::new();
         log.open(1);
         log.fill_segment_leaving(4096);
         let d = log.flush();
-        log.fill_segment_leaving(24);
+        log.fill_segment_leaving(32);
         let e = log.position();
-        assert_eq!(e.get(), 2 * DATA - 24);
+        assert_eq!(e.get(), 2 * DATA - 32);
         log.group(&[b"", b"continues in segment 2"]);
         log.flush();
         log.zero(2 * DATA, 4096); // power loss: segment 2's block is lost
         let end = scan(&log, TestLog::start(), d).unwrap().0;
         assert_eq!((end.end, end.durable), (e, d));
-        let before = log.file(0)[(128 << 10) - 24..].to_vec();
-        log.resume(&end); // step 6 is done: everything below E is durable
-        let mut filler = Vec::new();
-        append_filler(24, &mut filler);
-        log.raw(filler, None);
-        let mut open = Vec::new();
-        RecordHeader::OPEN.append_to(&[2; 8], &mut open).unwrap();
-        let claim = if durable_back_is_0 { log.position() } else { e };
-        log.raw(open, Some(claim));
-        // Power loss before the fsync of step 7: segment 1's block is lost.
-        log.write(e.get(), &before);
-        scan(&log, TestLog::start(), d).map(|r| r.0)
-    }
-
-    #[test]
-    fn s4_open_record_in_the_next_segment_claiming_e() {
-        assert_eq!(open_after_24_bytes(false).unwrap().end.get(), 2 * DATA - 24);
-    }
-
-    /// The specification once said that the open record's `durable_back` is 0.
-    /// This is why it must claim the end of the log instead.
-    #[test]
-    fn s4_open_record_in_the_next_segment_with_durable_back_0() {
-        let got = open_after_24_bytes(true);
+        log.resume(&end);
+        log.open(2);
+        assert_eq!(log.position().get(), 2 * DATA);
+        assert_eq!(log.flush().get(), 2 * DATA);
+        log.group(&[b"acknowledged"]);
+        let all = log.flush();
+        assert_eq!(scan(&log, TestLog::start(), d).unwrap().0.end, all);
+        // Damage in the open record: the batch after it proves the loss.
+        log.flip(e.get() + 25, 1);
+        let got = scan(&log, TestLog::start(), d);
         assert!(matches!(got, Err(LogError::Lost { .. })), "{got:?}");
+    }
+
+    /// Damage in every byte from R to M, for a checkpoint
+    /// that ends 0 to 32 bytes before a segment's end.
+    #[test]
+    fn s4_everything_between_redo_and_minimum() {
+        for left in [0u64, 8, 16, 24, 32, 40, 4096] {
+            let mut log = TestLog::new();
+            log.open(1);
+            log.fill_segment_leaving(12288);
+            log.flush();
+            let redo = log.position();
+            log.group(&[&[1; 1000], &[2; 3072]]);
+            // The last record is the checkpoint.
+            if left == 0 {
+                log.fill_segment_leaving(1024);
+                log.raw(rec(&[7; 1000], true), None);
+            } else {
+                log.fill_segment_leaving(left);
+            }
+            let end = log.position();
+            let physical = 2 * DATA - left;
+            log.flush();
+            let good = log.anchor(redo, end);
+            let run = |log: &TestLog, anchor| {
+                let mut s = LogScanner::new(LOG, anchor)?;
+                for k in 0..log.segments() {
+                    s.segment(k as u64 + 1, log.file(k), &mut |_| {})?;
+                }
+                s.finish()
+            };
+            assert!(run(&log, good).unwrap().end >= end, "{left}");
+            for at in redo.get()..physical {
+                let mut hurt = log.clone();
+                hurt.flip(at, 1 << (at % 8));
+                assert!(run(&hurt, good).is_err(), "{left} {at}");
+            }
+            for near in [end.get() - 32, end.get() + 24] {
+                let bad = Anchor {
+                    end: Lsn::new(near),
+                    ..good
+                };
+                assert!(run(&log, bad).is_err(), "{left} {near}");
+            }
+            assert!(
+                run(
+                    &log,
+                    Anchor {
+                        crc: good.crc ^ 1,
+                        ..good
+                    }
+                )
+                .is_err()
+            );
+        }
+    }
+
+    /// An intact later record that breaks a rule still proves the loss.
+    #[test]
+    fn s4_rule_breaker_as_proof() {
+        let mut log = TestLog::new();
+        log.open(1);
+        let d = log.flush();
+        log.group(&[b"lost"]);
+        log.flush();
+        let mut r = rec(b"unknown flag", true);
+        r[18] |= 1 << 5;
+        log.raw(r, None);
+        assert!(scan(&log, TestLog::start(), d).is_err(), "undamaged: rule");
+        log.zero(d.get(), 4096);
+        let got = scan(&log, TestLog::start(), d).map(|r| r.0);
+        assert!(got.is_err(), "hidden: {got:?}");
+    }
+
+    #[test]
+    fn s4_new_log() {
+        let mut log = TestLog::new();
+        log.open(1);
+        log.flush();
+        log.group(&[b"later"]);
+        log.flush();
+        log.zero(TestLog::start().get(), 4096);
+        let got = scan(&log, TestLog::start(), TestLog::start());
+        assert!(matches!(got, Err(LogError::Lost { .. })), "{got:?}");
+    }
+
+    /// S4 lens B: a claim in the unused bytes at a segment's end.
+    #[test]
+    fn s4_claims_are_normalized() {
+        let mut log = TestLog::new();
+        log.open(1);
+        log.fill_segment_leaving(16);
+        log.raw(rec(b"seg2", true), Some(Lsn::new(2 * DATA - 16)));
+        let end = scan(&log, TestLog::start(), TestLog::start()).unwrap().0;
+        assert_eq!(end.durable.get(), 2 * DATA);
+    }
+
+    /// S4 lens B: the error names the record that proves the loss, not the
+    /// first one of its group, which cannot claim more than its own start.
+    #[test]
+    fn s4_lost_names_the_proving_record() {
+        let mut log = TestLog::new();
+        log.open(1);
+        let end = log.position();
+        log.raw(rec(b"first", false), Some(TestLog::start()));
+        let proof = log.position();
+        log.raw(rec(b"second", false), Some(proof));
+        let got = scan(&log, TestLog::start(), TestLog::start());
+        assert_eq!(got, Err(LogError::Lost { end, proof }));
+    }
+
+    /// S4 lens B: another database's segment, of another size, is damage and
+    /// not an unsupported feature.
+    #[test]
+    fn s4_foreign_segment_of_another_size() {
+        let other = LogId {
+            cluster_id: [0xEE; 16],
+            geometry: Geometry::new(256 << 10).unwrap(),
+            ..LOG
+        };
+        let mut f = SegmentHeader::new(other, 1).unwrap().encode();
+        f.resize(256 << 10, 0);
+        let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+        let e = s.segment(1, &f, &mut |_| {}).unwrap_err();
+        assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
     }
 }
