@@ -75,10 +75,10 @@ The highlighted bottom layer carries the project's testability: everything that 
 | `columnite-wal` | L1 | Log record format, group commit, segments, checkpoint record | base, sys |
 | `columnite-btree` | L1 | B+tree, range scan, optimistic latches (Phase 3) | buffer |
 | `columnite-encoding` | L1 | Column encodings and SIMD decoders | types |
-| `columnite-hot` | L1 | PAX-layout hot row pages, overflow pages | buffer, wal, types |
+| `columnite-hot` | L1 | PAX-layout hot row pages, overflow pages | buffer, types |
 | `columnite-cold` | L1 | Immutable column blocks, zone map, delete bitmap | sys, encoding, types |
 | `columnite-txn` | L1 | Timestamps, version chains, visibility, commit, GC, lock waiting | wal, types |
-| `columnite-storage` | L1 | Table interface: row ID tree, hot and cold stores, indexes, freezer, recovery and checkpoint management | btree, hot, cold, txn |
+| `columnite-storage` | L1 | Table interface: row ID tree, hot and cold stores, indexes, freezer, recovery and checkpoint management | btree, hot, cold, txn, types |
 | `columnite-catalog` | L1 | Schema objects, system tables, transactional DDL | storage |
 | `columnite-parser` | L2 | sqlparser-rs wrapper and dialect filter | base |
 | `columnite-plan` | L2 | Logical plan, physical plan and expression intermediate representation | types |

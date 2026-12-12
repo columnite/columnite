@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use columnite_base::id::{IndexId, PageId, TableId};
+use columnite_buffer::page::PAGE_SIZE;
+use proptest::prelude::*;
+
+use super::*;
+
+type Row = Vec<Datum<'static>>;
+
+const OWNER: Owner = match Owner::table(TableId::new(5)) {
+    Some(owner) => owner,
+    None => panic!(),
+};
+
+const fn change(kind: u8, body: &[u8]) -> Change<'_> {
+    Change {
+        rm: RM_HOT,
+        kind,
+        body,
+    }
+}
+
+/// A page that is changed as it is live, and one as it is in redo, where the
+/// log has padded the bodies.
+struct Twin([Vec<u8>; 2]);
+
+impl Twin {
+    fn new(columns: &[Column], capacity: u16) -> Self {
+        let mut twin = Self([vec![0; PAGE_SIZE], vec![0; PAGE_SIZE]]);
+        for bytes in &mut twin.0 {
+            PageMut::empty(bytes, PageId::new(9)).unwrap();
+        }
+        let body = init_body(OWNER, 3, RowId::new(1000), capacity, columns);
+        assert!(twin.apply(INIT, &body));
+        twin
+    }
+
+    fn page(&self) -> HotPage<'_> {
+        assert!(self.0[0] == self.0[1], "redo makes another page");
+        let page = HotPage::open(Page::from_bytes(&self.0[0]).unwrap()).unwrap();
+        assert_eq!(page.problem(), None);
+        page
+    }
+
+    fn apply(&mut self, kind: u8, body: &[u8]) -> bool {
+        let mut padded = body.to_vec();
+        padded.resize(body.len().next_multiple_of(8), 0);
+        let before = self.0.clone();
+        let mut done = [false; 2];
+        let bodies = [body, &padded];
+        for ((bytes, body), done) in self.0.iter_mut().zip(bodies).zip(&mut done) {
+            *done = with(bytes, |page| apply(change(kind, body), page));
+        }
+        assert_eq!(done[0], done[1]);
+        if !done[0] {
+            // The pool panics or recovery stops, so what is left is of no
+            // interest.
+            self.0 = before;
+        }
+        done[0]
+    }
+}
+
+/// Changes a page outside of the pool.
+fn with<R>(bytes: &mut [u8], f: impl FnOnce(&mut PageMut<'_>) -> R) -> R {
+    let old = bytes.to_vec();
+    let id = Page::from_bytes(&old).unwrap().page_id();
+    let mut page = PageMut::empty(bytes, id).unwrap();
+    let old = Page::from_bytes(&old).unwrap();
+    if let (Some(page_type), Some(owner)) = (old.page_type(), Owner::from_raw(old.owner())) {
+        page.set_kind(page_type, owner);
+    }
+    page.set_flags(old.flags());
+    page.set_count(old.count());
+    page.set_free(old.free());
+    let mut body = Vec::new();
+    old.copy_to(BODY, &mut body);
+    page.put(BODY.start, &body);
+    f(&mut page)
+}
+
+fn column() -> impl Strategy<Value = Column> {
+    (proptest::sample::select(&TYPES[..]), any::<bool>()).prop_map(|(data_type, nullable)| Column {
+        data_type,
+        nullable,
+    })
+}
+
+/// A value for a column, made from random bytes.
+fn datum(column: Column, seed: &[u8; 16], len: usize, null: bool) -> Datum<'static> {
+    if null && column.nullable {
+        return Datum::Null;
+    }
+    let four = i32::from_le_bytes([seed[0], seed[1], seed[2], seed[3]]);
+    let eight = i64::from(four) << 32 | i64::from(seed[4]);
+    match column.data_type {
+        DataType::Bool => Datum::Bool(seed[0] & 1 == 1),
+        DataType::Int2 => Datum::Int2(i16::from_le_bytes([seed[0], seed[1]])),
+        DataType::Int4 => Datum::Int4(four),
+        DataType::Int8 => Datum::Int8(eight),
+        DataType::Float4 => Datum::Float4(f32::from(seed[0]) / 3.0),
+        DataType::Float8 => Datum::Float8(f64::from(four) / 3.0),
+        DataType::Text => {
+            let letter = char::from(b'a' + seed[0] % 26);
+            Datum::Text(Cow::Owned(letter.to_string().repeat(len)))
+        }
+        DataType::Bytea => Datum::Bytea(Cow::Owned(vec![seed[0]; len])),
+        DataType::Date => Datum::Date(four),
+        DataType::Timestamp => Datum::Timestamp(eight),
+        DataType::TimestampTz => Datum::TimestampTz(eight),
+        DataType::Uuid => Datum::Uuid(*seed),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// A page behaves like a list of rows, and redo makes the same page.
+    #[test]
+    fn a_page_is_a_list_of_rows(
+        columns in proptest::collection::vec(column(), 1..9),
+        average in 0..600_usize,
+        ops in proptest::collection::vec(
+            (0..10_u8, any::<prop::sample::Index>(), any::<u16>(), any::<u16>(), any::<[u8; 16]>()),
+            0..150,
+        ),
+    ) {
+        let capacity = capacity(&columns, average, 0).unwrap();
+        let mut twin = Twin::new(&columns, capacity);
+        let mut rows: Vec<Option<Row>> = Vec::new();
+        for (what, at, mask, len, seed) in ops {
+            let value = |c: usize| {
+                let len = usize::from(len).wrapping_mul(c + 1) % if mask & 1 == 0 { 2049 } else { 60 };
+                datum(columns[c], &seed, len, mask >> c & 1 == 1)
+            };
+            let page = twin.page();
+            match what {
+                0..=4 => {
+                    let row: Row = (0..columns.len()).map(value).collect();
+                    let need: usize = row.iter().map(variable_bytes).sum();
+                    let fits = rows.len() < page.capacity() && need <= page.room();
+                    if need > page.gap() && fits {
+                        prop_assert!(twin.apply(COMPACT, &[]));
+                    }
+                    prop_assert_eq!(twin.apply(INSERT, &insert_body(rows.len(), &row)), fits);
+                    if fits {
+                        rows.push(Some(row));
+                    }
+                }
+                5 => prop_assert!(twin.apply(COMPACT, &[])),
+                _ if rows.is_empty() => {}
+                6 | 7 => {
+                    let slot = at.index(rows.len());
+                    prop_assert_eq!(twin.apply(DELETE, &delete_body(slot)), rows[slot].is_some());
+                    rows[slot] = None;
+                }
+                _ => {
+                    let slot = at.index(rows.len());
+                    let values: Vec<_> = (0..columns.len())
+                        .filter(|c| mask >> (c + 5) & 1 == 1)
+                        .map(|c| (c, value(c)))
+                        .collect();
+                    let body = update_body(slot, &values);
+                    let Some(row) = &mut rows[slot] else {
+                        prop_assert!(!twin.apply(UPDATE, &body));
+                        continue;
+                    };
+                    let need = page.update_space(slot, &values).unwrap();
+                    let fits = need <= page.room();
+                    if need > page.gap() && fits {
+                        prop_assert!(twin.apply(COMPACT, &[]));
+                    }
+                    prop_assert_eq!(twin.apply(UPDATE, &body), fits);
+                    if fits {
+                        for (c, value) in values {
+                            row[c] = value;
+                        }
+                    }
+                }
+            }
+            let page = twin.page();
+            prop_assert_eq!(page.count(), rows.len());
+            for (slot, row) in rows.iter().enumerate() {
+                let live = page.state(slot).unwrap() == Some(State::Live);
+                prop_assert_eq!(live, row.is_some());
+                if let Some(row) = row {
+                    prop_assert_eq!(&page.row(slot).unwrap(), row);
+                }
+            }
+        }
+    }
+
+    /// Whatever the bytes are, nothing panics.
+    #[test]
+    fn damage_is_survived(
+        columns in proptest::collection::vec(column(), 1..6),
+        damage in proptest::collection::vec((0..400_usize, any::<u8>()), 1..6),
+        far in proptest::collection::vec((0..PAGE_SIZE, any::<u8>()), 0..4),
+        kind in 0..7_u8,
+        body in proptest::collection::vec(0..20_u8, 0..60),
+    ) {
+        let mut twin = Twin::new(&columns, 20);
+        for slot in 0..10 {
+            let row: Row = columns.iter().map(|&c| datum(c, &[7; 16], 9, slot % 3 == 0)).collect();
+            prop_assert!(twin.apply(INSERT, &insert_body(slot, &row)));
+        }
+        let bytes = &mut twin.0[0];
+        for (at, byte) in damage.into_iter().chain(far) {
+            bytes[at] = byte;
+        }
+        if let Some(page) = HotPage::open(Page::from_bytes(bytes).unwrap()) {
+            let _ = (page.problem(), page.room(), page.used());
+            for slot in 0..25 {
+                let _ = (page.state(slot), page.row(slot), page.variable(slot));
+                let _ = page.update_space(slot, &[(0, Datum::Null), (9, Datum::Null)]);
+            }
+        }
+        with(bytes, |page| {
+            let _ = apply(change(COMPACT, &[]), page);
+            let _ = apply(change(DELETE, &delete_body(1)), page);
+            let _ = apply(change(UPDATE, &update_body(2, &[(0, Datum::Null)])), page);
+            let _ = apply(change(kind, &body), page);
+        });
+    }
+}
+
+const fn col(data_type: DataType, nullable: bool) -> Column {
+    Column {
+        data_type,
+        nullable,
+    }
+}
+
+#[test]
+fn how_many_rows() {
+    let ints = [col(DataType::Int4, false)];
+    // 72 bytes of header and directory, a state and four bytes per row, rounded up.
+    assert_eq!(capacity(&ints, 500, 0), Some(3248));
+    let text = [col(DataType::Text, true)];
+    let many = capacity(&text, 0, 0).unwrap();
+    assert!((400..450).contains(&many), "{many}");
+    assert_eq!(capacity(&text, 100, 0), capacity(&text, 100, 100));
+    assert!(capacity(&text, 0, 2048).unwrap() > 380);
+    // One row fits, but not one of average length.
+    assert_eq!(capacity(&text, 20_000, 2048), Some(1));
+    assert_eq!(capacity(&text, 0, 16_220), Some(2));
+    assert_eq!(capacity(&text, 0, 16_300), None);
+    let wide = [col(DataType::Uuid, true); MAX_COLUMNS];
+    assert!(capacity(&wide, 0, 0).is_some());
+}
+
+#[test]
+fn records_that_do_not_fit() {
+    let columns = [col(DataType::Bool, false), col(DataType::Text, true)];
+    let mut twin = Twin::new(&columns, 2);
+    let row = |b, text: &'static str| [Datum::Bool(b), Datum::Text(text.into())];
+    assert!(twin.apply(INSERT, &insert_body(0, &row(true, "one"))));
+    // Not the next slot, a null where none may be, a wrong boolean, wrong
+    // text, a body that is too long, an unknown change.
+    assert!(!twin.apply(INSERT, &insert_body(0, &row(true, "x"))));
+    let null = [Datum::Null, Datum::Null];
+    assert!(!twin.apply(INSERT, &insert_body(1, &null)));
+    assert!(!twin.apply(UPDATE, &update_body(0, &[(0, Datum::Null)])));
+    assert!(!twin.apply(INSERT, &[1, 0, 2, 2]));
+    assert!(!twin.apply(INSERT, &[1, 0, 0, 1, 1, 0, 0xFF]));
+    assert!(!twin.apply(INSERT, &[1, 0, 2, 1, 1]));
+    assert!(!twin.apply(UPDATE, &update_body(0, &[(2, Datum::Null)])));
+    assert!(!twin.apply(COMPACT, &[1]));
+    assert!(!twin.apply(9, &[]));
+    let long = "x".repeat(MAX_VALUE + 1);
+    assert!(!twin.apply(
+        INSERT,
+        &insert_body(1, &[Datum::Bool(true), Datum::Text(long.into())])
+    ));
+    assert!(twin.apply(INSERT, &insert_body(1, &row(false, ""))));
+    // Full.
+    assert!(!twin.apply(INSERT, &insert_body(2, &row(true, ""))));
+    assert_eq!(twin.page().state(2), Some(None));
+    assert_eq!(twin.page().value(2, 0), None);
+    with(&mut twin.0[0], |page| {
+        let other = Change {
+            rm: 1,
+            kind: INIT,
+            body: &[],
+        };
+        assert!(!apply(other, page));
+    });
+    // Pages of no table, without slots, and of rows that are too long.
+    let index = Owner::index(IndexId::new(5)).unwrap();
+    let first = RowId::new(1);
+    assert!(!twin.apply(INIT, &init_body(index, 0, first, 1, &columns)));
+    assert!(!twin.apply(INIT, &init_body(OWNER, 0, first, 0, &columns)));
+    assert!(!twin.apply(INIT, &init_body(OWNER, 0, first, 9999, &columns)));
+    // An empty page can get another layout.
+    assert!(twin.apply(INIT, &init_body(OWNER, 4, first, 7, &columns[..1])));
+    let page = twin.page();
+    assert_eq!((page.capacity(), page.columns(), page.count()), (7, 1, 0));
+    assert_eq!((page.base(), page.schema_version()), (first, 4));
+}
+
+#[test]
+fn bytes_of_the_format() {
+    let columns = [col(DataType::Int4, false), col(DataType::Text, true)];
+    let mut twin = Twin::new(&columns, 3);
+    assert!(twin.apply(
+        INSERT,
+        &insert_body(0, &[Datum::Int4(-2), Datum::Text("abc".into())])
+    ));
+    assert!(twin.apply(INSERT, &insert_body(1, &[Datum::Int4(7), Datum::Null])));
+    assert!(twin.apply(DELETE, &delete_body(0)));
+    twin.page();
+    let bytes = &twin.0[0];
+    assert_eq!(bytes[4], 5);
+    assert_eq!(bytes[24..32], [5, 0, 0, 0, 2, 0, 0xBD, 0x3F]);
+    assert_eq!(bytes[32..40], 1000u64.to_le_bytes());
+    assert_eq!(bytes[40..50], [3, 0, 0, 0, 3, 0, 2, 0, 3, 0]);
+    // Directory, states, the integers, the null bitmap, the references.
+    assert_eq!(bytes[64..72], [3, 0, 0, 0, 0, 0, 88, 0]);
+    assert_eq!(bytes[72..80], [7, 0, 0, 0, 104, 0, 112, 0]);
+    assert_eq!(bytes[80..88], [2, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes[88..96], [0xFE, 0xFF, 0xFF, 0xFF, 7, 0, 0, 0]);
+    assert_eq!(bytes[104..112], [2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes[112..120], [0xBD, 0x3F, 3, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes[0x3FBD..0x3FC0], *b"abc");
+    let body = update_body(1, &[(1, Datum::Text("z".into())), (0, Datum::Null)]);
+    assert_eq!(body, [1, 0, 2, 0, 1, 0, 1, 0, b'z', 0, 0, 0xFF, 0xFF]);
+}

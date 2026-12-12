@@ -21,6 +21,7 @@ columnite-sys = { workspace = true }
 columnite-wal = { workspace = true }
 columnite-btree = { workspace = true }
 columnite-hot = { workspace = true }
+columnite-types = { workspace = true }
 columnite-cold = { workspace = true }
 columnite-txn = { workspace = true }
 

@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Directed tests. The scenario `table` of `testing/sim` covers concurrent
+//! operations and crashes.
+
+use std::future::Future;
+
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::id::RowId;
+use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_btree::check::Stopped;
+use columnite_buffer::page::PAGE_SIZE;
+use columnite_hot::page::Column;
+use columnite_sys::sim::{SimConfig, SimEnv};
+use columnite_types::{DataType, Datum};
+use columnite_wal::segment::Geometry;
+
+use super::*;
+use crate::check::{Summary, check};
+use crate::create::create;
+use crate::table::{FIRST_ROW, IndexSchema, Row};
+
+fn config() -> Config {
+    Config {
+        geometry: Geometry::new(1 << 20).unwrap(),
+        log_buffer: MIN_LOG_BUFFER,
+        budget: MemoryBudget::root("test", Limit::Unlimited),
+        max_frames: MAX_PINS,
+        grow_by: 1 << 18,
+        apply: |_, _| false,
+    }
+}
+
+fn run<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv) -> F) {
+    let env = SimEnv::new(1, SimConfig::default());
+    env.block_on(f(env.clone())).unwrap();
+}
+
+async fn start(e: &SimEnv) -> Database<SimEnv> {
+    let c = config();
+    create(e.clone(), c.geometry, &c.budget).await.unwrap();
+    Database::open(e.clone(), c).await.unwrap()
+}
+
+const fn column(data_type: DataType, nullable: bool) -> Column {
+    Column {
+        data_type,
+        nullable,
+    }
+}
+
+fn index(columns: &[(usize, bool)], unique: bool) -> IndexSchema {
+    IndexSchema {
+        columns: columns.to_vec(),
+        unique,
+    }
+}
+
+/// A number, a text and a float; the number is unique, and so are the float
+/// with the text.
+fn schema() -> Schema {
+    Schema {
+        version: 1,
+        columns: vec![
+            column(DataType::Int4, false),
+            column(DataType::Text, true),
+            column(DataType::Float8, true),
+        ],
+        indexes: vec![
+            index(&[(0, false)], true),
+            index(&[(2, true), (1, false)], true),
+            index(&[(1, false)], false),
+        ],
+    }
+}
+
+fn row(n: i32, text: &str, float: Option<f64>) -> Row {
+    let text = Datum::Text(text.to_owned().into());
+    vec![
+        Datum::Int4(n),
+        text,
+        float.map_or(Datum::Null, Datum::Float8),
+    ]
+}
+
+async fn insert(table: &Table<SimEnv>, row: &[Datum<'_>]) -> Result<RowId, TableError> {
+    let answer = table.insert(row).await?;
+    table.confirm(answer).await
+}
+
+async fn update(
+    table: &Table<SimEnv>,
+    id: RowId,
+    values: &[(usize, Datum<'_>)],
+) -> Result<Option<RowId>, TableError> {
+    let answer = table.update(id, values).await?;
+    table.confirm(answer).await
+}
+
+async fn get(table: &Table<SimEnv>, id: RowId) -> Option<Row> {
+    let answer = table.get(id).await.unwrap();
+    table.confirm(answer).await.unwrap()
+}
+
+async fn rows(table: &Table<SimEnv>) -> Vec<(RowId, Row)> {
+    let (mut found, mut from) = (Vec::new(), Some(RowId::ZERO));
+    while let Some(id) = from {
+        let answer = table.scan(id).await.unwrap();
+        let page = table.confirm(answer).await.unwrap();
+        found.extend(page.rows);
+        from = page.next;
+    }
+    found
+}
+
+async fn checked(db: &Database<SimEnv>) -> Result<Summary, Stopped<PoolError>> {
+    let permit = db.store().pool().permit(1).await.unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    let read = async |id| {
+        permit.page(id).await?.read(|page| {
+            let mut bytes = Vec::new();
+            page.copy_to(0..PAGE_SIZE, &mut bytes);
+            bytes
+        })
+    };
+    check(read, |id| assert!(seen.insert(id), "{id} is used twice")).await
+}
+
+#[test]
+fn rows_come_and_go() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        assert_eq!(rows(&table).await, []);
+        assert_eq!(get(&table, FIRST_ROW).await, None);
+        let (one, two) = (row(1, "one", Some(0.5)), row(2, "two", None));
+        assert_eq!(insert(&table, &one).await, Ok(RowId::new(1)));
+        assert_eq!(insert(&table, &two).await, Ok(RowId::new(2)));
+        // Nulls are never equal.
+        assert_eq!(insert(&table, &row(3, "two", None)).await, Ok(3.into()));
+
+        let refused = insert(&table, &row(2, "x", Some(7.0))).await;
+        assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+        let refused = update(
+            &table,
+            2.into(),
+            &[(1, one[1].clone()), (2, one[2].clone())],
+        )
+        .await;
+        assert_eq!(refused, Err(TableError::Unique { index: 1 }));
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.sqlstate(), SqlState::UNIQUE_VIOLATION);
+
+        // The same key again is no conflict with oneself, also if the value
+        // is another one.
+        let zero = [(2, Datum::Float8(0.0))];
+        assert_eq!(update(&table, 1.into(), &zero).await, Ok(Some(1.into())));
+        let minus = [(2, Datum::Float8(-0.0))];
+        assert_eq!(update(&table, 1.into(), &minus).await, Ok(Some(1.into())));
+        assert_eq!(get(&table, 1.into()).await, Some(row(1, "one", Some(-0.0))));
+        let nothing = update(&table, 9.into(), &zero).await;
+        assert_eq!(nothing, Ok(None));
+
+        for (id, there) in [(2, true), (2, false), (9, false)] {
+            let answer = table.delete(id.into()).await.unwrap();
+            assert_eq!(*answer.peek(), there);
+            assert!(answer.lsn() > Lsn::ZERO);
+        }
+        assert_eq!(update(&table, 2.into(), &zero).await, Ok(None));
+        // Its key is free again, its ID is not.
+        assert_eq!(insert(&table, &two).await, Ok(RowId::new(4)));
+        let found: Vec<u64> = rows(&table).await.iter().map(|(id, _)| id.get()).collect();
+        assert_eq!(found, [1, 3, 4]);
+        let first = table.scan_index(0, &[]).await.unwrap();
+        assert_eq!(first.peek().entries.len(), 3);
+        let summary = checked(&db).await.unwrap();
+        assert_eq!((summary.tables, summary.indexes, summary.rows), (1, 3, 3));
+        // The root, four trees and a page of rows.
+        assert_eq!(summary.pages, 6);
+        db.close().await.unwrap();
+        assert_eq!(
+            table.get(1.into()).await.unwrap_err().sqlstate(),
+            SqlState::ADMIN_SHUTDOWN
+        );
+    });
+}
+
+/// A key is refused only when the row that has it cannot be lost any more.
+#[test]
+fn refusals_are_certain() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        let first = table.insert(&row(1, "", None)).await.unwrap();
+        assert!(db.store().wal().durable() < first.lsn());
+        let refused = table.insert(&row(1, "", None)).await;
+        assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+        assert!(db.store().wal().durable() >= first.lsn());
+        db.close().await.unwrap();
+    });
+}
+
+/// Rows that grow move to another page, and are found after an opening.
+#[test]
+fn rows_that_move() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        for n in 0..200 {
+            insert(&table, &row(n, "", None)).await.unwrap();
+        }
+        let long = "x".repeat(2000);
+        let mut moved = 0;
+        for n in 1..=200 {
+            let values = [(1, Datum::Text(long.as_str().into()))];
+            let id = update(&table, n.into(), &values).await.unwrap().unwrap();
+            assert_eq!(get(&table, id).await.unwrap()[1], values[0].1);
+            if id != n.into() {
+                moved += 1;
+                assert_eq!(get(&table, n.into()).await, None);
+            }
+        }
+        assert!(moved > 150, "{moved}");
+        let before = rows(&table).await;
+        assert_eq!(before.len(), 200);
+        assert_eq!(checked(&db).await.unwrap().rows, 200);
+        db.checkpoint().await.unwrap();
+        db.close().await.unwrap();
+
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let id = db.tables().await.unwrap()[0].table;
+        let table = db.table(id, &schema()).await.unwrap();
+        assert_eq!(rows(&table).await, before);
+        let next = insert(&table, &row(999, "", None)).await.unwrap();
+        assert!(next > before[199].0);
+        db.close().await.unwrap();
+    });
+}
+
+/// Rows of very different lengths do not waste pages.
+#[test]
+fn pages_are_filled() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db
+            .create_table(Schema {
+                indexes: vec![],
+                ..schema()
+            })
+            .await
+            .unwrap();
+        for n in 0..4000 {
+            let text = "y".repeat(if n % 2 == 0 { 0 } else { 100 });
+            insert(&table, &row(n, &text, None)).await.unwrap();
+        }
+        let pages = checked(&db).await.unwrap().pages - 2;
+        // 50 bytes of text and 17 of arrays per row.
+        assert!(pages < 24, "{pages}");
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
+fn what_is_refused() {
+    run(|e| async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        for wrong in [
+            Config {
+                log_buffer: MIN_LOG_BUFFER - 1,
+                ..c.clone()
+            },
+            Config {
+                max_frames: MAX_PINS - 1,
+                ..c.clone()
+            },
+        ] {
+            let error = Database::open(e.clone(), wrong).await.err().unwrap();
+            assert_eq!(error, TableError::Limits);
+            assert!(error.hint().is_some());
+        }
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let none = db.table(1.into(), &schema()).await.err();
+        assert_eq!(none, Some(TableError::NoTable(1.into())));
+        let wrong = [
+            Schema {
+                columns: vec![],
+                indexes: vec![],
+                version: 1,
+            },
+            Schema {
+                indexes: vec![index(&[(3, false)], true)],
+                ..schema()
+            },
+            Schema {
+                indexes: vec![index(&[], true)],
+                ..schema()
+            },
+            Schema {
+                indexes: vec![index(&[(0, false)], true); 17],
+                ..schema()
+            },
+        ];
+        for schema in wrong {
+            assert_eq!(
+                db.create_table(schema).await.err(),
+                Some(TableError::Schema)
+            );
+        }
+        let table = db.create_table(schema()).await.unwrap();
+        let id = TableId::new(1);
+        assert!(db.table(id, &schema()).await.is_ok());
+        let other = Schema {
+            version: 2,
+            ..schema()
+        };
+        assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+
+        let long = "x".repeat(2049);
+        let refused = [
+            (row(1, &long, None), TableError::TooLong),
+            // A key has 11 bytes more.
+            (row(1, &long[..2030], None), TableError::TooLong),
+            (row(1, "", None)[..2].to_vec(), TableError::Columns),
+            (
+                vec![Datum::Null, Datum::Null, Datum::Null],
+                TableError::Null { column: 0 },
+            ),
+            (
+                vec![Datum::Int8(1), Datum::Null, Datum::Null],
+                TableError::Columns,
+            ),
+        ];
+        for (row, error) in refused {
+            assert_eq!(insert(&table, &row).await, Err(error));
+        }
+        insert(&table, &row(1, "", None)).await.unwrap();
+        let no_column = update(&table, 1.into(), &[(3, Datum::Null)]).await;
+        assert_eq!(no_column, Err(TableError::Columns));
+        db.close().await.unwrap();
+
+        // The pages have other columns, the system root other indexes.
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let mut other = schema();
+        other.columns[0].nullable = true;
+        assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+        other.indexes.pop();
+        assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
+fn many_tables() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let wide = Schema {
+            indexes: vec![index(&[(0, false)], true); 16],
+            ..schema()
+        };
+        let mut created = 0;
+        let error = loop {
+            match db.create_table(wide.clone()).await {
+                Ok(table) => {
+                    created += 1;
+                    insert(&table, &row(created, "", None)).await.unwrap();
+                }
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(error, TableError::TooManyTables);
+        assert_eq!(created, 59);
+        let summary = checked(&db).await.unwrap();
+        assert_eq!(
+            (summary.tables, summary.indexes, summary.rows),
+            (59, 59 * 16, 59)
+        );
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
+fn errors_speak_for_their_source() {
+    use std::error::Error;
+    let errors = [
+        (TableError::from(PoolError::Full), "53100"),
+        (TableError::Damaged(7.into()), "XX001"),
+        (TableError::Limits, "F0000"),
+        (TableError::Schema, "XX000"),
+        (TableError::NoTable(7.into()), "42P01"),
+        (TableError::TooManyTables, "54000"),
+        (TableError::Columns, "XX000"),
+        (TableError::Null { column: 7 }, "23502"),
+        (TableError::TooLong, "54000"),
+        (TableError::Unique { index: 7 }, "23505"),
+        (TableError::Changed, "XX000"),
+    ];
+    for (error, state) in errors {
+        assert_eq!(error.sqlstate().as_str(), state, "{error}");
+        assert_eq!(
+            error.source().is_some(),
+            matches!(error, TableError::Store(_))
+        );
+        assert!(!error.to_string().is_empty());
+        let _ = error.hint();
+    }
+}

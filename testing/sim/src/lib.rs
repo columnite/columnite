@@ -7,6 +7,7 @@
 //! * [`manifest`] — the two files of the manifest, also with one silent fault.
 //! * [`pages`] — pages, log and manifest: concurrent changes, checkpoints, recovery.
 //! * [`tree`] — a B+tree: concurrent operations, splits, crashes, recovery.
+//! * [`table`] — a table with indexes: concurrent operations, crashes, recovery.
 //! * [`determinism`] — the same seed must yield the same trace.
 //! * [`oracle`] — the storage checker's reference model and fault oracle
 //!   (Phase 1, P1-D12).
@@ -25,6 +26,7 @@ pub mod manifest;
 pub mod oracle;
 pub mod pages;
 pub mod shrink;
+pub mod table;
 pub mod tree;
 pub mod wal;
 
@@ -189,6 +191,7 @@ pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
         "wal" => wal::run(&wal::Params::new(seed)),
         "manifest" => manifest::run(&manifest::Params::new(seed)),
         "pages" => pages::run(&pages::Params::new(seed)),
+        "table" => table::run(&table::Params::new(seed)),
         "tree" => tree::run(&tree::Params::new(seed)),
         _ => Err(Failure {
             scenario: "unknown",

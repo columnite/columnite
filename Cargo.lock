@@ -242,9 +242,10 @@ dependencies = [
 name = "columnite-hot"
 version = "0.0.1"
 dependencies = [
+ "columnite-base",
  "columnite-buffer",
  "columnite-types",
- "columnite-wal",
+ "proptest",
 ]
 
 [[package]]
@@ -312,8 +313,10 @@ dependencies = [
  "columnite-base",
  "columnite-btree",
  "columnite-buffer",
+ "columnite-hot",
  "columnite-storage",
  "columnite-sys",
+ "columnite-types",
  "columnite-wal",
 ]
 
@@ -328,6 +331,7 @@ dependencies = [
  "columnite-hot",
  "columnite-sys",
  "columnite-txn",
+ "columnite-types",
  "columnite-wal",
  "proptest",
 ]
