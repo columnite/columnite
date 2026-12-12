@@ -190,6 +190,6 @@ after the follow-ups (`404f6c0`) were checked by tests only. The maintainer sign
 | 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | A, follow-up | `627b247..06c37ac` | `627b247` | yes, but its context showed five commit titles of `main` | yes | 0 | `approve with findings` | [Claude lens A, follow-up](2026-12-12-claude-opus-5.5-manifest-format-followup-lens-a.md) | In `1bb3d64` and `1c9920e`. F1: recorded in P1-A18 as open, to be decided with the implementation; the suggested number *n* + 2 has a fault of its own. F2, F3: text. F4: the helpers are killed when a test fails. One of the three tests kept |
 | 2026-12-12 | Claude Opus 5.5, fresh agent | Claude Opus 5.5 | B, follow-up | `627b247..06c37ac` | `627b247` | yes, but its context showed five commit titles of `main` | yes | 0 | `approve with findings` | [Claude lens B, follow-up](2026-12-12-claude-opus-5.5-manifest-format-followup-lens-b.md) | In `1bb3d64` and `1c9920e`. F1: the upgrade rule first makes both copies good. F2, F4, F5: text. F3: rule in P1-A18, its code comes with `Manifests`. The upgrade test kept |
 
-**S4 status:** both lenses approve; the first review of lens B is by another model family (Gemini),
+**S4 status:** complete. Both lenses approve; the first review of lens B is by another model family (Gemini),
 the follow-ups are by the author's model. The small fixes after the follow-ups (`1bb3d64`, `1c9920e`) were checked by
-tests only. The sign-off of the maintainer is missing.
+tests only. The maintainer signed off on 2026-12-12.
