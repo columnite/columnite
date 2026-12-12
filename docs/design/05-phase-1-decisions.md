@@ -1216,7 +1216,7 @@ image, `finish`, setting `page_lsn` and taking *R* are one atomic step now witho
 #### Interface
 
 ```rust
-let pool = Pool::start(env, config, redo, log_end)?;    // recovery: redo works, with_write does not
+let pool = Pool::start(&env, config, redo, log_end);    // recovery: redo works, with_write does not
 pool.redo(&permit, &record).await?;                     // a page record of the log
 pool.attach(wal);                                       // from now on the other way round
 
@@ -1264,6 +1264,8 @@ needs no knowledge of resource managers to find the page. A record changes one p
 
 - Free, loading, fresh (created, no `init` yet), ready or failed. A fresh page is seen by its creator only, is
   never written, and is discarded at the last unpin. A second `create` of one ID fails, and the operation restarts.
+  The pool does not know whether a page that is not in memory exists already. **Duty for step 7:** the closure must check
+  that the ID is still unused, through the version of the page that holds the counter.
 - **The pool reads, pinners wait.** A task of the pool runs each read to its end, because a dropped read would
   take the buffer along. A page that fails verification is not cached, and all who wait get the error. A page
   with a `page_lsn` above the end of the log is refused as well.

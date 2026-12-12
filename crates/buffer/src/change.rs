@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The records that change pages (`docs/format/wal.md`, Page records).
+
+use columnite_base::id::{PageId, Slot};
+use columnite_wal::record::RecordHeader;
+
+use crate::access::PageMut;
+use crate::page::BODY;
+
+/// Bytes at the start of the body of every page record.
+pub const PREFIX: usize = 16;
+/// Bytes of a full page image: the page without its reserved end.
+pub const IMAGE: usize = BODY.end;
+/// Prefix flag: the change starts from an empty page.
+const INIT: u32 = 1;
+
+/// A change as its record describes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Change<'a> {
+    /// The resource manager.
+    pub rm: u8,
+    /// Its operation.
+    pub kind: u8,
+    /// The operation's data. In redo followed by up to 7 zero bytes of
+    /// padding.
+    pub body: &'a [u8],
+}
+
+/// Applies a change to a page, when it is made and again in redo.
+///
+/// It must depend on nothing but its arguments.
+///
+/// # Returns
+/// `false` if there is no such change or it does not fit to the page: a
+/// programming error when it is made, corruption in redo.
+pub type Apply = fn(Change<'_>, &mut PageMut<'_>) -> bool;
+
+/// What a change starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Base<'a> {
+    /// The page as it is.
+    Page,
+    /// An empty page.
+    Empty,
+    /// This image, [`IMAGE`] bytes.
+    Image(&'a [u8]),
+}
+
+/// Bytes that a change takes in the log, without an image.
+///
+/// # Arguments
+/// * `body` - length of the operation's data.
+///
+/// # Returns
+/// `None` if the record would be too long when it carries an image.
+#[must_use]
+pub const fn change_len(body: usize) -> Option<usize> {
+    if body > columnite_wal::record::MAX_RECORD {
+        return None;
+    }
+    let header = header(0, 0, true);
+    match header.record_len(PREFIX + IMAGE + body) {
+        Some(len) => Some(len - IMAGE),
+        None => None,
+    }
+}
+
+pub(crate) const fn header(rm: u8, kind: u8, page_images: bool) -> RecordHeader {
+    RecordHeader {
+        rm,
+        kind,
+        group_end: false,
+        page_images,
+        space: 0,
+        txn: None,
+    }
+}
+
+/// Builds the body of a record.
+pub(crate) fn encode(id: PageId, slot: Slot, base: Base<'_>, body: &[u8]) -> Vec<u8> {
+    let image = if let Base::Image(image) = base {
+        image
+    } else {
+        &[]
+    };
+    let mut out = Vec::with_capacity(PREFIX + image.len() + body.len());
+    out.extend(id.get().to_le_bytes());
+    // A slot is at most 2^32 - 1.
+    out.extend(&slot.get().to_le_bytes()[..4]);
+    out.extend((if base == Base::Empty { INIT } else { 0 }).to_le_bytes());
+    out.extend(image);
+    out.extend(body);
+    out
+}
+
+/// Takes the body of a record apart.
+///
+/// # Returns
+/// `None` if it is none that [`encode`] builds.
+pub(crate) fn decode(images: bool, body: &[u8]) -> Option<(PageId, Slot, Base<'_>, &[u8])> {
+    let (prefix, rest) = body.split_first_chunk::<PREFIX>()?;
+    let u32_at = |at: usize| {
+        let b = &prefix[at..at + 4];
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    };
+    let id = u64::from(u32_at(0)) | u64::from(u32_at(4)) << 32;
+    let slot = Slot::new(u64::from(u32_at(8)))?;
+    let (base, change) = match (u32_at(12), images) {
+        (0, false) => (Base::Page, rest),
+        (INIT, false) => (Base::Empty, rest),
+        (0, true) => {
+            let (image, change) = rest.split_at_checked(IMAGE)?;
+            (Base::Image(image), change)
+        }
+        _ => return None,
+    };
+    Some((PageId::new(id), slot, base, change))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bodies_round_trip_and_nothing_else_is_accepted() {
+        let (id, slot) = (PageId::new(1 << 63 | 5), Slot::MAX);
+        let image = vec![7; IMAGE];
+        for base in [Base::Page, Base::Empty, Base::Image(&image)] {
+            let images = matches!(base, Base::Image(_));
+            let mut body = encode(id, slot, base, b"change");
+            assert_eq!(
+                decode(images, &body),
+                Some((id, slot, base, &b"change"[..]))
+            );
+            assert_eq!(decode(images, &body[..15]), None);
+            body[12] |= 2;
+            assert_eq!(decode(images, &body), None, "an unknown flag");
+            body[12] = 1;
+            assert_eq!(decode(true, &body), None, "an image of an empty page");
+            body[8..12].fill(0);
+            assert_eq!(decode(false, &body), None, "slot 0");
+        }
+        let short = encode(id, slot, Base::Page, &[0; IMAGE - 1]);
+        assert_eq!(decode(true, &short), None);
+        // The bytes of the specification.
+        let body = encode(PageId::new(258), Slot::new(3).unwrap(), Base::Empty, &[9]);
+        assert_eq!(body, [2, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 9]);
+    }
+
+    #[test]
+    fn lengths() {
+        // Record header 24, prefix 16.
+        assert_eq!(change_len(0), Some(40));
+        assert_eq!(change_len(1), Some(48));
+        let most = 32 * 1024 - 24 - PREFIX - IMAGE;
+        assert_eq!(change_len(most), Some(40 + most));
+        assert_eq!(change_len(most + 1), None);
+        assert_eq!(change_len(usize::MAX), None);
+    }
+}

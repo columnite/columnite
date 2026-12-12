@@ -236,6 +236,14 @@ impl<E: Env> Wal<E> {
         })
     }
 
+    /// Tells whether groups can still be appended.
+    ///
+    /// # Errors
+    /// [`WalError::Stopped`] or [`WalError::Closed`] if not.
+    pub fn check(&self) -> Result<(), WalError> {
+        self.with(|state| state.check())
+    }
+
     /// Waits until everything below `lsn` is durable.
     ///
     /// # Errors
