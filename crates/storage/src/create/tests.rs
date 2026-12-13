@@ -355,3 +355,113 @@ fn texts_hints_and_sources() {
     }
     assert!(Problem::Missing.to_string().contains("not exist"));
 }
+
+#[test]
+fn a_used_first_segment_is_not_replaced() {
+    let first = "wal/0000000000000001.wal";
+    let env = almost(1);
+    run(&env, |e| async move {
+        let mut block = vec![0; 4096];
+        block[0] = 0x20;
+        put(&e, first, (SEGMENT_HEADER + 4096) as u64, &block).await;
+    });
+    assert!(
+        try_create(&env).is_err(),
+        "create overwrote a used segment 1 whose records lay after offset 8192"
+    );
+}
+
+#[test]
+fn a_first_segment_is_replaced_only_if_it_can_hold_nothing() {
+    let first = "wal/0000000000000001.wal";
+    let other_g = Geometry::new(256 << 10).unwrap();
+    let other_log = LogId {
+        cluster_id: [9; 16],
+        timeline: TIMELINE,
+        geometry: other_g,
+    };
+    let mut other_seg = SegmentHeader::new(other_log, 1).unwrap().encode();
+    other_seg.resize(other_g.segment_size(), 0);
+    let mut newer_seg = SegmentHeader::new(
+        LogId {
+            geometry: G,
+            ..other_log
+        },
+        1,
+    )
+    .unwrap()
+    .encode();
+    newer_seg[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let crc = columnite_base::crc32c::crc32c(&newer_seg[..56]);
+    newer_seg[56..60].copy_from_slice(&crc.to_le_bytes());
+    newer_seg.resize(G.segment_size(), 0);
+
+    // Files that can hold no record are replaced: nothing is lost. A header
+    // of a newer format, or another segment's, is not ours to replace.
+    let mut misjudged = Vec::new();
+    let mut numbered = SegmentHeader::new(
+        LogId {
+            geometry: G,
+            ..other_log
+        },
+        2,
+    )
+    .unwrap()
+    .encode();
+    numbered.resize(G.segment_size(), 0);
+    for (label, raw, replaced) in [
+        ("empty", vec![], true),
+        ("all-zero", vec![0; G.segment_size()], true),
+        ("other-geometry", other_seg, true),
+        ("short-4k", newer_seg[..SEGMENT_HEADER].to_vec(), false),
+        ("format-2", newer_seg, false),
+        ("segment-2", numbered, false),
+    ] {
+        let env = fresh(7);
+        run(&env, |e| async move {
+            e.disk().create_dir(segment::DIRECTORY).await.unwrap();
+            put(&e, MARK, 0, &[]).await;
+            let f = e.disk().create(first).await.unwrap();
+            if !raw.is_empty() {
+                let buf = AlignedBuf::from_slice(&raw);
+                e.disk().write_at(f, 0, buf).await.0.unwrap();
+            }
+            e.disk().fsync(f).await.unwrap();
+            e.disk().close(f).await.unwrap();
+        });
+        if try_create(&env).is_ok() != replaced {
+            misjudged.push(label);
+        }
+    }
+    assert!(misjudged.is_empty(), "misjudged: {misjudged:?}");
+}
+
+#[test]
+fn a_used_page_file_is_not_replaced() {
+    let env = almost(2);
+    run(&env, |e| async move {
+        e.disk().remove("wal/0000000000000001.wal").await.unwrap();
+        // Grow `pages/main.db` beyond the 3-slot initial file with user data.
+        let user_page = vec![0xCD; 16 * 1024];
+        put(&e, PAGE_FILE, 3 * 16 * 1024, &user_page).await;
+    });
+    assert!(
+        try_create(&env).is_err(),
+        "create deleted and overwrote a used pages/main.db"
+    );
+}
+
+#[test]
+fn a_mark_that_is_a_directory_changes_nothing() {
+    let env = fresh(3);
+    run(&env, |e| async move {
+        e.disk().create_dir(MARK).await.unwrap();
+    });
+    assert!(try_create(&env).is_err());
+    let left = run(&env, |e| async move { e.disk().list("").await.unwrap() });
+    assert_eq!(
+        left,
+        vec![MARK.to_owned()],
+        "create wrote directories and data files before checking MANIFEST.new: {left:?}"
+    );
+}
