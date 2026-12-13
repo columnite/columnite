@@ -385,8 +385,9 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
   operation is wholly present or absent; and the fault oracle above holds.
 - **Workload per seed** (Z 7): at least 200 operations over 10,000 keys, at least one crash,
   faults drawn from the plan. The ten-million-seed gate runs as
-  `cargo run --release -p columnite-sim -- storage --seeds 10000000` on the ADR 0018 large VM.
-- **Shrinking** of failing seeds (amendment A4).
+  `cargo run --profile sim -p columnite-sim -- storage --seeds 10000000 --record testing/sim/regressions.txt`
+  on the ADR 0018 large VM (the `sim` profile unwinds, so a panicking seed is recorded, D4).
+- **Shrinking** of failing seeds (amendment A4), to the fewest rounds that still fail (P1-A27).
 - **Shuttle** (added to ADR 0013, dev-only) and **loom** for the latch word, the page table
   and descent with splits, 10,000 iterations per scenario in CI; **Miri** for
   `columnite-buffer`. The CRC instructions' substitute is ADR 0019's differential test.
@@ -1664,6 +1665,31 @@ record (otherwise the idle trigger fires for ever); only space-freeing checkpoin
 (the reserve); a select instead of polling, with `Wal::watch` and a timer only while the log has
 grown; retry of `OutOfMemory` as well; no new stop of the log, since every other error has stopped it
 already; small values and coverage in the simulator. Rejected: a growing back-off after `DiskFull`.
+
+### P1-A27. What a failing seed records, and what is shrunk
+
+**Why.** Review 1B found that a failure recorded `ops=`, which meant a task's workload size for one
+failure and the shrunk number of rounds for another, that the replay ignored it, that the command
+line could not run a shrunk case, and that the commit was not recorded. Phase 0 D4 asks for the
+seed, the workload size, the fault settings, `RNG_VERSION` and the commit; A4 moved shrinking here.
+
+**Decision.**
+
+1. A line of `regressions.txt` is `<scenario> seed=<u64> rounds=<n> rng=<version> commit=<hash>`.
+   `rounds` is what the replay runs, 0 for all. The workload size and the fault settings follow from
+   the seed, `RNG_VERSION` and the commit, so they are not repeated. Older lines with `ops=` replay
+   all rounds.
+2. Shrinking cuts a failing seed to the fewest rounds that still fail. `--rounds R` runs that case,
+   and the reproduction command names it.
+3. Shrinking the operations inside a round and switching faults off one by one is left for the
+   transaction scenarios of Phase 2: it needs a workload that can drop an operation without changing
+   the random draws of the next, which the scenarios of Phase 1 do not have. `shrink::Case` already
+   has the switches. Switching faults off also needs the Phase 0 faults to draw nothing while
+   they are off, as the Phase 1 faults already do; today they draw, which changes no outcome but
+   would make a switched-off fault shift the draws after it. That change comes with the switches,
+   since it changes every trace.
+
+Not an EGM decision: it changes the tooling, not the engine, and gives up nothing D4 records.
 
 ## Order of work
 

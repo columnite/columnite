@@ -5,7 +5,9 @@
 //! A failing case is a seed, a workload size and a set of fault switches.
 //! The seed stays fixed (it determines everything else); shrinking looks for
 //! a smaller workload and fewer enabled faults that still fail, so that the
-//! case recorded in `regressions.txt` is the easiest one to debug.
+//! case recorded in `regressions.txt` is the easiest one to debug. The
+//! scenarios of Phase 1 shrink only their rounds, as `ops`, and no switches
+//! (P1-A27).
 
 /// A simulation case: the seed, the number of operations and which fault
 /// switches are turned off (bit `i` set: switch `i` off).

@@ -120,7 +120,7 @@ pub fn in_process(seed: u64) -> Result<(), Failure> {
         Err(Failure {
             scenario: "determinism",
             seed,
-            ops: 0,
+            rounds: 0,
             message: format!("trace differs between runs: {a:?} vs {b:?}"),
         })
     }
