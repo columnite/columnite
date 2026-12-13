@@ -100,7 +100,8 @@ impl<E: Env> Pool<E> {
     /// Makes sure that the file has durable space for this many bytes. Only
     /// the one whose turn it is may call it.
     async fn reserve(&self, bytes: u64) -> Result<(), PoolError> {
-        self.with(|state| state.growth.failed = false);
+        let target = bytes.next_multiple_of(self.0.config.grow_by);
+        self.with(|state| state.growth.failed = None);
         poll_fn(|cx| {
             self.with(|state| {
                 if let Err(e) = state.check() {
@@ -109,11 +110,13 @@ impl<E: Env> Pool<E> {
                 if state.growth.durable >= bytes {
                     return Poll::Ready(Ok(()));
                 }
-                if std::mem::take(&mut state.growth.failed) {
+                // A growth that a dropped call asked for, and that was larger,
+                // does not answer this one.
+                if state.growth.failed.take().is_some_and(|to| to <= target) {
                     state.growth.wanted = None;
                     return Poll::Ready(Err(PoolError::Full));
                 }
-                state.growth.wanted = Some(bytes.next_multiple_of(self.0.config.grow_by));
+                state.growth.wanted = Some(target);
                 state.growth.waiting = Some(cx.waker().clone());
                 state.wake.append(&mut state.writers);
                 Poll::Pending
@@ -155,7 +158,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         // The lowest one on the path that is in memory.
         let mut at = level;
         let mut pin = loop {
-            if let Some(pin) = self.try_pin(id(at)) {
+            if let Some(pin) = self.pin_cached(id(at)) {
                 break pin;
             }
             if at == ROOT_LEVEL {
@@ -175,6 +178,23 @@ impl<E: Env + Clone + 'static> Permit<E> {
             pin = self.load(id(at), slot).await?;
         }
         Ok(Some(pin))
+    }
+
+    /// The first page ID and the first slot that are not given out yet, from
+    /// the space page. Takes one pin while it reads.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if the space page is not intact; those of
+    /// reading it.
+    ///
+    /// # Panics
+    /// If the permit has no pin left.
+    pub async fn counters(&self) -> Result<(u64, u64), PoolError> {
+        let space = match self.pin_cached(SPACE) {
+            Some(pin) => pin,
+            None => self.load(SPACE, space_slot()).await?,
+        };
+        space.read(counters)?.ok_or(PoolError::Mapping(SPACE))
     }
 
     /// Creates pages with consecutive IDs, for [`Pool::with_new`].
@@ -206,7 +226,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         .await?;
         let turn = Turn(pool.clone());
 
-        let space = match self.try_pin(SPACE) {
+        let space = match self.pin_cached(SPACE) {
             Some(pin) => pin,
             None => self.load(SPACE, space_slot()).await?,
         };

@@ -50,7 +50,7 @@ pub enum PoolError {
     Unmapped(PageId),
     /// This page of the mapping contradicts itself or others.
     Mapping(PageId),
-    /// The disk is full, or the page file has reached its largest size.
+    /// The disk is full.
     Full,
     /// The file has the most pages or slots that the format allows.
     NoMorePages,
@@ -125,8 +125,8 @@ impl SqlError for PoolError {
             Self::AheadOfLog { .. } | Self::Redo(..) | Self::Unmapped(_) | Self::Mapping(_) => {
                 SqlState::DATA_CORRUPTED
             }
-            Self::Full => SqlState::DISK_FULL,
-            Self::NoMorePages => SqlState::PROGRAM_LIMIT_EXCEEDED,
+            // P1-D3: a file with the most pages is full too (review 7A).
+            Self::Full | Self::NoMorePages => SqlState::DISK_FULL,
             Self::Io { .. } => SqlState::IO_ERROR,
             Self::OutOfMemory(_) | Self::TooManyPins(_) => SqlState::OUT_OF_MEMORY,
             Self::InUse(_) => SqlState::INTERNAL_ERROR,
