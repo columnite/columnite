@@ -1568,6 +1568,38 @@ read the change. No blocker. Adopted: the error of its own with a hint that help
 link at creation, `EXDEV` read as a mount only when a path is opened, the payload in the Miri
 test. Rejected: directories that stay open, and a second place for the log now.
 
+### P1-A25. Memory while a database opens
+
+**Why.** The gate item asks that the empty engine's memory be measured and compared with the
+50 MB target (02-architecture-and-rules.md; "under 50 MB when idle" in 01-research.md). Opening
+read every segment of the log whole, 64 MiB, into memory it wrote byte by byte. Creating or
+opening an empty database therefore peaked at about 71 MiB, although the open database holds
+about 6 MiB. 02 also asks that buffers be allocated as needed, not at startup.
+
+**Decision.** `read_segment` reads a whole segment with `columnite_sys::io::read_sparse`: a new
+buffer that starts as zeros, into which only the blocks that are not all zeros are copied. The
+allocator takes such a buffer from the operating system as zeros, so the part of a segment the
+log has not reached stays memory the process never touches. The scanner gets the same bytes as
+before and is unchanged. The budget still reserves the worst case: one segment, what is kept,
+and the copies of a group that goes on (`fn open` in `columnite_wal`).
+
+| Alternative | Why not |
+| --- | --- |
+| Run the scanner's look-ahead over pieces of the file | Lowers the peak too, but changes the reviewed log reader; the sparse read gets the same without that |
+| A default segment of 16 MiB | Sizes are constants in Phase 1 (P1-D1, P1-A15), so a later change helps only new databases; four times the creations, each filled with zeros and fsynced |
+| `mmap` | The look-ahead touches every page, so they become resident; it bypasses the `Disk` trait and the simulator, and a short file raises `SIGBUS` |
+| Keep it and report the peak | The cheap fix above exists |
+
+**Consequences.** The opening peak follows how far the log reaches, not the size of a segment. A
+log full of records still needs one segment of resident memory while it opens. That fits in the
+256 MB a machine must have at least. The saving depends on the allocator, so the gate report
+gives the peak measured on the rig next to the memory of the idle database.
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` read a first draft that
+only documented the peak. No blocker. Adopted: the sparse read (inventive catalyst); the correct
+reasons against a smaller segment, since its size is fixed in Phase 1; the full bound of the
+budget; the target's own wording. Rejected for now: the streamed look-ahead.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its
