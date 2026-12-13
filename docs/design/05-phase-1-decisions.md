@@ -1269,6 +1269,18 @@ pool.close().await?;                                    // before the log is clo
 - An `Err` from the closure after the first change panics. `Ok` without a change logs nothing. Calls into the
   pool from inside a closure panic, and so does a pin or permit of another pool (review 5A).
 - Redo sets `page_lsn` to the record's end normalized, as the live change does (review 5A).
+- Redo refuses an image whose header the format does not allow (review 6A): it would be sealed into
+  the file as it is.
+- **Accepted gap (review 6A, EGM).** Redo refuses a page read from the file with `page_lsn <= R`.
+  It does not catch a CRC-valid log that breaks the image rule while the file holds the page with
+  `R < page_lsn <= start`, nor an image or `init` that names another slot for a page that has been
+  evicted. Only a writer bug reaches either. `egm-zoom-out` chose to keep the check and document the
+  gap; `egm-design` agreed for now; `egm-inventive-catalyst` and `egm-design` both proposed that
+  each record without an image carry the `page_lsn` it was applied to, which closes the first case
+  exactly without memory, and catches lost and reordered records too, for 8 bytes per record and a
+  change of the log format. That is left to the maintainer as a format decision. Rejected: a set of
+  the pages redo wrote (unbudgeted memory or new 53200 failures, M6), a filter (not exact), a mark
+  in the page (a page format change that must be cleared).
 
 #### Page records
 
@@ -1643,15 +1655,20 @@ checkpoint that never came, and a closed database still depended on its last WAL
    only asks it for one and waits until a checkpoint that began after the request has ended, with
    its result. Dropping the call drops only the wait, never a manifest update half done. So two
    checkpoints never run at once, and nothing panics.
-2. **Triggers.** "The log has grown" means that its insert position is past the end of the last
-   checkpoint record (after opening: the position at the end of the opening). A checkpoint starts
+2. **Triggers.** "The log has grown" means that a group ends past the end of the last checkpoint
+   record (after opening: the end of the opening's records), `Wal::last_group_end`. The padding of
+   a batch does not count, and a group in the same block as the checkpoint record does (review 6A:
+   comparing the insert position with the end of that block missed such a group at closing, and
+   counted a padding into the next block as growth). A checkpoint starts
    when it is asked for, when the log is short of space (`Wal::space_short`), or, only while the
    log has grown:
    - the log has grown by `wal_bytes` (1 GiB) since the last redo LSN;
    - `interval` (5 min) has passed since the last checkpoint;
    - the log has not grown for `idle` (5 s).
    While the log is marked full, only a request and a lack of space start one: the reserve of P1-A17
-   pays for checkpoints that free space, not for the others.
+   pays for checkpoints that free space, not for the others. Until the log grows, the task waits for
+   the next group even on a full disk; once it has grown on a full disk, it looks again every second
+   until the disk is no longer full (review 6A: it used to wait for nothing then, for ever).
 3. **No polling.** The task sleeps on three things at once (a hand-written select): its own waker
    for requests and stopping; `Wal::watch(at)`, which `State::update` wakes when the log is short of
    space or reaches `at`; and a timer for the earlier of the interval and idle deadlines. The timer

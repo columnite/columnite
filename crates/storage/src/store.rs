@@ -95,7 +95,9 @@ impl SqlError for StoreError {
             Self::Manifest(e) => e.hint(),
             Self::Log(e) => e.hint(),
             Self::Pages(e) => e.hint(),
-            Self::Open(_) => Some("check the device and the system log, then try again"),
+            Self::Open(e) => e
+                .hint()
+                .or(Some("check the device and the system log, then try again")),
         }
     }
 }
