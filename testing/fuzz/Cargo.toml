@@ -51,3 +51,9 @@ path = "fuzz_targets/pages.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "page_decode"
+path = "fuzz_targets/page_decode.rs"
+test = false
+doc = false

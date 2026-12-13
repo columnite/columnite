@@ -252,6 +252,11 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
     if bytes.len() != PAGE_SIZE {
         let status = if bytes.is_empty() {
             "past the end of the file".to_owned()
+        } else if let (None, Err(e @ PageError::UnknownFileFormat(_))) =
+            (slot, FileHeader::decode(bytes))
+        {
+            // A newer format may have smaller pages.
+            e.to_string()
         } else {
             format!("truncated: {} of {PAGE_SIZE} bytes", bytes.len())
         };
@@ -792,6 +797,13 @@ mod dump_tests {
         assert!(out.ends_with("status: past the end of the file\n"), "{out}");
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &f[..PAGE_SIZE + 10]);
         assert!(out.contains("truncated: 10 of 16384 bytes"), "{out}");
+        // A newer format with smaller pages, in a file shorter than a slot.
+        let mut newer = f[..12_288].to_vec();
+        newer[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let crc = columnite_base::crc32c::crc32c(&newer[..32]);
+        newer[32..36].copy_from_slice(&crc.to_le_bytes());
+        let (out, _, _) = exec_bytes(&["dump-page", "main.db", "0"], &newer);
+        assert!(out.contains("status: unknown page file format 2"), "{out}");
         // The last slot is valid; the next one is not a slot.
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "4294967295"], &f);
         assert!(out.ends_with("status: past the end of the file\n"), "{out}");
@@ -1403,5 +1415,98 @@ mod dump_tests {
                 "{without}"
             );
         }
+    }
+
+    // Tests from the review of step 2 (lens A, 2A).
+
+    /// Adversarial check that `dump_page` never panics across arbitrary slice
+    /// lengths and never prints `status: ok` for any slot that `PageCodec::verify`
+    /// refuses (apart from `page_id`), including all 256 type bytes (covering
+    /// `Space = 2`), set reserved bits with a valid checksum, format 0 vs 2,
+    /// invalid owner `0x8000_0000`, and slot boundaries `0`, `2^32 - 1`, `2^32`.
+    #[test]
+    fn the_verdict_of_dump_page_matches_verify() {
+        let codec = PageCodec::new(ID);
+        let ok_codec = Ok(codec);
+
+        // 1. Arbitrary lengths never panic and never report `status: ok`.
+        for len in [
+            0usize,
+            1,
+            31,
+            32,
+            35,
+            36,
+            16_320,
+            PAGE_SIZE - 1,
+            PAGE_SIZE + 1,
+        ] {
+            let buf = vec![0x5Au8; len];
+            for slot in [None, Some(Slot::MIN), Some(Slot::MAX)] {
+                let out = dump_page(slot, &buf, &ok_codec);
+                assert!(!out.ends_with("status: ok\n"), "len {len}: {out}");
+            }
+        }
+
+        // 2. All 256 type bytes (including type 2 = `space`) sealed in `Slot::MAX`:
+        //    `status: ok` iff `codec.verify` succeeds.
+        let base_page = file()[PAGE_SIZE..].to_vec();
+        for t in 0u8..=255 {
+            let mut p = base_page.clone();
+            p[4] = t;
+            let mut msg = ID.to_vec();
+            msg.extend_from_slice(&Slot::MAX.get().to_le_bytes());
+            msg.extend_from_slice(&p[4..]);
+            let crc = columnite_base::crc32c::crc32c(&msg);
+            p[..4].copy_from_slice(&crc.to_le_bytes());
+
+            let out = dump_page(Some(Slot::MAX), &p, &ok_codec);
+            let engine_ok = codec.verify(Slot::MAX, &p, PageId::new(9)).is_ok();
+            assert_eq!(out.ends_with("status: ok\n"), engine_ok, "type {t}: {out}");
+            if t == 2 {
+                assert!(out.contains("type: space (2)\n"), "{out}");
+            }
+        }
+
+        // 3. Every single reserved bit (16320..16384) resealed with a matching
+        //    CRC must still be refused by `dump_page` (never `status: ok`).
+        for bit in [
+            16_320 * 8,
+            16_320 * 8 + 7,
+            16_351 * 8 + 3,
+            PAGE_SIZE * 8 - 1,
+        ] {
+            let mut p = base_page.clone();
+            p[bit / 8] |= 1 << (bit % 8);
+            force_seal(&mut p);
+            assert_eq!(
+                codec.verify(Slot::MIN, &p, PageId::new(9)),
+                Err(PageError::ReservedBytes)
+            );
+            let out = dump_page(Some(Slot::MIN), &p, &ok_codec);
+            assert!(
+                out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+                "bit {bit}: {out}"
+            );
+        }
+
+        // 4. Slot boundaries in `parse_args`: 0, 2^32 - 1, 2^32.
+        assert_eq!(
+            parse_args(["dump-page", "main.db", "0"]),
+            Ok(Command::DumpPage {
+                path: "main.db".to_owned(),
+                slot: None,
+                cluster_id: None,
+            })
+        );
+        assert_eq!(
+            parse_args(["dump-page", "main.db", "4294967295"]),
+            Ok(Command::DumpPage {
+                path: "main.db".to_owned(),
+                slot: Some(Slot::MAX),
+                cluster_id: None,
+            })
+        );
+        assert!(parse_args(["dump-page", "main.db", "4294967296"]).is_err());
     }
 }

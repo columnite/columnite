@@ -38,8 +38,9 @@ records hold slot numbers.
 | 36 | 16348 | — | zero |
 
 A reader rejects, in this order: an all-zero slot (bytes 0..16384; never written), a wrong
-magic, a checksum mismatch, an unknown format, a page size other than 16384, non-zero bytes
-36..16384. A zeroed header followed by other data is therefore damage (wrong magic), not a file
+magic, a checksum mismatch, an unknown format, non-zero bytes 36..16384, a page size other than
+16384. A slot 0 shorter or longer than 16384 bytes is an unknown format if its frozen bytes (below)
+are intact and name another format, and otherwise damage. A zeroed header followed by other data is therefore damage (wrong magic), not a file
 that was never written. The file header's checksum is not seeded: it carries the cluster ID that
 seeds every other slot.
 
@@ -91,7 +92,7 @@ A release that raises the format of an existing file makes the new slot 0 durabl
 writes the first page that needs it, and must be able to finish or undo a torn rewrite of
 slot 0. How it does so is specified with the first such format.
 
-The layouts of types 1, 3, 4, 5 and 7 are specified with the steps that implement them.
+The layouts of types 1 to 5 and 7 are specified with the steps that implement them.
 
 ## Reserved bytes
 
@@ -169,8 +170,9 @@ first. The page ID is compared last: it tests the mapping, not the page.
 
 A failure of check 5 with a format above 1 means the page is intact but written by a newer
 release: SQLSTATE `0A000`, with the advice to use a release that supports the format. The same
-holds for a file format above 1 in slot 0, and for another page size there: no release has written
-one, but the file is intact, and the size is a field so that a later release can. Any other failure is corruption, SQLSTATE
+holds for a file format above 1 in slot 0, and for another page size there that is a power of two
+from 4096 to 65536: no release has written one, but the file is intact, and the size is a field
+so that a later release can. Any other size was never possible. Any other failure is corruption, SQLSTATE
 `XX001`; that includes format 0, of a page type or of the file, which was never issued.
 
 The decoder names the check; the reader that called it adds the file, the slot and the page ID.
