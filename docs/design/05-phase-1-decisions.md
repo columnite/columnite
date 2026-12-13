@@ -1524,7 +1524,9 @@ is frozen for the long runs and the gate report. A later change of the engine or
 repeats the runs, a change of documents or tools does not.
 
 - The loader fills an ordinary table with one index through `Table::insert` and takes its own
-  checkpoints, because nothing else does.
+  checkpoints, because nothing else does. This replaces the bare tree of P1-D13.
+- `columnite-bench` measures inserts, commits, lookups with page misses and the memory of an empty
+  database on `uring`. Criterion stays for pure functions.
 - Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1 (P1-A24).
 
 ### P1-A24. No links or mounts below the data directory

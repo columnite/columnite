@@ -29,6 +29,7 @@ pub use wal::dump_wal;
 
 use columnite_base::config::Config;
 use columnite_base::id::Slot;
+use columnite_buffer::access::Page;
 use columnite_buffer::page::{
     FILE_FORMAT, FileHeader, PAGE_SIZE, PageCodec, PageError, PageHeader, check_reserved,
     slot_offset,
@@ -309,6 +310,19 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         }
         Err(e) if checksum.is_ok() || codec.is_err() => {
             let _ = writeln!(out, "header: {e}");
+            if let (PageError::UnknownFormat { .. }, Some(page)) = (e, Page::from_bytes(bytes)) {
+                // The header is the same in all formats of a type.
+                let _ = write!(
+                    out,
+                    "flags: {:#04x}\npage_lsn: {}\npage_id: {}\nowner: {:#x}\ncount: {}\nfree: {}\n",
+                    page.flags(),
+                    page.page_lsn(),
+                    page.page_id(),
+                    page.owner(),
+                    page.count(),
+                    page.free()
+                );
+            }
         }
         Err(_) => {}
     }
@@ -1322,6 +1336,9 @@ mod dump_tests {
             raw_seal_slot1(&mut f);
             let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
             assert!(out.contains(&format!("header: {expected}\n")), "{out}");
+            // A newer format of a page type has the same header.
+            let shown = out.contains("page_id: 9\n") && out.contains("count: ");
+            assert_eq!(shown, at == 6, "{out}");
             assert!(
                 out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
                 "{out}"
