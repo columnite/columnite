@@ -1067,7 +1067,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let fail = |message: String| Failure {
         scenario: SCENARIO,
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message,
     };
     let sim = SimEnv::new(p.seed, SimConfig::default());

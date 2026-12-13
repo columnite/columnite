@@ -762,7 +762,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let fail = |message: String| Failure {
         scenario: SCENARIO,
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message,
     };
     let geometry = Geometry::new(SEGMENT).ok_or_else(|| fail("bad segment size".into()))?;
