@@ -93,7 +93,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   | Offset | Field | Size | Meaning |
   | --- | --- | --- | --- |
   | 0 | `checksum` | 4 | CRC32C of cluster ID, slot number and bytes 4..page_size (P1-A13) |
-  | 4 | `type` | 1 | 1 mapping, 3 B+tree inner, 4 B+tree leaf, 5 hot row, 7 system root; 0 invalid; 2 and 6 reserved (free-space, overflow) |
+  | 4 | `type` | 1 | 1 mapping, 3 B+tree inner, 4 B+tree leaf, 5 hot row, 7 system root, 2 space (P1-A20); 0 invalid; 6 reserved (overflow) |
   | 5 | `flags` | 1 | type-specific |
   | 6 | `format` | 2 | format version of this page type |
   | 8 | `page_lsn` | 8 | **end** LSN of the last WAL record applied to the page |

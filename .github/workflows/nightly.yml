@@ -162,6 +162,11 @@ jobs:
         run: >-
           cargo "+$NIGHTLY" fuzz run --fuzz-dir . --target x86_64-unknown-linux-gnu
           manifest -- -max_total_time=300
+      - name: page_decode, 5 minutes
+        working-directory: testing/fuzz
+        run: >-
+          cargo "+$NIGHTLY" fuzz run --fuzz-dir . --target x86_64-unknown-linux-gnu
+          page_decode -- -max_total_time=300
       - name: pages, 10 minutes
         working-directory: testing/fuzz
         run: >-
