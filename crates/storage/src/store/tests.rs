@@ -88,7 +88,7 @@ fn errors_at_any_time() {
                 StoreError::Manifest(_) => 0,
                 StoreError::Log(_) => 1,
                 StoreError::Pages(_) => 2,
-                StoreError::Open(_) => 3,
+                StoreError::PageFile { .. } => 3,
             }] += 1;
         }
     }
@@ -175,7 +175,20 @@ fn errors_speak_for_their_source() {
         (StoreError::from(ManifestError::NoDatabase), "no database"),
         (WalError::DiskFull.into(), "no space"),
         (PoolError::TooManyPins(9).into(), "9 pages"),
-        (StoreError::Open(io), "open of pages/main.db"),
+        (
+            StoreError::PageFile {
+                operation: "open",
+                cause: io,
+            },
+            "open of pages/main.db",
+        ),
+        (
+            StoreError::PageFile {
+                operation: "close",
+                cause: SysError::Io,
+            },
+            "close of pages/main.db",
+        ),
     ] {
         assert!(error.to_string().contains(text), "{error}");
         assert!(error.source().is_some() && error.hint().is_some());

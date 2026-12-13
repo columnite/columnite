@@ -35,7 +35,6 @@ use columnite_sys::io::write_all;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_sys::{Disk, Env, SysError};
-use columnite_wal::error::WalError;
 use columnite_wal::segment::Geometry;
 
 use crate::Failure;
@@ -461,10 +460,11 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let Ok(store) = Rc::try_unwrap(store) else {
         return Err("a task still holds the database".into());
     };
+    // Faults explain an I/O error or a full disk, nothing else (review 6B).
     match store.close().await {
-        Err(e) if !may_fail => Err(format!("close: {e}")),
-        Err(StoreError::Log(WalError::Corrupt(e))) => Err(format!("close: {e}")),
-        _ => Ok(()),
+        Err(e) if may_fail && is_fault(&e) => Ok(()),
+        Err(e) => Err(format!("close: {e}")),
+        Ok(()) => Ok(()),
     }
 }
 

@@ -141,9 +141,10 @@ impl SqlError for PoolError {
             Self::AheadOfLog { .. } | Self::Redo(..) | Self::Unmapped(_) | Self::Mapping(_) => {
                 Some("restore from a backup; do not delete WAL or manifest files")
             }
-            Self::Io { .. } => {
-                Some("check the device and the system log, then restart the database")
-            }
+            // A link or mount says what to do itself (P1-A24, review 6B).
+            Self::Io { cause, .. } => cause.hint().or(Some(
+                "check the device and the system log, then restart the database",
+            )),
             Self::Full => Some("free space on the device"),
             Self::NoMorePages => Some("move tables to another database"),
             Self::OutOfMemory(_) | Self::TooManyPins(_) => Some("raise memory_limit"),

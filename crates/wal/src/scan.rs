@@ -555,7 +555,7 @@ impl SqlError for LogError {
         Some(if self.sqlstate() == SqlState::FEATURE_NOT_SUPPORTED {
             "open the database with the Columnite version that wrote it, or a newer one"
         } else {
-            "restore the database from a backup; do not delete WAL files"
+            "restore the database from a backup; do not delete WAL or manifest files"
         })
     }
 }
