@@ -19,8 +19,9 @@
 //!
 //! After an fsync *error* each sector written since may or may not have
 //! reached the disk, so its durable set grows by those versions; the length
-//! keeps its lower bound. A later successful fsync covers only what was
-//! written after the error (Linux errseq semantics).
+//! keeps its lower bound. The next fsync succeeds (Linux errseq semantics):
+//! it makes the length durable, as the simulated disk does, but the data
+//! lost at the error stays lost, so those sectors keep their wider sets.
 
 #![allow(clippy::many_single_char_names)]
 
@@ -87,6 +88,24 @@ struct Model {
     written: BTreeMap<u64, BTreeSet<u64>>,
     cur_len: u64,
     max_end: u64,
+    /// I/Os the task issued before the crash point.
+    issued: u64,
+}
+
+/// Before an I/O: whether it is issued before the crash point, and so may
+/// take effect. The I/O that reaches the point does nothing, and after it
+/// no task issues one; a task may still run until it reaches the disk.
+///
+/// # Errors
+/// [`SysError::Crashed`] once the point was reached.
+fn issue(env: &SimEnv, model: &RefCell<Model>) -> Result<bool, SysError> {
+    let disk = env.sim_disk();
+    if disk.has_crashed() {
+        return Err(SysError::Crashed);
+    }
+    let takes_effect = disk.faults().crash_after_io != Some(disk.io_count() + 1);
+    model.borrow_mut().issued += u64::from(takes_effect);
+    Ok(takes_effect)
 }
 
 fn stamp(version: u64) -> AlignedBuf {
@@ -105,6 +124,7 @@ async fn file_task(
 ) -> Result<(), SysError> {
     let d = env.disk();
     let path = format!("db/f{idx}");
+    issue(&env, &model)?;
     let f: FileId = d.create(&path).await?;
     model.borrow_mut().created = true;
     for op in 0..p.ops {
@@ -112,7 +132,7 @@ async fn file_task(
         if r < 6 {
             let s = env.below(p.sectors);
             let version = (u64::from(idx) << 48) | (u64::from(op) << 16) | (p.seed & 0xFFFF) | 1;
-            {
+            if issue(&env, &model)? {
                 let mut m = model.borrow_mut();
                 m.written.entry(s).or_default().insert(version);
                 m.max_end = m.max_end.max((s + 1) * SECTOR_U64);
@@ -126,12 +146,14 @@ async fn file_task(
                 commit_sync(&mut model.borrow_mut());
                 continue;
             }
+            issue(&env, &model)?;
             match d.fsync(f).await {
                 Ok(()) => commit_sync(&mut model.borrow_mut()),
                 Err(SysError::Io) => fail_sync(&mut model.borrow_mut()),
                 Err(e) => return Err(e),
             }
         } else {
+            issue(&env, &model)?;
             d.sync_dir("db").await?;
             model.borrow_mut().name_synced = true;
         }
@@ -170,7 +192,7 @@ pub fn run(p: &Params) -> Result<(), Failure> {
     let fail = |msg: String| Failure {
         scenario: "crash-durability",
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message: msg,
     };
     let faults = DiskFaults {
@@ -265,7 +287,8 @@ async fn check(env: &SimEnv, models: &[Model], p: &Params, db_durable: bool) -> 
         let len = d.len(f).await.map_err(|e| e.to_string())?;
         let lo = m.synced_len.min(m.cur_len);
         let hi = m.synced_len.max(m.cur_len).max(m.max_end);
-        if !(lo..=hi).contains(&len) {
+        // Every write covers whole sectors, and nothing sets the length.
+        if !(lo..=hi).contains(&len) || !len.is_multiple_of(SECTOR_U64) {
             return Err(format!("{name}: length {len} outside [{lo}, {hi}]"));
         }
         for s in 0..p.sectors {
@@ -275,6 +298,9 @@ async fn check(env: &SimEnv, models: &[Model], p: &Params, db_durable: bool) -> 
             }
             let (r, buf) = d.read_at(f, off, AlignedBuf::zeroed(SECTOR)).await;
             let n = r.map_err(|e| e.to_string())?;
+            if n != SECTOR {
+                return Err(format!("{name}: sector {s} read {n} bytes"));
+            }
             let mut allowed: BTreeSet<u64> = m.written.get(&s).cloned().unwrap_or_default();
             match m.synced.get(&s) {
                 Some(durable) => allowed.extend(durable),
@@ -410,5 +436,100 @@ mod tests {
         m.written.entry(1).or_default().insert(v3);
         commit_sync(&mut m);
         assert!(outcome(5, vec![v1, v2], 2 * SECTOR_U64, m).is_err());
+    }
+
+    /// Runs two tasks into a crash point and returns how many I/Os they
+    /// recorded against how many were issued before the point.
+    fn recorded_and_issued(seed: u64) -> (u64, u64) {
+        let p = Params {
+            seed,
+            ops: 6,
+            files: 2,
+            sectors: 6,
+            bug: Bug::None,
+        };
+        let crash_at = 3 + seed % 12;
+        let env = SimEnv::new(
+            seed,
+            SimConfig {
+                disk_faults: DiskFaults {
+                    crash_after_io: Some(crash_at),
+                    ..DiskFaults::default()
+                },
+                ..SimConfig::default()
+            },
+        );
+        let models: Vec<Rc<RefCell<Model>>> = (0..2).map(|_| Rc::default()).collect();
+        let (e, ms) = (env.clone(), models.clone());
+        env.block_on(async move {
+            let d = e.disk();
+            d.create_dir("db").await.unwrap();
+            d.sync_dir("").await.unwrap();
+            let tasks: Vec<_> = (0..2)
+                .map(|i| {
+                    e.spawn(file_task(
+                        e.clone(),
+                        i,
+                        p.clone(),
+                        Rc::clone(&ms[i as usize]),
+                    ))
+                })
+                .collect();
+            for t in tasks {
+                let _ = t.await;
+            }
+        })
+        .unwrap();
+        let recorded = models.iter().map(|m| m.borrow().issued).sum::<u64>() + 2;
+        let issued = if env.sim_disk().has_crashed() {
+            crash_at - 1
+        } else {
+            env.sim_disk().io_count()
+        };
+        (recorded, issued)
+    }
+
+    #[test]
+    fn writes_after_the_crash_and_odd_lengths() {
+        let p = Params {
+            files: 1,
+            sectors: 4,
+            ..Params::new(11)
+        };
+        let (v1, v2) = (0x1111_0001_u64, 0x2222_0001_u64);
+        let mut m = Model {
+            created: true,
+            name_synced: true,
+            cur_len: SECTOR_U64,
+            ..Model::default()
+        };
+        m.written.entry(0).or_default().insert(v1);
+        commit_sync(&mut m);
+        m.written.entry(1).or_default().insert(v2);
+        m.cur_len = 2 * SECTOR_U64;
+        m.max_end = 2 * SECTOR_U64;
+
+        let env = SimEnv::new(1, SimConfig::default());
+        let (e, p_tail) = (env.clone(), p);
+        let tail_res = env
+            .block_on(async move {
+                let d = e.disk();
+                d.create_dir("db").await.unwrap();
+                let f = d.create("db/f0").await.unwrap();
+                d.write_at(f, 0, stamp(v1)).await.0.unwrap();
+                let mut corrupted = AlignedBuf::zeroed(SECTOR);
+                corrupted[8] = 0xFF;
+                d.write_at(f, SECTOR_U64, corrupted).await.0.unwrap();
+                d.set_len(f, SECTOR_U64 + 9).await.unwrap();
+                check(&e, &[m], &p_tail, true).await
+            })
+            .unwrap();
+
+        assert!(tail_res.is_err(), "{tail_res:?}");
+        // The model holds what was issued before the crash point, no more.
+        for seed in 0..60 {
+            let (recorded, issued) = recorded_and_issued(seed);
+            assert_eq!(recorded, issued, "seed {seed}");
+        }
     }
 }
