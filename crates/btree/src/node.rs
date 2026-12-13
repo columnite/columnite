@@ -550,6 +550,16 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     applied.is_some()
 }
 
+/// Like [`apply`], but [`REBUILD`] lays out any node, for tests that need a
+/// damaged one.
+#[cfg(test)]
+pub(crate) fn apply_unchecked(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    match change.kind {
+        REBUILD => rebuild(Body(change.body), page, false).is_some(),
+        _ => apply(change, page),
+    }
+}
+
 fn rebuild(mut body: Body<'_>, page: &mut PageMut<'_>, checked: bool) -> Option<()> {
     let first = body.u64()?;
     let owner = u32::try_from(first & 0xFFFF_FFFF).ok()?;
