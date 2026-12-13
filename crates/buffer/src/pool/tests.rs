@@ -1979,3 +1979,70 @@ fn mapping_kill_during_growth_and_crash_keeps_slots_in_file() {
     }
     assert!(caught_unfsynced_growth > 10, "{caught_unfsynced_growth}");
 }
+
+#[test]
+#[should_panic(expected = "a credit of another log")]
+fn a_credit_of_another_log_panics() {
+    let e_a = SimEnv::new(1, SimConfig::default());
+    let (_pool_a, _wal_a, credit_a) = e_a
+        .block_on({
+            let e = e_a.clone();
+            async move {
+                let (pool, wal) = start(&e, 4, unlimited()).await;
+                let credit = pool.credit(change_len(8).unwrap(), 1).await.unwrap();
+                (pool, wal, credit)
+            }
+        })
+        .unwrap();
+    let e_b = SimEnv::new(2, SimConfig::default());
+    e_b.block_on({
+        let e = e_b.clone();
+        async move {
+            let (_pool_b, wal_b) = start(&e, 4, unlimited()).await;
+            let _ = wal_b.begin(credit_a);
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+#[should_panic(expected = "attached twice")]
+fn attaching_twice_panics() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 4, unlimited()).await;
+        pool.attach(wal);
+    });
+}
+
+/// A task that polls a load again and again waits once (review 5B).
+#[test]
+fn a_load_polled_often_waits_once() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 2, unlimited()).await;
+        for n in 5..=7 {
+            make(&pool, n).await;
+        }
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        let evicted = (5..=7)
+            .find(|&n| !pool.with(|s| s.table.contains_key(&page(n).0)))
+            .unwrap();
+        e.sim_disk().set_faults(DiskFaults {
+            slow_io_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let (first, second) = (pool.permit(1).await.unwrap(), pool.permit(1).await.unwrap());
+        let mut loading = Box::pin(first.load(page(evicted).0, page(evicted).1));
+        assert!(poll_fn(|cx| Poll::Ready(loading.as_mut().poll(cx).is_pending())).await);
+        let mut waiting = Box::pin(second.load(page(evicted).0, page(evicted).1));
+        for _ in 0..5 {
+            assert!(poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await);
+        }
+        let waiters = pool.with(|s| s.frames.iter().map(|f| f.waiting.len()).max());
+        assert_eq!(waiters, Some(1));
+        e.sim_disk().set_faults(DiskFaults::default());
+        drop(loading.await.unwrap());
+        drop(waiting.await.unwrap());
+        drop((first, second));
+        close(pool, wal).await;
+    });
+}

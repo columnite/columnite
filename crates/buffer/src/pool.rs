@@ -1067,7 +1067,14 @@ impl<E: Env + Clone + 'static> Pool<E> {
     ///
     /// If a write of the file failed during recovery, `wal` is stopped too
     /// (review 5A).
+    ///
+    /// # Panics
+    /// If it was attached before (review 5B).
     pub fn attach(&self, wal: Wal<E>) {
+        assert!(
+            self.with(|state| matches!(state.log, Log::Recovering(..))),
+            "attached twice"
+        );
         if let Some(PoolError::Io { operation, cause }) = self.with(|state| state.error.clone()) {
             wal.stop(operation, "pages/main.db", cause);
         }
@@ -1084,6 +1091,11 @@ impl<E: Env + Clone + 'static> Pool<E> {
     /// # Panics
     /// After [`Pool::attach`].
     pub async fn redo(&self, permit: &Permit<E>, record: &Record<'_>) -> Result<(), PoolError> {
+        // Before anything is read or pinned (review 5B).
+        assert!(
+            self.with(|state| matches!(state.log, Log::Recovering(..))),
+            "redo after recovery"
+        );
         let h = record.header();
         let decoded = decode(h.page_images, record.body());
         let (id, slot, base, _) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
@@ -1405,7 +1417,10 @@ impl<E: Env + Clone + 'static> Permit<E> {
                 let frame = &mut state.frames[pin.frame];
                 match &frame.contents {
                     Contents::Loading => {
-                        frame.waiting.push(cx.waker().clone());
+                        // Once per task, however often it is polled (review 5B).
+                        if !frame.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+                            frame.waiting.push(cx.waker().clone());
+                        }
                         Poll::Pending
                     }
                     Contents::Failed(e) => Poll::Ready(Err(e.clone())),
