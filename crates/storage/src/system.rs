@@ -158,11 +158,15 @@ pub(crate) fn has_room(page: Page<'_>, indexes: usize) -> bool {
 pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     match (change.rm, change.kind) {
         (RM_SYSTEM, INIT) => {
+            // Only on an empty page, which nothing is changed on otherwise.
+            if !change.body.is_empty() || page.as_page().page_type().is_some() {
+                return false;
+            }
             page.set_kind(PageType::SystemRoot, Owner::SYSTEM);
             page.put_u32(NEXT_TABLE, 1);
             page.put_u32(NEXT_INDEX, 1);
             page.set_free(64);
-            change.body.is_empty()
+            true
         }
         (RM_SYSTEM, ADD) => add(change.body, page).is_some(),
         _ => false,
@@ -215,6 +219,8 @@ mod tests {
         let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
         assert_eq!(System::read(page.as_page()), None);
         assert!(apply(change(INIT, &[]), &mut page));
+        // Only an empty page becomes a system root.
+        assert!(!apply(change(INIT, &[]), &mut page));
         let mut expected = Vec::new();
         // Wrong IDs, a wrong length, too many indexes.
         for wrong in [roots(2, 1, 0), roots(1, 2, 1), roots(1, 1, 17)] {
