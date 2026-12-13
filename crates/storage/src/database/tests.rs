@@ -651,3 +651,30 @@ fn closing_takes_the_last_checkpoint() {
         });
     }
 }
+
+/// An index entry that a new row would add, there already: damage, and the
+/// row is not added.
+#[test]
+fn an_entry_that_is_there_already() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        insert(&table, &row(1, "a", None)).await.unwrap();
+        let next = RowId::new(FIRST_ROW.get() + 1);
+        let new = row(2, "b", None);
+        let mut key = schema().key(2, &new).unwrap();
+        columnite_types::key::encode_row_id(next, &mut key);
+        let roots = db.tables().await.unwrap().remove(0);
+        let (id, root) = roots.indexes[2];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), root, Owner::index(id).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, &key, &[]).await.unwrap();
+        drop(permit);
+        let answer = table.insert(&new).await;
+        assert!(matches!(answer, Err(TableError::Damaged(_))), "{answer:?}");
+        assert!(get(&table, next).await.is_none());
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
