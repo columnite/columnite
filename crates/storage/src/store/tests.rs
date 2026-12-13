@@ -613,8 +613,8 @@ fn no_checkpoint_while_log_stays_still_after_cross_block_padding() {
 }
 
 /// Review 6A, finding 4: a log that breaks the image rule while the file holds the page with
-/// `R < page_lsn <= start` is not refused; P1-A19 accepts that gap (EGM). This pins the outcome.
-/// With `page_lsn <= R` the same log is refused (`stale`).
+/// `R < page_lsn <= start` is refused only in debug builds; release builds accept that gap
+/// (P1-A19, EGM). This pins both outcomes.
 #[test]
 fn redo_does_not_catch_a_broken_log_over_a_later_page() {
     use columnite_base::id::{Lsn, PageId, Slot};
@@ -693,9 +693,16 @@ fn redo_does_not_catch_a_broken_log_over_a_later_page() {
         wal.wait_durable(end).await.unwrap();
         wal.close().await.unwrap();
 
-        let store = Store::open(e.clone(), c).await.unwrap();
-        assert_eq!(read_cell(&store, 1).await.unwrap(), Some(55));
-        store.close().await.unwrap();
+        let opened = Store::open(e.clone(), c).await;
+        if cfg!(debug_assertions) {
+            // Debug builds check the rule exactly.
+            let err = opened.err().expect("refused in debug builds");
+            assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED);
+        } else {
+            let store = opened.unwrap();
+            assert_eq!(read_cell(&store, 1).await.unwrap(), Some(55));
+            store.close().await.unwrap();
+        }
     });
 }
 
