@@ -271,7 +271,7 @@ step (D8). Tests added for each.
 which changes the deadlock rule; a FileId namespace per runtime once there are several; a buffer
 trait so registered buffers fit the owned-buffer API; slot kinds for multishot and `SEND_ZC`;
 `SINGLE_ISSUER`/`DEFER_TASKRUN`; `openat2` with `RESOLVE_BENEATH` (until then a symbolic link
-placed inside the data directory is followed, so the directory must be trusted); and a
+placed inside the data directory is followed, so the directory must be trusted; done in P1-A24); and a
 `TCP_NODELAY` policy (always on for now).
 
 ### Unsafe audit (before the S4 reviews)

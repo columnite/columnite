@@ -135,7 +135,12 @@ impl UringDisk {
             )
         }
         .await;
-        Ok(Fd::new(res?.cast_signed()))
+        match res {
+            Ok(fd) => Ok(Fd::new(fd.cast_signed())),
+            // Only here: `renameat` returns `EXDEV` for other reasons too.
+            Err(SysError::Os(libc::ELOOP | libc::EXDEV)) => Err(SysError::Foreign),
+            Err(e) => Err(e),
+        }
     }
 
     /// Opens the directory that `path` is in, only to name files in it.
