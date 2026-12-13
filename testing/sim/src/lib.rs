@@ -186,22 +186,105 @@ where
 /// # Errors
 /// The scenario's failure, or an "unknown scenario" failure.
 pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
-    match scenario {
+    run_rounds(scenario, seed, 0)
+}
+
+/// Rounds of a scenario's workload for a seed, if it has rounds that a
+/// failure can be shrunk to.
+pub fn rounds_of(scenario: &str, seed: u64) -> Option<u32> {
+    Some(match scenario {
+        "wal" => wal::Params::new(seed).rounds,
+        "manifest" => manifest::Params::new(seed).rounds,
+        "pages" => pages::Params::new(seed).rounds,
+        "storage" => table::Params::silent(seed).rounds,
+        "table" => table::Params::new(seed).rounds,
+        "tree" => tree::Params::new(seed).rounds,
+        _ => return None,
+    })
+}
+
+/// Runs one named scenario for one seed with its first `rounds` rounds
+/// only; 0 runs all. Later rounds do not change earlier ones, so a failure
+/// in round *k* fails with any `rounds` from *k* on.
+///
+/// # Errors
+/// As [`run_named`].
+pub fn run_rounds(scenario: &str, seed: u64, rounds: u32) -> Result<(), Failure> {
+    let cut = |own: u32| if rounds == 0 { own } else { rounds.min(own) };
+    let result = match scenario {
         "crash-durability" => durability::run(&durability::Params::new(seed)),
         "determinism" => determinism::in_process(seed),
-        "wal" => wal::run(&wal::Params::new(seed)),
-        "manifest" => manifest::run(&manifest::Params::new(seed)),
-        "pages" => pages::run(&pages::Params::new(seed)),
-        "storage" => table::run(&table::Params::silent(seed)),
-        "table" => table::run(&table::Params::new(seed)),
-        "tree" => tree::run(&tree::Params::new(seed)),
+        "wal" => {
+            let mut p = wal::Params::new(seed);
+            p.rounds = cut(p.rounds);
+            wal::run(&p)
+        }
+        "manifest" => {
+            let mut p = manifest::Params::new(seed);
+            p.rounds = cut(p.rounds);
+            manifest::run(&p)
+        }
+        "pages" => {
+            let mut p = pages::Params::new(seed);
+            p.rounds = cut(p.rounds);
+            pages::run(&p)
+        }
+        "storage" | "table" => {
+            let mut p = if scenario == "storage" {
+                table::Params::silent(seed)
+            } else {
+                table::Params::new(seed)
+            };
+            p.rounds = cut(p.rounds);
+            table::run(&p)
+        }
+        "tree" => {
+            let mut p = tree::Params::new(seed);
+            p.rounds = cut(p.rounds);
+            tree::run(&p)
+        }
         _ => Err(Failure {
             scenario: "unknown",
             seed,
             ops: 0,
             message: format!("unknown scenario `{scenario}`"),
         }),
-    }
+    };
+    result.map_err(|f| Failure {
+        ops: if rounds == 0 { f.ops } else { rounds },
+        ..f
+    })
+}
+
+/// Shrinks a failure to the fewest rounds that still fail (amendment A4).
+/// A panic counts as a failure. Scenarios without rounds are returned as
+/// they are.
+///
+/// # Complexity
+/// O(log rounds) runs of the scenario, twice.
+pub fn shrink_failure(failure: &Failure) -> Failure {
+    let Some(rounds) = rounds_of(failure.scenario, failure.seed) else {
+        return failure.clone();
+    };
+    let attempt = |rounds: u32| {
+        catch_unwind(AssertUnwindSafe(|| {
+            run_rounds(failure.scenario, failure.seed, rounds)
+        }))
+        .unwrap_or_else(|_| {
+            Err(Failure {
+                ops: rounds,
+                message: "panicked".into(),
+                ..failure.clone()
+            })
+        })
+    };
+    let case = shrink::Case {
+        seed: failure.seed,
+        ops: rounds,
+        disabled: 0,
+    };
+    let best = shrink::shrink(case, 0, |c| attempt(c.ops).is_err());
+    attempt(best.ops).err().unwrap_or_else(|| failure.clone())
 }
 
 /// When a scenario's database takes checkpoints by itself (P1-A26): small
@@ -233,10 +316,31 @@ mod tests {
                 r.rng, RNG_VERSION,
                 "seed recorded with another generator version: {r:?}"
             );
-            if let Err(f) = run_named(&r.scenario, r.seed) {
+            if let Err(f) = run_rounds(&r.scenario, r.seed, r.ops) {
                 panic!("regression still failing: {f}");
             }
         }
+    }
+
+    /// Shrinking needs a failure that runs again; one that passes, and a
+    /// scenario without rounds, come back as they were.
+    #[test]
+    fn failures_shrink_to_their_rounds() {
+        let passing = Failure {
+            scenario: "pages",
+            seed: 3,
+            ops: 0,
+            message: "x".into(),
+        };
+        assert_eq!(shrink_failure(&passing), passing);
+        let other = Failure {
+            scenario: "determinism",
+            ..passing.clone()
+        };
+        assert_eq!(shrink_failure(&other), other);
+        assert!(rounds_of("pages", 3).is_some_and(|r| r > 1));
+        assert!(run_rounds("pages", 3, 1).is_ok());
+        assert_eq!(run_rounds("nope", 3, 2).unwrap_err().ops, 2);
     }
 
     #[test]
