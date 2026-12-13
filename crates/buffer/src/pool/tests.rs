@@ -659,8 +659,8 @@ fn texts_states_and_hints() {
             false,
         ),
         (
-            PoolError::Redo(lsn),
-            "record at 9",
+            PoolError::Redo(lsn, Some(id)),
+            "record at 9 cannot be applied to page 7",
             SqlState::DATA_CORRUPTED,
             false,
             true,
@@ -685,4 +685,65 @@ fn texts_states_and_hints() {
         assert_eq!(error.source().is_some(), source, "{error}");
         assert_eq!(error.hint().is_some(), hint, "{error}");
     }
+}
+
+/// A record without an image for a page that this redo has not written is
+/// corruption (wal.md), even when the page in the file is intact; the same
+/// record applies to a page that this redo has written.
+#[test]
+fn redo_refuses_a_page_without_an_image() {
+    use columnite_wal::record::{Record, Seed, stamp};
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 4, unlimited()).await;
+        make(&pool, 5).await;
+        let redo = pool.begin_checkpoint();
+        pool.flush_before(redo).await.unwrap();
+        close(pool, wal).await;
+        let log = LogId {
+            cluster_id: [3; 16],
+            timeline: 1,
+            geometry: Geometry::new(128 << 10).unwrap(),
+        };
+        let seed = Seed::new(&log);
+        let (id, slot) = page(5);
+        let record = |base: Base<'_>, start: Lsn| {
+            let body = encode(id, slot, base, &7_u64.to_le_bytes());
+            let mut bytes = Vec::new();
+            header(9, 2, false).append_to(&body, &mut bytes).unwrap();
+            stamp(seed, &mut bytes, start, 0, start);
+            bytes
+        };
+        for image_first in [false, true] {
+            let file = e.disk().open(FILE).await.unwrap();
+            let config = Config {
+                file,
+                codec: PageCodec::new([3; 16]),
+                budget: unlimited(),
+                max_frames: 4,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+            };
+            let end = Lsn::new(redo.get() + (1 << 20));
+            let pool = Pool::start(&e, config, redo, end);
+            let permit = pool.permit(1).await.unwrap();
+            let mut at = redo;
+            if image_first {
+                // Starts from an empty page, as a new one does.
+                let mut bytes = Vec::new();
+                let body = encode(id, slot, Base::Empty, &[]);
+                header(9, 1, false).append_to(&body, &mut bytes).unwrap();
+                stamp(seed, &mut bytes, at, 0, at);
+                let first = Record::decode(seed, &bytes, at).unwrap();
+                pool.redo(&permit, &first).await.unwrap();
+                at = first.end();
+            }
+            let bytes = record(Base::Page, at);
+            let second = Record::decode(seed, &bytes, at).unwrap();
+            let done = pool.redo(&permit, &second).await;
+            assert_eq!(done.is_ok(), image_first, "{done:?}");
+            drop(permit);
+            let _ = pool.close().await;
+            e.disk().close(file).await.unwrap();
+        }
+    });
 }
