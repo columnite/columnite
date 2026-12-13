@@ -490,6 +490,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             max_frames: OPERATION_PINS + index_of(env.below(30)),
             grow_by: 4 * PAGE_SIZE as u64,
             apply,
+            checkpoints: crate::checkpoints(&env),
         },
         first,
         now: RefCell::default(),

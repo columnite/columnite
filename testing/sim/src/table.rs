@@ -110,6 +110,8 @@ pub struct Coverage {
     pub moved: u32,
     /// Checkpoints completed.
     pub checkpoints: u32,
+    /// Checkpoints that the database took by itself, counted when it closed.
+    pub automatic: u32,
     /// Pages of all databases at their openings.
     pub pages: u32,
     /// Databases whose files were checked after the last round.
@@ -218,6 +220,12 @@ fn schema(env: &SimEnv) -> Schema {
 }
 
 impl World {
+    /// Counts what a database did by itself before it is closed.
+    fn closing(&self, db: &Database<SimEnv>) {
+        let automatic = db.store().automatic_checkpoints();
+        self.count(|c| c.automatic += u32::try_from(automatic).unwrap_or(u32::MAX));
+    }
+
     fn count(&self, f: impl FnOnce(&mut Coverage)) {
         let mut c = self.coverage.get();
         f(&mut c);
@@ -733,6 +741,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let table = match world.compare(&db).await {
         Ok(table) => table,
         Err(e) => {
+            world.closing(&db);
             let _ = db.close().await;
             return explain(e);
         }
@@ -767,6 +776,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     for task in tasks {
         task.await?;
     }
+    world.closing(&db);
     if may_fail || world.corrupt.get() {
         return match db.close().await {
             Err(e) => explain(e.into()).map_err(|e| format!("close: {e}")),
@@ -825,6 +835,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             max_frames: MAX_PINS + pick(&env, 40),
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |_, _| false,
+            checkpoints: crate::checkpoints(&env),
         },
         schema: schema(&env),
         now: RefCell::default(),
@@ -872,6 +883,7 @@ mod tests {
             sum.refused += c.refused;
             sum.moved += c.moved;
             sum.checkpoints += c.checkpoints;
+            sum.automatic += c.automatic;
             sum.pages += c.pages;
             sum.verified += c.verified;
             sum.full += c.full;
@@ -896,6 +908,7 @@ mod tests {
         assert!(sum.full > 20 && sum.corrupt == 0, "{sum:?}");
         assert!(sum.opened > 400 && sum.acked > 10_000, "{sum:?}");
         assert!(sum.lost > 30 && sum.checkpoints > 100, "{sum:?}");
+        assert!(sum.automatic > 300, "{sum:?}");
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");
         assert!(sum.pages > 3000 && sum.verified == 150, "{sum:?}");
     }

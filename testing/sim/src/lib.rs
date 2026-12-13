@@ -35,7 +35,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use columnite_sys::rng::RNG_VERSION;
+use columnite_storage::store::Checkpoints;
+use columnite_sys::rng::{RNG_VERSION, Rng};
 
 /// A failing seed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,6 +201,23 @@ pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
             ops: 0,
             message: format!("unknown scenario `{scenario}`"),
         }),
+    }
+}
+
+/// When a scenario's database takes checkpoints by itself (P1-A26): small
+/// values in most seeds, so that they run between and during the
+/// scenario's own; the defaults or none in the others.
+pub(crate) fn checkpoints(rng: &impl Rng) -> Checkpoints {
+    use std::time::Duration;
+    match rng.below(4) {
+        0 => Checkpoints::DEFAULT,
+        1 => Checkpoints::OFF,
+        _ => Checkpoints {
+            wal_bytes: (16 << 10) << rng.below(5),
+            interval: Duration::from_micros(2_000 + rng.below(20_000)),
+            idle: Duration::from_micros(200 + rng.below(5_000)),
+            enabled: true,
+        },
     }
 }
 

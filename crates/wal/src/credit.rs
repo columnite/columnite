@@ -325,6 +325,11 @@ impl Credit {
         self.failed_at = Ticket(self.next);
     }
 
+    /// The last attempt to create a segment found the disk full.
+    pub(crate) const fn is_full(&self) -> bool {
+        self.full
+    }
+
     /// Segments were removed: another attempt may succeed.
     pub(crate) const fn space_freed(&mut self) {
         self.full = false;

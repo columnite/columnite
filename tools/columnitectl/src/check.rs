@@ -19,7 +19,7 @@ use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_storage::database::{Database, MIN_LOG_BUFFER};
 use columnite_storage::manifest::Manifest;
 use columnite_storage::manifests::FILES;
-use columnite_storage::store::Config;
+use columnite_storage::store::{Checkpoints, Config};
 use columnite_storage::verify::{Report, verify};
 
 use overlay::OverlayEnv;
@@ -85,6 +85,8 @@ fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
         grow_by: 1 << 20,
         // The database sets it.
         apply: |_, _| false,
+        // It changes the overlay, not the files, and only by recovery.
+        checkpoints: Checkpoints::OFF,
     };
     let found = env.run(open_and_verify(env.clone(), config));
     let found = found.map_err(CheckError::Unable)?;

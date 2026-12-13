@@ -29,6 +29,7 @@ fn config() -> Config {
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
         apply: |_, _| false,
+        checkpoints: crate::store::Checkpoints::DEFAULT,
     }
 }
 
@@ -562,5 +563,91 @@ fn errors_speak_for_their_source() {
         );
         assert!(!error.to_string().is_empty());
         let _ = error.hint();
+    }
+}
+
+/// Polls both futures until both are ready.
+async fn both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    let (mut a, mut b) = (std::pin::pin!(a), std::pin::pin!(b));
+    let (mut x, mut y) = (None, None);
+    std::future::poll_fn(|cx| {
+        if x.is_none()
+            && let std::task::Poll::Ready(v) = a.as_mut().poll(cx)
+        {
+            x = Some(v);
+        }
+        if y.is_none()
+            && let std::task::Poll::Ready(v) = b.as_mut().poll(cx)
+        {
+            y = Some(v);
+        }
+        if x.is_some() && y.is_some() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    (x.unwrap(), y.unwrap())
+}
+
+/// Checkpoints are taken when the log has grown and then stays still, and
+/// not again while it stays still; asked-for ones never collide, and a
+/// dropped request harms nothing (P1-A26).
+#[test]
+fn checkpoints_by_themselves() {
+    use std::time::Duration;
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        let store = db.store();
+        e.sleep(Duration::from_secs(12)).await;
+        assert_eq!(store.automatic_checkpoints(), 1);
+        e.sleep(Duration::from_secs(3600)).await;
+        assert_eq!(store.automatic_checkpoints(), 1, "a still log needs none");
+        insert(&table, &row(1, "a", None)).await.unwrap();
+        e.sleep(Duration::from_secs(12)).await;
+        assert_eq!(store.automatic_checkpoints(), 2);
+        let (a, b) = both(store.checkpoint(), store.checkpoint()).await;
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        {
+            let mut dropped = std::pin::pin!(store.checkpoint());
+            let once = std::future::poll_fn(|cx| {
+                let _ = dropped.as_mut().poll(cx);
+                std::task::Poll::Ready(())
+            });
+            once.await;
+        }
+        store.checkpoint().await.unwrap();
+        assert_eq!(store.automatic_checkpoints(), 2);
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+/// Closing takes a checkpoint if the log has grown since the last one, so
+/// that the next opening needs nothing of it (P1-A15); `OFF` takes none.
+#[test]
+fn closing_takes_the_last_checkpoint() {
+    for (checkpoints, taken) in [
+        (crate::store::Checkpoints::DEFAULT, true),
+        (crate::store::Checkpoints::OFF, false),
+    ] {
+        run(move |e| async move {
+            let c = Config {
+                checkpoints,
+                ..config()
+            };
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let db = Database::open(e.clone(), c.clone()).await.unwrap();
+            let table = db.create_table(schema()).await.unwrap();
+            insert(&table, &row(1, "a", None)).await.unwrap();
+            let end = db.store().wal().insert_position();
+            drop(table);
+            db.close().await.unwrap();
+            let manifests = crate::manifests::Manifests::open(e.clone(), c.geometry).await;
+            let anchor = manifests.unwrap().anchor();
+            assert_eq!(anchor.redo >= end, taken, "{anchor:?} {end:?}");
+        });
     }
 }

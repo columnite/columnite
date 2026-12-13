@@ -412,6 +412,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             max_frames: SPLIT_PINS + spare,
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |change, page| change.rm == RM_BTREE && apply(change, page),
+            checkpoints: crate::checkpoints(&env),
         },
         now: RefCell::default(),
         base: RefCell::default(),

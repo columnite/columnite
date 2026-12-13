@@ -352,6 +352,14 @@ impl fmt::Display for SegmentError {
 
 impl std::error::Error for SegmentError {}
 
+/// The end of the block that `lsn` lies in, or `lsn` at a block boundary.
+/// The cut that makes a record durable fills the rest of its block, so a log
+/// that ended at `lsn` and has not grown since has its insert position here.
+#[must_use]
+pub const fn block_end(lsn: Lsn) -> Lsn {
+    Lsn::new(lsn.get().next_multiple_of(crate::buffer::BLOCK as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
