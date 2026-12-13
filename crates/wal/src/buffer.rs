@@ -49,6 +49,15 @@ impl Group {
         }
     }
 
+    /// Like [`Group::new`], with the memory for all `limit` bytes, which the
+    /// caller has reserved: appending never reallocates (review 3B).
+    pub(crate) fn sized(limit: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(limit),
+            ..Self::new(limit)
+        }
+    }
+
     /// The group of a checkpoint record.
     ///
     /// # Errors
@@ -157,6 +166,9 @@ pub(crate) struct LogBuffer {
     prev_crc: Option<u32>,
     /// An empty buffer whose memory the next batch will use.
     spare: Vec<u8>,
+    /// The capacity of both buffers, once fixed: placing never grows them
+    /// then, so the budget knows their memory exactly (review 3B).
+    fixed: usize,
 }
 
 impl LogBuffer {
@@ -191,7 +203,39 @@ impl LogBuffer {
             durable: at,
             prev_crc: Some(prev_crc),
             spare: Vec::new(),
+            fixed: 0,
         }
+    }
+
+    /// Gives both buffers `capacity` bytes for good. Placing must never
+    /// need more; in debug builds it is checked.
+    ///
+    /// # Complexity
+    /// Allocates twice; the pages are touched only when written.
+    pub(crate) fn fix_capacity(&mut self, capacity: usize) {
+        self.bytes
+            .reserve_exact(capacity.saturating_sub(self.bytes.len()));
+        self.spare = Vec::with_capacity(capacity);
+        self.fixed = capacity;
+    }
+
+    /// The capacity of each buffer, if fixed; else 0.
+    pub(crate) const fn fixed(&self) -> usize {
+        self.fixed
+    }
+
+    /// Checks that the buffer in use has not grown past its fixed capacity.
+    /// Holds for groups the credit admitted; tests that place directly may
+    /// go past it.
+    pub(crate) fn check_fixed(&self) {
+        // Both buffers have at least `fixed` bytes of capacity: within it,
+        // nothing was reallocated.
+        debug_assert!(
+            self.fixed == 0 || self.bytes.len() <= self.fixed,
+            "the WAL buffer outgrew its reservation: {} > {}",
+            self.bytes.len(),
+            self.fixed
+        );
     }
 
     /// Checksum of the last durable record; `None` while a batch is in
@@ -440,6 +484,22 @@ mod tests {
     use crate::record::{MAX_RECORD, TxnFields};
     use crate::testlog::{LOG, SMALL, TestLog, scan};
     use proptest::prelude::*;
+
+    impl Group {
+        pub(crate) fn bytes_capacity_for_test(&self) -> usize {
+            self.bytes.capacity()
+        }
+    }
+
+    impl LogBuffer {
+        pub(crate) fn bytes_capacity_for_test(&self) -> usize {
+            self.bytes.capacity()
+        }
+
+        pub(crate) fn spare_capacity_for_test(&self) -> usize {
+            self.spare.capacity()
+        }
+    }
 
     const HEADER: RecordHeader = RecordHeader {
         rm: 9,
