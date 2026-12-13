@@ -34,8 +34,13 @@
 //!   write is an engine bug and panics.
 //!
 //! # Complexity
-//! Reads and writes cost O(sectors touched); `fsync` costs O(dirty sectors);
-//! a crash costs O(dirty sectors + metadata log).
+//! Reads and writes cost O(sectors touched); with a capacity, a write that
+//! grows a file adds O(F log F + H) for F named files and H handles ever
+//! opened. `fsync` costs O(dirty sectors + the file's durable sectors). A
+//! crash costs O(sectors held + metadata log): it rebuilds every file the
+//! disk has seen, also removed ones, whose sectors stay allocated for the
+//! life of the disk. That is bounded by one seed's workload, so the
+//! simulator does not keep counts or free lists for it (review 1B).
 
 #![allow(clippy::unused_async_trait_impl)] // trait methods that complete synchronously
 
@@ -139,7 +144,9 @@ pub struct InjectedFault {
     /// First sector affected.
     pub sector: u64,
     /// Number of sectors affected: those of the write, 1 for bit rot, 0 for
-    /// a full disk.
+    /// a full disk. A write misdirected into a shorter file lands only on
+    /// the sectors that file has, possibly none; this still counts the
+    /// write's.
     pub sectors: u64,
     /// Where a misdirected write landed instead: the first of `sectors`
     /// sectors. `None` for every other fault.
@@ -801,7 +808,9 @@ impl SimDisk {
         // the name the file has after the restart; only bytes inside the
         // file can rot.
         let (rot_ppm, rot_in) = (st.faults.bit_rot_ppm, st.faults.bit_rot_in);
-        for ino in 0..st.inodes.len() {
+        // Without rot nothing below draws, so skipping it changes no trace.
+        let rotting = if rot_ppm == 0 { 0 } else { st.inodes.len() };
+        for ino in 0..rotting {
             // A removed file is gone from the device.
             if !st.path_of(ino).is_some_and(|p| p.starts_with(rot_in)) {
                 continue;
