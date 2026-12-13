@@ -352,6 +352,7 @@ name = "columnite-types"
 version = "0.0.1"
 dependencies = [
  "columnite-base",
+ "proptest",
 ]
 
 [[package]]

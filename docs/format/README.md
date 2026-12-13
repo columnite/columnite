@@ -11,6 +11,7 @@ formats are a critical decision, see CLAUDE.md rule 1). Licensed under Apache-2.
 | [Page file and page header](page.md) | Version 1, implemented in `columnite_buffer::page` | 1 |
 | [Manifest](manifest.md) | Version 1, implemented in `columnite_storage::manifest` | 1 |
 | [Page mapping](mapping.md) | Version 1, implemented in `columnite_buffer::mapping` | 1 |
+| [Index keys](key.md) | Version 1, implemented in `columnite_types::key` | 1 |
 | Page types (B+tree, hot row, system root) | Not yet specified | 1 |
 | Cold column blocks | Not yet specified | 2 |
 | Catalog | Not yet specified | 2 |
