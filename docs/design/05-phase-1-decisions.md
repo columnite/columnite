@@ -423,7 +423,7 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
 
 | # | Phase 1 item | Change | Where it goes |
 | --- | --- | --- | --- |
-| P1-A1 | runtime | One worker as in Phase 0; the buffer core is `Sync` and tested with shuttle and loom | Workers: Phase 3 |
+| P1-A1 | runtime; 11 and gate: shuttle | One worker as in Phase 0; the pool is single-threaded, so shuttle has nothing to test yet (P1-A19) | Workers, shuttle and loom: Phase 3 |
 | P1-A2 | 1, 5 optimistic latch and lock coupling | Shared latches and top-down coupling with restarts; optimistic reads measured in Phase 3 | Phase 3 |
 | P1-A3 | 5 keys | Entries at most 2 KiB; longer keys are an error | With their first user |
 | P1-A4 | 13 stream B | Not started: one maintainer | Phase 2 |
@@ -1207,10 +1207,10 @@ synchronous closures, and the log is single-threaded too, so a latch would never
 Phase 1 is single-threaded and `columnite-buffer` forbids `unsafe`.** Closures, pins, two phases with a
 re-check, versions and typed accessors stay as P1-D7 has them.
 
-**This touches the gate of Phase 1** ("concurrent search and insert are clean under shuttle"), so it needs the
-maintainer's consent: the evidence in Phase 1 is a simulator scenario with concurrent searches and inserts as
-tasks, with page misses and restarts; shuttle, loom and Miri for latches and the B+tree, and the benchmark of latch
-contention, become an exit item of Phase 3 and come before a second worker. For Phase 3: deciding about an
+**This changes the gate of Phase 1** ("concurrent search and insert are clean under shuttle"). The
+maintainer agreed on 2026-12-13. The evidence in Phase 1 is a simulator scenario with concurrent searches and
+inserts as tasks, with page misses and restarts. Shuttle, loom and Miri for latches and the B+tree, and the
+benchmark of latch contention, are an exit item of Phase 3 and come before a second worker. For Phase 3: deciding about an
 image, `finish`, setting `page_lsn` and taking *R* are one atomic step now without any effort.
 
 #### Interface
