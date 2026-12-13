@@ -366,6 +366,8 @@ struct World {
     gave_up: Cell<bool>,
     /// The database is lost to the exception that is out of scope.
     excused: Cell<bool>,
+    /// The end of each acknowledged anchor, with the faults injected by then.
+    acks: RefCell<Vec<(Lsn, usize)>>,
     coverage: Cell<Coverage>,
 }
 
@@ -449,6 +451,9 @@ impl World {
     /// `None` if it did not open, for a reason that is allowed.
     async fn open(&self, faults: DiskFaults) -> Result<Option<Manifests<TestEnv>>, String> {
         let truth = self.truth().await.map_err(|e| e.to_string())?;
+        let may_fail = faults.crash_after_io.is_some()
+            || faults.io_error_ppm > 0
+            || faults.fsync_error_ppm > 0;
         self.env.sim_disk().set_faults(faults);
         let silent = self.env.sim_disk().injected().len();
         let opened = Manifests::open(self.env.clone(), self.geometry).await;
@@ -458,7 +463,7 @@ impl World {
             Err(e) => {
                 self.count(|c| c.not_opened += 1);
                 self.gave_up.set(self.trouble == Trouble::Io);
-                return self.explain(&e, &truth, silent).map(|()| None);
+                return self.explain(&e, &truth, silent, may_fail).map(|()| None);
             }
         };
         let problem = m.repaired().map(|(_, p)| p.clone());
@@ -480,23 +485,33 @@ impl World {
         }
         let acked = self.acked.get();
         let gave_up = self.gave_up.replace(false);
-        if used.end < acked.end && !unreadable && !gave_up && !self.was_hit() {
+        if used.end < acked.end && !unreadable && !gave_up && !self.hit_since(used) {
             return Err(format!("{acked:?} was acknowledged, {used:?} is found"));
         }
-        self.acked.set(used);
+        self.ack(used);
         Ok(Some(m))
     }
 
     /// Checks that an opening was allowed to fail.
-    fn explain(&self, e: &ManifestError, truth: &Truth, silent: bool) -> Result<(), String> {
+    ///
+    /// # Arguments
+    /// * `may_fail` - the faults of the opening could make an I/O fail.
+    fn explain(
+        &self,
+        e: &ManifestError,
+        truth: &Truth,
+        silent: bool,
+        may_fail: bool,
+    ) -> Result<(), String> {
         if self.out_of_scope(truth) {
             self.excused.set(true);
             return Ok(());
         }
         let allowed = match e {
-            ManifestError::Io { .. } => true,
+            ManifestError::Io { .. } => may_fail,
             ManifestError::NoCopy(problems) => problems.contains(&Problem::Unreadable),
-            ManifestError::SegmentMissing { other, .. } => other == &Some(Problem::Unreadable),
+            // Every copy keeps its log (`keep`), also while the other one
+            // cannot be read: a missing segment is a bug.
             ManifestError::NotWritten(_) => silent,
             _ => false,
         };
@@ -517,6 +532,27 @@ impl World {
                 .iter()
                 .flatten()
                 .any(|m| self.has_log(truth, m))
+    }
+
+    /// Notes an acknowledged anchor.
+    fn ack(&self, anchor: Anchor) {
+        self.acked.set(anchor);
+        self.acks
+            .borrow_mut()
+            .push((anchor.end, self.faults_so_far()));
+    }
+
+    /// Faults so far, a damaged copy included.
+    fn faults_so_far(&self) -> usize {
+        self.env.sim_disk().injected().len() + usize::from(self.damaged.get())
+    }
+
+    /// A fault came after `used` was acknowledged: only such a fault can
+    /// lose what was acknowledged after it (P1-D12).
+    fn hit_since(&self, used: Anchor) -> bool {
+        let acks = self.acks.borrow();
+        let then = acks.iter().rev().find(|(end, _)| *end <= used.end);
+        self.faults_so_far() > then.map_or(0, |&(_, faults)| faults)
     }
 
     /// The silent fault has happened.
@@ -572,7 +608,7 @@ impl World {
         let updated = m.update(next).await;
         env.start(Phase::Other);
         updated.ok()?;
-        self.acked.set(next);
+        self.ack(next);
         self.count(|c| c.updated += 1);
         let keep = if env.0.bug == Bug::KeepTooLittle {
             next.redo
@@ -648,6 +684,7 @@ impl World {
             torn_ppm: 700_000,
             fsync_error_ppm: ppm(Trouble::Fsync, 80_000),
             io_error_ppm: ppm(Trouble::Io, 150_000),
+            strict_dir_sync: true,
             ..DiskFaults::default()
         }
     }
@@ -761,6 +798,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         damaged: Cell::new(false),
         gave_up: Cell::new(false),
         excused: Cell::new(false),
+        acks: RefCell::default(),
         coverage: Cell::default(),
     });
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
@@ -853,5 +891,136 @@ mod tests {
                 .count();
             assert!(noticed >= least, "{bug:?} was noticed {noticed} times");
         }
+    }
+
+    #[test]
+    fn a_later_rollback_is_not_excused_by_an_earlier_fault() {
+        let sim = SimEnv::new(11, SimConfig::default());
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let env = TestEnv(Rc::new(Shared {
+            sim: sim.clone(),
+            bug: Bug::None,
+            phase: Cell::new(Phase::Other),
+            open: RefCell::default(),
+            written: RefCell::default(),
+            fault_in: Cell::new(None),
+            in_updates: Cell::new(false),
+        }));
+        let world = Rc::new(World {
+            env,
+            geometry,
+            acked: Cell::new(Anchor::new_log(start)),
+            segments: Cell::new(1),
+            trouble: Trouble::Rot,
+            crashes: Cell::new(false),
+            armed: Cell::new(true),
+            damaged: Cell::new(false),
+            gave_up: Cell::new(false),
+            excused: Cell::new(false),
+            acks: RefCell::default(),
+            coverage: Cell::default(),
+        });
+        let w = Rc::clone(&world);
+        let res = sim
+            .block_on(async move {
+                assert!(w.create(DiskFaults::default()).await.unwrap());
+                // Survive one single bit-rot fault in round 1.
+                assert!(w.env.sim_disk().corrupt(FILES[0], 0, 0));
+                w.damaged.set(true);
+                let mut m = w.open(DiskFaults::default()).await.unwrap().unwrap();
+                assert!(w.checkpoint(&mut m).await);
+                let older_bytes = {
+                    let f = w.env.sim_disk().open(FILES[0]).await.unwrap();
+                    let (_, b) = w
+                        .env
+                        .sim_disk()
+                        .read_at(f, 0, AlignedBuf::zeroed(4096))
+                        .await;
+                    w.env.sim_disk().close(f).await.unwrap();
+                    b
+                };
+                // Acknowledge a new checkpoint in a fault-free round.
+                assert!(w.checkpoint(&mut m).await);
+                let acked_after_fault = w.acked.get();
+                assert!(acked_after_fault.end > start);
+                // Simulate an engine bug that rolls both files back to the older copy
+                // with zero new faults.
+                for name in FILES {
+                    let f = w.env.sim_disk().open(name).await.unwrap();
+                    let buf = AlignedBuf::from_slice(&older_bytes);
+                    w.env.sim_disk().write_at(f, 0, buf).await.0.unwrap();
+                    w.env.sim_disk().fsync(f).await.unwrap();
+                    w.env.sim_disk().close(f).await.unwrap();
+                }
+                w.open(DiskFaults::default()).await
+            })
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "World::open accepted a lost acknowledged checkpoint after an earlier fault"
+        );
+    }
+
+    #[test]
+    fn a_missing_segment_is_never_excused() {
+        let sim = SimEnv::new(12, SimConfig::default());
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let env = TestEnv(Rc::new(Shared {
+            sim: sim.clone(),
+            bug: Bug::KeepTooLittle,
+            phase: Cell::new(Phase::Other),
+            open: RefCell::default(),
+            written: RefCell::default(),
+            fault_in: Cell::new(None),
+            in_updates: Cell::new(false),
+        }));
+        let world = Rc::new(World {
+            env,
+            geometry,
+            acked: Cell::new(Anchor::new_log(start)),
+            segments: Cell::new(1),
+            trouble: Trouble::Io,
+            crashes: Cell::new(false),
+            armed: Cell::new(false),
+            damaged: Cell::new(false),
+            gave_up: Cell::new(false),
+            excused: Cell::new(false),
+            acks: RefCell::default(),
+            coverage: Cell::default(),
+        });
+        let w = Rc::clone(&world);
+        let truth = sim
+            .block_on(async move {
+                assert!(w.create(DiskFaults::default()).await.unwrap());
+                let mut m = w.open(DiskFaults::default()).await.unwrap().unwrap();
+                let next_seg = geometry.segment_start(2).unwrap();
+                let f = w.env.create("wal/0000000000000002.wal").await.unwrap();
+                w.env.close(f).await.unwrap();
+                m.update(Anchor {
+                    redo: next_seg,
+                    end: Lsn::new(next_seg.get() + 64),
+                    crc: 9,
+                })
+                .await
+                .unwrap();
+                // Bug::KeepTooLittle deletes segment 1 while fallback copy 1 still needs it.
+                w.remove_log(next_seg).await.unwrap();
+                w.truth().await.unwrap()
+            })
+            .unwrap();
+        // Now the newer copy hits transient read errors (`Unreadable`), so
+        // `Manifests::open` returns `SegmentMissing` on copy 1 with `other: Some(Unreadable)`.
+        let err = ManifestError::SegmentMissing {
+            file: FILES[0],
+            sequence: 1,
+            segment: 1,
+            other: Some(Problem::Unreadable),
+        };
+        assert!(
+            world.explain(&err, &truth, false, true).is_err(),
+            "World::explain excused a keep() violation (SegmentMissing) under Trouble::Io"
+        );
     }
 }

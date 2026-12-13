@@ -34,7 +34,7 @@ const _: () = assert!(MAX_IO.is_multiple_of(ALIGN));
 
 /// How paths are resolved: never through a link, to another mount or out of
 /// the data directory.
-const RESOLVE: u64 = libc::RESOLVE_BENEATH
+pub(super) const RESOLVE: u64 = libc::RESOLVE_BENEATH
     | libc::RESOLVE_NO_SYMLINKS
     | libc::RESOLVE_NO_MAGICLINKS
     | libc::RESOLVE_NO_XDEV;

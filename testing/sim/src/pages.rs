@@ -354,6 +354,7 @@ impl World {
             fsync_error_ppm: chance(20_000),
             io_error_ppm: chance(5_000),
             capacity: (env.below(5) == 0).then(|| (40 + env.below(120)) << 14),
+            strict_dir_sync: env.below(2) == 0,
             ..DiskFaults::default()
         }
     }
