@@ -165,6 +165,11 @@ impl<'a> PageMut<'a> {
 
     /// Puts a full page image back.
     pub(crate) fn restore(&mut self, image: &[u8]) {
+        assert_eq!(
+            image.len(),
+            crate::change::IMAGE,
+            "an image is the header and body"
+        );
         self.0[..image.len()].copy_from_slice(image);
         self.0[image.len()..].fill(0);
     }

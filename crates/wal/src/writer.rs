@@ -242,7 +242,14 @@ impl<E: Env> Wal<E> {
     ///
     /// # Errors
     /// [`WalError::Stopped`] or [`WalError::Closed`]; nothing has changed.
+    ///
+    /// # Panics
+    /// If the credit is of another log (rule C4, review 5B).
     pub fn begin(&self, credit: WalCredit<E>) -> Result<WalGroup<E>, WalError> {
+        assert!(
+            Rc::ptr_eq(&self.0, &credit.wal.0),
+            "a credit of another log"
+        );
         self.with(|state| state.check())?;
         Ok(WalGroup {
             group: Group::sized(credit.max_bytes),

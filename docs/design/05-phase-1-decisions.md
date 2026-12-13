@@ -1322,6 +1322,15 @@ needs no knowledge of resource managers to find the page. A record changes one p
   grows; a permit that can never be granted fails with `53200`. Order: permit, pins, credit; nothing is awaited while
   credit is held. Writers and checkpoints need neither permit nor credit, and write pinned pages too.
 - The pool grows by 128 frames, each step one reservation. If the budget refuses, it stays as it is.
+- Outside the budget: the writers' 8 buffers (128 KiB, for the pool's life) and 32 KiB for each short read while it
+  lasts. `Pool::start` cannot fail, and the gate measures the memory of the empty engine (review 5B).
+- **Review 5B.** The pool panics on a credit of another log, a second `attach`, and `redo` after `attach` before
+  anything is read; an image for `redo` must be a whole header and body. A task that polls a load often waits once.
+  The reviewer's performance points went through an EGM review (`egm-design`, `egm-inventive-catalyst`,
+  `egm-zoom-out`): kept is the scan of `State::work`, which skips pinned frames under eviction pressure without
+  counting them, since counting them could hide the one writable frame from a task that waits for one; an index of
+  unpinned dirty frames, waking one writer at a time and writers only for the queue of frames, and a faster
+  `Queue::leave` are deferred to Phase 3, to be decided by a profile of the long runs, not by reading.
 
 #### Writing
 
