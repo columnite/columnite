@@ -233,7 +233,8 @@ async fn check_unused<D: Disk>(disk: &D) -> Result<(), CreateError> {
     match mark {
         Ok(bytes) if bytes.len() <= MANIFEST_SIZE => {}
         // A directory, or not a mark.
-        Ok(_) | Err(SysError::InvalidInput(_) | SysError::Foreign) => {
+        // A link or a mount keeps its own error and hint (review 4B).
+        Ok(_) | Err(SysError::InvalidInput(_)) => {
             return Err(CreateError::NotEmpty(MARK.to_owned()));
         }
         Err(e) => return Err(failed("read", MARK)(e).into()),
@@ -247,13 +248,18 @@ async fn check_unused<D: Disk>(disk: &D) -> Result<(), CreateError> {
     let mut used = None;
     for name in list(segment::DIRECTORY).await? {
         let path = format!("{}/{name}", segment::DIRECTORY);
-        if name == first {
-            if !is_unused(disk, &path).await? {
-                used = Some(path);
+        // The first segment, and the file it is made in, are replaced only
+        // if nothing was ever written to them (review 4B).
+        if name == first || name == unfinished {
+            match is_unused(disk, &path).await {
+                Ok(true) => {}
+                Ok(false) => used = used.or(Some(path)),
+                Err(SysError::InvalidInput(_)) => return Err(CreateError::NotEmpty(path)),
+                Err(e) => return Err(failed("read", "WAL segment 1")(e).into()),
             }
         } else if segment::parse_file_name(&name).is_some() {
             return Err(CreateError::Used(path));
-        } else if name != unfinished {
+        } else {
             return Err(CreateError::NotEmpty(path));
         }
     }
@@ -265,8 +271,11 @@ async fn check_unused<D: Disk>(disk: &D) -> Result<(), CreateError> {
         if path != PAGE_FILE {
             return Err(CreateError::NotEmpty(path));
         }
-        if !page_file_unused(disk).await? {
-            return Err(CreateError::Used(path));
+        match page_file_unused(disk).await {
+            Ok(true) => {}
+            Ok(false) => return Err(CreateError::Used(path)),
+            Err(SysError::InvalidInput(_)) => return Err(CreateError::NotEmpty(path)),
+            Err(e) => return Err(failed("read", PAGE_FILE)(e).into()),
         }
     }
     Ok(())
@@ -294,10 +303,9 @@ async fn read_prefix<D: Disk>(disk: &D, path: &str, max: usize) -> Result<Vec<u8
 /// # Complexity
 /// Reads the whole file, in pieces of 1 MiB; only a creation that is
 /// finished after an interruption gets here.
-async fn is_unused<D: Disk>(disk: &D, path: &str) -> Result<bool, ManifestError> {
+async fn is_unused<D: Disk>(disk: &D, path: &str) -> Result<bool, SysError> {
     const PIECE: usize = 1 << 20;
-    let header = read_prefix(disk, path, SEGMENT_HEADER).await;
-    let header = header.map_err(failed("read", "WAL segment 1"))?;
+    let header = read_prefix(disk, path, SEGMENT_HEADER).await?;
     if header.iter().any(|&b| b != 0) {
         let Ok(h) = SegmentHeader::decode(&header) else {
             return Ok(false);
@@ -326,23 +334,26 @@ async fn is_unused<D: Disk>(disk: &D, path: &str) -> Result<bool, ManifestError>
         let closed = disk.close(file).await;
         unused.and_then(|unused| closed.map(|()| unused))
     };
-    read.await.map_err(failed("read", "WAL segment 1"))
+    read.await
 }
 
 /// `true` if the page file may be what a creation wrote: no page was ever
 /// allocated in it (that grows it past the three slots of a new file), and
-/// it is not of a newer format.
-async fn page_file_unused<D: Disk>(disk: &D) -> Result<bool, ManifestError> {
+/// its first slot holds a header of this format or was never written. A
+/// creation cut off can leave nothing else there, so a file of another
+/// format, or of another program, is kept (review 4B).
+async fn page_file_unused<D: Disk>(disk: &D) -> Result<bool, SysError> {
     let initial = 3 * PAGE_SIZE;
-    let bytes = read_prefix(disk, PAGE_FILE, initial + 1).await;
-    let bytes = bytes.map_err(failed("read", PAGE_FILE))?;
+    let bytes = read_prefix(disk, PAGE_FILE, initial + 1).await?;
     if bytes.len() > initial {
         return Ok(false);
     }
-    let slot = &bytes[..bytes.len().min(PAGE_SIZE)];
-    Ok(!matches!(
-        FileHeader::decode(slot),
-        Err(PageError::UnknownFileFormat(_))
+    // A shorter file is read as if the rest were zeros, as it was written.
+    let mut slot = bytes;
+    slot.resize(PAGE_SIZE, 0);
+    Ok(matches!(
+        FileHeader::decode(&slot),
+        Ok(_) | Err(PageError::NeverWritten)
     ))
 }
 
