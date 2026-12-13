@@ -343,6 +343,32 @@ fn bytes_of_the_format() {
     assert_eq!(body, [1, 0, 2, 0, 1, 0, 1, 0, b'z', 0, 0, 0xFF, 0xFF]);
 }
 
+#[test]
+fn strict_redo_rejects_foreign_page_init_and_duplicate_update_columns() {
+    let columns = [col(DataType::Int4, false)];
+    // An existing non-hot page whose header `count` happens to be 0 (such as
+    // an empty system root or empty B+tree leaf) must not be overwritten by a
+    // stray `RM_HOT / INIT` record in redo.
+    let mut foreign = vec![0; PAGE_SIZE];
+    let mut page = PageMut::empty(&mut foreign, PageId::new(1)).unwrap();
+    page.set_kind(PageType::SystemRoot, Owner::SYSTEM);
+    page.set_free(64);
+    let init = init_body(OWNER, 1, RowId::new(1), 4, &columns);
+    let accepted_foreign = apply(change(INIT, &init), &mut page);
+
+    // `table.rs` and `hot.md` forbid naming the same column twice in an
+    // `UPDATE` record; `hot::apply` must refuse it in redo as `XX001`.
+    let mut twin = Twin::new(&columns, 4);
+    assert!(twin.apply(INSERT, &insert_body(0, &[Datum::Int4(10)])));
+    let dup = update_body(0, &[(0, Datum::Int4(20)), (0, Datum::Int4(30))]);
+    let accepted_dup = twin.apply(UPDATE, &dup);
+
+    assert!(
+        !accepted_foreign && !accepted_dup,
+        "accepted foreign INIT ({accepted_foreign}) or duplicate UPDATE column ({accepted_dup})"
+    );
+}
+
 /// A page with a text and a number that is never null, and three rows.
 fn sample() -> Twin {
     let columns = [col(DataType::Text, true), col(DataType::Int4, false)];

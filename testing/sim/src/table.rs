@@ -940,4 +940,94 @@ mod tests {
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");
         assert!(sum.pages > 3000 && sum.verified == 150, "{sum:?}");
     }
+
+    #[test]
+    fn deleted_row_id_reused_after_crash_is_rejected() {
+        let env = SimEnv::new(7, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget: MemoryBudget::root("table-test", Limit::Unlimited),
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: schema(&env),
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: false,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        });
+        let (e, budget) = (env.clone(), world.config.budget.clone());
+        env.block_on(async move { create(e, geometry, &budget).await.unwrap() })
+            .unwrap();
+        let id2 = {
+            let (e, w) = (env.clone(), Rc::clone(&world));
+            env.block_on(async move {
+                let db = Database::open(e, w.config.clone()).await.unwrap();
+                let table = w.compare(&db).await.ok().unwrap();
+                let cols = w.schema.columns.len();
+                let r1: Row = (0..cols).map(|c| w.value(c)).collect();
+                let u1 = table.insert(&r1).await.unwrap();
+                let id1 = *u1.peek();
+                w.new_id(id1).ok().unwrap();
+                w.changed(&table, &u1, vec![(id1, Some(r1))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                // Second row with distinct values if needed; keep trying until
+                // unique indexes accept it.
+                let (u2, r2) = loop {
+                    let candidate: Row = (0..cols).map(|c| w.value(c)).collect();
+                    if let Ok(u2) = table.insert(&candidate).await {
+                        break (u2, candidate);
+                    }
+                };
+                let id2 = *u2.peek();
+                w.new_id(id2).ok().unwrap();
+                w.changed(&table, &u2, vec![(id2, Some(r2))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                // Delete `id2` and confirm durability before the crash.
+                let del = table.delete(id2).await.unwrap();
+                assert!(*del.peek());
+                w.changed(&table, &del, vec![(id2, None)])
+                    .await
+                    .ok()
+                    .unwrap();
+                db.close().await.unwrap();
+                id2
+            })
+            .unwrap()
+        };
+        env.crash();
+        let (e, w) = (env.clone(), Rc::clone(&world));
+        let reused = env
+            .block_on(async move {
+                let db = Database::open(e, w.config.clone()).await.unwrap();
+                let _table = w.compare(&db).await.ok().unwrap();
+                // Simulate a buggy engine giving out `id2` again after recovery.
+                let res = w.new_id(id2).is_err();
+                db.close().await.unwrap();
+                res
+            })
+            .unwrap();
+        assert!(
+            reused,
+            "checker failed to reject acknowledged RowId({id2}) re-issued after crash"
+        );
+    }
 }

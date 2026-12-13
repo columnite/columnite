@@ -312,4 +312,20 @@ mod tests {
         let system = System::read(page.as_page()).unwrap();
         assert_eq!((system.tables.len(), system.next_table), (0, 1));
     }
+
+    #[test]
+    fn init_over_dirty_untyped_image_is_refused_or_readable() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        // A crafted `Base::Image` in redo can have `page_type == None` (byte 4
+        // zero) while `count` (bytes 28..30) is non-zero.
+        page.set_count(5);
+        page.put_u32(44, 0xDEAD_BEEF);
+        if apply(change(INIT, &[]), &mut page) {
+            assert!(
+                System::read(page.as_page()).is_some(),
+                "system::apply accepted INIT and left an unreadable SystemRoot"
+            );
+        }
+    }
 }
