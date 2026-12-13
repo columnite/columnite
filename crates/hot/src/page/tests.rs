@@ -526,4 +526,9 @@ fn slots_not_used_yet_and_padding_are_zero() {
         let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
         assert_eq!(hot.problem(), Some(what), "byte {at}");
     }
+    // Five slots: the states are padded to eight bytes.
+    let mut bytes = Twin::new(&[col(DataType::Int4, false)], 5).0[0].clone();
+    bytes[DIRECTORY + ENTRY + 6] = 1;
+    let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(hot.problem(), Some("unused bytes are not zero"));
 }
