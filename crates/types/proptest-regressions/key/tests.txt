@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3025705271b678294ab98c7a987d0ea8ea6a77bbdc87d1cdd4b4f90dce45d968 # shrinks to (columns, [a, b]) = ([KeyColumn { data_type: Text, descending: false }], [[Text("xxxxxxxxxxxxxxxx")], [Text("xxxxxxxxxxxxxxxx\0")]])
+cc f39a9c0ed7c4a27c14a0591a76d7f629560e79573dfa953a16bd863e7b67eff5 # shrinks to (columns, [a, _]) = ([KeyColumn { data_type: Bool, descending: false }, KeyColumn { data_type: Bytea, descending: false }], [[Bool(false), Bytea([120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 0, 0])], [Null, Null]]), at = Index(12713454541186948929), to = [1, 0, 254, 254, 1], flip = true
+cc 254e4083be0cba6b8e5ca99f5f53f4e3b543fe02815e6c50acff637b659f0d19 # shrinks to (columns, [a, _]) = ([KeyColumn { data_type: Float4, descending: true }], [[Float4(0.0)], [Null]]), at = Index(3689348814741910324), to = [0, 0, 0, 0], flip = true

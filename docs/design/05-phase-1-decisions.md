@@ -335,6 +335,11 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
   text and bytea with 0x00 escaped as 0x00 0xFF and terminated by 0x00 0x00; descending
   columns invert every byte. Text compares bytewise (`C` collation) in Phase 1.
 - Property tests: encoding preserves each type's order; decoding returns the canonical value.
+- **Keys and prefixes (review 9A):** `encode` takes exactly one value per column, since its
+  result is stored with a RowId behind it; a key with fewer values would sort and match as a
+  different key. Searches use `encode_prefix`, which takes the first columns. `KeyError` has
+  no SQLSTATE: only the caller knows the index and page of a damaged key, and it reports the
+  error with them (P1-D1).
 
 ## P1-D10. Hot row page (PAX)
 

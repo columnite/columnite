@@ -26,6 +26,12 @@ fn enc(columns: &[KeyColumn], values: &[Datum<'_>]) -> Vec<u8> {
     out
 }
 
+fn enc_prefix(columns: &[KeyColumn], values: &[Datum<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_prefix(columns, values, &mut out).unwrap();
+    out
+}
+
 /// The bytes of `docs/format/key.md`. A change here breaks every index.
 #[test]
 fn golden_bytes() {
@@ -90,9 +96,27 @@ fn wrong_values_change_nothing() {
         error.to_string(),
         "key column 1 is text, the value is bigint"
     );
-    assert_eq!(error.sqlstate(), SqlState::INTERNAL_ERROR);
     let error = encode(&columns[..1], &[Datum::Null, Datum::Null], &mut out).unwrap_err();
     assert_eq!(error.to_string(), "a key with 2 values for 1 columns");
+    // A key to store has every column; only a search may give fewer.
+    let error = encode(&columns, &[Datum::Int4(1)], &mut out).unwrap_err();
+    assert_eq!(
+        error,
+        KeyError::Columns {
+            expected: 2,
+            found: 1
+        }
+    );
+    assert!(encode(&columns, &[], &mut out).is_err());
+    let error = encode_prefix(&columns[..1], &[Datum::Null, Datum::Null], &mut out);
+    assert_eq!(
+        error.unwrap_err().to_string(),
+        "a key with 2 values for 1 columns"
+    );
+    let error = encode_prefix(&columns, &[Datum::Int4(1), Datum::Int8(1)], &mut out);
+    assert!(matches!(error, Err(KeyError::Type { column: 1, .. })));
+    assert_eq!(out, [7]);
+    encode_prefix(&columns, &[], &mut out).unwrap();
     assert_eq!(out, [7]);
 }
 
@@ -117,11 +141,27 @@ fn damaged_keys() {
             DataType::Float8,
             &[1, 0x7F, 255, 255, 255, 255, 255, 255, 255],
         ),
+        // A signaling NaN, a NaN with a payload, a negative NaN.
+        (DataType::Float8, &[1, 0xFF, 0xF0, 0, 0, 0, 0, 0, 1]),
+        (DataType::Float8, &[1, 0xFF, 0xF8, 0, 0, 0, 0, 0, 1]),
+        (
+            DataType::Float8,
+            &[1, 0, 0x07, 255, 255, 255, 255, 255, 255],
+        ),
+        (DataType::Float4, &[1, 0xFF, 0x80, 0, 1]),
+        (DataType::Float4, &[1, 0, 0x3F, 0xFF, 0xFF]),
+        // A zero at the very end, or an escape without the end.
+        (DataType::Text, &[1, 0]),
+        (DataType::Bytea, &[1, 0, 0xFF]),
+        (DataType::Bytea, &[1, 0, 0xFF, 0]),
     ] {
         let error = decode(&[asc(data_type)], bytes).unwrap_err();
         assert_eq!(error, KeyError::Corrupt { column: 0 }, "{bytes:?}");
-        assert_eq!(error.sqlstate(), SqlState::DATA_CORRUPTED);
         assert_eq!(error.to_string(), "key column 0 is damaged");
+        // The same bytes flipped are refused in a descending column.
+        let flipped: Vec<u8> = bytes.iter().map(|b| !b).collect();
+        let error = decode(&[desc(data_type)], &flipped).unwrap_err();
+        assert_eq!(error, KeyError::Corrupt { column: 0 }, "desc {bytes:?}");
     }
 }
 
@@ -138,10 +178,19 @@ fn plain_text_is_borrowed() {
 
 /// Few different values, so that equal ones and common prefixes are frequent.
 fn datum(data_type: DataType) -> BoxedStrategy<Datum<'static>> {
+    // Short values, and long ones that share a long first part: the end of
+    // a column must count however far into it two values differ.
     let bytes = || {
         let byte = prop_oneof![Just(0u8), Just(1), Just(0xFE), Just(0xFF), any::<u8>()];
-        prop::collection::vec(byte, 0..5)
+        let short = prop::collection::vec(byte.clone(), 0..5);
+        let long = (0..40usize, prop::collection::vec(byte, 0..4))
+            .prop_map(|(n, tail)| [vec![b'x'; n], tail].concat());
+        prop_oneof![short, long]
     };
+    // The extremes of each width: the infinities of a date are i32::MIN
+    // and i32::MAX.
+    let i16s = prop_oneof![-2i16..3, Just(i16::MIN), Just(i16::MAX), any::<i16>()];
+    let i32s = || prop_oneof![-2i32..3, Just(i32::MIN), Just(i32::MAX), any::<i32>()];
     let int = prop_oneof![
         -2i64..3,
         Just(i64::MIN),
@@ -149,13 +198,12 @@ fn datum(data_type: DataType) -> BoxedStrategy<Datum<'static>> {
         any::<i64>(),
         any::<i32>().prop_map(i64::from)
     ];
-    #[allow(clippy::cast_possible_truncation)]
     let value = match data_type {
         DataType::Bool => any::<bool>().prop_map(Datum::Bool).boxed(),
-        DataType::Int2 => int.prop_map(|v| Datum::Int2(v as i16)).boxed(),
-        DataType::Int4 => int.prop_map(|v| Datum::Int4(v as i32)).boxed(),
+        DataType::Int2 => i16s.prop_map(Datum::Int2).boxed(),
+        DataType::Int4 => i32s().prop_map(Datum::Int4).boxed(),
         DataType::Int8 => int.prop_map(Datum::Int8).boxed(),
-        DataType::Date => int.prop_map(|v| Datum::Date(v as i32)).boxed(),
+        DataType::Date => i32s().prop_map(Datum::Date).boxed(),
         DataType::Timestamp => int.prop_map(Datum::Timestamp).boxed(),
         DataType::TimestampTz => int.prop_map(Datum::TimestampTz).boxed(),
         DataType::Float4 => prop_oneof![
@@ -182,9 +230,13 @@ fn datum(data_type: DataType) -> BoxedStrategy<Datum<'static>> {
         ]
         .prop_map(Datum::Float8)
         .boxed(),
-        DataType::Text => prop_oneof!["[\\x00-\\x02a-b]{0,4}", "\\PC{0,3}"]
-            .prop_map(|v| Datum::Text(v.into()))
-            .boxed(),
+        DataType::Text => prop_oneof![
+            "[\\x00-\\x02a-b]{0,4}",
+            "\\PC{0,3}",
+            "x{0,40}[\\x00-\\x02a-b]{0,3}"
+        ]
+        .prop_map(|v| Datum::Text(v.into()))
+        .boxed(),
         DataType::Bytea => bytes().prop_map(|v| Datum::Bytea(v.into())).boxed(),
         DataType::Uuid => prop_oneof![Just([0; 16]), any::<[u8; 16]>()]
             .prop_map(Datum::Uuid)
@@ -237,7 +289,7 @@ proptest! {
         prop_assert_eq!(x.cmp(&y), compare(&columns, &a, &b));
         // Also with a row ID behind them: no key is a prefix of another.
         prop_assert!(x == y || !y.starts_with(&x));
-        prop_assert!(x.starts_with(&enc(&columns, &a[..a.len() - 1])));
+        prop_assert!(x.starts_with(&enc_prefix(&columns, &a[..a.len() - 1])));
     }
 
     #[test]
@@ -256,11 +308,22 @@ proptest! {
     fn only_one_encoding(
         (columns, [a, _]) in two_keys(),
         at: prop::sample::Index,
-        to in prop_oneof![Just(0u8), Just(1), Just(2), Just(0xFF), any::<u8>()],
+        to in prop::collection::vec(
+            prop_oneof![Just(0u8), Just(1), Just(2), Just(0xFE), Just(0xFF), any::<u8>()],
+            1..10,
+        ),
+        flip: bool,
     ) {
+        // Several bytes in a row, or all of them flipped: a minus zero
+        // differs from the zero in every byte.
         let mut key = enc(&columns, &a);
         let at = at.index(key.len());
-        key[at] = to;
+        let end = key.len().min(at + to.len());
+        if flip {
+            key[at..end].iter_mut().for_each(|b| *b = !*b);
+        } else {
+            key[at..end].copy_from_slice(&to[..end - at]);
+        }
         if let Ok((values, rest)) = decode(&columns, &key) {
             prop_assert_eq!(&enc(&columns, &values), &key[..key.len() - rest.len()]);
         }
