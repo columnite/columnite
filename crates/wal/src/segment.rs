@@ -352,12 +352,21 @@ impl fmt::Display for SegmentError {
 
 impl std::error::Error for SegmentError {}
 
-/// The end of the block that `lsn` lies in, or `lsn` at a block boundary.
-/// The cut that makes a record durable fills the rest of its block, so a log
-/// that ended at `lsn` and has not grown since has its insert position here.
+/// Where a log that ended at the normal position `lsn` continues after the
+/// cut that made it durable: the cut fills the rest of the block, and where
+/// fewer bytes than a record header are left, the next block too, as
+/// `LogBuffer` does (`docs/format/wal.md`). `lsn` itself at a boundary.
+/// Saturates at [`Lsn::MAX`].
 #[must_use]
 pub const fn block_end(lsn: Lsn) -> Lsn {
-    Lsn::new(lsn.get().next_multiple_of(crate::buffer::BLOCK as u64))
+    let block = crate::buffer::BLOCK as u64;
+    let rem = (block - lsn.get() % block) % block;
+    let add = if rem > 0 && rem < crate::record::RECORD_HEADER as u64 {
+        rem + block
+    } else {
+        rem
+    };
+    Lsn::new(lsn.get().saturating_add(add))
 }
 
 #[cfg(test)]
@@ -526,6 +535,39 @@ mod tests {
             E::WrongTimeline(2),
         ] {
             assert!(!e.to_string().is_empty());
+        }
+    }
+
+    /// Adversarial test (Q4): `segment::block_end(lsn)` claims that the cut
+    /// making a record at `lsn` durable leaves the log's insert position at
+    /// `block_end(lsn)` when nothing was appended afterwards. Check positions
+    /// 0, 8, 16, 24, 32 and 40 bytes before an interior 4 KiB block boundary.
+    #[test]
+    fn block_end_is_where_a_cut_continues() {
+        let start = SMALL.segment_start(1).unwrap();
+        let hdr = crate::record::RecordHeader {
+            rm: 9,
+            kind: 1,
+            group_end: false,
+            page_images: false,
+            space: 0,
+            txn: None,
+        };
+        for left in [0usize, 8, 16, 24, 32, 40] {
+            let mut buf = crate::buffer::LogBuffer::new(&LOG, start, 0, &[]);
+            let mut g = crate::buffer::Group::new(8192);
+            let body_len = 4096 - RECORD_HEADER - left;
+            g.append(&hdr, &vec![0xAA; body_len]).unwrap();
+            let rec_end = *buf.place(g).last().unwrap();
+            let mut batch = buf.cut().unwrap();
+            while batch.next_piece().is_some() {}
+            buf.complete(batch);
+            assert_eq!(
+                block_end(rec_end),
+                buf.position(),
+                "left={left} bytes before block end: segment::block_end({rec_end:?}) != post-cut insert position {:?}",
+                buf.position()
+            );
         }
     }
 }
