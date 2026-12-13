@@ -234,5 +234,5 @@ closes while a row here is pending.
 | 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | B | pending | | | |
 | 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-10-lens-a.md) |
 | 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | B | pending | | | |
-| 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | A | pending | | | |
+| 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-11-lens-a.md) |
 | 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | B | pending | | | |
