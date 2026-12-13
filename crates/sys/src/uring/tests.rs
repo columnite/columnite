@@ -2838,7 +2838,12 @@ fn forgotten_operations_and_swapped_links() {
     let saw_foreign = rt
         .block_on(async move {
             let (d, mut hits) = (e2.disk(), 0u32);
-            for i in 0..80 {
+            // Until the swapper was caught at least once: one pass of 80 misses
+            // it now and then (review 5B's CI run).
+            for i in 0..2000 {
+                if i >= 80 && hits > 0 {
+                    break;
+                }
                 let (tmp, dst) = (format!("wal/{i}.tmp"), format!("wal/{i}.wal"));
                 match d.create(&tmp).await {
                     Ok(f) => {
