@@ -2605,6 +2605,323 @@ fn a_load_polled_often_waits_once() {
     });
 }
 
+/// Across leaf, level-2 and end-of-range boundaries, `MAX_NEW` pages fit in
+/// `MAX_NEW + ALLOCATION_PINS` pins and `Allocation::cost` covers every
+/// mapping record and full-page image.
+#[test]
+fn mapping_boundaries_max_new_pins_and_credit_b() {
+    use crate::mapping::{END, FANOUT, SPACE, node};
+    let max_pins = MAX_NEW + ALLOCATION_PINS;
+    for first in [FANOUT - 1, FANOUT * FANOUT - 1, END - MAX_NEW as u64] {
+        for warm in [false, true] {
+            if warm && first + MAX_NEW as u64 == END {
+                continue;
+            }
+            let start_id = if warm { first - 1 } else { first };
+            run(first ^ u64::from(warm), move |e| async move {
+                let (pool, wal) = start_at(&e, max_pins, unlimited(), start_id).await;
+                if warm {
+                    assert_eq!(grow(&pool, 1).await, Ok(start_id));
+                    pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+                }
+                let _ = pool.begin_checkpoint();
+                let permit = pool.permit(max_pins).await.unwrap();
+                let new = permit.allocate(MAX_NEW).await.unwrap();
+                assert_eq!((new.first().get(), new.len()), (first, MAX_NEW));
+                let user_bytes = MAX_NEW * 2 * change_len(8).unwrap();
+                let credit = pool.credit_new(user_bytes, 0, &new).await.unwrap();
+                let done = pool
+                    .with_new(&[], new, credit, |w| {
+                        for i in 0..MAX_NEW {
+                            w.init(i, 9, 1, &[]);
+                            w.change(i, 9, 2, &(first + i as u64).to_le_bytes());
+                        }
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap();
+                assert!(done.unwrap().1.is_some());
+                drop(permit);
+
+                pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+                let evict = pool.permit(max_pins).await.unwrap();
+                drop(evict);
+                for id in first..first + MAX_NEW as u64 {
+                    assert_eq!(mapped(&pool, id).await, Ok(id));
+                }
+                for unmapped in [0, start_id - 1, END, SPACE.get(), node(1, 0).get()] {
+                    assert_eq!(
+                        mapped(&pool, unmapped).await,
+                        Err(PoolError::Unmapped(PageId::new(unmapped)))
+                    );
+                }
+                close(pool, wal).await;
+            });
+        }
+    }
+}
+
+/// Dropping `allocate` at any poll step, dropping a completed `Allocation`, or
+/// leaving `with_new` without a change releases every fresh frame before the
+/// turn ends and reuses the exact same first ID.
+#[test]
+fn allocations_that_drop_or_abort_at_every_step() {
+    use crate::mapping::FANOUT;
+    let first = FANOUT * FANOUT - 1;
+    run(7, move |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), first).await;
+        for max_polls in 1..=16 {
+            let permit = pool.permit(4 + ALLOCATION_PINS).await.unwrap();
+            {
+                let mut fut = Box::pin(permit.allocate(4));
+                let mut done = None;
+                for _ in 0..max_polls {
+                    let step = poll_fn(|cx| match fut.as_mut().poll(cx) {
+                        Poll::Ready(res) => Poll::Ready(Some(res)),
+                        Poll::Pending => Poll::Ready(None),
+                    })
+                    .await;
+                    if let Some(res) = step {
+                        done = Some(res.unwrap());
+                        break;
+                    }
+                    e.sleep(Duration::from_micros(5)).await;
+                }
+                if let Some(alloc) = done {
+                    assert_eq!(alloc.first().get(), first);
+                }
+            }
+            drop(permit);
+            pool.with(|state| {
+                assert!(!state.allocating, "turn leaked after {max_polls} polls");
+                assert!(
+                    state.frames.iter().all(|f| f.contents != Contents::Fresh),
+                    "fresh frame leaked after {max_polls} polls"
+                );
+            });
+        }
+
+        // Completed `Allocation` passed to `with_new` that returns `Ok` or `Err`
+        // without changing any page must log nothing and free the IDs.
+        let before = wal.insert_position();
+        for abort in [false, true] {
+            let permit = pool.permit(2 + ALLOCATION_PINS).await.unwrap();
+            let new = permit.allocate(2).await.unwrap();
+            assert_eq!(new.first().get(), first);
+            let credit = pool.credit_new(200, 0, &new).await.unwrap();
+            let res = pool
+                .with_new(&[], new, credit, |_| {
+                    if abort { Err("restart") } else { Ok(42) }
+                })
+                .unwrap();
+            if abort {
+                assert_eq!(res, Err("restart"));
+            } else {
+                assert_eq!(res, Ok((42, None)));
+            }
+            assert_eq!(wal.insert_position(), before);
+        }
+
+        assert_eq!(grow(&pool, 4).await, Ok(first));
+        for id in first..first + 4 {
+            assert_eq!(mapped(&pool, id).await, Ok(id));
+        }
+        close(pool, wal).await;
+    });
+}
+
+/// Redo must refuse mapping records that `allocate` can never produce with
+/// `XX001`: `INIT` carrying an image with pre-populated entries, `INIT` on the
+/// level-3 root, and `SET` of page ID 0.
+#[test]
+#[expect(clippy::too_many_lines, reason = "the reviewer's test, kept whole")]
+fn mapping_redo_refuses_root_init_image_init_and_page_zero() {
+    use crate::mapping::{INIT, RM_MAPPING, ROOT_LEVEL, SET, node, root_slot, set_body};
+    use columnite_wal::record::{Record, Seed, stamp};
+    // Adapted: a refused record stops the pool, so each case has its own.
+    for case in 0..3 {
+        run(11 + case, move |e| async move {
+            let geometry = Geometry::new(128 << 10).unwrap();
+            let log = LogId {
+                cluster_id: [3; 16],
+                timeline: 1,
+                geometry,
+            };
+            let seed = Seed::new(&log);
+            let mut at = geometry.segment_start(1).unwrap();
+            let end = Lsn::new(at.get() + (1 << 20));
+            let file = e.disk().create(FILE).await.unwrap();
+            let pages = crate::mapping::initial(&PageCodec::new([3; 16]), 1);
+            let buf = AlignedBuf::from_slice(&pages);
+            write_all(e.disk(), &|| Ok(file), &|e| e, PAGE_SIZE as u64, buf)
+                .await
+                .0
+                .unwrap();
+            let config = Config {
+                file,
+                codec: PageCodec::new([3; 16]),
+                budget: unlimited(),
+                max_frames: 8,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+            };
+            let pool = Pool::start(&e, config, at, end, geometry);
+            let permit = pool.permit(2).await.unwrap();
+
+            let make_record =
+                |id: PageId, slot: Slot, base: Base<'_>, kind: u8, body: &[u8], lsn: Lsn| {
+                    let images = matches!(base, Base::Image(_));
+                    let encoded = encode(id, slot, base, body);
+                    let mut bytes = Vec::new();
+                    header(RM_MAPPING, kind, images)
+                        .append_to(&encoded, &mut bytes)
+                        .unwrap();
+                    stamp(seed, &mut bytes, lsn, 0, lsn);
+                    bytes
+                };
+
+            let mut accepted = Vec::new();
+
+            if case == 0 {
+                // 1. `INIT` with a full-page image (`image[4] == 0`) smuggling a
+                // pre-allocated entry into `node(1, 0)`.
+                let mut forged = vec![0u8; IMAGE];
+                forged[6..8].copy_from_slice(&1u16.to_le_bytes());
+                forged[16..24].copy_from_slice(&node(1, 0).get().to_le_bytes());
+                forged[32..40].copy_from_slice(&(0x63u64 | 1 << 48).to_le_bytes());
+                let raw = make_record(
+                    node(1, 0),
+                    Slot::new(5).unwrap(),
+                    Base::Image(&forged),
+                    INIT,
+                    &[],
+                    at,
+                );
+                let record = Record::decode(seed, &raw, at).unwrap();
+                at = record.end();
+                if !pool
+                    .redo(&permit, &record)
+                    .await
+                    .is_err_and(|err| err.sqlstate() == SqlState::DATA_CORRUPTED)
+                {
+                    accepted.push("forged image INIT");
+                }
+            }
+
+            if case == 1 {
+                // 2. `INIT` on the level-3 root in slot 2 (`allocate` never creates it).
+                let raw = make_record(node(ROOT_LEVEL, 0), root_slot(), Base::Empty, INIT, &[], at);
+                let record = Record::decode(seed, &raw, at).unwrap();
+                at = record.end();
+                if !pool
+                    .redo(&permit, &record)
+                    .await
+                    .is_err_and(|err| err.sqlstate() == SqlState::DATA_CORRUPTED)
+                {
+                    accepted.push("level-3 root INIT");
+                }
+            }
+
+            if case == 2 {
+                // 3. `SET` mapping entry 0 of leaf 0 (page ID 0).
+                let raw = make_record(
+                    node(1, 0),
+                    Slot::new(5).unwrap(),
+                    Base::Empty,
+                    INIT,
+                    &[],
+                    at,
+                );
+                let init_leaf = Record::decode(seed, &raw, at).unwrap();
+                at = init_leaf.end();
+                pool.redo(&permit, &init_leaf).await.unwrap();
+                let raw = make_record(
+                    node(1, 0),
+                    Slot::new(5).unwrap(),
+                    Base::Page,
+                    SET,
+                    &set_body(0, 1, 7),
+                    at,
+                );
+                let set_zero = Record::decode(seed, &raw, at).unwrap();
+                if !pool
+                    .redo(&permit, &set_zero)
+                    .await
+                    .is_err_and(|err| err.sqlstate() == SqlState::DATA_CORRUPTED)
+                {
+                    accepted.push("SET of page ID 0");
+                }
+            }
+
+            drop(permit);
+            let _ = pool.close().await;
+            e.disk().close(file).await.unwrap();
+            assert!(accepted.is_empty(), "redo accepted: {accepted:?}");
+        });
+    }
+}
+
+/// Exhausting either the 1,018^3 page IDs or the 2^32 slots leaves existing
+/// pages readable, logs nothing, and reports SQLSTATE `53100` (P1-D3, P1-A14,
+/// P1-A16).
+#[test]
+fn mapping_exhaustion_sqlstate_is_53100_at_id_and_slot_limits() {
+    use crate::mapping::{END, END_SLOT, SPACE};
+    run(13, |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), 1).await;
+        assert_eq!(grow(&pool, 1).await, Ok(1));
+
+        // Advance `next_slot` to `END_SLOT - 1` (`Slot::MAX`) while leaf 0 exists.
+        // Only an allocation logs counters, so the test sets them in memory
+        // (adapted: try_pin no longer returns a mapping page).
+        let permit = pool.permit(1).await.unwrap();
+        let space = permit
+            .load(SPACE, crate::mapping::space_slot())
+            .await
+            .unwrap();
+        pool.with(|state| {
+            let buf = state.frames[space.frame].buf.as_mut().unwrap();
+            buf[40..48].copy_from_slice(&(END_SLOT - 1).to_le_bytes());
+        });
+        drop((space, permit));
+
+        let before = wal.insert_position();
+        let too_many = grow(&pool, 2).await.unwrap_err();
+        assert_eq!(wal.insert_position(), before);
+        assert_eq!(mapped(&pool, 1).await, Ok(1));
+
+        // The very last valid slot (`2^32 - 1`) can still be allocated and read.
+        assert_eq!(grow(&pool, 1).await, Ok(2));
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        let evict = pool.permit(20).await.unwrap();
+        drop(evict);
+        assert_eq!(mapped(&pool, 2).await, Ok(2));
+
+        let before = wal.insert_position();
+        let slot_exhausted = grow(&pool, 1).await.unwrap_err();
+        assert_eq!(wal.insert_position(), before);
+        assert_eq!(mapped(&pool, 1).await, Ok(1));
+        assert_eq!(mapped(&pool, 2).await, Ok(2));
+        close(pool, wal).await;
+
+        assert_eq!(too_many.sqlstate(), SqlState::DISK_FULL, "{too_many}");
+        assert_eq!(
+            slot_exhausted.sqlstate(),
+            SqlState::DISK_FULL,
+            "{slot_exhausted}"
+        );
+    });
+    run(14, |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), END).await;
+        let id_exhausted = grow(&pool, 1).await.unwrap_err();
+        close(pool, wal).await;
+        assert_eq!(
+            id_exhausted.sqlstate(),
+            SqlState::DISK_FULL,
+            "{id_exhausted}"
+        );
+    });
+}
+
 /// A second allocation on a permit whose first one lives would wait for
 /// itself, so it panics (review 7B); after the first is dropped, it works.
 #[test]

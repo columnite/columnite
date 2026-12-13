@@ -397,6 +397,211 @@ mod tests {
         );
     }
 
+    #[test]
+    fn apply_body_lengths_and_strict_entry_fields() {
+        // Exact example body from `docs/format/mapping.md`.
+        assert_eq!(
+            set_body(1016, 2, END_SLOT - 2),
+            [0xf8, 0x03, 0x02, 0x00, 0xfe, 0xff, 0xff, 0xff]
+        );
+
+        let codec = PageCodec::new([2; 16]);
+        let pages = initial(&codec, 1);
+        let (space, root) = pages.split_at(PAGE_SIZE);
+        let mut empty_leaf = vec![0; PAGE_SIZE];
+        let _ = PageMut::empty(&mut empty_leaf, node(1, 0)).unwrap();
+
+        // Every body length 0..=24 (including 8-byte WAL padding multiples) is
+        // refused unless it matches one of the three record forms.
+        for kind in [0, COUNTERS, INIT, SET, 4, 5, u8::MAX] {
+            for len in 0..=24 {
+                let zeros = vec![0u8; len];
+                assert!(
+                    !change(kind, &zeros, &mut space.to_vec()),
+                    "space accepted kind {kind} len {len}"
+                );
+                assert!(
+                    !change(kind, &zeros, &mut root.to_vec()),
+                    "root accepted kind {kind} len {len}"
+                );
+                let ok_empty = kind == INIT && len == 0;
+                assert_eq!(
+                    change(kind, &zeros, &mut empty_leaf.clone()),
+                    ok_empty,
+                    "empty leaf kind {kind} len {len}"
+                );
+            }
+        }
+        for len in (0..=24).filter(|&n| n != 16) {
+            let mut body = counters_body(2, 4).to_vec();
+            body.resize(len, 0);
+            assert!(!change(COUNTERS, &body, &mut space.to_vec()), "len {len}");
+        }
+        for len in (0..=24).filter(|&n| n != 8) {
+            let mut body = set_body(1, 1, 3).to_vec();
+            body.resize(len, 0);
+            assert!(!change(SET, &body, &mut root.to_vec()), "len {len}");
+        }
+
+        // Strict `counters` ranges.
+        for bad_id in [0, END + 1, u64::MAX] {
+            let mut bad = space.to_vec();
+            bad[32..40].copy_from_slice(&bad_id.to_le_bytes());
+            assert_eq!(counters(Page::new(&bad)), None, "id {bad_id}");
+        }
+        for bad_slot in [0, 1, 2, END_SLOT + 1, u64::MAX] {
+            let mut bad = space.to_vec();
+            bad[40..48].copy_from_slice(&bad_slot.to_le_bytes());
+            assert_eq!(counters(Page::new(&bad)), None, "slot {bad_slot}");
+        }
+
+        // Strict `entry` bits: 16 reserved bits, 15 non-allocated flag bits
+        // (including bit 15), 8 expected-LSN bytes, and slots 0..=2.
+        let mut mapped = root.to_vec();
+        assert!(change(SET, &set_body(1, 1, 3), &mut mapped));
+        for base in [root, &mapped[..]] {
+            let at = 32 + 16;
+            for bit in 0..16 {
+                let mut bad = base.to_vec();
+                let prev = u16::from_le_bytes([bad[at + 4], bad[at + 5]]);
+                bad[at + 4..at + 6].copy_from_slice(&(prev | 1 << bit).to_le_bytes());
+                assert_eq!(entry(Page::new(&bad), 1), Err(()), "reserved bit {bit}");
+            }
+            for bit in 1..16 {
+                let mut bad = base.to_vec();
+                let prev = u16::from_le_bytes([bad[at + 6], bad[at + 7]]);
+                bad[at + 6..at + 8].copy_from_slice(&(prev | 1 << bit).to_le_bytes());
+                assert_eq!(entry(Page::new(&bad), 1), Err(()), "flag bit {bit}");
+            }
+            for byte in 0..8 {
+                let mut bad = base.to_vec();
+                bad[at + 8 + byte] = 1;
+                assert_eq!(entry(Page::new(&bad), 1), Err(()), "lsn byte {byte}");
+            }
+        }
+        for (slot, flags) in [
+            (0u32, ALLOCATED),
+            (1, 0),
+            (1, ALLOCATED),
+            (2, 0),
+            (2, ALLOCATED),
+            (3, 0),
+        ] {
+            let mut bad = root.to_vec();
+            bad[32..36].copy_from_slice(&slot.to_le_bytes());
+            bad[38..40].copy_from_slice(&flags.to_le_bytes());
+            assert_eq!(
+                entry(Page::new(&bad), 0),
+                Err(()),
+                "slot {slot} flags {flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_refuses_records_that_allocate_cannot_produce() {
+        let codec = PageCodec::new([4; 16]);
+        let pages = initial(&codec, 1);
+        let (space, root) = pages.split_at(PAGE_SIZE);
+        let mut accepted = Vec::new();
+
+        // 1. `allocate` never emits `INIT` for the level-3 root in slot 2.
+        let mut empty_root = vec![0; PAGE_SIZE];
+        let _ = PageMut::empty(&mut empty_root, node(ROOT_LEVEL, 0)).unwrap();
+        if change(INIT, &[], &mut empty_root) {
+            accepted.push("INIT on level-3 root");
+        }
+
+        // 2. `INIT` requires an empty page (all zero except format and page ID),
+        // not merely byte 4 == 0 with pre-populated entries in the body.
+        let mut forged_empty = vec![0; PAGE_SIZE];
+        let _ = PageMut::empty(&mut forged_empty, node(1, 0)).unwrap();
+        forged_empty[32..40].copy_from_slice(&(0x03u64 | u64::from(ALLOCATED) << 48).to_le_bytes());
+        if change(INIT, &[], &mut forged_empty) {
+            accepted.push("INIT on non-empty body");
+        }
+
+        // 3. Page ID 0 (entry 0 of leaf 0) is never allocated (`mapping.md`).
+        let mut leaf_zero = vec![0; PAGE_SIZE];
+        let _ = PageMut::empty(&mut leaf_zero, node(1, 0)).unwrap();
+        assert!(change(INIT, &[], &mut leaf_zero));
+        if change(SET, &set_body(0, 1, FIRST_SLOT), &mut leaf_zero) {
+            accepted.push("SET of page ID 0 in leaf 0");
+        }
+
+        // 4. `SET` on a page whose ID is not a mapping node ID must be refused.
+        let mut non_mapping = vec![0; PAGE_SIZE];
+        PageHeader::new(PageType::Mapping, PageId::new(7), Owner::SYSTEM)
+            .write_to(&mut non_mapping);
+        if change(SET, &set_body(1, 1, FIRST_SLOT), &mut non_mapping) {
+            accepted.push("SET on non-mapping page ID");
+        }
+
+        // 5. `allocate` always consumes at least 1 page and at least as many slots as IDs.
+        if change(
+            COUNTERS,
+            &counters_body(10, FIRST_SLOT),
+            &mut space.to_vec(),
+        ) {
+            accepted.push("COUNTERS with next_id > next_slot");
+        }
+        if change(COUNTERS, &counters_body(1, FIRST_SLOT), &mut space.to_vec()) {
+            accepted.push("COUNTERS with zero-page advance");
+        }
+
+        // 6. A rejected `apply` must not partially mutate the page in place.
+        let mut untouched = root.to_vec();
+        assert!(!change(SET, &set_body(1017, 2, FIRST_SLOT), &mut untouched));
+        if untouched != root {
+            accepted.push("failed SET mutated entry 1017");
+        }
+
+        assert!(
+            accepted.is_empty(),
+            "unproducible records/effects: {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn counters_and_entry_enforce_mapping_md_strictly() {
+        let codec = PageCodec::new([5; 16]);
+        let pages = initial(&codec, 1);
+        let (space, root) = pages.split_at(PAGE_SIZE);
+        let mut accepted = Vec::new();
+
+        // `docs/format/mapping.md`: space page bytes 48..16320 (16,272 bytes) are zero.
+        for at in [48, 4096, crate::page::BODY.end - 1] {
+            let mut bad = space.to_vec();
+            bad[at] = 1;
+            if counters(Page::new(&bad)).is_some() {
+                accepted.push(format!("space non-zero padding at {at}"));
+            }
+        }
+
+        // `docs/format/mapping.md`: both pages have owner 0, flags, count and free 0,
+        // and fixed/valid mapping page IDs.
+        for (at, field) in [
+            (5, "flags"),
+            (16, "page_id"),
+            (24, "owner"),
+            (28, "count"),
+            (30, "free"),
+        ] {
+            let mut bad_space = space.to_vec();
+            bad_space[at] ^= 1;
+            if counters(Page::new(&bad_space)).is_some() {
+                accepted.push(format!("space bad {field}"));
+            }
+            let mut bad_root = root.to_vec();
+            bad_root[at] ^= 1;
+            if entry(Page::new(&bad_root), 0).is_ok() {
+                accepted.push(format!("mapping bad {field}"));
+            }
+        }
+
+        assert!(accepted.is_empty(), "accepted corrupt bytes: {accepted:?}");
+    }
+
     /// The space page must carry its own ID, and a mapping page the ID of a
     /// mapping page (review 7B).
     #[test]
