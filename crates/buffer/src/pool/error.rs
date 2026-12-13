@@ -52,7 +52,8 @@ pub enum PoolError {
     Mapping(PageId),
     /// The disk is full.
     Full,
-    /// The file has the most pages or slots that the format allows.
+    /// The file has the most pages or slots that the format allows, or the
+    /// file system refuses a longer file (review 7B).
     NoMorePages,
     /// Somebody else is creating this page: start the operation again.
     InUse(PageId),
@@ -89,9 +90,7 @@ impl fmt::Display for PoolError {
             Self::Unmapped(id) => write!(f, "page {} does not exist", id.get()),
             Self::Mapping(id) => write!(f, "mapping page {:#x} is damaged", id.get()),
             Self::Full => f.write_str("no space for new pages in pages/main.db"),
-            Self::NoMorePages => {
-                f.write_str("pages/main.db has the most pages that this format allows")
-            }
+            Self::NoMorePages => f.write_str("pages/main.db has the most pages that it can have"),
             Self::InUse(id) => write!(f, "page {} is being created", id.get()),
             Self::Redo(lsn, None) => write!(f, "the WAL record at {} cannot be applied", lsn.get()),
             Self::Redo(lsn, Some(id)) => write!(

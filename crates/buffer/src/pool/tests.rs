@@ -449,6 +449,43 @@ fn growing_on_a_full_disk() {
     });
 }
 
+/// A page file that the file system will not let grow is a limit (53100),
+/// not an I/O error that stops the pool (review 7B).
+#[test]
+fn growing_beyond_the_largest_file() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        assert_eq!(grow(&pool, 1).await, Ok(1));
+        // The log creates its spare segment meanwhile; its segments fit.
+        e.sleep(Duration::from_millis(100)).await;
+        let len = e.disk().len(pool.0.config.file).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults {
+            max_file_len: Some(len.max(128 << 10)),
+            ..DiskFaults::default()
+        });
+        let mut next = 2;
+        let refused = loop {
+            let end = wal.insert_position();
+            match grow(&pool, 9).await {
+                Ok(first) => {
+                    assert_eq!(first, next);
+                    next += 9;
+                }
+                Err(refused) => {
+                    assert_eq!(wal.insert_position(), end);
+                    break refused;
+                }
+            }
+        };
+        assert_eq!(refused, PoolError::NoMorePages);
+        assert_eq!(refused.sqlstate(), SqlState::DISK_FULL);
+        assert_eq!(mapped(&pool, 1).await, Ok(1));
+        e.sim_disk().set_faults(DiskFaults::default());
+        assert_eq!(grow(&pool, 9).await, Ok(next));
+        close(pool, wal).await;
+    });
+}
+
 /// Allocations take turns. One that is given up at any point leaves nothing.
 #[test]
 fn allocations_that_are_given_up() {
@@ -2564,6 +2601,30 @@ fn a_load_polled_often_waits_once() {
         drop(loading.await.unwrap());
         drop(waiting.await.unwrap());
         drop((first, second));
+        close(pool, wal).await;
+    });
+}
+
+/// A second allocation on a permit whose first one lives would wait for
+/// itself, so it panics (review 7B); after the first is dropped, it works.
+#[test]
+fn a_second_allocation_on_one_permit_panics() {
+    run(15, |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), 1).await;
+        let permit = pool.permit(2 + 2 * ALLOCATION_PINS).await.unwrap();
+        drop(permit.allocate(1).await.unwrap());
+        let first = permit.allocate(1).await.unwrap();
+        let second = std::panic::AssertUnwindSafe(permit.allocate(1));
+        let caught = std::panic::catch_unwind(|| {
+            let mut second = Box::pin(second);
+            let waker = std::task::Waker::noop();
+            let _ = second
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(waker));
+        });
+        assert!(caught.is_err());
+        drop((first, permit));
+        assert_eq!(grow(&pool, 1).await, Ok(1));
         close(pool, wal).await;
     });
 }

@@ -580,6 +580,7 @@ pub(crate) fn errno(code: i32) -> SysError {
         // error, failed integrity check, error of the target).
         libc::EIO | libc::ENODATA | libc::EILSEQ | libc::EREMOTEIO => SysError::Io,
         libc::ENOSPC | libc::EDQUOT => SysError::NoSpace,
+        libc::EFBIG => SysError::TooLarge,
         libc::ECONNRESET | libc::EPIPE => SysError::ConnectionReset,
         libc::ECONNREFUSED => SysError::ConnectionRefused,
         libc::EADDRINUSE => SysError::AddressInUse,

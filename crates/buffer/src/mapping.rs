@@ -92,6 +92,7 @@ pub fn counters(page: Page<'_>) -> Option<(u64, u64)> {
     let (id, slot) = (page.u64_at(32), page.u64_at(40));
     // The rest of the page is zero (mapping.md, review 7A).
     let valid = page.page_type() == Some(PageType::Space)
+        && page.page_id() == SPACE
         && plain(page)
         && (1..=END).contains(&id)
         && (FIRST_SLOT..=END_SLOT).contains(&slot)
@@ -113,7 +114,13 @@ pub fn counters(page: Page<'_>) -> Option<(u64, u64)> {
 /// `Err(())` if this is not an intact entry of a mapping page.
 #[expect(clippy::result_unit_err, reason = "the caller knows the page")]
 pub fn entry(page: Page<'_>, index: u64) -> Result<Option<Slot>, ()> {
-    if page.page_type() != Some(PageType::Mapping) || !plain(page) || index >= FANOUT {
+    // The ID is checked too: the checksum does not cover a page changed in
+    // memory (review 7B).
+    if page.page_type() != Some(PageType::Mapping)
+        || parse_node(page.page_id()).is_none()
+        || !plain(page)
+        || index >= FANOUT
+    {
         return Err(());
     }
     let at = offset(index);
@@ -388,5 +395,30 @@ mod tests {
             accepted.is_empty(),
             "mapping::apply accepted records allocate cannot produce: {accepted:?}"
         );
+    }
+
+    /// The space page must carry its own ID, and a mapping page the ID of a
+    /// mapping page (review 7B).
+    #[test]
+    fn pages_of_the_mapping_carry_their_ids() {
+        let codec = PageCodec::new([6; 16]);
+        let pages = initial(&codec, 1);
+        let (space, root) = pages.split_at(PAGE_SIZE);
+        assert!(counters(Page::new(space)).is_some());
+        assert_eq!(entry(Page::new(root), 0), Ok(None));
+        for id in [PageId::new(1), node(1, 0)] {
+            let mut bad = space.to_vec();
+            bad[16..24].copy_from_slice(&id.get().to_le_bytes());
+            assert_eq!(counters(Page::new(&bad)), None, "{id:?}");
+        }
+        for id in [PageId::new(1), SPACE, node(3, 1)] {
+            let mut bad = root.to_vec();
+            bad[16..24].copy_from_slice(&id.get().to_le_bytes());
+            assert_eq!(entry(Page::new(&bad), 0), Err(()), "{id:?}");
+        }
+        // Any level will do: the caller knows which page it asked for.
+        let mut leaf = root.to_vec();
+        leaf[16..24].copy_from_slice(&node(1, 7).get().to_le_bytes());
+        assert_eq!(entry(Page::new(&leaf), 0), Ok(None));
     }
 }

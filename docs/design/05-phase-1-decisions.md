@@ -1379,7 +1379,7 @@ right after the mapping page was released, and finding a page needs one pin in a
 
 - One operation at a time allocates, in order, until `with_new` returns or the allocation is dropped. It does not wait for
   durability, so group commit stays. An operation allocates once, for everything: a second time it would wait
-  for itself. Order: permit before the turn, the turn before credit. Pins may be held while waiting, because a B+tree learns
+  for itself, so a second allocation while the permit's first one lives panics (review 7B). Order: permit before the turn, the turn before credit. Pins may be held while waiting, because a B+tree learns
   only after its descent that it must split; their versions must be checked again.
 - The page IDs are consecutive, and so are the slots. At most 64 pages; the permit needs 6 pins more.
 - `with_new` adds the records of the mapping itself, and panics if a new page was not initialised. Creating or
@@ -1408,6 +1408,15 @@ right after the mapping page was released, and finding a page needs one pin in a
   error of redo stops the pool, since a frame may hold half a change. `Permit::try_pin` never returns a mapping page,
   and `Writer::init` and `Writer::change` refuse its resource manager. A slot past the end of the file is damage
   (XX001). Running out of IDs or slots is `53100`, as P1-D3 has it. The space page's unused bytes must be zero.
+- **Review 7B.** A file system that refuses a longer file (`EFBIG`: ext4 with 4 KiB blocks stops at 16 TiB, a quarter of
+  the 2^32 slots) is a limit like the format's: `SysError::TooLarge`, then `PoolError::NoMorePages` (`53100`), and the
+  pool goes on; before, it stopped the pool as an I/O error. The space page must carry its own ID and a mapping page an ID
+  of a mapping page, as the checksum does not cover a page changed in memory. Not done: a credit type that only
+  `credit_new` makes (the order is documented, and a credit too small for the mapping's records panics when they are
+  appended), a fuzz target for the
+  mapping's records (they have three fixed lengths and are checked whole by unit tests over every kind and length),
+  and starting the durable length at the file's length to spare the first `allocate` a walk over the file's extents
+  (that length is not durable after a kill; to be measured before it is changed, P4).
 - **One fsync of the page file at a time.** The system may report an error to one of two only, and a checkpoint must not
   end while the growth has received the error for its pages.
 

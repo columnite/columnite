@@ -24,6 +24,9 @@ pub enum SysError {
     Io,
     /// No space left on the device.
     NoSpace,
+    /// The file would grow beyond the largest size that the file system or
+    /// the process allows (`EFBIG`; review 7B).
+    TooLarge,
     /// The peer closed or reset the connection.
     ConnectionReset,
     /// Nothing listens at the address.
@@ -59,6 +62,7 @@ impl fmt::Display for SysError {
             Self::BadHandle => f.write_str("bad file or socket handle"),
             Self::Io => f.write_str("input/output error"),
             Self::NoSpace => f.write_str("no space left on device"),
+            Self::TooLarge => f.write_str("file too large"),
             Self::ConnectionReset => f.write_str("connection reset by peer"),
             Self::ConnectionRefused => f.write_str("connection refused"),
             Self::AddressInUse => f.write_str("address already in use"),
@@ -79,7 +83,7 @@ impl std::error::Error for SysError {}
 impl SqlError for SysError {
     fn sqlstate(&self) -> SqlState {
         match self {
-            Self::NoSpace => SqlState::DISK_FULL,
+            Self::NoSpace | Self::TooLarge => SqlState::DISK_FULL,
             Self::ConnectionReset | Self::ConnectionRefused | Self::Poisoned => {
                 SqlState::CONNECTION_FAILURE
             }
@@ -90,6 +94,9 @@ impl SqlError for SysError {
     fn hint(&self) -> Option<&str> {
         match self {
             Self::NoSpace => Some("free disk space or move the data directory"),
+            Self::TooLarge => Some(
+                "move tables to another database, or the data directory to a file system with larger files",
+            ),
             Self::Unsupported(_) => Some(
                 "Columnite needs io_uring: check the kernel.io_uring_disabled sysctl and the container seccomp profile",
             ),
@@ -117,6 +124,7 @@ mod tests {
             SysError::BadHandle,
             SysError::Io,
             SysError::NoSpace,
+            SysError::TooLarge,
             SysError::ConnectionReset,
             SysError::ConnectionRefused,
             SysError::AddressInUse,
@@ -131,6 +139,8 @@ mod tests {
             assert!(!e.to_string().is_empty());
         }
         assert_eq!(SysError::NoSpace.sqlstate(), SqlState::DISK_FULL);
+        assert_eq!(SysError::TooLarge.sqlstate(), SqlState::DISK_FULL);
+        assert!(SysError::TooLarge.hint().is_some());
         assert_eq!(
             SysError::ConnectionReset.sqlstate(),
             SqlState::CONNECTION_FAILURE

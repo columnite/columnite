@@ -3,13 +3,14 @@
 //! Finding and allocating pages through the mapping (P1-A20).
 
 use std::future::poll_fn;
+use std::rc::Rc;
 use std::task::Poll;
 
 use columnite_base::id::{PageId, Slot};
 use columnite_sys::Env;
 use columnite_wal::writer::WalCredit;
 
-use super::{Permit, Pin, Pool, PoolError, Waiter};
+use super::{Permit, Permitted, Pin, Pool, PoolError, Waiter};
 use crate::change::change_len;
 use crate::mapping::{
     self, END, END_SLOT, FANOUT, ROOT_LEVEL, SPACE, counters, counters_body, entry, node,
@@ -24,10 +25,11 @@ pub const MAX_NEW: usize = 64;
 pub const ALLOCATION_PINS: usize = 6;
 
 /// The right to allocate, for one at a time.
-struct Turn<E: Env>(Pool<E>);
+struct Turn<E: Env>(Pool<E>, Rc<Permitted<E>>);
 
 impl<E: Env> Drop for Turn<E> {
     fn drop(&mut self) {
+        self.1.allocating.set(false);
         self.0.with(|state| {
             state.allocating = false;
             state.wake.extend(state.turns.first());
@@ -114,7 +116,13 @@ impl<E: Env> Pool<E> {
                 // does not answer this one.
                 if state.growth.failed.take().is_some_and(|to| to <= target) {
                     state.growth.wanted = None;
-                    return Poll::Ready(Err(PoolError::Full));
+                    // A file that is too large is a limit, like the format's
+                    // (review 7B).
+                    return Poll::Ready(Err(if state.growth.too_large {
+                        PoolError::NoMorePages
+                    } else {
+                        PoolError::Full
+                    }));
                 }
                 state.growth.wanted = Some(target);
                 state.growth.waiting = Some(cx.waker().clone());
@@ -216,6 +224,11 @@ impl<E: Env + Clone + 'static> Permit<E> {
     /// If `count` is out of range or the permit has too few pins left.
     pub async fn allocate(&self, count: usize) -> Result<Allocation<E>, PoolError> {
         assert!((1..=MAX_NEW).contains(&count), "{count} new pages");
+        // It would wait for itself for ever (review 7B).
+        assert!(
+            !self.0.allocating.get(),
+            "a second allocation while the permit's first one lives"
+        );
         let pool = &self.0.pool;
         let mut waiter = Waiter::new(pool, |state| &mut state.turns);
         poll_fn(|cx| {
@@ -224,7 +237,8 @@ impl<E: Env + Clone + 'static> Permit<E> {
             })
         })
         .await?;
-        let turn = Turn(pool.clone());
+        let turn = Turn(pool.clone(), Rc::clone(&self.0));
+        self.0.allocating.set(true);
 
         let space = match self.pin_cached(SPACE) {
             Some(pin) => pin,
@@ -233,7 +247,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         let found = space.read(counters)?;
         let (first, first_slot) = found.ok_or(PoolError::Mapping(SPACE))?;
         let end = first + count as u64;
-        if end > END {
+        if end > END || first_slot + count as u64 > END_SLOT {
             return Err(PoolError::NoMorePages);
         }
         // The new pages get the first slots, and new mapping pages the next.
@@ -306,6 +320,9 @@ impl<E: Env + Clone + 'static> Permit<E> {
             number /= FANOUT;
         };
         while let Some((id, number)) = missing.pop() {
+            if *slot >= END_SLOT {
+                return Err(PoolError::NoMorePages);
+            }
             map(&mut nodes[at], number % FANOUT, 1, *slot)?;
             nodes.push(Node {
                 id,
