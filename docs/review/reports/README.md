@@ -220,7 +220,7 @@ closes while a row here is pending.
 | 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | B | pending | | | |
 | 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | A | pending | | | |
 | 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | B | pending | | | |
-| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | A | pending | | | |
+| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-a.md) |
 | 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | B | pending | | | |
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | A | pending | | | |
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | B | pending | | | |
