@@ -468,6 +468,9 @@ impl<'a> HotPage<'a> {
         if self.capacity == 0 {
             return Some("it has no slots");
         }
+        if self.page.flags() != 0 {
+            return Some("the flags are not zero");
+        }
         let columns: Option<Vec<Column>> = (0..self.columns).map(|c| self.column(c)).collect();
         let Some(columns) = columns else {
             return Some("a column lies outside of the page");
@@ -519,10 +522,26 @@ impl<'a> HotPage<'a> {
         }
         let mut rest = Vec::new();
         self.page.copy_to(50..DIRECTORY, &mut rest);
-        self.page.copy_to(
-            self.state_at(self.count)..self.state_at(self.capacity),
-            &mut rest,
-        );
+        // States, values and null bits of slots not used yet, and padding
+        // (review 11A).
+        let states = self.state_at(self.capacity).next_multiple_of(8);
+        self.page
+            .copy_to(self.state_at(self.count)..states, &mut rest);
+        for (column, &(nulls, values)) in columns.iter().zip(&layout.columns) {
+            let width = width(column.data_type);
+            let end = values + (self.capacity * width).next_multiple_of(8);
+            self.page
+                .copy_to(values + self.count * width..end, &mut rest);
+            if nulls != 0 {
+                let (byte, bit) = (self.count / 8, self.count % 8);
+                if bit != 0 && self.page.u8_at(nulls + byte) >> bit != 0 {
+                    return Some("unused bytes are not zero");
+                }
+                let end = nulls + bitmap(self.capacity);
+                self.page
+                    .copy_to(nulls + self.count.div_ceil(8)..end, &mut rest);
+            }
+        }
         self.page.copy_to(layout.end..self.heap, &mut rest);
         for column in 0..self.columns {
             let at = DIRECTORY + ENTRY * column;

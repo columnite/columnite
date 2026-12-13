@@ -128,7 +128,8 @@ impl<D: Disk> Reader<'_, D> {
             Err(e) => return Err(fault(id, format!("slot {}: {e}", slot.get()))),
         };
         if header.page_lsn > self.log_end {
-            return Err(fault(id, "it is newer than the log"));
+            let slot = slot.get();
+            return Err(fault(id, format!("slot {slot}: it is newer than the log")));
         }
         Ok(page)
     }
@@ -210,10 +211,13 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
     let mapping = reader.slots.borrow().len - slots.len() as u64;
 
     let pages = RefCell::new((Bits::default(), None));
-    let read = async |id: PageId| {
+    let slot_of = |id: PageId| {
         let at = id.get().checked_sub(1).map(usize::try_from);
         let slot = at.and_then(Result::ok).and_then(|at| slots.get(at));
-        let slot = slot.and_then(|&slot| Slot::new(slot.into()));
+        slot.and_then(|&slot| Slot::new(slot.into()))
+    };
+    let read = async |id: PageId| {
+        let slot = slot_of(id);
         reader
             .read(id, slot.ok_or_else(|| fault(id, "it does not exist"))?)
             .await
@@ -225,7 +229,10 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
         }
     });
     let tables = tables.await.map_err(|e| match e {
-        Stopped::Fault(e) => fault(e.page, e.problem),
+        Stopped::Fault(e) => match slot_of(e.page) {
+            Some(slot) => fault(e.page, format!("slot {}: {}", slot.get(), e.problem)),
+            None => fault(e.page, e.problem),
+        },
         Stopped::Read(e) => e,
     })?;
     let (seen, twice) = pages.into_inner();

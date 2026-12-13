@@ -89,7 +89,12 @@ fn an_intact_file() {
         // The space page and one page on each level.
         assert_eq!(report.mapping, 4);
         let newer = verify(&e, id, Lsn::ZERO).await.unwrap_err();
-        assert!(newer.to_string().contains("newer than the log"), "{newer}");
+        assert!(
+            newer
+                .to_string()
+                .contains(": slot 1: it is newer than the log"),
+            "{newer}"
+        );
         let other = verify(&e, [9; 16], end).await.unwrap_err();
         assert!(other.to_string().contains("another database"), "{other}");
         assert_eq!(other.sqlstate(), SqlState::DATA_CORRUPTED);

@@ -919,6 +919,28 @@ impl SimDisk {
         }
         hit
     }
+
+    /// What reads of `path` return now, from its start to its length.
+    /// `None` if there is no such file. Test helper for checkers that judge
+    /// what is on the disk.
+    ///
+    /// # Complexity
+    /// O(length).
+    pub fn contents(&self, path: &str) -> Option<Vec<u8>> {
+        let Some(Entry::File(ino)) = self.lookup(path) else {
+            return None;
+        };
+        let st = self.st.borrow();
+        let inode = &st.inodes[ino];
+        let len = usize::try_from(inode.current_len).ok()?;
+        let mut out = vec![0; len];
+        for (i, chunk) in out.chunks_mut(SECTOR).enumerate() {
+            if let Some(sector) = inode.current.get(&(i as u64)) {
+                chunk.copy_from_slice(&sector[..chunk.len()]);
+            }
+        }
+        Some(out)
+    }
 }
 
 impl SimDisk {

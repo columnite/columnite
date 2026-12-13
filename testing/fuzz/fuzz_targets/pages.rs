@@ -75,11 +75,13 @@ fuzz_target!(|data: &[u8]| {
             }
             continue;
         }
-        let Some((&len, rest)) = data.split_first() else {
+        let Some((len, rest)) = data.split_first_chunk::<2>() else {
             break;
         };
-        // Records are padded to 8 bytes.
-        let (body, rest) = rest.split_at(rest.len().min(usize::from(len) * 8));
+        // Records are padded to 8 bytes; up to 32 KiB, beyond the longest
+        // key, entry and value (review 11A).
+        let len = usize::from(u16::from_le_bytes(*len) & 0x0fff) * 8;
+        let (body, rest) = rest.split_at(rest.len().min(len));
         data = rest;
         let (rm, kind) = (code >> 4 & 3, code & 15);
         let change = |rm| Change { rm, kind, body };

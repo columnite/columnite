@@ -92,6 +92,7 @@ pub fn counters(page: Page<'_>) -> Option<(u64, u64)> {
     let (id, slot) = (page.u64_at(32), page.u64_at(40));
     // The rest of the page is zero (mapping.md, review 7A).
     let valid = page.page_type() == Some(PageType::Space)
+        && plain(page)
         && (1..=END).contains(&id)
         && (FIRST_SLOT..=END_SLOT).contains(&slot)
         && page.bytes()[48..crate::page::BODY.end]
@@ -112,7 +113,7 @@ pub fn counters(page: Page<'_>) -> Option<(u64, u64)> {
 /// `Err(())` if this is not an intact entry of a mapping page.
 #[expect(clippy::result_unit_err, reason = "the caller knows the page")]
 pub fn entry(page: Page<'_>, index: u64) -> Result<Option<Slot>, ()> {
-    if page.page_type() != Some(PageType::Mapping) || index >= FANOUT {
+    if page.page_type() != Some(PageType::Mapping) || !plain(page) || index >= FANOUT {
         return Err(());
     }
     let at = offset(index);
@@ -122,6 +123,12 @@ pub fn entry(page: Page<'_>, index: u64) -> Result<Option<Slot>, ()> {
         (ALLOCATED, 0, 0) if slot >= FIRST_SLOT => Ok(Slot::new(slot)),
         _ => Err(()),
     }
+}
+
+/// Whether the header has owner, flags, count and free 0 (mapping.md, review
+/// 11A).
+const fn plain(page: Page<'_>) -> bool {
+    page.owner() == 0 && page.flags() == 0 && page.count() == 0 && page.free() == 0
 }
 
 fn offset(index: u64) -> usize {
@@ -297,6 +304,21 @@ mod tests {
             let mut bad = root.to_vec();
             bad[32 + at] = 2;
             assert_eq!(entry(Page::new(&bad), 0), Err(()));
+        }
+    }
+
+    #[test]
+    fn headers_have_nothing_in_owner_flags_count_and_free() {
+        let codec = PageCodec::new([1; 16]);
+        let pages = initial(&codec, 1);
+        let (space, root) = pages.split_at(PAGE_SIZE);
+        // Flags, owner, count, free.
+        for at in [5, 24, 28, 30] {
+            let (mut space, mut root) = (space.to_vec(), root.to_vec());
+            space[at] = 1;
+            root[at] = 1;
+            assert_eq!(counters(Page::new(&space)), None, "{at}");
+            assert_eq!(entry(Page::new(&root), 0), Err(()), "{at}");
         }
     }
 

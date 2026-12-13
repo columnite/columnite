@@ -50,7 +50,9 @@ USAGE:
 COMMANDS:
     check <DIR>      Check a stopped database: recover it in memory as the
                      server would, then read and check every page; never
-                     modifies a file. Exit code 3 if it is damaged
+                     modifies a file. Exit code 3 if it is damaged. Index
+                     keys are not compared with the rows' values, nor unique
+                     indexes for doubles: that needs the catalog (Phase 2)
     check-config <FILE> [--set KEY=VALUE]...
                      Validate a configuration file and print the effective
                      settings; --set applies overrides as the server would
