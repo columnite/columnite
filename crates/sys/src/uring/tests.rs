@@ -1826,8 +1826,11 @@ fn kernel_pointers_survive_moves_into_the_slab() {
     let stat_ptr = stat.as_mut_ptr();
     let addr = vec![net::SockAddr::new("127.0.0.1:80".parse().unwrap())];
     let addr_ptr = addr[0].as_ptr();
+    let (how, name) = (vec![io_uring::types::OpenHow::new()], vec![7]);
+    let (how_ptr, name_ptr) = (how.as_ptr(), name.as_ptr());
     let mut slab: Vec<ring::Owned> = Vec::new();
     slab.push(ring::Owned::Statx(stat, path));
+    slab.push(ring::Owned::Open(how, name));
     slab.push(ring::Owned::Addr(addr));
     for _ in 0..64 {
         slab.push(ring::Owned::None); // reallocates the slab
@@ -1839,6 +1842,10 @@ fn kernel_pointers_survive_moves_into_the_slab() {
     // SAFETY: as above; the path has 4 bytes ("a/b" and NUL).
     let path_bytes = unsafe { std::slice::from_raw_parts(path_ptr, 4) };
     assert_eq!(path_bytes, b"a/b\0");
+    // SAFETY: as above.
+    let _ = unsafe { how_ptr.read() };
+    // SAFETY: as above.
+    assert_eq!(unsafe { name_ptr.read() }, 7);
     // SAFETY: as above.
     let family = unsafe { (*addr_ptr).sa_family };
     assert_eq!(i32::from(family), libc::AF_INET);
@@ -2720,7 +2727,7 @@ fn the_lock_follows_the_directory_not_the_path() {
 #[test]
 fn links_and_mounts_are_not_followed() {
     use std::os::unix::fs::symlink;
-    let refused = |e: SysError| assert!(matches!(e, SysError::Unsupported(_)), "{e}");
+    let refused = |e: SysError| assert_eq!(e, SysError::Foreign);
     let outside = TestDir::new();
     std::fs::write(outside.0.join("file"), "kept").unwrap();
     let (rt, dir) = runtime();
@@ -2762,7 +2769,8 @@ fn links_and_mounts_are_not_followed() {
     let kept = std::fs::read(outside.0.join("file")).unwrap();
     assert_eq!(kept, b"kept");
 
-    // Every Linux has a mount below its root. Nothing is changed there.
+    // Every Linux has a mount below its root. Nothing is changed there. The
+    // root must be on one of the file systems that the backend accepts.
     let rt = UringRuntime::new("/".as_ref()).unwrap_or_else(|e| panic!("{e}"));
     let env = rt.env();
     rt.block_on(async move {

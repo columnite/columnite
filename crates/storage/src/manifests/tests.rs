@@ -737,6 +737,12 @@ fn texts_hints_and_sources() {
         cause: SysError::Os(13),
     };
     assert!(!denied.hint().unwrap().contains("move"));
+    let foreign = ManifestError::Io {
+        operation: "list",
+        file: PAGES,
+        cause: SysError::Foreign,
+    };
+    assert_eq!(foreign.hint(), SysError::Foreign.hint());
     assert!(back.to_string().contains("redo LSN"));
     assert!(Problem::Missing.to_string().contains("not exist"));
     assert!(Problem::Gap(3).to_string().contains("copy 3"));

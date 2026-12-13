@@ -10,7 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -81,16 +81,6 @@ pub struct OverlayEnv {
     disk: Overlay,
 }
 
-#[cfg(unix)]
-fn device(of: &Metadata) -> u64 {
-    std::os::unix::fs::MetadataExt::dev(of)
-}
-
-#[cfg(not(unix))]
-fn device(_: &Metadata) -> u64 {
-    0
-}
-
 impl OverlayEnv {
     /// Looks at all files of a data directory.
     ///
@@ -98,8 +88,8 @@ impl OverlayEnv {
     /// * `limit` - the most bytes of changes to keep in memory.
     ///
     /// # Errors
-    /// What cannot be read, or is a link or on another file system: the
-    /// server does not open such a database either.
+    /// What cannot be read, or is a link: the server does not open such a
+    /// database either (P1-A24).
     #[expect(
         clippy::disallowed_methods,
         reason = "a tool, not the engine (rule M2 scope)"
@@ -107,7 +97,6 @@ impl OverlayEnv {
     pub fn new(root: &Path, limit: u64) -> std::result::Result<Self, String> {
         let mut state = State::default();
         let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-        let top = std::fs::metadata(root).map_err(|e| failed(root, e))?;
         let mut directories = vec![String::new()];
         while let Some(directory) = directories.pop() {
             let path = root.join(&directory);
@@ -124,9 +113,6 @@ impl OverlayEnv {
                 };
                 // Of the link itself.
                 let metadata = std::fs::symlink_metadata(&path).map_err(|e| failed(&path, e))?;
-                if device(&metadata) != device(&top) {
-                    return Err(format!("{}: on another file system", path.display()));
-                }
                 if metadata.is_dir() {
                     // Others, such as lost+found, are none of our business.
                     if directory.is_empty() && matches!(&*name, "wal" | "pages") {

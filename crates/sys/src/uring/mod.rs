@@ -575,9 +575,6 @@ pub(crate) fn errno(code: i32) -> SysError {
         libc::EISDIR | libc::ENOTDIR => {
             SysError::InvalidInput("not a regular file or not a directory")
         }
-        libc::ELOOP | libc::EXDEV => {
-            SysError::Unsupported("a symbolic link or another mount below the data directory")
-        }
         libc::EBADF => SysError::BadHandle,
         // How the block layer reports a sector that cannot be read (medium
         // error, failed integrity check, error of the target).
