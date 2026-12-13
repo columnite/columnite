@@ -19,7 +19,10 @@ below.
   P1-A17, Space (reserve, `space_short()`), Format additions (checkpoint record) and the line on
   checkpoints at clean shutdown and when idle; the step 6 item of P1-A16; P1-D12.
 - Specification: `docs/format/wal.md`, Page records and Opening; `docs/format/manifest.md`.
-- Code: `crates/storage/src/store.rs` (`Store::open`, `checkpoint`, `advance`, `close`, `redo`);
+- Design, added after the first draft of this brief: P1-A26 (the checkpointer).
+- Code: `crates/storage/src/store.rs` (`Store::open`, `checkpoint`, `close`, `redo`);
+  `crates/storage/src/store/checkpointer.rs` (the task that takes every checkpoint, its triggers,
+  its select, `advance`); `Wal::watch`, `is_space_short`, `is_full` in `crates/wal/src/writer.rs`;
   in `crates/storage/src/database.rs` only `Database::open`, `prepare`, `checkpoint` and `close`
   (the first allocation of the system root); `crates/storage/src/turn.rs`; in
   `crates/buffer/src/pool.rs` `Pool::start`, `Pool::redo`, `begin_checkpoint`, `flush_before`.
@@ -67,13 +70,14 @@ log's reader and writer (step 3).
 6. If opening fails at any point (manifest, `Opening::start`, opening `main.db`, a redo error,
    `prepare`), is every file, task and memory reservation released, and does the next opening
    work after an I/O error? Is the page file ever written before redo has finished?
-7. Is a checkpoint taken at clean shutdown and when the database becomes idle (P1-A17), every
-   `checkpoint.wal_bytes` or `checkpoint.interval` (P1-D6), and when `Wal::space_short` says the
-   log is full (P1-A17)? Find the caller of each. If there is none, what happens to a database
-   whose log fills, and is that deferral written down anywhere?
+7. Does the checkpointer (P1-A26) take a checkpoint at clean shutdown, when the database becomes
+   idle, after `wal_bytes`, after `interval`, and when the log is short of space, and none while
+   the log stays still? Can it spin without waiting, wait for ever while a trigger holds, or spend
+   the disk-full reserve on a checkpoint that frees nothing? Does a full disk let writers go on
+   once space is freed?
 8. Can two checkpoints run at once, or a checkpoint overlap `close`? What does a dropped
-   `checkpoint` future leave behind (`Store::manifests` taken, `Pool::flush`, the log's
-   `checkpointing` flag)?
+   `Store::checkpoint` future leave behind? Does an error of the task reach every later request
+   and `close`?
 9. Can the `pages` checker miss a violation of questions 1 to 3? Look at `World::compare` (prefix
    matching, `first`, pages that are `Unmapped`), at what it accepts in a round with faults, at
    crash points drawn at random within 400 I/Os instead of at every I/O, and at the faults it never
