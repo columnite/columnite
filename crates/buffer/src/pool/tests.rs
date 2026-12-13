@@ -487,7 +487,7 @@ fn a_mapping_that_contradicts_itself() {
         grow(&pool, 1).await.unwrap();
         let permit = pool.permit(1).await.unwrap();
         let spoil = |id, at: usize, value| {
-            let pin = permit.try_pin(id).unwrap();
+            let pin = permit.pin_cached(id).unwrap();
             pool.with(|state| {
                 let page = state.frames[pin.frame].buf.as_mut().unwrap();
                 std::mem::replace(&mut page[at], value)
@@ -655,7 +655,7 @@ fn texts_states_and_hints() {
         (
             PoolError::NoMorePages,
             "the most pages",
-            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            SqlState::DISK_FULL,
             false,
             true,
         ),
@@ -1547,4 +1547,435 @@ fn failed_fsync_during_concurrent_growth_and_flush() {
         let _ = pool.close().await;
         let _ = wal.close().await;
     });
+}
+
+/// Redo must refuse mapping records that `allocate` cannot produce: `INIT`
+/// carrying a non-empty `Base::Image`, and `INIT` (`Base::Empty`) wiping an
+/// already-populated mapping page in memory so a subsequent `SET` changes an
+/// entry's slot.
+#[test]
+fn mapping_redo_refuses_reinit_and_forged_image_and_overwrite_entry() {
+    use crate::mapping::{INIT, RM_MAPPING, SET, node, set_body};
+    use columnite_wal::record::{Record, Seed, stamp};
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 16, unlimited()).await;
+        assert_eq!(grow(&pool, 1).await, Ok(1));
+        let redo = pool.begin_checkpoint();
+        pool.flush_before(redo).await.unwrap();
+        close(pool, wal).await;
+
+        let log = LogId {
+            cluster_id: [3; 16],
+            timeline: 1,
+            geometry: Geometry::new(128 << 10).unwrap(),
+        };
+        let seed = Seed::new(&log);
+        let file = e.disk().open(FILE).await.unwrap();
+        let make_rec = |id, slot, base: Base<'_>, kind, change_body: &[u8], at: Lsn| {
+            let images = matches!(base, Base::Image(_));
+            let body = encode(id, slot, base, change_body);
+            let mut bytes = Vec::new();
+            header(RM_MAPPING, kind, images)
+                .append_to(&body, &mut bytes)
+                .unwrap();
+            stamp(seed, &mut bytes, at, 0, at);
+            Record::decode(seed, &bytes, at).unwrap().bytes().to_vec()
+        };
+        let leaf1 = node(1, 1);
+        let slot10 = Slot::new(10).unwrap();
+        let mut accepted = Vec::new();
+        // Each case gets a pool of its own: a refused record stops it.
+        for case in 0..2 {
+            let config = Config {
+                file,
+                codec: PageCodec::new([3; 16]),
+                budget: unlimited(),
+                max_frames: 16,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+            };
+            let geometry = Geometry::new(128 << 10).unwrap();
+            let end = Lsn::new(redo.get() + (1 << 20));
+            let pool = Pool::start(&e, config, redo, end, geometry);
+            let permit = pool.permit(2).await.unwrap();
+            let mut at = redo;
+            let redo_one = async |raw: Vec<u8>, at: &mut Lsn| {
+                let rec = Record::decode(seed, &raw, *at).unwrap();
+                *at = rec.end();
+                pool.redo(&permit, &rec).await.is_ok()
+            };
+            if case == 0 {
+                // An INIT with an image whose type byte is 0 but whose body
+                // holds an entry mapping PageId(1018) to slot 3 (PageId 1's).
+                let mut forged = vec![0_u8; IMAGE];
+                forged[6..8].copy_from_slice(&1_u16.to_le_bytes());
+                forged[16..24].copy_from_slice(&leaf1.get().to_le_bytes());
+                forged[32..40].copy_from_slice(&(0x03_u64 | 0x01_u64 << 48).to_le_bytes());
+                let raw = make_rec(leaf1, slot10, Base::Image(&forged), INIT, &[], at);
+                if redo_one(raw, &mut at).await {
+                    accepted.push("INIT with Base::Image carrying forged duplicate-slot entry");
+                }
+            } else {
+                // A leaf made and filled as an allocation does, then made
+                // again from empty, and its entry given another slot.
+                let raw = make_rec(leaf1, slot10, Base::Empty, INIT, &[], at);
+                assert!(redo_one(raw, &mut at).await);
+                let raw = make_rec(leaf1, slot10, Base::Page, SET, &set_body(0, 1, 3), at);
+                assert!(redo_one(raw, &mut at).await);
+                let raw = make_rec(leaf1, slot10, Base::Empty, INIT, &[], at);
+                if redo_one(raw, &mut at).await {
+                    let raw = make_rec(leaf1, slot10, Base::Page, SET, &set_body(0, 1, 11), at);
+                    if redo_one(raw, &mut at).await {
+                        accepted.push(
+                            "INIT (Base::Empty) wiped existing mapping page and SET overwrote entry slot 3 -> 11",
+                        );
+                    }
+                }
+            }
+            drop(permit);
+            let _ = pool.close().await;
+        }
+        e.disk().close(file).await.unwrap();
+        assert!(
+            accepted.is_empty(),
+            "redo accepted invalid mapping records: {accepted:?}"
+        );
+    });
+}
+
+/// Exhaustion of IDs or slots must fail with `53100` (P1-D3, P1-A14, P1-A16),
+/// and a missing space page or root at open/read must fail with `XX001` (Q8, Q9).
+#[test]
+fn mapping_exhaustion_and_missing_root_sqlstates() {
+    use crate::mapping::{END, END_SLOT, SPACE};
+    let actual: Rc<RefCell<Vec<SqlState>>> = Rc::default();
+
+    let out = Rc::clone(&actual);
+    run(1, move |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), END - 1).await;
+        assert_eq!(grow(&pool, 1).await, Ok(END - 1));
+        let id_err = grow(&pool, 1).await.unwrap_err();
+        assert_eq!(mapped(&pool, END - 1).await, Ok(END - 1));
+        out.borrow_mut().push(id_err.sqlstate());
+        close(pool, wal).await;
+    });
+
+    let out = Rc::clone(&actual);
+    run(2, move |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), 1).await;
+        {
+            // Only an allocation logs counters, so the test sets them in
+            // memory; nothing here is recovered.
+            let permit = pool.permit(1).await.unwrap();
+            let space = permit
+                .load(SPACE, crate::mapping::space_slot())
+                .await
+                .unwrap();
+            pool.with(|s| {
+                let buf = s.frames[space.frame].buf.as_mut().unwrap();
+                PageMut::new(buf).put_u64(40, END_SLOT);
+            });
+        }
+        let slot_err = grow(&pool, 1).await.unwrap_err();
+        out.borrow_mut().push(slot_err.sqlstate());
+        close(pool, wal).await;
+    });
+
+    let out = Rc::clone(&actual);
+    run(3, move |e| async move {
+        let (pool, wal) = start_at(&e, 20, unlimited(), 1).await;
+        // Truncate main.db to 1 slot (slot 0 only: space page in slot 1 and root in slot 2 missing).
+        e.disk()
+            .set_len(pool.0.config.file, PAGE_SIZE as u64)
+            .await
+            .unwrap();
+        let missing_space = grow(&pool, 1).await.unwrap_err();
+        let missing_root = mapped(&pool, 1).await.unwrap_err();
+        out.borrow_mut().push(missing_space.sqlstate());
+        out.borrow_mut().push(missing_root.sqlstate());
+        close(pool, wal).await;
+    });
+
+    assert_eq!(
+        *actual.borrow(),
+        vec![
+            SqlState::DISK_FULL,
+            SqlState::DISK_FULL,
+            SqlState::DATA_CORRUPTED,
+            SqlState::DATA_CORRUPTED,
+        ]
+    );
+}
+
+/// Allocates `MAX_NEW` pages across leaf, level-2, last-ID and last-slot
+/// boundaries under an exact pin budget (`MAX_NEW + ALLOCATION_PINS`) and
+/// checks credit with forced full-page images on all existing mapping pages.
+#[test]
+fn mapping_boundaries_max_new_pins_and_credit() {
+    use crate::mapping::{END, END_SLOT, FANOUT, SPACE};
+    let max = MAX_NEW as u64;
+    let exact_pins = MAX_NEW + ALLOCATION_PINS;
+    for first in [FANOUT - 1, FANOUT * FANOUT - 1, END - max] {
+        run(first, move |e| async move {
+            let (pool, wal) = start_at(&e, exact_pins, unlimited(), first).await;
+            let permit = pool.permit(exact_pins).await.unwrap();
+            let new = permit.allocate(MAX_NEW).await.unwrap();
+            if first == FANOUT * FANOUT - 1 {
+                // Worst case: space + root + 2 level-2 nodes + 2 leaves = 6 mapping pins.
+                assert_eq!(1 + new.nodes.len(), ALLOCATION_PINS);
+            }
+            // Force images on every existing page (space + root).
+            let _ = pool.begin_checkpoint();
+            let user_bytes = MAX_NEW * (change_len(0).unwrap() + change_len(8).unwrap());
+            let credit = pool.credit_new(user_bytes, 0, &new).await.unwrap();
+            pool.with_new(&[], new, credit, |w| {
+                for i in 0..MAX_NEW {
+                    w.init(i, 9, 1, &[]);
+                    w.change(i, 9, 2, &(first + i as u64).to_le_bytes());
+                }
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap();
+            drop(permit);
+            for i in 0..max {
+                assert_eq!(mapped(&pool, first + i).await, Ok(first + i));
+            }
+            close(pool, wal).await;
+        });
+    }
+    // Last slot 2^32 - 1 (`Slot::MAX`): allocate MAX_NEW pages ending right at END_SLOT.
+    run(99, move |e| async move {
+        let (pool, wal) = start_at(&e, exact_pins, unlimited(), 1).await;
+        // Start next_slot so MAX_NEW data pages + 2 fresh mapping nodes (L2_0, L1_0) reach END_SLOT.
+        let first_slot = END_SLOT - max - 2;
+        {
+            // Only an allocation logs counters, so the test sets them in
+            // memory; nothing here is recovered.
+            let permit = pool.permit(1).await.unwrap();
+            let space = permit
+                .load(SPACE, crate::mapping::space_slot())
+                .await
+                .unwrap();
+            pool.with(|s| {
+                let buf = s.frames[space.frame].buf.as_mut().unwrap();
+                PageMut::new(buf).put_u64(40, first_slot);
+            });
+        }
+        assert_eq!(grow(&pool, MAX_NEW).await, Ok(1));
+        assert_eq!(grow(&pool, 1).await, Err(PoolError::NoMorePages));
+        assert_eq!(mapped(&pool, max).await, Ok(max));
+        close(pool, wal).await;
+    });
+}
+
+/// Checks `Allocation` field drop order (a synchronous waiter woken by `_turn`
+/// must find fresh frames already vanished), `with_new` returning `Ok` or `Err`
+/// without a change, and `with_new` failing before the closure runs.
+#[test]
+fn mapping_turn_drop_order_and_aborted_with_new() {
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    thread_local! {
+        static ON_WAKE: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+    struct InlineWaker;
+    impl Wake for InlineWaker {
+        fn wake(self: Arc<Self>) {
+            let cb = ON_WAKE.with(|cell| cell.borrow_mut().take());
+            if let Some(mut f) = cb {
+                f();
+            }
+        }
+    }
+
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 30, unlimited()).await;
+        let permit1 = pool.permit(2 + ALLOCATION_PINS).await.unwrap();
+        let permit2 = pool.permit(2 + ALLOCATION_PINS).await.unwrap();
+
+        // 1. Prime durable file growth and cached SPACE + root, then drop Allocation
+        // while a second `allocate(2)` polls synchronously inside `_turn`'s wake.
+        let alloc1 = permit1.allocate(2).await.unwrap();
+        let mut fut2 = Box::pin(async move { permit2.allocate(2).await.map(|a| a.first().get()) });
+        let waker = Waker::from(Arc::new(InlineWaker));
+        assert!(
+            fut2.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let woke_result: Rc<RefCell<Option<Result<u64, PoolError>>>> = Rc::default();
+        let woke_slot = Rc::clone(&woke_result);
+        ON_WAKE.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                let noop = Waker::noop();
+                if let Poll::Ready(r) = fut2.as_mut().poll(&mut Context::from_waker(noop)) {
+                    *woke_slot.borrow_mut() = Some(r);
+                }
+            }));
+        });
+        drop(alloc1);
+        assert_eq!(*woke_result.borrow(), Some(Ok(1)));
+
+        // 2. Closure returns Ok without a change, and Err without a change.
+        let before = wal.insert_position();
+        let alloc_ok = permit1.allocate(2).await.unwrap();
+        let credit = pool.credit_new(100, 0, &alloc_ok).await.unwrap();
+        assert_eq!(
+            pool.with_new(&[], alloc_ok, credit, |_| Ok::<_, ()>(7)),
+            Ok(Ok((7, None)))
+        );
+        let alloc_err = permit1.allocate(2).await.unwrap();
+        let credit = pool.credit_new(100, 0, &alloc_err).await.unwrap();
+        assert_eq!(
+            pool.with_new(&[], alloc_err, credit, |_| Err::<(), _>("no")),
+            Ok(Err("no"))
+        );
+        assert_eq!(wal.insert_position(), before);
+        assert_eq!(grow(&pool, 1).await, Ok(1));
+
+        // 3. `with_new` fails before the closure runs because the log stopped.
+        let alloc_stop = permit1.allocate(2).await.unwrap();
+        let credit = pool.credit_new(100, 0, &alloc_stop).await.unwrap();
+        wal.stop("write", "wal", SysError::Io);
+        let mut ran = false;
+        let res = pool.with_new(&[], alloc_stop, credit, |_| {
+            ran = true;
+            Ok::<_, ()>(())
+        });
+        assert!(res.is_err() && !ran);
+        assert!(pool.with(|s| !s.allocating && !s.table.contains_key(&PageId::new(2))));
+        drop(permit1);
+        let _ = pool.close().await;
+        let _ = wal.close().await;
+    });
+}
+
+async fn reopen_with_redo(e: &SimEnv, log: LogId) -> (Pool<SimEnv>, Wal<SimEnv>, u64) {
+    let file = e.disk().open(FILE).await.unwrap();
+    let pre_len = e.disk().len(file).await.unwrap();
+    let anchor = Anchor::new_log(log.geometry.segment_start(1).unwrap());
+    let cfg = open::Config {
+        log,
+        buffer_limit: 256 << 10,
+        budget: unlimited(),
+    };
+    let opening = Opening::start(e.clone(), cfg, anchor, anchor.redo, &mut |_| {})
+        .await
+        .unwrap();
+    let pool = Pool::start(
+        e,
+        Config {
+            file,
+            codec: PageCodec::new([3; 16]),
+            budget: unlimited(),
+            max_frames: 20,
+            grow_by: 8 * PAGE_SIZE as u64,
+            apply,
+        },
+        anchor.redo,
+        opening.end(),
+        log.geometry,
+    );
+    let permit = pool.permit(1).await.unwrap();
+    let mut replay = opening.replay().unwrap();
+    while let Some(groups) = replay.next().await.unwrap() {
+        for rec in groups.records() {
+            if rec.header().rm != 0 {
+                pool.redo(&permit, &rec).await.unwrap();
+            }
+        }
+    }
+    drop(permit);
+    let wal = opening.into_wal();
+    pool.attach(wal.clone());
+    (pool, wal, pre_len)
+}
+
+/// Kill the process between `allocate` and `fsync` of a growth, allocate in
+/// the next opening, and crash: every slot mentioned in the WAL must lie
+/// inside the durable length of the page file.
+#[test]
+fn mapping_kill_during_growth_and_crash_keeps_slots_in_file() {
+    let mut caught_unfsynced_growth = 0;
+    for crash_io in 1..=16 {
+        for seed in 0..10 {
+            let env = SimEnv::new(seed * 100 + crash_io, SimConfig::default());
+            let geometry = Geometry::new(128 << 10).unwrap();
+            let log = LogId {
+                cluster_id: [3; 16],
+                timeline: 1,
+                geometry,
+            };
+            let e = env.clone();
+            env.block_on(async move {
+                e.disk().create_dir("wal").await.unwrap();
+                open::create(&e, &log, &unlimited()).await.unwrap();
+                let file = e.disk().create(FILE).await.unwrap();
+                let mut bytes = vec![0_u8; PAGE_SIZE];
+                bytes.extend(crate::mapping::initial(&PageCodec::new([3; 16]), 1));
+                let buf = AlignedBuf::from_slice(&bytes);
+                write_all(e.disk(), &|| Ok(file), &|e| e, 0, buf)
+                    .await
+                    .0
+                    .unwrap();
+                e.disk().fsync(file).await.unwrap();
+                e.disk().close(file).await.unwrap();
+                e.disk().sync_dir("").await.unwrap();
+                let (pool, wal, _) = reopen_with_redo(&e, log).await;
+                e.sim_disk().set_faults(DiskFaults {
+                    crash_after_io: Some(e.sim_disk().io_count() + crash_io),
+                    ..DiskFaults::default()
+                });
+                let _ = grow(&pool, 2).await;
+                let _ = pool.close().await;
+                let _ = wal.close().await;
+            })
+            .unwrap();
+            env.kill();
+            env.sim_disk().set_faults(DiskFaults::default());
+
+            let e = env.clone();
+            let pre_len = env
+                .block_on(async move {
+                    let (pool, wal, pre_len) = reopen_with_redo(&e, log).await;
+                    grow(&pool, 2).await.unwrap();
+                    wal.wait_durable(wal.insert_position()).await.unwrap();
+                    pre_len
+                })
+                .unwrap();
+            caught_unfsynced_growth += u32::from(pre_len > 3 * PAGE_SIZE as u64);
+
+            env.crash();
+            let e = env.clone();
+            env.block_on(async move {
+                let file = e.disk().open(FILE).await.unwrap();
+                let durable_len = e.disk().len(file).await.unwrap();
+                e.disk().close(file).await.unwrap();
+                let anchor = Anchor::new_log(geometry.segment_start(1).unwrap());
+                let cfg = open::Config {
+                    log,
+                    buffer_limit: 256 << 10,
+                    budget: unlimited(),
+                };
+                let mut max_slot_end = 0_u64;
+                let opening = Opening::start(e.clone(), cfg, anchor, anchor.redo, &mut |rec| {
+                    if rec.header().rm != 0 {
+                        let (_, slot, _, _) = decode(rec.header().page_images, rec.body()).unwrap();
+                        max_slot_end = max_slot_end.max((slot.get() + 1) * PAGE_SIZE as u64);
+                    }
+                })
+                .await
+                .unwrap();
+                opening.close().await;
+                assert!(
+                    max_slot_end > 3 * PAGE_SIZE as u64 && max_slot_end <= durable_len,
+                    "max_slot_end={max_slot_end} > durable_len={durable_len} (crash_io={crash_io}, seed={seed})"
+                );
+            })
+            .unwrap();
+        }
+    }
+    assert!(caught_unfsynced_growth > 10, "{caught_unfsynced_growth}");
 }
