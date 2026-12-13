@@ -1197,8 +1197,8 @@ reviewer's tests that it printed. Spaces at line ends were removed.
 ## Disposition
 
 On `30c3aee`, the latest code, four of the reviewer's five failing tests still failed. The one about
-padding on a still log passed already: since review 3B the checkpoint record cannot share a batch
-with a group of a full block in the way the test needs; the cause was real and is fixed with F3. The
+padding on a still log passed already; why was not traced (the batches after review 3B may differ).
+The cause it targets is real and is fixed with F3. The
 fixes are on `phase1-close`.
 
 | Finding | Outcome | Commit |
