@@ -450,7 +450,7 @@ fn errors_speak_for_their_source() {
         ),
         (
             TreeError::TooLong,
-            "longer than 2048 bytes",
+            "longer than 2040 bytes, or a key and value longer than 2048",
             SqlState::PROGRAM_LIMIT_EXCEEDED,
             false,
         ),
@@ -460,4 +460,32 @@ fn errors_speak_for_their_source() {
         assert_eq!(error.source().is_some(), source);
         assert!(error.hint().is_some());
     }
+}
+
+/// A node that `Node::problem` refuses is not split, so that damage does not
+/// spread into new nodes, whose `REBUILD` would refuse much of it.
+#[test]
+fn a_damaged_node_is_not_split() {
+    run(|e| async move {
+        let apply: columnite_buffer::change::Apply = |change, page| {
+            let done = change.rm == RM_BTREE && crate::node::apply(change, page);
+            if done && change.body.windows(7).any(|w| w == b"flagged") {
+                page.set_flags(1);
+            }
+            done
+        };
+        let (tree, wal) = start_with(&e, 2 * SPLIT_PINS, apply).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, b"flagged", &[1; 2000]).await.unwrap();
+        let mut result = Ok(Lsn::ZERO);
+        for n in 0..10u8 {
+            result = tree.put(&permit, &[n], &[n; 2000]).await;
+            if result.is_err() {
+                break;
+            }
+        }
+        assert_eq!(result, Err(TreeError::Damaged(tree.root)));
+        drop(permit);
+        close(tree, wal).await;
+    });
 }

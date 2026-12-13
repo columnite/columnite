@@ -300,3 +300,122 @@ fn bytes_of_the_format() {
         b"\x05\0\0\x80\x01\0\x01\0\x4d\0\0\0\0\0\0\0\x01\0\x01\0\0\0\0\0ac\x01\0\x08\0a12345678"
     );
 }
+
+/// An inner node with one child, 7.
+fn inner_node() -> Twin {
+    let mut inner = contents(1, &[], &[]);
+    inner.entries = vec![encode_entry(&[], &7_u64.to_le_bytes())];
+    Twin::new(&inner)
+}
+
+/// What `Node::problem` says about a leaf with `a`, `b` after `damage`.
+fn problem_after(damage: impl FnOnce(&mut Vec<u8>)) -> Option<&'static str> {
+    let mut twin = Twin::new(&contents(0, b"a", b"c"));
+    assert!(twin.put(b"a", b"1") && twin.put(b"b", b"2"));
+    let mut bytes = twin.0;
+    damage(&mut bytes);
+    Node::open(Page::from_bytes(&bytes).unwrap()).and_then(|node| node.problem())
+}
+
+#[test]
+fn problem_covers_all_rules_of_the_format() {
+    assert_eq!(problem_after(|_| {}), None);
+    assert_eq!(problem_after(|b| b[5] = 1), Some("the flags are not zero"));
+    // A byte of the heap that nothing uses.
+    assert_eq!(
+        problem_after(|b| {
+            let heap = usize::from(u16::from_le_bytes([b[30], b[31]]));
+            b[heap - 1] = 0;
+            let free = u16::try_from(heap - 1).unwrap();
+            b[30..32].copy_from_slice(&free.to_le_bytes());
+            b[GARBAGE..GARBAGE + 2].copy_from_slice(&1_u16.to_le_bytes());
+            b[heap - 1] = 7;
+        }),
+        Some("unused bytes are not zero")
+    );
+    // Equal fences.
+    assert_eq!(
+        problem_after(|b| {
+            let high = usize::from(u16::from_le_bytes([b[HIGH], b[HIGH + 1]]));
+            b[high] = b'a';
+        }),
+        Some("the fences do not rise")
+    );
+    let mut long = Twin::new(&contents(0, &[], &[]));
+    assert!(long.put(&[1; MAX_KEY], &[2; 8]));
+    let mut bytes = long.0.clone();
+    let at = usize::from(u16::from_le_bytes([bytes[SLOTS], bytes[SLOTS + 1]]));
+    // A key longer than a key may be: it takes a byte of the value.
+    let (key, value) = (u16::try_from(MAX_KEY + 1).unwrap(), 7_u16);
+    bytes[at..at + 2].copy_from_slice(&key.to_le_bytes());
+    bytes[at + 2..at + 4].copy_from_slice(&value.to_le_bytes());
+    let node = Node::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(node.problem(), Some("an entry is too long"));
+}
+
+#[test]
+fn records_are_refused_where_they_would_break_the_node() {
+    let mut twin = Twin::new(&contents(0, b"b", b"y"));
+    assert!(twin.put(b"c", b"1") && twin.put(b"d", b"2"));
+    for (why, body) in [
+        ("its own sibling", cut_body(1, PageId::new(9), b"d")),
+        ("no sibling", cut_body(1, PageId::new(0), b"d")),
+        ("first entry", cut_body(0, PageId::new(5), b"c")),
+        ("not the key", cut_body(1, PageId::new(5), b"e")),
+    ] {
+        assert!(!twin.apply(CUT, &body), "{why}");
+    }
+    assert!(twin.apply(CUT, &cut_body(1, PageId::new(5), b"d")));
+    // A key too long, and an entry too long.
+    let mut leaf = Twin::new(&contents(0, &[], &[]));
+    assert!(!leaf.put(&[1; MAX_KEY + 1], b""));
+    assert!(!leaf.put(&[1; 8], &[2; MAX_ENTRY]));
+    assert!(leaf.put(&[1; 8], &[2; MAX_ENTRY - 8]));
+    // REMOVE only in leaves.
+    assert!(!inner_node().apply(REMOVE, &remove_body(0)));
+}
+
+#[test]
+fn a_root_is_rebuilt_only_as_a_split_makes_it() {
+    let root = |children: [u64; 2], level: u16| {
+        let mut new = contents(level, &[], &[]);
+        new.entries = vec![
+            encode_entry(&[], &children[0].to_le_bytes()),
+            encode_entry(b"m", &children[1].to_le_bytes()),
+        ];
+        let mut twin = Twin::new(&contents(0, &[], &[]));
+        assert!(twin.put(b"k", b"v"));
+        twin.apply(REBUILD, &new.body())
+    };
+    assert!(root([20, 21], 1));
+    assert!(!root([20, 20], 1), "the same child twice");
+    assert!(!root([9, 21], 1), "itself as a child");
+    assert!(!root([20, 21], 2), "two levels up");
+    // Child 0 is no child.
+    let mut bytes = inner_node().0;
+    let at = usize::from(u16::from_le_bytes([bytes[SLOTS], bytes[SLOTS + 1]]));
+    bytes[at + ENTRY..at + ENTRY + 8].fill(0);
+    let node = Node::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(node.child(0), None);
+    assert_eq!(node.problem(), Some("an entry has no child"));
+}
+
+#[test]
+fn fits_and_removable_see_garbage_that_does_not_add_up() {
+    let mut twin = Twin::new(&contents(0, &[], &[]));
+    for n in 0..7u8 {
+        assert!(twin.put(&[n], &[n; 2000]));
+    }
+    let node = twin.node();
+    assert_eq!(node.fits(10), Some(true));
+    assert_eq!(node.fits(3000), Some(false));
+    assert!(node.removable(0).is_some());
+    let mut bytes = twin.0.clone();
+    let heap = usize::from(Page::from_bytes(&bytes).unwrap().free());
+    let garbage = u16::try_from(END - heap).unwrap();
+    bytes[GARBAGE..GARBAGE + 2].copy_from_slice(&garbage.to_le_bytes());
+    let node = Node::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(node.fits(10), Some(true), "the gap alone suffices");
+    assert_eq!(node.fits(3000), None);
+    assert_eq!(node.removable(0), None);
+}
