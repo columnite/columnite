@@ -981,3 +981,616 @@ fn full_log_frees_segments_and_resumes_writes_without_manual_checkpoint() {
         store.close().await.unwrap();
     });
 }
+
+fn test_apply(
+    change: columnite_buffer::change::Change<'_>,
+    page: &mut columnite_buffer::access::PageMut<'_>,
+) -> bool {
+    match (change.rm, change.kind) {
+        (9, 1) => {
+            page.set_kind(PageType::HotRow, Owner::SYSTEM);
+            true
+        }
+        (9, 2) if page.as_page().page_type() == Some(PageType::HotRow) => {
+            let Some(bytes) = change.body.get(..8) else {
+                return false;
+            };
+            let v = u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            page.put_u64(32, v);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn raw_page_body(id: u64, slot: u32, flags: u32, image: Option<&[u8]>, change: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    if let Some(img) = image {
+        out.extend_from_slice(img);
+    }
+    out.extend_from_slice(change);
+    out
+}
+
+/// Question 5: A corrupt page image header (unknown page format 2 inside a
+/// format-1 WAL, or impossible format 0) must be refused by redo with `XX001`.
+#[test]
+fn corrupt_image_header_in_redo_returns_xx001() {
+    run(|e| async move {
+        let c = Config {
+            max_frames: 1,
+            apply: test_apply,
+            checkpoints: Checkpoints::OFF,
+            ..config()
+        };
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let store = Store::open(e.clone(), c.clone()).await.unwrap();
+
+        let mut bad_image = vec![0u8; columnite_buffer::change::IMAGE];
+        bad_image[4] = PageType::HotRow as u8;
+        bad_image[6..8].copy_from_slice(&2u16.to_le_bytes()); // format 2 in format-1 WAL
+        bad_image[16..24].copy_from_slice(&1u64.to_le_bytes()); // page_id = 1
+
+        let b1 = raw_page_body(1, 3, 0, Some(&bad_image), &77u64.to_le_bytes());
+        let b2 = raw_page_body(2, 4, 1, None, &[]);
+        let b3 = raw_page_body(1, 3, 0, None, &88u64.to_le_bytes());
+
+        let h_img = columnite_wal::record::RecordHeader {
+            rm: 9,
+            kind: 2,
+            group_end: false,
+            page_images: true,
+            space: 0,
+            txn: None,
+        };
+        let h_init = columnite_wal::record::RecordHeader {
+            kind: 1,
+            page_images: false,
+            ..h_img
+        };
+        let h_chg = columnite_wal::record::RecordHeader {
+            kind: 2,
+            page_images: false,
+            ..h_img
+        };
+        let max_bytes = h_img.record_len(b1.len()).unwrap()
+            + h_init.record_len(b2.len()).unwrap()
+            + h_chg.record_len(b3.len()).unwrap();
+        let credit = store.wal().credit(max_bytes).await.unwrap();
+        let mut group = store.wal().begin(credit).unwrap();
+        group.append(&h_img, &b1).unwrap();
+        group.append(&h_init, &b2).unwrap();
+        group.append(&h_chg, &b3).unwrap();
+        let end = group.finish().last();
+        store.wal().wait_durable(end).await.unwrap();
+        store.close().await.unwrap();
+
+        let err = Store::open(e, c)
+            .await
+            .err()
+            .expect("corrupt image accepted");
+        assert_eq!(
+            err.sqlstate(),
+            SqlState::DATA_CORRUPTED,
+            "expected XX001 on corrupt WAL image, got {}: {err}",
+            err.sqlstate()
+        );
+    });
+}
+
+/// Question 2 & 5 (`wal.md`, Page records): The first record of a page at or
+/// after the manifest's redo LSN must carry an image or `init`. If it carries
+/// neither, opening must refuse it as corruption (`XX001`), even when `main.db`
+/// already holds a page with `page_lsn > R`.
+#[test]
+fn unimaged_first_record_in_redo_when_disk_page_lsn_exceeds_r_is_refused() {
+    let env = SimEnv::new(7, SimConfig::default());
+    let c = Config {
+        max_frames: 20,
+        apply: test_apply,
+        checkpoints: Checkpoints::OFF,
+        ..config()
+    };
+    let (e, cfg) = (env.clone(), c.clone());
+    env.block_on(async move {
+        create(e.clone(), cfg.geometry, &cfg.budget).await.unwrap();
+        let store = Store::open(e.clone(), cfg).await.unwrap();
+        // Let background spare-segment preallocation finish before injecting a
+        // lost write on the last WAL batch (`wal.md`, What is detected).
+        e.sleep(std::time::Duration::from_millis(50)).await;
+        e.sim_disk().set_faults(DiskFaults {
+            lost_write_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        allocate(&store).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults::default());
+        let upto = store.wal().insert_position();
+        store.pool().flush_before(upto).await.unwrap();
+    })
+    .unwrap();
+    env.crash();
+
+    // Reopen: the WAL from `R` now has only open records (no record for page 1),
+    // while `pages/main.db` slot 3 holds page 1 with `R < page_lsn < insert_position`.
+    // Append a record for page 1 without an image or `init`.
+    let (e, cfg) = (env.clone(), c.clone());
+    env.block_on(async move {
+        let store = Store::open(e.clone(), cfg.clone()).await.unwrap();
+        let body = raw_page_body(1, 3, 0, None, &99u64.to_le_bytes());
+        let header = columnite_wal::record::RecordHeader {
+            rm: 9,
+            kind: 2,
+            group_end: false,
+            page_images: false,
+            space: 0,
+            txn: None,
+        };
+        let max_bytes = header.record_len(body.len()).unwrap();
+        let credit = store.wal().credit(max_bytes).await.unwrap();
+        let mut group = store.wal().begin(credit).unwrap();
+        group.append(&header, &body).unwrap();
+        let end = group.finish().last();
+        store.wal().wait_durable(end).await.unwrap();
+        store.close().await.unwrap();
+
+        let reopened = Store::open(e, cfg).await;
+        let err = reopened
+            .err()
+            .expect("redo accepted an unimaged first record for a page it never wrote");
+        assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED, "{err}");
+    })
+    .unwrap();
+}
+
+/// Question 7 (`P1-A26`): While the log stays completely still after an
+/// explicit checkpoint, no automatic checkpoint may run, even when the
+/// checkpoint record ended fewer than 24 bytes before a 4 KiB block boundary.
+#[test]
+fn still_log_after_sub_header_block_padding_takes_no_extra_checkpoint() {
+    use std::time::Duration;
+    run(|e| async move {
+        let c = Config {
+            apply: test_apply,
+            checkpoints: Checkpoints {
+                wal_bytes: 0,
+                interval: Duration::ZERO,
+                idle: Duration::from_secs(5),
+                enabled: true,
+            },
+            ..config()
+        };
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let store = Store::open(e.clone(), c.clone()).await.unwrap();
+        // Let background spare-segment preallocation finish first.
+        e.sleep(Duration::from_millis(50)).await;
+        let header = columnite_wal::record::RecordHeader {
+            rm: 9,
+            kind: 1,
+            group_end: false,
+            page_images: false,
+            space: 0,
+            txn: None,
+        };
+
+        // Make batch 1's WAL write slow (100x latency = >= 2 ms) so it stays
+        // in flight while `flush_before` completes at normal latency (<= 200 us),
+        // ensuring the 4056B group and the 24B checkpoint record share batch 2.
+        e.sim_disk().set_faults(DiskFaults {
+            slow_io_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let first_body = raw_page_body(1, 3, 1, None, &[]);
+        let first_len = header.record_len(first_body.len()).unwrap();
+        let c1 = store.wal().credit(first_len).await.unwrap();
+        let mut g1 = store.wal().begin(c1).unwrap();
+        g1.append(&header, &first_body).unwrap();
+        let _ = g1.finish();
+        e.sleep(Duration::from_micros(50)).await;
+        e.sim_disk().set_faults(DiskFaults::default());
+        assert_eq!(store.wal().insert_position().get() % 4096, 0);
+
+        let need = 4056usize;
+        let pad_body = raw_page_body(2, 4, 1, None, &vec![0u8; need - 24 - 16]);
+        let c2 = store.wal().credit(need).await.unwrap();
+        let mut g2 = store.wal().begin(c2).unwrap();
+        g2.append(&header, &pad_body).unwrap();
+        let _ = g2.finish();
+        assert_eq!(store.wal().insert_position().get() % 4096, 4056);
+
+        store.checkpoint().await.unwrap();
+        assert_eq!(store.automatic_checkpoints(), 0);
+        let pos_after_checkpoint = store.wal().insert_position();
+
+        // Zero writes happen from here on: the log stays completely still.
+        e.sleep(Duration::from_secs(10)).await;
+        assert_eq!(
+            store.automatic_checkpoints(),
+            0,
+            "checkpointer took an automatic checkpoint while the log stayed still \
+             (insert_position moved from {pos_after_checkpoint:?} to {:?})",
+            store.wal().insert_position()
+        );
+        store.close().await.unwrap();
+    });
+}
+
+/// Question 7 (`P1-A26` item 3): An idle database has no timer, so the
+/// simulator still reports `SimError::Deadlock` instead of hitting its step
+/// limit, even if an earlier spare-segment preallocation saw a full disk.
+#[test]
+fn idle_after_disk_full_stops_polling_and_reports_deadlock() {
+    use columnite_sys::sim::SimError;
+    let env = SimEnv::new(
+        11,
+        SimConfig {
+            max_steps: 2_000,
+            ..SimConfig::default()
+        },
+    );
+    let c = Config {
+        geometry: Geometry::new(512 << 10).unwrap(),
+        log_buffer: 64 << 10,
+        apply: test_apply,
+        checkpoints: Checkpoints::DEFAULT,
+        ..config()
+    };
+    let (e, cfg) = (env.clone(), c.clone());
+    let store = env
+        .block_on(async move {
+            create(e.clone(), cfg.geometry, &cfg.budget).await.unwrap();
+            // Cap disk right after segment 1 exists so spare segment 2 fails
+            // with `NoSpace` (`wal.is_full() == true`), while segment 1 itself
+            // still has > 208 KiB of headroom (`is_space_short() == false`).
+            let cap = e.sim_disk().used() + (64 << 10);
+            e.sim_disk().set_faults(DiskFaults {
+                capacity: Some(cap),
+                ..DiskFaults::default()
+            });
+            let store = Store::open(e.clone(), cfg).await.unwrap();
+            let header = columnite_wal::record::RecordHeader {
+                rm: 9,
+                kind: 1,
+                group_end: false,
+                page_images: false,
+                space: 0,
+                txn: None,
+            };
+            let body = raw_page_body(1, 3, 1, None, &[]);
+            let len = header.record_len(body.len()).unwrap();
+            let credit = store.wal().credit(len).await.unwrap();
+            let mut group = store.wal().begin(credit).unwrap();
+            group.append(&header, &body).unwrap();
+            let end = group.finish().last();
+            store.wal().wait_durable(end).await.unwrap();
+            e.sleep(std::time::Duration::from_millis(50)).await;
+            assert!(store.wal().is_full());
+            assert!(!store.wal().is_space_short());
+            // Operator frees disk space; database then sits idle and a task deadlocks.
+            e.sim_disk().set_faults(DiskFaults::default());
+            store
+        })
+        .unwrap();
+
+    let outcome = env.block_on(std::future::pending::<()>());
+    drop(store);
+    assert_eq!(
+        outcome,
+        Err(SimError::Deadlock),
+        "idle database polled into StepLimit instead of Deadlock"
+    );
+}
+
+/// Question 7 & brief idea 5: Fill the log under a tight disk capacity without
+/// taking any checkpoint by hand; automatic space-short checkpoints must free
+/// old segments so writes continue succeeding.
+#[test]
+fn full_disk_frees_old_segments_automatically_and_writes_continue() {
+    run(|e| async move {
+        let c = Config {
+            log_buffer: 64 << 10,
+            apply: test_apply,
+            checkpoints: Checkpoints {
+                // Turn off periodic/idle triggers so ONLY `is_space_short` can
+                // free space automatically.
+                wal_bytes: 0,
+                interval: std::time::Duration::ZERO,
+                idle: std::time::Duration::ZERO,
+                enabled: true,
+            },
+            ..config()
+        };
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        // Allow ~6 segments of 128 KiB plus main.db and manifests, then write
+        // > 1.5 MiB of WAL (> 12 segments) with zero manual checkpoints.
+        e.sim_disk().set_faults(DiskFaults {
+            capacity: Some(950 << 10),
+            ..DiskFaults::default()
+        });
+        let store = Store::open(e.clone(), c).await.unwrap();
+        allocate(&store).await.unwrap();
+
+        let permit = store.pool().permit(1).await.unwrap();
+        let pin = permit
+            .page(columnite_base::id::PageId::new(1))
+            .await
+            .unwrap();
+        for i in 1u64..=220 {
+            let bytes = change_len(8).unwrap();
+            let mut attempts = 0;
+            let credit = loop {
+                match store.pool().credit(bytes, 1).await {
+                    Ok(credit) => break credit,
+                    Err(PoolError::Log(WalError::DiskFull)) => {
+                        attempts += 1;
+                        assert!(attempts < 60, "writes stayed blocked on full disk at {i}");
+                        e.sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    Err(other) => panic!("unexpected credit error: {other}"),
+                }
+            };
+            let done = store
+                .pool()
+                .with_write(&[&pin], credit, |w| {
+                    w.change(0, 9, 2, &i.to_le_bytes());
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            store.wal().wait_durable(done.1.unwrap()).await.unwrap();
+        }
+        assert!(
+            store.automatic_checkpoints() >= 2,
+            "expected automatic space-short checkpoints, got {}",
+            store.automatic_checkpoints()
+        );
+        let val = pin.read(|p| p.u64_at(32)).unwrap();
+        assert_eq!(val, 220);
+        drop((pin, permit));
+        store.close().await.unwrap();
+    });
+}
+
+/// Question 1, 2, 3 & brief ideas 1-2: A fixed multi-page workload interrupted
+/// by a crash (with torn writes) and by a kill after EVERY single I/O of a
+/// segment-removing checkpoint, comparing every page against the model.
+#[test]
+#[expect(clippy::too_many_lines, reason = "the reviewer's test, kept whole")]
+fn checkpoint_survives_crash_and_kill_at_every_single_io() {
+    let base_cfg = Config {
+        log_buffer: 128 << 10,
+        max_frames: 16,
+        apply: test_apply,
+        checkpoints: Checkpoints::OFF,
+        ..config()
+    };
+
+    // Measure exact I/O count of the second checkpoint (which flushes dirty
+    // pages, appends checkpoint record, updates manifest, and removes old WAL
+    // segments).
+    let probe_ios = {
+        let env = SimEnv::new(42, SimConfig::default());
+        let (e, c) = (env.clone(), base_cfg.clone());
+        env.block_on(async move {
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let store = Store::open(e.clone(), c).await.unwrap();
+            for _ in 0..5 {
+                allocate(&store).await.unwrap();
+            }
+            // Push the log into segment 2 and checkpoint once so `keep` advances
+            // on the next checkpoint. Page 5 is touched only before checkpoint 1.
+            let permit = store.pool().permit(5).await.unwrap();
+            let mut pins = Vec::new();
+            for id in 1..=5 {
+                pins.push(
+                    permit
+                        .page(columnite_base::id::PageId::new(id))
+                        .await
+                        .unwrap(),
+                );
+            }
+            for step in 1u64..=12 {
+                let refs: Vec<_> = pins.iter().collect();
+                let credit = store
+                    .pool()
+                    .credit(5 * change_len(8).unwrap(), 5)
+                    .await
+                    .unwrap();
+                let ((), end) = store
+                    .pool()
+                    .with_write(&refs, credit, |w| {
+                        for idx in 0..5 {
+                            w.change(idx, 9, 2, &(step * 100 + idx as u64).to_le_bytes());
+                        }
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap()
+                    .unwrap();
+                store.wal().wait_durable(end.unwrap()).await.unwrap();
+            }
+            store.checkpoint().await.unwrap();
+            for step in 13u64..=20 {
+                let refs: Vec<_> = pins[..4].iter().collect();
+                let credit = store
+                    .pool()
+                    .credit(4 * change_len(8).unwrap(), 4)
+                    .await
+                    .unwrap();
+                let ((), end) = store
+                    .pool()
+                    .with_write(&refs, credit, |w| {
+                        for idx in 0..4 {
+                            w.change(idx, 9, 2, &(step * 100 + idx as u64).to_le_bytes());
+                        }
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap()
+                    .unwrap();
+                store.wal().wait_durable(end.unwrap()).await.unwrap();
+            }
+            drop((pins, permit));
+            let before = e.sim_disk().io_count();
+            store.checkpoint().await.unwrap();
+            let after = e.sim_disk().io_count();
+            store.close().await.unwrap();
+            after - before
+        })
+        .unwrap()
+    };
+    assert!(
+        probe_ios >= 5,
+        "expected multi-I/O checkpoint, got {probe_ios}"
+    );
+
+    for kill_mode in [false, true] {
+        for cut in 1..=probe_ios + 1 {
+            let env = SimEnv::new(1000 + cut, SimConfig::default());
+            let (e, c) = (env.clone(), base_cfg.clone());
+            env.block_on(async move {
+                create(e.clone(), c.geometry, &c.budget).await.unwrap();
+                let store = Store::open(e.clone(), c).await.unwrap();
+                for _ in 0..5 {
+                    allocate(&store).await.unwrap();
+                }
+                let permit = store.pool().permit(5).await.unwrap();
+                let mut pins = Vec::new();
+                for id in 1..=5 {
+                    pins.push(
+                        permit
+                            .page(columnite_base::id::PageId::new(id))
+                            .await
+                            .unwrap(),
+                    );
+                }
+                for step in 1u64..=12 {
+                    let refs: Vec<_> = pins.iter().collect();
+                    let credit = store
+                        .pool()
+                        .credit(5 * change_len(8).unwrap(), 5)
+                        .await
+                        .unwrap();
+                    let ((), end) = store
+                        .pool()
+                        .with_write(&refs, credit, |w| {
+                            for idx in 0..5 {
+                                w.change(idx, 9, 2, &(step * 100 + idx as u64).to_le_bytes());
+                            }
+                            Ok::<_, ()>(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                    store.wal().wait_durable(end.unwrap()).await.unwrap();
+                }
+                store.checkpoint().await.unwrap();
+                for step in 13u64..=20 {
+                    let refs: Vec<_> = pins[..4].iter().collect();
+                    let credit = store
+                        .pool()
+                        .credit(4 * change_len(8).unwrap(), 4)
+                        .await
+                        .unwrap();
+                    let ((), end) = store
+                        .pool()
+                        .with_write(&refs, credit, |w| {
+                            for idx in 0..4 {
+                                w.change(idx, 9, 2, &(step * 100 + idx as u64).to_le_bytes());
+                            }
+                            Ok::<_, ()>(())
+                        })
+                        .unwrap()
+                        .unwrap();
+                    store.wal().wait_durable(end.unwrap()).await.unwrap();
+                }
+                drop((pins, permit));
+                e.sim_disk().set_faults(DiskFaults {
+                    crash_after_io: Some(e.sim_disk().io_count() + cut),
+                    torn_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                let _ = store.checkpoint().await;
+            })
+            .unwrap();
+
+            if kill_mode {
+                env.kill();
+            } else {
+                env.crash();
+            }
+            env.sim_disk().set_faults(DiskFaults::default());
+
+            let (e, c) = (env.clone(), base_cfg.clone());
+            env.block_on(async move {
+                let store = Store::open(e.clone(), c).await.unwrap();
+                let permit = store.pool().permit(1).await.unwrap();
+                for idx in 0u64..5 {
+                    let pin = permit
+                        .page(columnite_base::id::PageId::new(idx + 1))
+                        .await
+                        .unwrap();
+                    let got = pin.read(|p| p.u64_at(32)).unwrap();
+                    let expected = if idx < 4 {
+                        20 * 100 + idx
+                    } else {
+                        12 * 100 + 4
+                    };
+                    assert_eq!(
+                        got, expected,
+                        "mismatch after kill={kill_mode} at checkpoint I/O {cut}"
+                    );
+                }
+                // Page 5 was untouched since checkpoint 1 (`page_lsn <= anchor.redo < opening.end()`).
+                // Modify page 5 and tear its write to ensure `Store::open` set
+                // `image_from` to `anchor.redo` rather than `opening.end()`.
+                let pin = permit
+                    .page(columnite_base::id::PageId::new(5))
+                    .await
+                    .unwrap();
+                let credit = store
+                    .pool()
+                    .credit(change_len(8).unwrap(), 1)
+                    .await
+                    .unwrap();
+                let ((), end) = store
+                    .pool()
+                    .with_write(&[&pin], credit, |w| {
+                        w.change(0, 9, 2, &9999u64.to_le_bytes());
+                        Ok::<_, ()>(())
+                    })
+                    .unwrap()
+                    .unwrap();
+                store.wal().wait_durable(end.unwrap()).await.unwrap();
+                drop((pin, permit));
+                e.sim_disk().set_faults(DiskFaults {
+                    crash_after_io: Some(e.sim_disk().io_count() + 2),
+                    torn_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                let _ = store
+                    .pool()
+                    .flush_before(store.wal().insert_position())
+                    .await;
+            })
+            .unwrap();
+            env.crash();
+            env.sim_disk().set_faults(DiskFaults::default());
+
+            let (e, c) = (env.clone(), base_cfg.clone());
+            env.block_on(async move {
+                let store = Store::open(e, c).await.unwrap();
+                let permit = store.pool().permit(1).await.unwrap();
+                let pin = permit
+                    .page(columnite_base::id::PageId::new(5))
+                    .await
+                    .unwrap();
+                assert_eq!(pin.read(|p| p.u64_at(32)).unwrap(), 9999);
+                drop((pin, permit));
+                store.close().await.unwrap();
+            })
+            .unwrap();
+        }
+    }
+}

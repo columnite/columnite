@@ -798,4 +798,223 @@ mod tests {
             "clean_or_repaired={clean_or_repaired} refused_xx001={refused_xx001} misdirected_hits={misdirected_hits}"
         );
     }
+
+    /// Brief idea 3 & Question 9 (`P1-D12`, `P1-A23`): With bit rot on
+    /// `pages/main.db` across crashes and checkpoints, every recovery opening
+    /// and page comparison must either match the model or refuse with `XX001`.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "the reviewer's test, kept whole")]
+    fn bit_rot_on_page_file_either_matches_model_or_refuses_xx001() {
+        let mut matched = 0u32;
+        let mut refused_xx001 = 0u32;
+        for seed in 0..80 {
+            let env = SimEnv::new(seed, SimConfig::default());
+            let geometry = Geometry::new(SEGMENT).unwrap();
+            let world = Rc::new(World {
+                env: env.clone(),
+                config: Config {
+                    geometry,
+                    log_buffer: 128 << 10,
+                    budget: MemoryBudget::root("pages-rot", Limit::Unlimited),
+                    max_frames: OPERATION_PINS + 4,
+                    grow_by: 4 * PAGE_SIZE as u64,
+                    apply,
+                    checkpoints: crate::checkpoints(&env),
+                },
+                first: 1,
+                now: RefCell::default(),
+                base: RefCell::default(),
+                since: RefCell::default(),
+                acked: Cell::new(Lsn::ZERO),
+                values: Cell::new(0),
+                coverage: Cell::default(),
+            });
+            let (e, budget) = (env.clone(), world.config.budget.clone());
+            env.block_on(async move { create(e, geometry, &budget).await })
+                .unwrap()
+                .unwrap();
+
+            for _ in 0..3 {
+                let faults = DiskFaults {
+                    crash_after_io: Some(env.sim_disk().io_count() + 1 + env.below(250)),
+                    torn_ppm: 600_000,
+                    bit_rot_ppm: 350_000,
+                    bit_rot_in: PAGE_FILE,
+                    ..DiskFaults::default()
+                };
+                let _ = env.block_on(round(Rc::clone(&world), Params::new(seed), Some(faults)));
+                env.crash();
+                env.sim_disk().set_faults(DiskFaults::default());
+
+                let checked: Result<(), SqlState> = env
+                    .block_on({
+                        let w = Rc::clone(&world);
+                        async move {
+                            let store = Store::open(w.env.clone(), w.config.clone())
+                                .await
+                                .map_err(|e| e.sqlstate())?;
+                            // Check every candidate page directly so `PoolError`
+                            // preserves its `SqlState` (`XX001` on bit rot) while
+                            // silent data mismatches panic immediately.
+                            let mut state = w.base.borrow().clone();
+                            let mut states = vec![state.clone()];
+                            let mut first = 0;
+                            for (n, op) in w.since.borrow().iter().enumerate() {
+                                state.extend(op.pages.iter().copied());
+                                states.push(state.clone());
+                                if op.end <= w.acked.get() {
+                                    first = n + 1;
+                                }
+                            }
+                            let mut found = BTreeMap::new();
+                            let mut read_err = None;
+                            for &id in state.keys() {
+                                let permit =
+                                    store.pool().permit(1).await.map_err(|e| e.sqlstate())?;
+                                match permit.page(PageId::new(id)).await {
+                                    Ok(pin) => {
+                                        found
+                                            .insert(id, pin.read(cells).map_err(|e| e.sqlstate())?);
+                                    }
+                                    Err(PoolError::Unmapped(_)) => {}
+                                    Err(e) => {
+                                        read_err = Some(e.sqlstate());
+                                        break;
+                                    }
+                                }
+                            }
+                            let closed = store.close().await;
+                            if let Some(code) = read_err {
+                                return Err(code);
+                            }
+                            closed.map_err(|e| e.sqlstate())?;
+                            let matching = states.iter().rposition(|s| *s == found);
+                            match matching {
+                                Some(n) if n >= first => {
+                                    w.since.borrow_mut().clear();
+                                    w.base.borrow_mut().clone_from(&found);
+                                    *w.now.borrow_mut() = found;
+                                    w.acked.set(Lsn::ZERO);
+                                    Ok(())
+                                }
+                                other => panic!(
+                                    "seed {seed}: silent corruption after bit rot \
+                                     (matched={other:?}, first={first})"
+                                ),
+                            }
+                        }
+                    })
+                    .unwrap();
+
+                match checked {
+                    Ok(()) => matched += 1,
+                    Err(code) => {
+                        assert_eq!(
+                            code,
+                            SqlState::DATA_CORRUPTED,
+                            "seed {seed}: expected XX001 after bit rot in main.db, got {code}"
+                        );
+                        refused_xx001 += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(matched > 20, "matched={matched}");
+        assert!(refused_xx001 > 10, "refused_xx001={refused_xx001}");
+    }
+
+    /// Question 9: In a fault round (`faults.is_some()`), `round` must NOT
+    /// accept a `DATA_CORRUPTED` (`XX001`) error returned by `Store::close`,
+    /// yet lines 453-457 swallow every close error except `WalError::Corrupt`.
+    #[test]
+    fn round_rejects_data_corrupted_on_close_in_fault_round() {
+        use columnite_storage::manifest::Manifest;
+        use columnite_storage::manifests::FILES;
+
+        // Pick a seed where `round`'s explicit checkpoint loop draws 0
+        // iterations (`env.below(4) == 0`), so `ManifestError::Exhausted`
+        // (`XX001`) reaches `store.close().await` at lines 453-457.
+        let seed = (0..50u64)
+            .find(|&s| {
+                let probe = SimEnv::new(s, SimConfig::default());
+                // `create` draws 2 u64s (cluster ID) and `Store::open` draws 1
+                // u64 (open-record nonce) before `round` draws `ops` and the
+                // explicit checkpoint count.
+                for _ in 0..3 {
+                    let _ = probe.next_u64();
+                }
+                probe.below(5) > 0 && probe.below(4) == 0
+            })
+            .unwrap();
+        let env = SimEnv::new(seed, SimConfig::default());
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: 128 << 10,
+                budget: MemoryBudget::root("pages-close", Limit::Unlimited),
+                max_frames: OPERATION_PINS + 8,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+                // Enabled so `Store::close` runs its final checkpoint (`Shared::last`).
+                checkpoints: columnite_storage::store::Checkpoints::DEFAULT,
+            },
+            first: 1,
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            values: Cell::new(0),
+            coverage: Cell::default(),
+        });
+        let (e, budget) = (env.clone(), world.config.budget.clone());
+        env.block_on(async move { create(e, geometry, &budget).await })
+            .unwrap()
+            .unwrap();
+
+        // Rewrite both manifests with `sequence = u64::MAX` so `Store::open`
+        // succeeds, an operation modifies pages, and `Store::close`'s final
+        // checkpoint fails with `ManifestError::Exhausted` (`XX001`).
+        let e = env.clone();
+        env.block_on(async move {
+            let disk = e.disk();
+            let file = disk.open(FILES[0]).await.unwrap();
+            let (read, buf) = disk.read_at(file, 0, AlignedBuf::zeroed(4096)).await;
+            read.unwrap();
+            disk.close(file).await.unwrap();
+            let mut manifest = Manifest::decode(&buf).unwrap();
+            manifest.sequence = u64::MAX;
+            let bytes = manifest.encode();
+            for name in FILES {
+                let file = disk.open(name).await.unwrap();
+                let (written, _) = disk.write_at(file, 0, AlignedBuf::from_slice(&bytes)).await;
+                written.unwrap();
+                disk.fsync(file).await.unwrap();
+                disk.close(file).await.unwrap();
+            }
+        })
+        .unwrap();
+
+        let params = Params {
+            seed,
+            rounds: 1,
+            tasks: 1,
+            ops: 4,
+        };
+        // Pass `Some(DiskFaults::default())`: `may_fail` is true (as in rounds
+        // `0..p.rounds`), with ZERO injected I/O or disk-full faults.
+        let res = env
+            .block_on(round(
+                Rc::clone(&world),
+                params,
+                Some(DiskFaults::default()),
+            ))
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "checker accepted a round whose Store::close failed with XX001 (ManifestError::Exhausted)"
+        );
+    }
 }
