@@ -277,7 +277,7 @@ impl<E: Env> Opening<E> {
             memory: memory.map_err(WalError::OutOfMemory)?,
             fixed,
             io: AlignedBuf::zeroed(PIECE),
-            segment: Vec::with_capacity(log.geometry.segment_size()),
+            segment: Vec::new(),
             opening: self,
         })
     }
@@ -330,7 +330,7 @@ async fn open<E: Env>(
     let mut io = AlignedBuf::zeroed(PIECE);
 
     // Steps 1 to 5: find the end.
-    let mut bytes = Vec::with_capacity(geometry.segment_size());
+    let mut bytes = Vec::new();
     let mut kept = Kept {
         geometry,
         from: Lsn::ZERO,

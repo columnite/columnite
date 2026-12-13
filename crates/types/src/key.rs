@@ -174,7 +174,7 @@ fn encode_value(value: &Datum<'_>, out: &mut Vec<u8>) {
 /// otherwise the sign bit. One zero and one NaN.
 fn order_f64(v: f64) -> u64 {
     let v = if v.is_nan() {
-        f64::NAN.abs()
+        f64::from_bits(0x7FF8_0000_0000_0000)
     } else if v == 0.0 {
         0.0
     } else {
@@ -191,7 +191,7 @@ fn order_f64(v: f64) -> u64 {
 /// [`order_f64`] for `real`.
 fn order_f32(v: f32) -> u32 {
     let v = if v.is_nan() {
-        f32::NAN.abs()
+        f32::from_bits(0x7FC0_0000)
     } else if v == 0.0 {
         0.0
     } else {

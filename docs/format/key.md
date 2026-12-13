@@ -1,6 +1,6 @@
 # Index keys
 
-Status: implemented in `columnite_types::key`, not used yet. Independent review pending (ADR 0021).
+Status: implemented in `columnite_types::key`, used by the indexes of tables. Independent review pending (ADR 0021).
 Design: P1-D9 and P1-D11 of [`05-phase-1-decisions.md`](../design/05-phase-1-decisions.md).
 
 The encoding of a key compares byte by byte (`memcmp`, the shorter one first) as the key does in SQL. It is the

@@ -53,6 +53,11 @@ fn golden_bytes() {
             &[1, 0xFF, 0xF8, 0, 0, 0, 0, 0, 0],
         ),
         (
+            asc(T::Float4),
+            Datum::Float4(-f32::NAN),
+            &[1, 0xFF, 0xC0, 0, 0],
+        ),
+        (
             asc(T::Float8),
             Datum::Float8(-0.0),
             &[1, 0x80, 0, 0, 0, 0, 0, 0, 0],
