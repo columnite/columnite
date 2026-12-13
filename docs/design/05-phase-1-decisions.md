@@ -1464,6 +1464,43 @@ Otherwise a crash could bring back an entry whose absence was reported.
 the keys, because a misplaced entry would be durable. `check` walks a tree through a function that reads pages, so
 `columnitectl` can use it without a pool.
 
+**Damage that passes the checksum** (review 8A). A software bug or a broken log in redo can leave a page that `Node::open` accepts but
+the rules of the format do not. Such a page must give `XX001`, never a panic (`panic = abort` stops the server) and never a loop
+that does not yield. `Node::open` stays O(1), because every visit pays for it; `Node::problem` checks all of a page.
+
+- *A record is applied only if the page stays whole,* and the tree asks the same questions before it logs one, because a record
+  that does not apply in a live group panics (P1-A19). `Node::fits` is the room for an insert: O(1) if the free bytes in one piece
+  suffice, else it adds up the lengths, as the compaction that follows does anyway, and a sum that does not match the header is
+  damage. `Node::removable` is the condition of a removal. `place`, both split decisions and `apply` use these two.
+- *Each record checks what keeps a page openable:* the gap after compaction, the unused bytes after a removal, a cut's fence (a key
+  of the node, above the low fence, not longer than a key may be, sibling neither 0 nor the page itself), key and entry lengths.
+  `REBUILD` of a page that exists is allowed only as a root split makes it: no fences before or after, one level more, two
+  different children, neither the page itself.
+- *Debug builds prove it:* `apply` panics if a record that it accepted breaks a page that `problem` found whole. Release builds do
+  not run `problem` per record: it costs O(n log n) with copies, against O(log n) plus a move of the slots for an insert.
+- *A split checks the node and the parent with `problem` first,* since splits are rare and copy the node anyway, and new nodes
+  must be whole.
+- *No circles.* A descent steps right only from a node whose fences rise, and the low fence of the next one must equal the high
+  fence of this one; levels only fall. So no page comes twice. `ceiling` moves on to the high fence of a leaf that held its key,
+  which is greater.
+- *No endless splitting.* The parent found while a split holds the pool's turn to allocate covers the node, because only splits
+  change ranges and every split holds that turn until its group is written. If it does not, the tree is damaged: `XX001`, not
+  a restart. Merging or freeing nodes later must take the turn as well. As a backstop, `leaf_with_room` gives up after 1,024
+  rounds, each of which splits or finds that another task did.
+- `problem` also checks flags, fence and entry lengths, rising fences, that heap ranges do not overlap and unused bytes are zero, and
+  that no child is page 0.
+
+**EGM review of the damage rules** (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`). All three accepted the split argument and
+the strictly rising fences. Adopted: one function per condition, shared by `place` and `apply` (zoom-out, design); checked
+subtraction where an insert places its entry; the full check before a split, where it costs nothing extra (inventive); the debug proof
+"whole before, whole after" instead of refusing in debug only, which would hide gaps (design); a tighter root rule (design,
+inventive); a cap on rounds (design, zoom-out). Not adopted for now: running `problem` on every page read from disk or touched by
+redo (design, inventive). The buffer pool would need a check per page type, and safety does not depend on it, since every record
+and every split checks what it needs; it would catch damage that leads to wrong answers sooner, and is an item for Phase 2. Not
+adopted: denying `clippy::arithmetic_side_effects` in `node.rs` (design, inventive), as most of its arithmetic is bounded by the
+16-bit fields and the page size; and progress detection by page LSNs (inventive), which would have to track every page of a
+cascade, where the cap is enough.
+
 **For later steps:**
 
 - Step 10, uniqueness: start at the leaf for the bare prefix and pin to the right until a high fence passes the prefix. Empty

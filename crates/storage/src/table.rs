@@ -204,7 +204,9 @@ impl SqlError for TableError {
     fn hint(&self) -> Option<&str> {
         match self {
             Self::Store(e) => e.hint(),
-            Self::Damaged(_) => Some("restore from a backup"),
+            Self::Damaged(_) => Some(
+                "run columnitectl check on the stopped database; restore from a backup if it finds damage",
+            ),
             Self::Limits => Some(
                 "log_buffer needs 1 MiB at least, and max_frames room for the pins of a change",
             ),
