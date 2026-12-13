@@ -112,15 +112,21 @@ impl<E: Env + Clone + 'static> Database<E> {
         &self.store
     }
 
-    /// The tables that there are.
+    /// The tables that there are, when the log of the page that lists them is
+    /// durable: a table that [`Database::create_table`] has not yet returned
+    /// is not listed before it survives a crash.
     ///
     /// # Errors
     /// [`TableError::Store`], [`TableError::Damaged`].
     pub async fn tables(&self) -> Result<Vec<Roots>, TableError> {
         let permit = self.store.pool().permit(1).await?;
         let root = permit.page(SYSTEM_ROOT).await?;
-        let system = root.read(System::read)?;
-        Ok(system.ok_or(TableError::Damaged(SYSTEM_ROOT))?.tables)
+        let (system, lsn) = root.read(|page| (System::read(page), page.page_lsn()))?;
+        drop((root, permit));
+        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let durable = self.store.wal().wait_durable(lsn).await;
+        durable.map_err(PoolError::Log)?;
+        Ok(system.tables)
     }
 
     /// Creates an empty table.
@@ -171,10 +177,11 @@ impl<E: Env + Clone + 'static> Database<E> {
         let ((), end) = done?;
         drop((pin, permit));
         let wal = self.store.wal();
-        let opened = Table::new(pool, wal.clone(), &roots, schema);
-        self.tables.borrow_mut().insert(table, opened.clone());
         let durable = wal.wait_durable(end.unwrap_or(Lsn::ZERO)).await;
         durable.map_err(PoolError::Log)?;
+        // Only a table that survives a crash is found by others.
+        let opened = Table::new(pool, wal.clone(), &roots, schema);
+        self.tables.borrow_mut().insert(table, opened.clone());
         Ok(opened)
     }
 

@@ -342,3 +342,137 @@ fn bytes_of_the_format() {
     let body = update_body(1, &[(1, Datum::Text("z".into())), (0, Datum::Null)]);
     assert_eq!(body, [1, 0, 2, 0, 1, 0, 1, 0, b'z', 0, 0, 0xFF, 0xFF]);
 }
+
+/// A page with a text and a number that is never null, and three rows.
+fn sample() -> Twin {
+    let columns = [col(DataType::Text, true), col(DataType::Int4, false)];
+    let mut twin = Twin::new(&columns, 8);
+    for (slot, text) in ["aaaa", "bbbbbbbb", "cc"].into_iter().enumerate() {
+        let row = [Datum::Text(text.into()), Datum::Int4(7)];
+        assert!(twin.apply(INSERT, &insert_body(slot, &row)));
+    }
+    twin
+}
+
+/// Offset and length of the text of a slot of [`sample`].
+fn text_of(bytes: &[u8], slot: usize) -> (usize, (usize, usize)) {
+    let hot = HotPage::open(Page::from_bytes(bytes).unwrap()).unwrap();
+    let (_, _, values) = hot.arrays(0).unwrap();
+    (values + 4 * slot, hot.reference(values, slot).unwrap())
+}
+
+/// The record is refused, by [`accepts`] too, and the page is unchanged.
+fn refused(bytes: &mut [u8], kind: u8, body: &[u8]) {
+    let before = bytes.to_vec();
+    let page = Page::from_bytes(&before).unwrap();
+    assert!(!accepts(change(kind, body), page), "{kind} {body:?}");
+    assert!(!with(bytes, |page| apply(change(kind, body), page)));
+    assert!(bytes == before, "record {kind} changed a page it refused");
+}
+
+fn set_u16(bytes: &mut [u8], at: usize, value: usize) {
+    bytes[at..at + 2].copy_from_slice(&u16::try_from(value).unwrap().to_le_bytes());
+}
+
+#[test]
+fn records_are_checked_whole_before_the_page_changes() {
+    let twin = sample();
+    let mut bytes = twin.0[0].clone();
+    let row = |text: &'static str| [Datum::Text(text.into()), Datum::Int4(1)];
+    // A null bit after the last column; a null where none may be.
+    let mut body = insert_body(3, &row("d"));
+    body[2] |= 0x80;
+    refused(&mut bytes, INSERT, &body);
+    refused(
+        &mut bytes,
+        INSERT,
+        &insert_body(3, &[Datum::Null, Datum::Null]),
+    );
+    // A later column fails after an earlier one could have been written.
+    let late = [(0, Datum::Text("zz".into())), (1, Datum::Null)];
+    refused(&mut bytes, UPDATE, &update_body(0, &late));
+    let twice = [(0, Datum::Text("z".into())), (0, Datum::Text("y".into()))];
+    refused(&mut bytes, UPDATE, &update_body(1, &twice));
+    // Values that do not fit into the heap any more.
+    let mut twin = Twin::new(&[col(DataType::Text, true), col(DataType::Int4, false)], 32);
+    let long = "x".repeat(MAX_VALUE);
+    assert!(twin.apply(INSERT, &insert_body(0, &row(""))));
+    for slot in 1.. {
+        let body = insert_body(slot, &[Datum::Text(long.as_str().into()), Datum::Int4(1)]);
+        if !accepts(change(INSERT, &body), twin.page().page) {
+            refused(&mut twin.0[0], INSERT, &body);
+            break;
+        }
+        assert!(twin.apply(INSERT, &body), "{slot}");
+    }
+    let grow = [(0, Datum::Text(long.as_str().into()))];
+    refused(&mut twin.0[0], UPDATE, &update_body(0, &grow));
+
+    // More garbage than the header allows once a value is deleted, and
+    // garbage that the live values do not account for.
+    let mut bytes = sample().0[0].clone();
+    let heap = usize::from(Page::from_bytes(&bytes).unwrap().free());
+    set_u16(&mut bytes, GARBAGE, END - heap - 14 + 10);
+    refused(&mut bytes, DELETE, &delete_body(1));
+    refused(&mut bytes, COMPACT, &[]);
+    let records = [(COMPACT, Vec::new()), (INSERT, insert_body(3, &row("d")))];
+    assert!(!accepts_all(&records, Page::from_bytes(&bytes).unwrap()));
+    // On a whole page they are accepted one after the other.
+    let mut twin = sample();
+    assert!(twin.apply(DELETE, &delete_body(1)));
+    assert!(accepts_all(&records, twin.page().page));
+    assert!(accepts_all(&records[1..], twin.page().page));
+}
+
+#[test]
+fn init_only_on_a_new_page_or_an_empty_one_of_the_table() {
+    let columns = [col(DataType::Int4, false)];
+    let body = |owner, base, columns: &[Column]| init_body(owner, 1, RowId::new(base), 4, columns);
+    let mut bytes = vec![0; PAGE_SIZE];
+    let mut page = PageMut::empty(&mut bytes, PageId::new(3)).unwrap();
+    page.set_kind(PageType::BtreeLeaf, OWNER);
+    refused(&mut bytes, INIT, &body(OWNER, 1, &columns));
+    // An empty page of another table.
+    let mut twin = Twin::new(&columns, 4);
+    let other = Owner::table(TableId::new(6)).unwrap();
+    refused(&mut twin.0[0], INIT, &body(other, 1, &columns));
+    // No columns, row ID 0, row IDs past the end.
+    refused(&mut twin.0[0], INIT, &body(OWNER, 1, &[]));
+    refused(&mut twin.0[0], INIT, &body(OWNER, 0, &columns));
+    // The last slot's ID would be `RowId::MAX`, which is no row.
+    refused(&mut twin.0[0], INIT, &body(OWNER, u64::MAX - 3, &columns));
+    assert!(twin.apply(INIT, &body(OWNER, u64::MAX - 4, &columns)));
+    // A page that says so does not open.
+    for base in [0, u64::MAX - 3] {
+        let mut bytes = twin.0[0].clone();
+        bytes[BASE..BASE + 8].copy_from_slice(&base.to_le_bytes());
+        assert!(HotPage::open(Page::from_bytes(&bytes).unwrap()).is_none());
+    }
+}
+
+#[test]
+fn problem_finds_what_a_record_would_trip_over() {
+    // Two live values in the same place, with sizes that add up.
+    let mut bytes = sample().0[0].clone();
+    let (at, (first, _)) = (text_of(&bytes, 1).0, text_of(&bytes, 0).1);
+    set_u16(&mut bytes, at, first);
+    set_u16(&mut bytes, at + 2, 4);
+    set_u16(&mut bytes, GARBAGE, 4);
+    let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(hot.problem(), Some("two values overlap"));
+    // A null that refers to bytes.
+    let mut bytes = sample().0[0].clone();
+    let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    let (_, nulls, _) = hot.arrays(0).unwrap();
+    bytes[nulls] |= 1 << 2;
+    let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(
+        (hot.value(2, 0), hot.problem()),
+        (None, Some("a value is damaged"))
+    );
+    // No slots at all.
+    let mut bytes = Twin::new(&[col(DataType::Int4, false)], 4).0[0].clone();
+    set_u16(&mut bytes, CAPACITY, 0);
+    let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(hot.problem(), Some("it has no slots"));
+}
