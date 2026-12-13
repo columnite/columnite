@@ -141,6 +141,10 @@ impl<E: Env + Clone + 'static> Store<E> {
     /// # Errors
     /// [`StoreError`]. Everything is closed then, and after an I/O error it
     /// can be tried again.
+    ///
+    /// # Panics
+    /// If the configuration allows no frame or no growth, as
+    /// [`Pool::start`].
     pub async fn open(env: E, config: Config) -> Result<Self, StoreError> {
         let manifests = Manifests::open(env.clone(), config.geometry).await?;
         let log = open::Config {

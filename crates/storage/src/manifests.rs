@@ -610,6 +610,10 @@ async fn make_good<D: Disk>(disk: &D, choice: &Choice) -> Result<Lsn, ManifestEr
     let file = open_file(disk, FILES[own]).await?;
     sync_and_close(disk, FILES[own], file).await?;
     let beside = if let Some(old) = choice.fallback {
+        // A precaution as well: every path known makes the older copy
+        // durable before it can be a fallback.
+        let file = open_file(disk, FILES[other]).await?;
+        sync_and_close(disk, FILES[other], file).await?;
         old.encode()
     } else {
         let create = choice.problem == Some(Problem::Missing);
