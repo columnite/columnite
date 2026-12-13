@@ -206,3 +206,201 @@ fn every_contradiction_is_named() {
         assert!(error.to_string().starts_with("read of pages/main.db"));
     });
 }
+
+#[test]
+fn empty_index_on_nonempty_table_is_rejected() {
+    use columnite_btree::tree::Tree;
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        let ins = table.insert(&[Datum::Int8(42)]).await.unwrap();
+        table.confirm(ins).await.unwrap();
+
+        // Remove the sole entry from the index tree so `found.entries == 0` while `live.len == 1`.
+        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+            .0
+            .clone();
+        let roots = db.tables().await.unwrap().remove(0);
+        let (idx_id, idx_root) = roots.indexes[0];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
+        let permit = pool.permit(1).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        drop(permit);
+
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let err = verify(&e, id, end).await.unwrap_err();
+        assert!(
+            err.to_string().contains(": slot ")
+                && err
+                    .to_string()
+                    .contains("the index lacks the entry of a row"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
+fn index_entry_with_nonempty_value_is_rejected() {
+    use columnite_btree::tree::{SPLIT_PINS, Tree};
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        let ins = table.insert(&[Datum::Int8(7)]).await.unwrap();
+        table.confirm(ins).await.unwrap();
+
+        // Replace the index entry's empty value with non-empty bytes (violating `docs/format/hot.md`).
+        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+            .0
+            .clone();
+        let roots = db.tables().await.unwrap().remove(0);
+        let (idx_id, idx_root) = roots.indexes[0];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        tree.put(&permit, &key, b"nonempty").await.unwrap();
+        drop(permit);
+
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let res = verify(&e, id, end).await;
+        assert!(
+            res.is_err(),
+            "verify accepted an index entry with a non-empty value: {res:?}"
+        );
+    });
+}
+
+#[test]
+fn overlapping_hot_row_variable_values_are_rejected() {
+    use std::borrow::Cow;
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Text,
+                nullable: false,
+            }],
+            indexes: vec![],
+        };
+        let table = db.create_table(schema.clone()).await.unwrap();
+        let r0 = table
+            .insert(&[Datum::Text(Cow::Borrowed("alpha"))])
+            .await
+            .unwrap();
+        let r1 = table
+            .insert(&[Datum::Text(Cow::Borrowed("bravo"))])
+            .await
+            .unwrap();
+        let r2 = table
+            .insert(&[Datum::Text(Cow::Borrowed("charl"))])
+            .await
+            .unwrap();
+        table.confirm(r0.clone()).await.unwrap();
+        table.confirm(r1.clone()).await.unwrap();
+        let id2 = table.confirm(r2).await.unwrap();
+        // Delete row 3 so `END - heap == 15` and `garbage == 5`.
+        let del = table.delete(id2).await.unwrap();
+        table.confirm(del).await.unwrap();
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let codec = PageCodec::new(id);
+        let space = read(&e, 1).await;
+        let (_, next_slot) = counters(Page::from_bytes(&space).unwrap()).unwrap();
+        let mut aliased = false;
+        for slot in 3..next_slot {
+            let mut page = read(&e, slot).await;
+            if page[4] == PageType::HotRow as u8 {
+                // Column 0's values array offset is stored at `64 + 6..64 + 8`.
+                let values_at = usize::from(u16::from_le_bytes([page[70], page[71]]));
+                let ref0 = page[values_at..values_at + 4].to_vec();
+                // Alias live row 1 onto live row 0's slice; `live (10) + garbage (5) == 15` still holds!
+                page[values_at + 4..values_at + 8].copy_from_slice(&ref0);
+                codec.seal(Slot::new(slot).unwrap(), &mut page);
+                write(&e, slot, &page).await;
+                aliased = true;
+                break;
+            }
+        }
+        assert!(aliased, "expected hot-row page");
+
+        let res = verify(&e, id, end).await;
+        assert!(
+            res.is_err(),
+            "verify accepted a hot-row page where two live rows share variable-value bytes: {res:?}"
+        );
+    });
+}
