@@ -185,16 +185,17 @@ impl World {
                 if found {
                     return self.changed(store, end, key, None).await;
                 }
+                self.certain(|k| k == key.as_slice(), end)?;
                 let durable = store.wal().wait_durable(end).await;
                 Ok(durable.map_err(PoolError::Log)?)
             }
             8 => {
                 let permit = pool.permit(1).await?;
-                let (value, _) = tree.get(&permit, &key).await?;
+                let (value, lsn) = tree.get(&permit, &key).await?;
                 if value.as_ref() != self.now.borrow().get(&key) {
                     return Err(Trouble::Wrong(format!("get of {key:?}")));
                 }
-                Ok(())
+                self.certain(|k| k == key.as_slice(), lsn)
             }
             _ => {
                 let permit = pool.permit(1).await?;
@@ -203,15 +204,34 @@ impl World {
                     let batch = tree.scan(&permit, &key).await?;
                     let now = self.now.borrow();
                     let expected = now
-                        .range(key..)
+                        .range(key.clone()..)
                         .take_while(|(k, _)| batch.next.as_ref().is_none_or(|next| *k < next));
                     if !expected.eq(batch.entries.iter().map(|(k, v)| (k, v))) {
                         return Err(Trouble::Wrong("a scan differs".into()));
                     }
+                    drop(now);
+                    let next = batch.next.as_deref();
+                    let within = |k: &[u8]| k >= key.as_slice() && next.is_none_or(|next| k < next);
+                    self.certain(within, batch.lsn)?;
                     from = batch.next;
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Checks the position that a read returned: the answer is certain once
+    /// the log is durable up to there, so every change that it may have seen
+    /// lies before. Called right after the read, before any other task runs.
+    fn certain(&self, within: impl Fn(&[u8]) -> bool, lsn: Lsn) -> Result<(), Trouble> {
+        let since = self.since.borrow();
+        match since.iter().find(|c| within(&c.key) && c.end > lsn) {
+            Some(c) => Err(Trouble::Wrong(format!(
+                "a read is certain at {} before a change it saw, which ends at {}",
+                lsn.get(),
+                c.end.get()
+            ))),
+            None => Ok(()),
         }
     }
 
