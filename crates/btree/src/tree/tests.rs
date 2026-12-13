@@ -38,6 +38,17 @@ fn run<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv) -> F) {
 }
 
 async fn start(e: &SimEnv, max_frames: usize) -> (Tree<SimEnv>, Wal<SimEnv>) {
+    start_with(e, max_frames, |change, page| {
+        change.rm == RM_BTREE && crate::node::apply(change, page)
+    })
+    .await
+}
+
+async fn start_with(
+    e: &SimEnv,
+    max_frames: usize,
+    apply: columnite_buffer::change::Apply,
+) -> (Tree<SimEnv>, Wal<SimEnv>) {
     let geometry = Geometry::new(1 << 20).unwrap();
     let log = LogId {
         cluster_id: [3; 16],
@@ -67,7 +78,7 @@ async fn start(e: &SimEnv, max_frames: usize) -> (Tree<SimEnv>, Wal<SimEnv>) {
         budget,
         max_frames,
         grow_by: 1 << 20,
-        apply: |change, page| change.rm == RM_BTREE && crate::node::apply(change, page),
+        apply,
     };
     let pool = Pool::start(e, config, anchor.redo, opening.end());
     let wal = opening.into_wal();
@@ -333,6 +344,29 @@ fn pages_of_others() {
         let place = pin.read(|page| other.place(page, b"a", 0)).unwrap();
         assert_eq!(place, Err(Refused::Damaged(tree.root)));
         drop((pin, permit));
+        close(tree, wal).await;
+    });
+}
+
+/// A leaf with room whose search fails is reported, not split for ever.
+#[test]
+fn a_damaged_leaf_with_room() {
+    run(|e| async move {
+        // Applies a change, then points the first slot of the page before
+        // its heap whenever the key `poison` arrives.
+        let apply: columnite_buffer::change::Apply = |change, page| {
+            let done = change.rm == RM_BTREE && crate::node::apply(change, page);
+            if change.body.windows(6).any(|w| w == b"poison") {
+                page.put_u16(64, 0);
+            }
+            done
+        };
+        let (tree, wal) = start_with(&e, 2 * SPLIT_PINS, apply).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, b"poison", b"1").await.unwrap();
+        let damaged = Err(TreeError::Damaged(tree.root));
+        assert_eq!(tree.put(&permit, b"other", b"2").await, damaged);
+        drop(permit);
         close(tree, wal).await;
     });
 }

@@ -362,10 +362,12 @@ impl<E: Env + Clone + 'static> Tree<E> {
         let space = entry_space(key.len(), value);
         loop {
             let pin = self.leaf(permit, key).await?;
-            if pin.read(|page| self.place(page, key, space).is_ok())? {
-                return Ok(pin);
+            match pin.read(|page| self.place(page, key, space))? {
+                Ok(_) => return Ok(pin),
+                // A split would find room and leave it as it is, for ever.
+                Err(Refused::Damaged(id)) => return Err(TreeError::Damaged(id)),
+                Err(Refused::Restart) => drop(pin),
             }
-            drop(pin);
             // From the leaf up to the lowest parent that has room.
             let (mut level, mut space) = (0, space);
             while let Some(more) = self.split(permit, key, level, space).await? {
