@@ -1575,6 +1575,30 @@ in the pool. Checked when the database is opened.
 whose page is full, an update that moves a row into its own page, the capacity from one row, and an index lookup that misses a moved
 row. Cut: locks, lookup, schemas in the system root. Not adopted: alignment to 64 bytes, which would waste 4 to 39 % of a page.
 
+**Damaged pages of rows (review 10A).** The 8A rule holds for pages of rows, and the system root, too: a page that passes its
+checksum but breaks the format gives `XX001` and never a panic. Each record of `columnite-hot` is now a plan, made from the page and
+the body with every check, and the change that executes it; `apply` is the two, so a refused record changes nothing. The table calls
+the same plan, `hot::accepts`, inside its write group on the pages as they are then, before the first record is logged; several
+records on one page (COMPACT before INSERT or UPDATE) are tried in turn on a copy, which only compaction pays for. Every read of a page
+of rows checks that its directory and schema version are the table's: O(columns), and the schema does not change in Phase 1. A page
+opens only if *base* is at least 1 and the last slot's ID exists. INIT applies only to a new page or an empty one of the same owner;
+the system root's INIT only to page 1, and it clears what the image held. COMPACT refuses sizes that do not add up; `problem` finds
+overlapping values, nulls that refer to bytes and pages without slots. Debug builds prove, as for nodes, that an accepted record
+keeps a whole page whole. `Database::tables` waits until the log of the system root is durable, and `create_table` lists a table for
+others only when it is.
+
+**EGM review of the rules for pages of rows** (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`). The draft proposed checks in
+the table parallel to those of `apply`. Design and inventive found what that missed: a reference under a null that DELETE refuses,
+garbage counted twice through overlapping values, an UPDATE that re-opened the page after each column and failed half way, the
+re-layout of an empty last page, and that the table read the page before awaits, so the page could change before the group.
+Adopted from all three: one plan for both sides, checked in the group (inventive, design); checks before any change (all);
+`Database::tables` waits rather than returning an unconfirmed list (all); the directory and version on every read, with the version
+as the hook for Phase 2 (zoom-out, design). Not adopted for now: rolling a write group back in the pool when a record is refused,
+which zoom-out and inventive proposed to remove the class of bug for every resource manager. It would change P1-A19 ("an error after
+a change panics") and copy every page of every group; with the plans, every record that the table logs has been checked. It is an
+item for Phase 2, with the check of pages on load from 8A. Phase 2 also needs stable column IDs in the directory and a map from
+schema versions to schemas before pages of older versions may exist (design).
+
 ### P1-A23. `columnitectl check`, reviewed before implementation
 
 Three EGM reviewers (design, inventive catalyst, zoom-out) read the draft.

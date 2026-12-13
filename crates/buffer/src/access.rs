@@ -144,6 +144,18 @@ impl<'a> PageMut<'a> {
         })
     }
 
+    /// A copy of a page outside of the pool, to try records on.
+    ///
+    /// # Returns
+    /// `None` if `bytes` has not the size of a page.
+    #[must_use]
+    pub fn copy(page: Page<'_>, bytes: &'a mut [u8]) -> Option<Self> {
+        (bytes.len() == PAGE_SIZE).then(|| {
+            bytes.copy_from_slice(page.0);
+            Self::new(bytes)
+        })
+    }
+
     /// Makes it an empty page with this ID.
     pub(crate) fn clear(&mut self, id: PageId) {
         self.0.fill(0);

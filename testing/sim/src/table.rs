@@ -144,6 +144,9 @@ struct World {
     opened: Cell<usize>,
     /// Highest ID of a row since the opening, also if it was deleted.
     highest: Cell<RowId>,
+    /// Highest ID of a row that the database has had for certain, also if
+    /// the row was deleted: it is never given out again, also after a crash.
+    kept: Cell<RowId>,
     silent: bool,
     /// The database is damaged, and rightly refused.
     corrupt: Cell<bool>,
@@ -454,6 +457,7 @@ impl World {
                 if found {
                     return self.changed(table, &answer, vec![(id, None)]).await;
                 }
+                self.check_lsn(id, answer.lsn())?;
                 Ok(table.confirm(answer).await.map(|_| ())?)
             }
             9 => {
@@ -462,7 +466,8 @@ impl World {
                 if found.as_ref() != self.now.borrow().get(&id) && *found != old {
                     return wrong(format!("get of {id}: {found:?}"));
                 }
-                if found.is_some() {
+                // Also "none" waits for the change that deleted the row.
+                if found.as_ref() == self.now.borrow().get(&id) {
                     self.check_lsn(id, answer.lsn())?;
                 }
                 Ok(table.confirm(answer).await.map(|_| ())?)
@@ -515,7 +520,10 @@ impl World {
         let found = self.now.borrow().get(&id).cloned();
         match answer {
             Ok(answer) => match (*answer.peek(), found) {
-                (None, None) => Ok(table.confirm(answer).await.map(|_| ())?),
+                (None, None) => {
+                    self.check_lsn(id, answer.lsn())?;
+                    Ok(table.confirm(answer).await.map(|_| ())?)
+                }
                 (Some(new_id), Some(found)) => {
                     let new = updated(&found);
                     self.check_unique(Some(id), &new, None, before, &[])?;
@@ -685,6 +693,10 @@ impl World {
             change(&mut state, done);
             lost -= 1;
         }
+        // The shortest prefix that matches: of the others nobody can tell.
+        let kept = since[..since.len() - lost].iter().flat_map(|c| &c.rows);
+        let kept = kept.map(|(id, _)| *id).chain(found.keys().copied());
+        self.kept.set(kept.fold(self.kept.get(), RowId::max));
         if state != found {
             return wrong(format!(
                 "{} rows are as after no prefix with the {acked} acknowledged changes",
@@ -699,8 +711,7 @@ impl World {
             c.lost += u32::try_from(lost).unwrap_or(0);
             c.pages += u32::try_from(pages.len()).unwrap_or(0);
         });
-        let highest = found.keys().next_back().copied();
-        self.highest.set(highest.unwrap_or(RowId::ZERO));
+        self.highest.set(self.kept.get());
         self.base.borrow_mut().clone_from(&found);
         *self.now.borrow_mut() = found;
         self.acked.set(Lsn::ZERO);
@@ -859,6 +870,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         acked: Cell::new(Lsn::ZERO),
         opened: Cell::new(0),
         highest: Cell::new(RowId::ZERO),
+        kept: Cell::new(RowId::ZERO),
         silent: p.silent,
         corrupt: Cell::new(false),
         coverage: Cell::default(),

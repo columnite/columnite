@@ -40,7 +40,9 @@ filled up with zeros to a multiple of 8 bytes; so all begin at one. The bytes up
 | timestamp without, with time zone | 10, 11 | 8 | microseconds since 2000-01-01 00:00 (UTC) |
 | uuid | 12 | 16 | |
 
-- A null has zeros in the array. A variable value has at most 2,048 bytes; text is UTF-8.
+- A null has zeros in the array; a variable null has the reference 0 with length 0. A variable value has at most 2,048 bytes;
+  text is UTF-8. The values of live rows do not overlap.
+- *base* is at least 1, and *base* + *capacity* is at most 2^64 − 1: the last slot's ID is below the largest row ID.
 - A deleted row keeps its values until the page is compacted. After that its variable values are empty.
 - The lengths of the variable values of live rows and the unused bytes add up to the bytes from *free* to 16,320.
 
@@ -50,13 +52,16 @@ filled up with zeros to a multiple of 8 bytes; so all begin at one. The bytes up
 
 | `kind` | Body | Change |
 | --- | --- | --- |
-| 1 | owner (4), schema version (4), *base* (8), *capacity* (2), number of columns (2), per column type (1) and 1 if it can be null (1) | the page is empty and has this layout: a new page, or one without rows |
-| 2 | slot (2), null bitmap of the columns, per column that is not null: fixed values as in the page; variable ones length (2), bytes | a live row in the next slot |
+| 1 | owner (4), schema version (4), *base* (8), *capacity* (2), number of columns (2), per column type (1) and 1 if it can be null (1) | the page is empty and has this layout: a new page, or one of the same owner without rows. At least one column |
+| 2 | slot (2), null bitmap of the columns, per column that is not null: fixed values as in the page; variable ones length (2), bytes | a live row in the next slot. Bits of the bitmap after the last column are zero |
 | 3 | slot (8) | the row is deleted |
-| 4 | slot (2), number of columns (2), per column: its number (2), length (2; `0xFFFF` is null), bytes | these values change. A variable value that is not longer than the old one takes its place; the rest of it becomes zero |
+| 4 | slot (2), number of columns (2), per column: its number (2), length (2; `0xFFFF` is null), bytes | these values change, each column at most once. A variable value that is not longer than the old one takes its place; the rest of it becomes zero |
 | 5 | empty | only the variable values of live rows stay: written from 16,320 downwards, column by column, in each in the order of the slots |
 
 New variable values go directly below *free*.
+
+A record that does not fit to the page changes nothing of it; redo then stops with `XX001`. The table asks the same question before it logs
+a record, so a damaged page gives `XX001` and never stops the server.
 
 Example: a page for 3 rows with an integer that cannot be null and a nullable text has the directory `03 00 00 00 00 00 58 00`,
 `07 00 00 00 68 00 70 00`: states at 80, integers at 88, bitmap at 104, references at 112.
