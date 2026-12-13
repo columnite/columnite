@@ -301,6 +301,135 @@ fn bytes_of_the_format() {
     );
 }
 
+/// Adversarial (Q6/Q7): inflating `GARBAGE` up to `END - heap` passes
+/// `Node::open` and makes `node.room()` overstate free space; `INSERT` must
+/// refuse, not panic after `compact`.
+#[test]
+fn insert_with_inflated_garbage_is_refused() {
+    let mut twin = Twin::new(&contents(0, &[], &[]));
+    for n in 0..8u8 {
+        assert!(twin.put(&[n * 10], &[n; 2000]));
+    }
+    let mut bytes = twin.0;
+    // `heap` is 280 (`END - heap` = 16,040), so `GARBAGE = 1000` passes `Node::open`.
+    bytes[GARBAGE..GARBAGE + 2].copy_from_slice(&1000_u16.to_le_bytes());
+    assert!(Node::open(Page::from_bytes(&bytes).unwrap()).is_some());
+    let applied = with(&mut bytes, |page| {
+        apply(change(INSERT, &insert_body(8, &[99], &[7; 500])), page)
+    });
+    assert!(!applied);
+}
+
+/// Adversarial (Q6): `CUT`, `REMOVE` and `INSERT` can all return `true` while
+/// leaving a page for which `Node::open` returns `None`.
+#[test]
+fn apply_leaves_pages_that_do_not_open() {
+    let mut broken = Vec::new();
+
+    // 1. `CUT` with non-zero sibling and empty high fence.
+    let mut cut_page = Twin::new(&contents(0, &[], &[]));
+    assert!(cut_page.put(b"a", b"1") && cut_page.put(b"b", b"2"));
+    let mut bytes = cut_page.0;
+    let second_slot = usize::from(u16::from_le_bytes([bytes[66], bytes[67]]));
+    bytes[second_slot..second_slot + 2].copy_from_slice(&0_u16.to_le_bytes());
+    assert!(Node::open(Page::from_bytes(&bytes).unwrap()).is_some());
+    if with(&mut bytes, |p| {
+        apply(change(CUT, &cut_body(1, PageId::new(5), b"")), p)
+    }) && Node::open(Page::from_bytes(&bytes).unwrap()).is_none()
+    {
+        broken.push("CUT left sibling != 0 with empty high fence");
+    }
+
+    // 2. `REMOVE` pushing `GARBAGE` past `END - heap`.
+    let mut rem_page = Twin::new(&contents(0, &[], &[]));
+    assert!(rem_page.put(b"a", b"12"));
+    let mut bytes = rem_page.0;
+    let heap = usize::from(Page::from_bytes(&bytes).unwrap().free());
+    let max_garbage = u16::try_from(END - heap).unwrap();
+    bytes[GARBAGE..GARBAGE + 2].copy_from_slice(&max_garbage.to_le_bytes());
+    assert!(Node::open(Page::from_bytes(&bytes).unwrap()).is_some());
+    if with(&mut bytes, |p| apply(change(REMOVE, &remove_body(0)), p))
+        && Node::open(Page::from_bytes(&bytes).unwrap()).is_none()
+    {
+        broken.push("REMOVE pushed GARBAGE above END - heap");
+    }
+
+    // 3. `INSERT` after `compact` overwriting the slot array (`free < SLOTS + 2*count`).
+    let mut ins_page = Twin::new(&contents(0, &[], &[]));
+    for n in 0..8u8 {
+        assert!(ins_page.put(&[n * 10], &[n; 2000]));
+    }
+    let mut bytes = ins_page.0;
+    bytes[GARBAGE..GARBAGE + 2].copy_from_slice(&1000_u16.to_le_bytes());
+    assert!(Node::open(Page::from_bytes(&bytes).unwrap()).is_some());
+    if with(&mut bytes, |p| {
+        apply(change(INSERT, &insert_body(8, &[99], &[7; 210])), p)
+    }) && Node::open(Page::from_bytes(&bytes).unwrap()).is_none()
+    {
+        broken.push("INSERT overwrote slot array so free < SLOTS + 2*count");
+    }
+
+    assert!(broken.is_empty(), "{broken:?}");
+}
+
+/// Adversarial (Q6): `node::apply` accepts records `tree.rs` can never produce:
+/// `REBUILD` over an existing non-root leaf, `CUT` with a high fence below the
+/// low fence, and `INSERT` exceeding `MAX_KEY` / `MAX_ENTRY`.
+#[test]
+fn apply_accepts_non_root_rebuild_inverted_cut_and_oversized_entry() {
+    let mut accepted = Vec::new();
+
+    // 1. `REBUILD` over an existing non-root leaf of the same owner.
+    let mut non_root = Twin::new(&contents(0, b"a", b"c"));
+    assert!(non_root.put(b"b", b"1"));
+    let mut replacement = contents(0, b"x", b"z");
+    replacement.entries.push(encode_entry(b"y", b"2"));
+    if non_root.apply(REBUILD, &replacement.body()) {
+        accepted.push("REBUILD over non-root leaf");
+    }
+
+    // 2. `CUT` with new high fence (`"a"`) below low fence (`"m"`).
+    let mut inverted = Twin::new(&contents(0, b"m", &[]));
+    assert!(inverted.put(b"m", b"1") && inverted.put(b"n", b"2"));
+    let mut bytes = inverted.0;
+    let second_slot = usize::from(u16::from_le_bytes([bytes[66], bytes[67]]));
+    bytes[second_slot + 4] = b'a';
+    if with(&mut bytes, |p| {
+        apply(change(CUT, &cut_body(1, PageId::new(9), b"a")), p)
+    }) {
+        let problem = Node::open(Page::from_bytes(&bytes).unwrap()).and_then(|n| n.problem());
+        assert_eq!(problem, Some("a key is outside of the fences"));
+        accepted.push("CUT with high fence below low fence");
+    }
+
+    // 3. `INSERT` with key longer than `MAX_KEY` and entry longer than `MAX_ENTRY`.
+    let mut oversized = Twin::new(&contents(0, &[], &[]));
+    if oversized.put(&vec![b'k'; MAX_KEY + 100], b"value") {
+        accepted.push("INSERT exceeding MAX_KEY and MAX_ENTRY");
+    }
+
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+/// Adversarial (Q7): a low fence that overlaps an entry, while `GARBAGE`
+/// makes the sizes add up, is found by `Node::problem`. `REMOVE` alone cannot
+/// see it, and wipes the fence, which is why `columnitectl check` and
+/// `REBUILD` run the whole check.
+#[test]
+fn problem_finds_a_fence_that_overlaps_an_entry() {
+    let mut twin = Twin::new(&contents(0, b"bbbbb", &[]));
+    assert!(twin.put(b"bbbbb", b"x"));
+    let mut bytes = twin.0;
+    let slot0 = u16::from_le_bytes([bytes[SLOTS], bytes[SLOTS + 1]]);
+    // Point `LOW` at `entry(0)`'s key (`slot0 + 4..slot0 + 9`), leaving the
+    // original 5-byte fence at `END - 5..END` as non-zero unreferenced bytes
+    // while `used (5 + 10) + GARBAGE (0) == END - heap (15)` still holds.
+    bytes[LOW..LOW + 2].copy_from_slice(&(slot0 + 4).to_le_bytes());
+    bytes[LOW + 2..LOW + 4].copy_from_slice(&5_u16.to_le_bytes());
+    let node = Node::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(node.problem(), Some("parts of the heap overlap"));
+}
+
 /// An inner node with one child, 7.
 fn inner_node() -> Twin {
     let mut inner = contents(1, &[], &[]);
