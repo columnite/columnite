@@ -2890,3 +2890,91 @@ fn forgotten_operations_and_swapped_links() {
     assert_eq!(snapshot(&dir.0), at_lock);
     drop((next, env));
 }
+
+#[test]
+fn broken_links_and_dropped_operations_in_a_directory() {
+    use std::os::unix::fs::symlink;
+
+    let before_fds = open_fds();
+    let (rt, dir) = runtime();
+    let env = rt.env();
+
+    // 1. Broken symlinks (both relative inside `data_dir` and absolute, whose
+    // targets do not exist) must still fail with `SysError::Foreign` (`ELOOP`
+    // from `RESOLVE_NO_SYMLINKS`), never `NotFound`.
+    symlink("missing-inside-wal", dir.0.join("broken_wal")).unwrap();
+    symlink("missing-inside-manifest", dir.0.join("MANIFEST.b")).unwrap();
+    symlink(dir.0.join("missing-abs-manifest"), dir.0.join("MANIFEST.a")).unwrap();
+    let e1 = env.clone();
+    rt.block_on(async move {
+        let d = e1.disk();
+        assert_eq!(d.open("MANIFEST.a").await, Err(SysError::Foreign));
+        assert_eq!(d.open("MANIFEST.b").await, Err(SysError::Foreign));
+        assert_eq!(d.list("broken_wal").await, Err(SysError::Foreign));
+        assert_eq!(d.sync_dir("broken_wal").await, Err(SysError::Foreign));
+        assert_eq!(d.create("broken_wal/1.wal").await, Err(SysError::Foreign));
+        assert_eq!(d.create_dir("broken_wal/sub").await, Err(SysError::Foreign));
+        assert_eq!(d.remove("broken_wal/1.wal").await, Err(SysError::Foreign));
+        let real = d.create("real_src").await.unwrap();
+        d.close(real).await.unwrap();
+        assert_eq!(
+            d.rename("real_src", "broken_wal/1.wal").await,
+            Err(SysError::Foreign)
+        );
+        assert_eq!(
+            d.rename("broken_wal/1.wal", "real_dst").await,
+            Err(SysError::Foreign)
+        );
+        d.remove("real_src").await.unwrap();
+        d.remove("MANIFEST.a").await.unwrap();
+        d.remove("MANIFEST.b").await.unwrap();
+        d.remove("broken_wal").await.unwrap();
+    })
+    .unwrap();
+
+    // 2. Dropping multi-request futures (`create_dir`, `remove`, `rename` inside a
+    // subdirectory) after polling once (before the final mutating SQE is submitted)
+    // must be a complete filesystem no-op and leak zero descriptors.
+    let e2 = env.clone();
+    rt.block_on(async move {
+        let d = e2.disk();
+        d.create_dir("sub").await.unwrap();
+        let f = d.create("sub/keep").await.unwrap();
+        let (n, _) = d
+            .write_at(f, 0, AlignedBuf::from_slice(&[0x5A; ALIGN]))
+            .await;
+        assert_eq!(n, Ok(ALIGN));
+        d.close(f).await.unwrap();
+    })
+    .unwrap();
+
+    let sub_path = dir.0.join("sub");
+    let before_sub = snapshot(&sub_path);
+    {
+        let d = env.disk();
+        let mut mkdir_fut = pin!(d.create_dir("sub/new_dir"));
+        assert!(poll_once(mkdir_fut.as_mut()).is_pending());
+        let mut rm_fut = pin!(d.remove("sub/keep"));
+        assert!(poll_once(rm_fut.as_mut()).is_pending());
+        let mut mv_fut = pin!(d.rename("sub/keep", "sub/moved"));
+        assert!(poll_once(mv_fut.as_mut()).is_pending());
+        // All three futures drop here while `directory_of("sub")` is in flight.
+    }
+    let e3 = env.clone();
+    rt.block_on(async move {
+        e3.sleep(Duration::from_millis(15)).await;
+    })
+    .unwrap();
+    assert_eq!(
+        snapshot(&sub_path),
+        before_sub,
+        "dropped multi-step path operation mutated the subdirectory"
+    );
+
+    drop((rt, env, dir));
+    assert_eq!(
+        open_fds(),
+        before_fds,
+        "descriptors leaked by dropped multi-step path operations"
+    );
+}
