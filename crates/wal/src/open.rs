@@ -162,8 +162,11 @@ impl Kept {
         if from > self.from {
             let gone = span(self.from, from).min(self.bytes.len());
             self.bytes.drain(..gone);
-            self.bytes.shrink_to_fit();
             self.from = from;
+        }
+        // The caller reserves memory for what is kept, not for what was.
+        if self.bytes.capacity() > self.bytes.len() {
+            self.bytes.shrink_to_fit();
         }
         self.end()..until
     }
@@ -1541,5 +1544,222 @@ mod tests {
             }
         }
         assert!(errors >= 36 && dropped == 3, "{errors} {dropped}");
+    }
+
+    /// Adversarial test (Q4, Q6): a healthy log ending in the last 4 KiB block
+    /// of the last addressable segment `k_max` opens cleanly via `Opening::start`,
+    /// which writes the open record and pads the batch to `(k_max + 1) * data_len`.
+    /// `Opening::replay()` must then return the first read's groups rather than
+    /// falsely rejecting its own open-record anchor with `WalError::Corrupt`.
+    #[test]
+    fn a_log_that_fills_the_last_segment_replays() {
+        let env = SimEnv::new(8080, SimConfig::default());
+        run(&env, |e| async move {
+            e.disk().create_dir(DIR).await.unwrap();
+            e.disk().sync_dir("").await.unwrap();
+
+            let d = SMALL.data_len();
+            let k_max = (u64::MAX / d) - 1;
+            let last_normal = (k_max + 1) * d - 32;
+            let ckpt_at = last_normal - 32; // 64 bytes before segment `k_max` ends
+
+            let mut seg_bytes = crate::segment::SegmentHeader::new(LOG, k_max)
+                .unwrap()
+                .encode();
+            seg_bytes.resize(SMALL.segment_size(), 0);
+            let mut ckpt_rec = Vec::new();
+            RecordHeader::CHECKPOINT
+                .append_to(&[0xCC; 8], &mut ckpt_rec)
+                .unwrap();
+            let ckpt_crc = crate::record::stamp(
+                crate::record::Seed::new(&LOG),
+                &mut ckpt_rec,
+                Lsn::new(ckpt_at),
+                0,
+                Lsn::new(ckpt_at),
+            );
+            let off = SMALL.locate(Lsn::new(ckpt_at)).1;
+            seg_bytes[off..off + 32].copy_from_slice(&ckpt_rec);
+
+            let seg_path = path(k_max);
+            let file = e.disk().create(&seg_path).await.unwrap();
+            let (w, _) = write_all(
+                e.disk(),
+                &|| Ok(file),
+                &failed("write", &seg_path),
+                0,
+                AlignedBuf::from_slice(&seg_bytes),
+            )
+            .await;
+            w.unwrap();
+            e.disk().fsync(file).await.unwrap();
+            e.disk().close(file).await.unwrap();
+            e.disk().sync_dir(DIR).await.unwrap();
+
+            let anchor = Anchor {
+                redo: Lsn::new(ckpt_at),
+                end: Lsn::new(last_normal),
+                crc: ckpt_crc,
+            };
+            assert!(anchor.is_possible(SMALL));
+
+            let mut first_records = Vec::new();
+            let opening =
+                Opening::start(e.clone(), config(1 << 30), anchor, anchor.redo, &mut |r| {
+                    first_records.push((r.start(), r.header().kind, r.body().to_vec()));
+                })
+                .await
+                .expect("Opening::start must accept a valid log in segment k_max");
+            assert_eq!(opening.end(), Lsn::new(last_normal));
+            assert_eq!(opening.durable(), Lsn::new((k_max + 1) * d));
+
+            let mut replay = opening
+                .replay()
+                .expect("Opening::replay falsely called a healthy opened log corrupt");
+            let mut second_records = Vec::new();
+            while let Some(groups) = replay.next().await.unwrap() {
+                for r in groups.records() {
+                    second_records.push((r.start(), r.header().kind, r.body().to_vec()));
+                }
+            }
+            drop(replay);
+            opening.close().await;
+            assert_eq!(second_records, first_records);
+
+            // The open record filled the segment: the log cannot continue.
+            let again =
+                Opening::start(e.clone(), config(1 << 30), anchor, anchor.redo, &mut |_| {}).await;
+            assert_eq!(again.err(), Some(WalError::DiskFull));
+        });
+    }
+
+    /// Adversarial test (Q6, Q10): when an incomplete group fills almost all of
+    /// segment 1 (`~1 MiB`) and turns out to be a torn tail in segment 2 while
+    /// spare segment 3 follows, `open` shrinks its `MemoryReservation` for `kept`
+    /// back down to `kept.bytes.len()` (`4 KiB`). `Kept::narrow` must release the
+    /// ~1 MiB excess heap capacity even when `from == self.from`.
+    #[test]
+    fn narrowing_releases_what_is_not_kept() {
+        let geom = Geometry::new(1 << 20).unwrap();
+        let start1 = geom.segment_start(1).unwrap();
+        let start2 = geom.segment_start(2).unwrap();
+        let mut kept = Kept {
+            geometry: geom,
+            from: Lsn::ZERO,
+            bytes: Vec::new(),
+        };
+        // Segment 1: chain continues to `start2`, so `kept` reserves & stores ~1 MiB.
+        let r1 = kept.narrow(start1, start2);
+        let more1 = span(r1.start, r1.end);
+        kept.bytes.reserve_exact(more1);
+        kept.bytes.resize(more1, 0xAB);
+        assert_eq!(kept.bytes.len() as u64, geom.data_len());
+
+        // Segment 2: incomplete group ended, so `keep_until()` drops to `start1 + 4096`
+        // while `from` stays `start1`. `open.rs:358` now reserves only `kept.bytes.len()` (4096).
+        let _ = kept.narrow(start1, Lsn::new(start1.get() + 4096));
+        assert_eq!(kept.bytes.len(), 4096);
+        assert!(
+            kept.bytes.capacity() <= 64 << 10,
+            "Kept::narrow left {} bytes of unreserved heap capacity after shrinking to 4096 bytes",
+            kept.bytes.capacity()
+        );
+    }
+
+    /// Adversarial test (Q2, Q5, Q6): deterministic kill of a writer leaving an
+    /// unsynced multi-segment batch only in the OS page cache, followed by
+    /// `Opening::start` cut off at every single I/O (`1..=max_io`) and an
+    /// immediate power loss (`env.crash()`). Every group reported by any
+    /// completed opening must survive the immediate power loss, and `replay`
+    /// must match `analysis`.
+    #[test]
+    fn a_power_failure_after_any_io_of_an_opening() {
+        let mut completed_openings = 0usize;
+        let mut unacked_promoted = 0usize;
+        for cut in 1u64.. {
+            let env = new_env(909);
+            // Write 2 durable groups, then place a 2-segment batch into the OS page cache
+            // WITHOUT fsyncing it, and kill the process (`env.kill()`).
+            let acked = run(&env, |e| async move {
+                let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+                write(&e, &mut opening, &[vec![vec![0x11; 20_000]]])
+                    .await
+                    .unwrap();
+                write(&e, &mut opening, &[vec![vec![0x22; 25_000]]])
+                    .await
+                    .unwrap();
+                // Unsynced batch across segment boundary in page cache only:
+                for g in [vec![vec![0x33; 30_000]; 2], vec![vec![0x44; 28_000]; 2]] {
+                    opening.buffer.place(group(&g));
+                }
+                let last_seg = SMALL.locate(opening.buffer.cut_end()).0;
+                for number in opening.segments.keys().max().copied().unwrap() + 1..=last_seg {
+                    let file = create_segment(e.disk(), &LOG, number).await.unwrap();
+                    opening.segments.insert(number, Some(file));
+                }
+                let mut batch = opening.buffer.cut().unwrap();
+                while let Some(piece) = batch.next_piece() {
+                    let f = open_file(&opening.segments, piece.segment).unwrap();
+                    let (w, _) = write_all(
+                        e.disk(),
+                        &|| Ok(f),
+                        &failed("write", "seg"),
+                        piece.offset,
+                        AlignedBuf::from_slice(piece.bytes),
+                    )
+                    .await;
+                    w.unwrap();
+                }
+                // Deliberately no `fsync` before process death!
+                2usize
+            });
+            env.kill();
+
+            env.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(env.sim_disk().io_count() + cut),
+                torn_ppm: 500_000,
+                ..DiskFaults::default()
+            });
+            let (finished, must_survive) = run(&env, move |e| async move {
+                let mut seen = Seen::default();
+                let mut visit = |r: &Record<'_>| seen.record(r);
+                match Opening::start(e, config(1 << 30), new_log(), new_log().redo, &mut visit)
+                    .await
+                {
+                    Ok(o) => {
+                        assert!(seen.0.len() >= acked);
+                        let n = seen.0.len();
+                        o.close().await;
+                        (true, n)
+                    }
+                    Err(WalError::Stopped { .. }) => (false, acked),
+                    Err(other) => panic!("cut {cut}: unexpected error {other}"),
+                }
+            });
+
+            // Immediate power failure right after `Opening::start` returned (or was cut off):
+            // anything still only in the OS page cache is wiped now.
+            env.sim_disk().set_faults(DiskFaults::default());
+            env.crash();
+
+            run(&env, move |e| async move {
+                let (o, after_power_loss) = start(&e, new_log(), new_log().redo).await;
+                assert!(
+                    after_power_loss.0.len() >= must_survive,
+                    "cut {cut}: opening reported {must_survive} groups, but only {} survived power loss",
+                    after_power_loss.0.len()
+                );
+                assert_eq!(second_read(&o).await, after_power_loss, "cut {cut}");
+                o.close().await;
+            });
+
+            if finished {
+                completed_openings += 1;
+                unacked_promoted += usize::from(must_survive > acked);
+                break;
+            }
+        }
+        assert_eq!(completed_openings, 1);
+        assert_eq!(unacked_promoted, 1);
     }
 }
