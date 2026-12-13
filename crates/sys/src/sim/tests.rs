@@ -2457,3 +2457,56 @@ fn the_disk_matches_a_reference_model() {
         "sectors landed during kill() were never lost by a subsequent crash()"
     );
 }
+
+#[test]
+fn a_stray_supersedes_earlier_writes_and_not_later_ones() {
+    let mut fates = std::collections::BTreeSet::new();
+    for seed in 0..60 {
+        let e = env_with(seed, DiskFaults::default());
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let a = d.create("a").await.unwrap();
+            let b = d.create("b").await.unwrap();
+            d.write_at(a, 0, sector(9)).await.0.unwrap();
+            d.write_at(b, 0, sector(1)).await.0.unwrap();
+            d.fsync(a).await.unwrap();
+            d.fsync(b).await.unwrap();
+            d.sync_dir("").await.unwrap();
+
+            // Earlier unsynced write on `b`, superseded when `a`'s stray lands.
+            d.write_at(b, 0, sector(2)).await.0.unwrap();
+            e2.sim_disk().misdirect_write("a", "b", 0);
+            // 2-sector write on `a`: sector 1 lies past `b`'s 1-sector end and is dropped.
+            let two = AlignedBuf::from_slice(&[3; 2 * ALIGN]);
+            assert_eq!(d.write_at(a, 0, two).await.0, Ok(2 * ALIGN));
+            assert_eq!(d.len(b).await, Ok(ALIGN as u64));
+
+            // Later unsynced write on `b`, completed before `fsync(a)`: must stay pending.
+            d.write_at(b, 0, sector(4)).await.0.unwrap();
+            d.fsync(a).await.unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            e.sim_disk().injected(),
+            [InjectedFault {
+                kind: FaultKind::MisdirectedWrite,
+                path: Some("a".into()),
+                sector: 0,
+                sectors: 2,
+                landed: Some(0),
+                landed_in: Some("b".into()),
+            }]
+        );
+        e.crash();
+        let e2 = e.clone();
+        let b0 = e
+            .block_on(async move {
+                let b = e2.disk().open("b").await.unwrap();
+                read_sector(e2.disk(), b, 0).await.1[0]
+            })
+            .unwrap();
+        fates.insert(b0);
+    }
+    assert_eq!(fates.into_iter().collect::<Vec<_>>(), [3, 4]);
+}
