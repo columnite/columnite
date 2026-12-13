@@ -525,7 +525,8 @@ fn cut(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     body.end()?;
     let node = Node::open(page.as_page())?;
     let first = node.entry(count)?.key;
-    if count == 0 || node.page.compare(first, high) != Ordering::Equal {
+    // The right half lives on in a new sibling.
+    if count == 0 || sibling == 0 || node.page.compare(first, high) != Ordering::Equal {
         return None;
     }
     relay(page, count, sibling, Some(high))

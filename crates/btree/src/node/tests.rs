@@ -213,6 +213,9 @@ fn fences_and_floor() {
     for (count, high) in [(0, b"d"), (1, b"g"), (3, b"l")] {
         assert!(!twin.apply(CUT, &cut_body(count, PageId::new(1), high)));
     }
+    // A node that is cut has a new sibling.
+    assert!(!twin.apply(CUT, &cut_body(1, PageId::new(0), b"f")));
+    assert!(twin.apply(CUT, &cut_body(1, PageId::new(1), b"f")));
 }
 
 /// Where a node is cut: in the middle by size, or before the last entry when
