@@ -17,9 +17,10 @@
 //!    current lengths (extended by data written since the sync);
 //! 4. a file whose creation was followed by a successful `sync_dir` exists.
 //!
-//! After an fsync *error* a file is "tainted": later successful fsyncs no
-//! longer prove anything (Linux errseq semantics), so its allowed version
-//! sets only grow.
+//! After an fsync *error* each sector written since may or may not have
+//! reached the disk, so its durable set grows by those versions; the length
+//! keeps its lower bound. A later successful fsync covers only what was
+//! written after the error (Linux errseq semantics).
 
 #![allow(clippy::many_single_char_names)]
 
@@ -79,9 +80,8 @@ impl Params {
 struct Model {
     created: bool,
     name_synced: bool,
-    tainted: bool,
-    /// Sector -> version covered by the last successful fsync.
-    synced: BTreeMap<u64, u64>,
+    /// Sector -> versions it may hold durably; a missing sector holds zeros.
+    synced: BTreeMap<u64, BTreeSet<u64>>,
     synced_len: u64,
     /// Sector -> versions written since (completed or possibly in flight).
     written: BTreeMap<u64, BTreeSet<u64>>,
@@ -128,7 +128,7 @@ async fn file_task(
             }
             match d.fsync(f).await {
                 Ok(()) => commit_sync(&mut model.borrow_mut()),
-                Err(SysError::Io) => model.borrow_mut().tainted = true,
+                Err(SysError::Io) => fail_sync(&mut model.borrow_mut()),
                 Err(e) => return Err(e),
             }
         } else {
@@ -140,19 +140,26 @@ async fn file_task(
 }
 
 fn commit_sync(m: &mut Model) {
-    if m.tainted {
-        return;
-    }
     let written = std::mem::take(&mut m.written);
     for (s, versions) in written {
         // Writes are sequential per file, so the newest completed one wins:
         // the largest op index, which is encoded in the version.
         if let Some(&v) = versions.iter().max() {
-            m.synced.insert(s, v);
+            m.synced.insert(s, BTreeSet::from([v]));
         }
     }
     m.synced_len = m.cur_len;
     m.max_end = m.cur_len;
+}
+
+/// A failed fsync: every sector written since may hold any of its versions
+/// or its durable content, and the length keeps its lower bound.
+fn fail_sync(m: &mut Model) {
+    let written = std::mem::take(&mut m.written);
+    for (s, versions) in written {
+        let durable = m.synced.entry(s).or_insert_with(|| BTreeSet::from([0]));
+        durable.extend(versions);
+    }
 }
 
 /// Runs the scenario for one seed.
@@ -258,7 +265,7 @@ async fn check(env: &SimEnv, models: &[Model], p: &Params, db_durable: bool) -> 
         let len = d.len(f).await.map_err(|e| e.to_string())?;
         let lo = m.synced_len.min(m.cur_len);
         let hi = m.synced_len.max(m.cur_len).max(m.max_end);
-        if !m.tainted && !(lo..=hi).contains(&len) {
+        if !(lo..=hi).contains(&len) {
             return Err(format!("{name}: length {len} outside [{lo}, {hi}]"));
         }
         for s in 0..p.sectors {
@@ -269,10 +276,9 @@ async fn check(env: &SimEnv, models: &[Model], p: &Params, db_durable: bool) -> 
             let (r, buf) = d.read_at(f, off, AlignedBuf::zeroed(SECTOR)).await;
             let n = r.map_err(|e| e.to_string())?;
             let mut allowed: BTreeSet<u64> = m.written.get(&s).cloned().unwrap_or_default();
-            allowed.insert(m.synced.get(&s).copied().unwrap_or(0));
-            if m.tainted {
-                // Errseq: anything ever written to the sector is possible.
-                allowed.insert(0);
+            match m.synced.get(&s) {
+                Some(durable) => allowed.extend(durable),
+                None => _ = allowed.insert(0),
             }
             for (u, unit) in buf[..n].chunks(UNIT).enumerate() {
                 let (words, _) = unit.as_chunks::<8>();
@@ -335,13 +341,71 @@ mod tests {
     }
 
     #[test]
-    fn tainted_models_do_not_commit() {
-        let mut m = Model {
-            tainted: true,
-            ..Model::default()
-        };
+    fn a_failed_fsync_widens_only_what_was_written() {
+        let mut m = Model::default();
         m.written.entry(0).or_default().insert(5);
         commit_sync(&mut m);
-        assert!(m.synced.is_empty());
+        m.written.entry(1).or_default().insert(6);
+        fail_sync(&mut m);
+        assert_eq!(m.synced[&0], BTreeSet::from([5]));
+        assert_eq!(m.synced[&1], BTreeSet::from([0, 6]));
+        // A rewrite synced after the error is the only version left.
+        m.written.entry(1).or_default().insert(7);
+        commit_sync(&mut m);
+        assert_eq!(m.synced[&1], BTreeSet::from([7]));
     }
+
+    /// After a failed fsync the checker still refuses what D5 forbids: a
+    /// length outside the bounds, a synced sector that reads as zeros, and a
+    /// version that a later successful fsync replaced.
+    #[test]
+    fn a_failed_fsync_still_bounds_what_is_allowed() {
+        let p = Params {
+            files: 1,
+            sectors: 4,
+            ..Params::new(7)
+        };
+        let (v1, v2, v3) = (0x1111_0001_u64, 0x2222_0001_u64, 0x3333_0001_u64);
+        let model = || {
+            let mut m = Model {
+                created: true,
+                name_synced: true,
+                cur_len: 2 * SECTOR_U64,
+                ..Model::default()
+            };
+            m.written.entry(0).or_default().insert(v1);
+            commit_sync(&mut m);
+            m.written.entry(1).or_default().insert(v2);
+            m.cur_len = 2 * SECTOR_U64;
+            m.max_end = 2 * SECTOR_U64;
+            fail_sync(&mut m);
+            m
+        };
+        let outcome = |seed, sectors: Vec<u64>, len: u64, m: Model| {
+            let env = SimEnv::new(seed, SimConfig::default());
+            let (e, p) = (env.clone(), p.clone());
+            env.block_on(async move {
+                let d = e.disk();
+                d.create_dir("db").await.unwrap();
+                let f = d.create("db/f0").await.unwrap();
+                for (s, v) in sectors.into_iter().enumerate() {
+                    let at = s as u64 * SECTOR_U64;
+                    let buf = if v == 0 { AlignedBuf::zeroed(SECTOR) } else { stamp(v) };
+                    d.write_at(f, at, buf).await.0.unwrap();
+                }
+                d.set_len(f, len).await.unwrap();
+                check(&e, &[m], &p, true).await
+            })
+            .unwrap()
+        };
+        assert_eq!(outcome(1, vec![v1, v2], 2 * SECTOR_U64, model()), Ok(()));
+        assert_eq!(outcome(2, vec![v1, 0], 2 * SECTOR_U64, model()), Ok(()));
+        assert!(outcome(3, vec![v1, v2], 10 * SECTOR_U64, model()).is_err());
+        assert!(outcome(4, vec![0, v2], 2 * SECTOR_U64, model()).is_err());
+        let mut m = model();
+        m.written.entry(1).or_default().insert(v3);
+        commit_sync(&mut m);
+        assert!(outcome(5, vec![v1, v2], 2 * SECTOR_U64, m).is_err());
+    }
+
 }
