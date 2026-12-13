@@ -88,7 +88,7 @@ impl Schema {
     }
 
     /// The key of a row in an index, without the row ID.
-    fn key(&self, index: usize, row: &[Datum<'_>]) -> Result<Vec<u8>, TableError> {
+    pub(crate) fn key(&self, index: usize, row: &[Datum<'_>]) -> Result<Vec<u8>, TableError> {
         let index = &self.indexes[index];
         let column = |&(column, descending): &(usize, bool)| KeyColumn {
             data_type: self.columns[column].data_type,
@@ -885,7 +885,13 @@ impl<E: Env + Clone + 'static> Table<E> {
                 }
                 places.push(match (&edit.new, *new) {
                     (Some(key), Some(at)) => {
-                        Some((at, tree.place(w.page(at), key, entry_space(key.len(), 0))?))
+                        let place = tree.place(w.page(at), key, entry_space(key.len(), 0))?;
+                        // Keys hold the row ID, and a new one differs from the
+                        // old: an entry that is there already is damage.
+                        if place.found() {
+                            return Err(TableError::Damaged(w.page(at).page_id()));
+                        }
+                        Some((at, place))
                     }
                     _ => None,
                 });
