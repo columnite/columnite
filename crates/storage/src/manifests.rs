@@ -261,9 +261,9 @@ impl SqlError for ManifestError {
                 if FILES.contains(file) =>
             {
                 Some(
-                    "check the device and the system log; if this file keeps failing and \
-                     `columnitectl dump-manifest` shows that the other copy is valid, move this \
-                     one out of the data directory and start again",
+                    "check the device and the system log; if this file keeps failing, the \
+                     other copy is valid in `columnitectl dump-manifest` and the WAL segment it \
+                     names exists, move this one out of the data directory and start again",
                 )
             }
             Self::Io { .. } | Self::NotWritten(_) | Self::Stopped => {
