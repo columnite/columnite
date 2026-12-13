@@ -101,6 +101,8 @@ impl SqlState {
     pub const OUT_OF_MEMORY: Self = Self::new(b"53200");
     /// Program limit exceeded (an operation is too large).
     pub const PROGRAM_LIMIT_EXCEEDED: Self = Self::new(b"54000");
+    /// Object not in prerequisite state (there is no database to open).
+    pub const OBJECT_NOT_IN_PREREQUISITE_STATE: Self = Self::new(b"55000");
     /// Lock not available (lock timeout).
     pub const LOCK_NOT_AVAILABLE: Self = Self::new(b"55P03");
     /// Query canceled.
@@ -201,6 +203,7 @@ mod tests {
             SqlState::DISK_FULL,
             SqlState::OUT_OF_MEMORY,
             SqlState::PROGRAM_LIMIT_EXCEEDED,
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             SqlState::LOCK_NOT_AVAILABLE,
             SqlState::QUERY_CANCELED,
             SqlState::ADMIN_SHUTDOWN,

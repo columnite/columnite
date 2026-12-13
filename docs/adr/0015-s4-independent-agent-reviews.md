@@ -1,6 +1,6 @@
 # ADR 0015: Rule S4 is met by two independent reviews, which may be AI reviews
 
-- **Status:** Accepted
+- **Status:** Accepted; *when* the reviews take place is changed by [ADR 0021](0021-reviews-per-milestone.md)
 - **Date:** 2026-12-11
 - **Source:** maintainer decision. Columnite has one maintainer, so it cannot find two human
   reviewers for every agent-written change to `unsafe` code, persistent formats or transaction
