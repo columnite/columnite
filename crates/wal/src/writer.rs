@@ -65,8 +65,9 @@ struct State {
     removal: Vec<Waker>,
     /// Waiters for [`State::space_short`].
     space: Vec<Waker>,
-    /// The waiter of [`Wal::watch`], and the position it waits for.
-    watch: (Lsn, Option<Waker>),
+    /// The waiters of [`Wal::watch`], each with the position it waits for;
+    /// one per task.
+    watch: Vec<(Lsn, Waker)>,
     /// Waiters for a [`Wal::close`] under way.
     closers: Vec<Waker>,
     /// To be woken when the borrow ends.
@@ -104,7 +105,8 @@ impl State {
 
     fn space_short(&self) -> bool {
         let cut_end = self.buffer.cut_end();
-        self.credit.space_short(cut_end, self.oldest())
+        self.credit
+            .space_short(cut_end, self.oldest(), self.ready())
     }
 
     /// Decides requests and finds out who can go on. To be called after
@@ -119,10 +121,11 @@ impl State {
                 undurable: self.buffer.undurable(),
             };
             let memory = &mut self.memory;
-            let io = io_memory(self.geometry);
+            // The I/O buffer and the two record buffers, reserved at open.
+            let fixed = io_memory(self.geometry) + 2 * self.buffer.fixed();
             let mut reserve = |bytes: u64| {
                 let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-                let needed = bytes.saturating_add(io);
+                let needed = bytes.saturating_add(fixed);
                 memory.try_grow(needed.saturating_sub(memory.size()))
             };
             self.wake.extend(self.credit.settle(space, &mut reserve));
@@ -148,11 +151,16 @@ impl State {
         }
         if ending || self.space_short() {
             self.wake.append(&mut self.space);
-            self.wake.extend(self.watch.1.take());
+            self.wake.extend(self.watch.drain(..).map(|(_, w)| w));
         }
-        if self.buffer.position() >= self.watch.0 {
-            self.wake.extend(self.watch.1.take());
-        }
+        let (position, wake) = (self.buffer.position(), &mut self.wake);
+        self.watch.retain(|(at, waker)| {
+            let reached = position >= *at;
+            if reached {
+                wake.push(waker.clone());
+            }
+            !reached
+        });
     }
 
     /// Keeps the first error; the log does nothing more.
@@ -237,7 +245,7 @@ impl<E: Env> Wal<E> {
     pub fn begin(&self, credit: WalCredit<E>) -> Result<WalGroup<E>, WalError> {
         self.with(|state| state.check())?;
         Ok(WalGroup {
-            group: Group::new(credit.max_bytes),
+            group: Group::sized(credit.max_bytes),
             credit,
         })
     }
@@ -363,8 +371,8 @@ impl<E: Env> Wal<E> {
     }
 
     /// Waits until the log is short of space, as [`Wal::space_short`], or
-    /// its insert position has reached `at`. For one waiter: a second call
-    /// takes the place of the first, which then waits for ever.
+    /// its insert position has reached `at`. Several tasks may wait at once
+    /// (review 3B).
     ///
     /// # Errors
     /// [`WalError::Stopped`] or [`WalError::Closed`].
@@ -377,7 +385,11 @@ impl<E: Env> Wal<E> {
                 if let Some(error) = state.refusal() {
                     return Poll::Ready(Err(error));
                 }
-                state.watch = (at, Some(cx.waker().clone()));
+                let waker = cx.waker();
+                match state.watch.iter_mut().find(|(_, w)| w.will_wake(waker)) {
+                    Some(entry) => *entry = (at, waker.clone()),
+                    None => state.watch.push((at, waker.clone())),
+                }
                 Poll::Pending
             })
         })
@@ -592,7 +604,7 @@ impl<E: Env + Clone + 'static> Wal<E> {
                 segment_task: None,
                 removal: Vec::new(),
                 space: Vec::new(),
-                watch: (Lsn::new(u64::MAX), None),
+                watch: Vec::new(),
                 closers: Vec::new(),
                 wake: Vec::new(),
             }),
@@ -723,7 +735,11 @@ pub struct WalCredit<E: Env> {
 impl<E: Env> WalCredit<E> {
     /// Gives a group its place in the log; the space is returned after that.
     fn place(self, group: Group) -> GroupEnds {
-        GroupEnds(self.wal.with(|state| state.buffer.place(group)))
+        GroupEnds(self.wal.with(|state| {
+            let ends = state.buffer.place(group);
+            state.buffer.check_fixed();
+            ends
+        }))
     }
 }
 
@@ -1408,6 +1424,7 @@ mod tests {
         fail_next_close: Rc<std::cell::Cell<bool>>,
         fail_sync_if_empty: Rc<std::cell::Cell<bool>>,
         fail_sync: Rc<std::cell::Cell<bool>>,
+        tmp_creates: Rc<std::cell::Cell<u32>>,
         stopped: Rc<RefCell<Option<Probe>>>,
         late: Rc<RefCell<Vec<&'static str>>>,
     }
@@ -1432,6 +1449,7 @@ mod tests {
                     fail_next_close: Rc::default(),
                     fail_sync_if_empty: Rc::default(),
                     fail_sync: Rc::default(),
+                    tmp_creates: Rc::default(),
                     stopped: Rc::default(),
                     late: Rc::default(),
                 },
@@ -1475,6 +1493,12 @@ mod tests {
             self.sim.disk().create_dir(path).await
         }
         async fn create(&self, path: &str) -> columnite_sys::Result<FileId> {
+            if std::path::Path::new(path)
+                .extension()
+                .is_some_and(|e| e == "tmp")
+            {
+                self.tmp_creates.set(self.tmp_creates.get() + 1);
+            }
             self.sim.disk().create(path).await
         }
         async fn open(&self, path: &str) -> columnite_sys::Result<FileId> {
@@ -2021,5 +2045,149 @@ mod tests {
             unfinished += usize::from(lost);
         }
         assert!((20..150).contains(&unfinished), "{unfinished}");
+    }
+
+    /// Review Lens B adversarial test (Q7, Blocking Finding 1):
+    /// When only one segment exists on disk (`oldest == ready == 1`) and an
+    /// opening's open record fills its last 4 KiB block (`cut_end == segment_start(2)`),
+    /// no segment can ever be removed ("The last existing segment always stays",
+    /// and P1-A17: "If the log has nothing to free, because something else filled
+    /// the disk, no checkpoint is taken for space and the reserve is kept").
+    /// `wal.is_space_short()` must therefore be `false`, and an idle checkpointer
+    /// loop must not trigger endless `create_segment` attempts on the full disk.
+    #[test]
+    fn a_full_disk_with_nothing_to_free_asks_for_no_checkpoint() {
+        let fenv = FaultEnv::new(9301);
+        let sim = fenv.sim.clone();
+        sim.block_on(async move {
+            let wal = open_new(&fenv.sim).await;
+            for id in 0..29u64 {
+                let end = append(&wal, id, 4096 - 24).await.unwrap();
+                wal.wait_durable(end).await.unwrap();
+            }
+            wal.close().await.unwrap();
+
+            let spares: Vec<u64> = fenv
+                .disk()
+                .list(DIR)
+                .await
+                .unwrap()
+                .iter()
+                .filter_map(|n| crate::segment::parse_file_name(n))
+                .filter(|&n| n > 1)
+                .collect();
+            crate::files::remove_segments(fenv.disk(), &spares)
+                .await
+                .unwrap();
+            fenv.sim.sim_disk().set_faults(DiskFaults {
+                capacity: Some(SMALL.segment_size() as u64),
+                ..DiskFaults::default()
+            });
+            fenv.disk.tmp_creates.set(0);
+
+            // Reopen: the open record fills the last 4 KiB block of segment 1,
+            // leaving `durable() == cut_end == segment_start(2)` with only segment 1 on disk.
+            let opening = Opening::start(
+                fenv.clone(),
+                config(1 << 30),
+                new_log(),
+                new_log().redo,
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+            let wal = opening.into_wal();
+            // Let `manage_segments` finish its initial startup creation attempt.
+            fenv.sleep(Duration::from_millis(20)).await;
+            let after_startup = fenv.disk.tmp_creates.get();
+            assert_eq!(after_startup, 1);
+            assert_eq!(wal.with(|s| (s.oldest(), s.ready())), (1, 1));
+
+            // Simulate 4 cycles of an idle checkpointer driven by `is_space_short()`.
+            for _ in 0..4 {
+                if wal.is_space_short() {
+                    if wal.checkpoint(Vec::new).await.is_ok() {
+                        let _ = wal.remove_below(Lsn::MAX).await;
+                    }
+                    fenv.sleep(Duration::from_secs(1)).await;
+                }
+            }
+            let total_attempts = fenv.disk.tmp_creates.get();
+            let short = wal.is_space_short();
+            wal.close().await.unwrap();
+
+            assert!(
+                !short && total_attempts == after_startup,
+                "single-segment full log falsely reported is_space_short()={short} and repeated create_segment {total_attempts} times (startup={after_startup})"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Review Lens B adversarial test (Q10, Non-blocking Finding 3):
+    /// After a batch completes, `LogBuffer::complete` retains `batch.bytes` in
+    /// `LogBuffer::spare` while `undurable` drops to 0. `Credit::grant` only
+    /// reserves `undurable + 2 * outstanding`, forgetting `spare`, so live
+    /// record-buffer allocations (`spare` + `buffer.bytes` + `WalGroup`) exceed
+    /// the bytes reserved in `MemoryBudget` beyond `io_memory`.
+    #[test]
+    fn the_record_buffers_are_reserved() {
+        let env = new_env(9302);
+        run(&env, |e| async move {
+            let cfg = config(1 << 30);
+            let budget = cfg.budget.clone();
+            let opening = Opening::start(e.clone(), cfg, new_log(), new_log().redo, &mut |_| {})
+                .await
+                .unwrap();
+            let wal = opening.into_wal();
+            e.sleep(Duration::from_millis(50)).await;
+
+            // Batch 1 (48,000 B across two 24,000 B records): flushes and moves its
+            // ~53 KiB buffer into `buffer.spare`.
+            let rec_body = 24_000 - 24;
+            let grp_bytes = 2 * HEADER.record_len(rec_body).unwrap();
+            let c1 = wal.credit(grp_bytes).await.unwrap();
+            let mut g1 = wal.begin(c1).unwrap();
+            g1.append(&HEADER, &vec![0x11; rec_body]).unwrap();
+            g1.append(&HEADER, &vec![0x11; rec_body]).unwrap();
+            let end1 = g1.finish().last();
+            wal.wait_durable(end1).await.unwrap();
+
+            // Group 2A (48,000 B): obtain credit and place synchronously without yielding
+            // to the flusher yet, so `buffer.bytes` holds 48,000 B alongside `buffer.spare`.
+            let c2a = wal.credit(grp_bytes).await.unwrap();
+            let mut g2a = wal.begin(c2a).unwrap();
+            g2a.append(&HEADER, &vec![0xAA; rec_body]).unwrap();
+            g2a.append(&HEADER, &vec![0xAA; rec_body]).unwrap();
+            let _ = g2a.finish();
+
+            // Group 2B (12,000 B): fits under `LIMIT` (49,152 + 16,112 <= 65,536), so
+            // `credit` resolves on first poll without yielding to `flusher`.
+            let b2 = 12_000 - 24;
+            let mut fut_2b = Box::pin(wal.credit(HEADER.record_len(b2).unwrap()));
+            let Poll::Ready(Ok(c2b)) = poll_once(&mut fut_2b) else {
+                panic!("expected immediate grant within buffer limit");
+            };
+            let mut g2b = wal.begin(c2b).unwrap();
+            g2b.append(&HEADER, &vec![0xBB; b2]).unwrap();
+
+            let (spare_cap, buf_cap) = wal.with(|s| {
+                (
+                    s.buffer.spare_capacity_for_test(),
+                    s.buffer.bytes_capacity_for_test(),
+                )
+            });
+            let group_cap = g2b.group.bytes_capacity_for_test();
+            let live_record_bytes = spare_cap + buf_cap + group_cap;
+            let reserved_record_bytes = budget.used().saturating_sub(io_memory(SMALL));
+
+            drop(g2b);
+            wal.close().await.unwrap();
+
+            assert!(
+                live_record_bytes <= reserved_record_bytes,
+                "live WAL record buffers ({live_record_bytes} B = spare {spare_cap} + buffer {buf_cap} + group {group_cap}) exceed MemoryBudget reservation ({reserved_record_bytes} B)"
+            );
+        });
     }
 }

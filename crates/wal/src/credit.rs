@@ -12,7 +12,7 @@ use std::task::{Poll, Waker};
 use columnite_base::id::Lsn;
 use columnite_base::memory::OutOfBudget;
 
-use crate::buffer::MAX_PADDING;
+use crate::buffer::{BLOCK, MAX_PADDING};
 use crate::error::WalError;
 use crate::record::{MAX_CHECKPOINT, MAX_RECORD, RECORD_HEADER};
 use crate::segment::Geometry;
@@ -42,6 +42,22 @@ pub(crate) fn check_limit(limit: u64) {
 /// its group may add padding.
 const fn charge(bytes: usize) -> u64 {
     (bytes as u64).saturating_add(MAX_PADDING as u64)
+}
+
+/// Capacity of each of the two record buffers of a log whose buffer limit
+/// is `limit`: the most one batch can hold (review 3B). Ordinary requests
+/// keep what is not durable within `limit`, and one checkpoint may go past
+/// it. Neither counts the first batch's prefix, shorter than a block, nor
+/// what a segment's end adds to a batch that crosses it: a filler shorter
+/// than the largest record, and at most 24 bytes skipped.
+///
+/// # Complexity
+/// O(1).
+pub(crate) fn batch_capacity(geometry: Geometry, limit: u64) -> usize {
+    let base = limit + charge(CHECKPOINT_BYTES) + BLOCK as u64;
+    let crossings = base.div_ceil(usable(geometry)) + 1;
+    let bytes = base + crossings * (MAX_RECORD as u64 + 32);
+    usize::try_from(bytes.next_multiple_of(BLOCK as u64)).unwrap_or(usize::MAX)
 }
 
 /// Bytes of one segment that records can surely use: the filler at its end
@@ -194,7 +210,12 @@ impl Credit {
     ) -> Vec<Waker> {
         let mut wake = Vec::new();
         if let Some(c) = &self.checkpoint {
-            let fits = space.headroom >= self.outstanding + c.charge;
+            // A checkpoint may go past the limit of the buffer, by itself
+            // at most: what is still placed of an earlier one counts
+            // (review 3B).
+            let room = self.limit + charge(CHECKPOINT_BYTES);
+            let fits = space.headroom >= self.outstanding + c.charge
+                && space.undurable + self.outstanding + c.charge <= room;
             // Charges that are placed may still make room for it; a disk
             // that stays full will not.
             let hopeless = self.full && space.headroom < c.charge;
@@ -204,7 +225,7 @@ impl Credit {
                 && let Some(c) = self.checkpoint.take()
             {
                 let outcome = if fits {
-                    self.grant(c.charge, space, reserve)
+                    self.grant(c.charge, reserve)
                 } else {
                     Err(WalError::DiskFull)
                 };
@@ -227,7 +248,7 @@ impl Credit {
                 break;
             };
             let outcome = if fits {
-                self.grant(head.charge, space, reserve)
+                self.grant(head.charge, reserve)
             } else {
                 Err(WalError::DiskFull)
             };
@@ -239,11 +260,12 @@ impl Credit {
     fn grant(
         &mut self,
         charge: u64,
-        space: Space,
         reserve: &mut dyn FnMut(u64) -> Result<(), OutOfBudget>,
     ) -> Result<u64, WalError> {
         let outstanding = self.outstanding + charge;
-        reserve(space.undurable + 2 * outstanding).map_err(WalError::OutOfMemory)?;
+        // The groups being built; their places in the log buffer were
+        // reserved when the log opened (`batch_capacity`).
+        reserve(outstanding).map_err(WalError::OutOfMemory)?;
         self.outstanding = outstanding;
         Ok(charge)
     }
@@ -343,9 +365,14 @@ impl Credit {
     }
 
     /// `true` if a checkpoint should be taken to free space: the disk is
-    /// full, and there is a segment wholly below the current one.
-    pub(crate) fn space_short(&self, cut_end: Lsn, oldest: u64) -> bool {
-        self.full && oldest < self.geometry.locate(cut_end).0
+    /// full, a segment that a removal may take lies wholly below the current
+    /// one (the last segment that exists always stays), and the checkpoint
+    /// fits. Otherwise a checkpoint frees nothing, and asking for one again
+    /// and again would only retry the creation of a segment (review 3B).
+    pub(crate) fn space_short(&self, cut_end: Lsn, oldest: u64, ready: u64) -> bool {
+        self.full
+            && oldest < self.geometry.locate(cut_end).0.min(ready)
+            && headroom(self.geometry, cut_end, ready) >= charge(CHECKPOINT_BYTES)
     }
 }
 
@@ -445,7 +472,7 @@ mod tests {
         let end = TestLog::start();
         let t = c.request(100).unwrap();
         assert_eq!(settle(&mut c, SHORT), 0);
-        assert!(c.wants_segment(end, 1) && !c.space_short(end, 1));
+        assert!(c.wants_segment(end, 1) && !c.space_short(end, 1, 1));
         c.creation_failed();
         assert!(!c.wants_segment(end, 1), "no attempt without a reason");
         settle(&mut c, SHORT);
@@ -461,11 +488,13 @@ mod tests {
         assert!(poll(&mut c, t).is_pending());
         c.creation_failed();
         // Nothing to free in the first segment, but from the second one on.
-        assert!(!c.space_short(end, 1));
+        assert!(!c.space_short(end, 1, 1));
         let later = SMALL.segment_start(2).unwrap();
-        assert!(c.space_short(later, 1) && !c.space_short(later, 2));
+        assert!(c.space_short(later, 1, 2) && !c.space_short(later, 2, 2));
+        // The last segment that exists stays: nothing to free (review 3B).
+        assert!(!c.space_short(later, 1, 1));
         c.space_freed();
-        assert!(c.wants_segment(end, 1) && !c.space_short(later, 1));
+        assert!(c.wants_segment(end, 1) && !c.space_short(later, 1, 2));
     }
 
     #[test]
@@ -598,7 +627,8 @@ mod tests {
                 Ok(())
             }
         });
-        assert_eq!(asked, [7 + 2 * charge(20_000), 7 + 2 * charge(100)]);
+        // Only the groups: their places in the buffer were reserved at open.
+        assert_eq!(asked, [charge(20_000), charge(100)]);
         assert_eq!(
             poll(&mut c, a),
             Poll::Ready(Err(WalError::OutOfMemory(error)))
@@ -780,7 +810,7 @@ mod tests {
                 m.request(size);
                 m.drain();
             }
-            assert!(m.credit.space_short(m.buffer.cut_end(), m.oldest));
+            assert!(m.credit.space_short(m.buffer.cut_end(), m.oldest, m.ready));
             for _ in 0..2 {
                 m.checkpoint();
                 m.drain();
@@ -1431,7 +1461,7 @@ mod tests {
             },
         );
         assert_eq!(poll(&mut c, t_ref), FULL);
-        assert!(c.space_short(buf.cut_end(), 1));
+        assert!(c.space_short(buf.cut_end(), 1, ready));
 
         // 25 one-block openings occur, followed by the 2 checkpoints needed to
         // advance both manifest copies from Segment 1 (`r_periodic`) to Segment 2.
@@ -1623,7 +1653,7 @@ mod tests {
                     m.drain();
                 }
                 let nothing_to_free = room == 0 && kib < 168;
-                assert!(!m.credit.space_short(m.buffer.cut_end(), 1) || !nothing_to_free);
+                assert!(!m.credit.space_short(m.buffer.cut_end(), 1, m.ready) || !nothing_to_free);
                 if opened < want || (m.refused > 0) != nothing_to_free {
                     bad.push((kib, room, opened, m.refused));
                 }

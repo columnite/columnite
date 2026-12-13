@@ -17,7 +17,7 @@ use columnite_sys::io::write_all;
 use columnite_sys::{Disk, Env, FileId, SysError};
 
 use crate::buffer::{BLOCK, Batch, Group, LogBuffer, PIECE};
-use crate::credit::check_limit;
+use crate::credit::{batch_capacity, check_limit};
 use crate::error::WalError;
 use crate::files::{
     clean, create_segment, creation_memory, failed, open_segment, path, read_segment,
@@ -386,8 +386,13 @@ async fn open<E: Env>(
     if let Entry::Vacant(missing) = segments.entry(current) {
         missing.insert(Some(create_segment(disk, log, current).await?));
     }
-    let buffer = write_open_record(env, log, end, &kept, segments, &mut io).await?;
-    memory.shrink(memory.size() - io_memory(geometry));
+    // The log keeps the I/O buffer and its two record buffers (review 3B).
+    let capacity = batch_capacity(geometry, config.buffer_limit);
+    let needed = io_memory(geometry) + 2 * capacity;
+    let more = memory.size().max(needed);
+    memory.try_resize(more).map_err(WalError::OutOfMemory)?;
+    let buffer = write_open_record(env, log, end, &kept, segments, &mut io, capacity).await?;
+    memory.try_resize(needed).map_err(WalError::OutOfMemory)?;
     Ok((end.end, buffer, memory))
 }
 
@@ -433,6 +438,7 @@ async fn write_open_record<E: Env>(
     kept: &Kept,
     segments: &Segments,
     io: &mut AlignedBuf,
+    capacity: usize,
 ) -> Result<LogBuffer, WalError> {
     let block = block_start(log.geometry, end.end);
     let prefix = if block == end.end {
@@ -441,6 +447,7 @@ async fn write_open_record<E: Env>(
         kept.slice(block, end.end)
     };
     let mut buffer = LogBuffer::new(log, end.end, end.prev_crc, prefix);
+    buffer.fix_capacity(capacity);
     buffer.place(Group::open(env.next_u64()));
     if let Some(mut batch) = buffer.cut() {
         let file = |number| open_file(segments, number);
@@ -1270,7 +1277,9 @@ mod tests {
             let (opening, _) = start(&e, new_log(), new_log().redo).await;
             // `Opening` holds `io_memory`; `Replay` needs `fixed` (`segment_size + PIECE`)
             // plus at most one copy of the 250 KB group (`265 KB` headroom).
-            let allow = io_memory(SMALL) + (SMALL.segment_size() + PIECE) + 265_000;
+            // The two record buffers are reserved from the opening on.
+            let buffers = 2 * batch_capacity(SMALL, opening.config.buffer_limit);
+            let allow = io_memory(SMALL) + buffers + (SMALL.segment_size() + PIECE) + 265_000;
             opening.config.budget.set_limit(Limit::Bytes(allow));
 
             let mut replay = opening.replay().unwrap();
@@ -1761,5 +1770,221 @@ mod tests {
         }
         assert_eq!(completed_openings, 1);
         assert_eq!(unacked_promoted, 1);
+    }
+
+    /// Review Lens B adversarial & measurement test (Q10, P1-A25):
+    /// On Linux over `UringRuntime` (`O_DIRECT`), opens a 64 MiB segment holding
+    /// only one 64-byte group and checks `/proc/self/status` (`VmRSS`, `VmHWM`,
+    /// `RssAnon`) so that losing P1-A25's sparse-read saving (e.g. falling back
+    /// to `read_all` or writing the untouched zero pages) fails the test; also
+    /// measures 1 MiB segments after freeing a 4 MiB buffer (which raises glibc's
+    /// dynamic `mmap` threshold past 1 MiB).
+    #[test]
+    #[allow(clippy::disallowed_methods, clippy::too_many_lines)] // measures on Linux
+    fn an_empty_segment_stays_out_of_resident_memory() {
+        #[cfg(target_os = "linux")]
+        {
+            use columnite_sys::uring::UringRuntime;
+            use std::path::PathBuf;
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            fn proc_kib(field: &str) -> usize {
+                let status = std::fs::read_to_string("/proc/self/status").unwrap();
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(field))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0)
+            }
+
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            let base = std::env::var_os("COLUMNITE_TEST_DIR")
+                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let dir_64 = base.join(format!(
+                "columnite-p1a25-64m-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let dir_1 = base.join(format!(
+                "columnite-p1a25-1m-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir_64).unwrap();
+            std::fs::create_dir_all(&dir_1).unwrap();
+
+            // 1. 64 MiB segment (`Geometry::DEFAULT`) with one short 64-byte group.
+            let log_64 = LogId {
+                geometry: Geometry::DEFAULT,
+                ..LOG
+            };
+            let start_64 = Geometry::DEFAULT.segment_start(1).unwrap();
+            let anchor_64 = Anchor::new_log(start_64);
+            let rt = UringRuntime::new(&dir_64).unwrap();
+            let env = rt.env();
+            rt.block_on({
+                let env = env.clone();
+                async move {
+                    env.disk().create_dir(DIR).await.unwrap();
+                    env.disk().sync_dir("").await.unwrap();
+                    create(&env, &log_64, &MemoryBudget::root("wal", Limit::Unlimited))
+                        .await
+                        .unwrap();
+                    let cfg = Config {
+                        log: log_64,
+                        buffer_limit: 16 << 20,
+                        budget: MemoryBudget::root("wal", Limit::Unlimited),
+                    };
+                    let mut opening =
+                        Opening::start(env.clone(), cfg, anchor_64, start_64, &mut |_| {})
+                            .await
+                            .unwrap();
+                    opening.buffer.place(group(&[vec![0x5A; 64]]));
+                    let mut batch = opening.buffer.cut().unwrap();
+                    let mut io = AlignedBuf::zeroed(PIECE);
+                    let segs = &opening.segments;
+                    write_batch(env.disk(), &mut batch, &|n| open_file(segs, n), &mut io)
+                        .await
+                        .unwrap();
+                    opening.buffer.complete(batch);
+                    opening.close().await;
+                }
+            })
+            .unwrap();
+
+            let rss_before_64 = proc_kib("VmRSS:");
+            let hwm_before_64 = proc_kib("VmHWM:");
+            let anon_before_64 = proc_kib("RssAnon:");
+
+            let (rss_during_64, hwm_during_64, anon_during_64, rss_replay_64, hwm_replay_64) = rt
+                .block_on(async move {
+                    let budget = MemoryBudget::root("wal", Limit::Bytes(128 << 20));
+                    let cfg = Config {
+                        log: log_64,
+                        buffer_limit: 16 << 20,
+                        budget: budget.clone(),
+                    };
+                    let mut seen = Seen::default();
+                    let opening =
+                        Opening::start(env, cfg, anchor_64, start_64, &mut |r| seen.record(r))
+                            .await
+                            .unwrap();
+                    assert_eq!(seen.0.len(), 1);
+                    let rss_open = proc_kib("VmRSS:");
+                    let hwm_open = proc_kib("VmHWM:");
+                    let anon_open = proc_kib("RssAnon:");
+
+                    let mut replay = opening.replay().unwrap();
+                    let mut replayed = Seen::default();
+                    while let Some(groups) = replay.next().await.unwrap() {
+                        groups.records().for_each(|r| replayed.record(&r));
+                    }
+                    assert_eq!(replayed, seen);
+                    let rss_rep = proc_kib("VmRSS:");
+                    let hwm_rep = proc_kib("VmHWM:");
+                    drop(replay);
+                    opening.close().await;
+                    assert_eq!(budget.used(), 0);
+                    (rss_open, hwm_open, anon_open, rss_rep, hwm_rep)
+                })
+                .unwrap();
+            drop(rt);
+            let _ = std::fs::remove_dir_all(&dir_64);
+
+            let rss_delta_64 = rss_replay_64.saturating_sub(rss_before_64);
+            let hwm_delta_64 = hwm_replay_64.saturating_sub(hwm_before_64);
+            let anon_delta_64 = anon_during_64.saturating_sub(anon_before_64);
+            eprintln!(
+                "P1-A25 64MiB: before=(VmRSS={rss_before_64} KiB, VmHWM={hwm_before_64} KiB, RssAnon={anon_before_64} KiB) \
+                 after_open=(VmRSS={rss_during_64} KiB, VmHWM={hwm_during_64} KiB, RssAnon={anon_during_64} KiB) \
+                 during_replay=(VmRSS={rss_replay_64} KiB, VmHWM={hwm_replay_64} KiB) \
+                 deltas=(VmRSS_replay=+{rss_delta_64} KiB, VmHWM=+{hwm_delta_64} KiB, RssAnon_open=+{anon_delta_64} KiB)"
+            );
+
+            // 2. 1 MiB segment after freeing a 4 MiB mmap chunk (raises glibc's
+            // dynamic mmap threshold above 1 MiB so `vec![0; 1 << 20]` is served
+            // from the heap and memset-zeroed).
+            let warm = vec![0x11u8; 4 << 20];
+            std::hint::black_box(&warm);
+            drop(warm);
+            // Drain the 4 MiB brk heap chunk with an untouched dummy or measure a fresh 1 MiB `vec![0; 1 << 20]`
+            // inside `Opening::start` + `Replay` on a 1 MiB segment:
+            let geom_1 = Geometry::new(1 << 20).unwrap();
+            let log_1 = LogId {
+                geometry: geom_1,
+                ..LOG
+            };
+            let start_1 = geom_1.segment_start(1).unwrap();
+            let anchor_1 = Anchor::new_log(start_1);
+            let rt1 = UringRuntime::new(&dir_1).unwrap();
+            let env1 = rt1.env();
+            rt1.block_on({
+                let env1 = env1.clone();
+                async move {
+                    env1.disk().create_dir(DIR).await.unwrap();
+                    env1.disk().sync_dir("").await.unwrap();
+                    create(&env1, &log_1, &MemoryBudget::root("wal", Limit::Unlimited))
+                        .await
+                        .unwrap();
+                }
+            })
+            .unwrap();
+            let anon_before_1 = proc_kib("RssAnon:");
+            let hwm_before_1 = proc_kib("VmHWM:");
+            let (anon_replay_1, hwm_replay_1) = rt1
+                .block_on(async move {
+                    let cfg = Config {
+                        log: log_1,
+                        buffer_limit: 64 << 10,
+                        budget: MemoryBudget::root("wal", Limit::Unlimited),
+                    };
+                    let opening = Opening::start(env1, cfg, anchor_1, start_1, &mut |_| {})
+                        .await
+                        .unwrap();
+                    let mut replay = opening.replay().unwrap();
+                    while replay.next().await.unwrap().is_some() {}
+                    let a = proc_kib("RssAnon:");
+                    let h = proc_kib("VmHWM:");
+                    drop(replay);
+                    opening.close().await;
+                    (a, h)
+                })
+                .unwrap();
+            drop(rt1);
+            let _ = std::fs::remove_dir_all(&dir_1);
+            eprintln!(
+                "P1-A25 1MiB: before=(RssAnon={anon_before_1} KiB, VmHWM={hwm_before_1} KiB) \
+                 during_replay=(RssAnon={anon_replay_1} KiB, VmHWM={hwm_replay_1} KiB)"
+            );
+
+            // While `Replay` still holds the live 64 MiB `segment` Vec in memory,
+            // losing P1-A25's sparse-read saving makes `VmRSS` jump by >= 64 MiB
+            // (~66,576 KiB); with `read_sparse`, live `VmRSS` grows by ~3 MiB.
+            assert!(
+                rss_delta_64 < 16 * 1024,
+                "64 MiB sparse opening faulted in untouched zero pages: live VmRSS grew by {rss_delta_64} KiB (VmHWM={hwm_replay_64} KiB)"
+            );
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let env = new_env(9304);
+            run(&env, |e| async move {
+                let budget = MemoryBudget::root("wal", Limit::Bytes(4 << 20));
+                let cfg = Config {
+                    log: LOG,
+                    buffer_limit: 64 << 10,
+                    budget: budget.clone(),
+                };
+                let opening = Opening::start(e, cfg, new_log(), new_log().redo, &mut |_| {})
+                    .await
+                    .unwrap();
+                let buffers = 2 * batch_capacity(SMALL, 64 << 10);
+                assert_eq!(budget.used(), io_memory(SMALL) + buffers);
+                opening.close().await;
+                assert_eq!(budget.used(), 0);
+            });
+        }
     }
 }

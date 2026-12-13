@@ -654,7 +654,8 @@ segment at *cut_end* does not exist, *H* is 0.
   *H* already leaves out; cutting does not move it. Ordinary charges are at most *L*, so *H* less
   all charges never falls below what the reserve still owes to checkpoints. A property test
   compares this with a model that really places and cuts.
-- *L* bounds the buffer softly: segment-end fillers are not charged.
+- *L* bounds the buffer softly: segment-end fillers are not charged. A checkpoint may go past *L*,
+  but only by itself: one still being placed counts (review 3B).
 - The queue is first in, first out, so a large request is not overtaken. It is looked at again
   after every publication, return, new segment, removal and failure. Dropping a waiting future,
   also one already granted but not polled, returns everything.
@@ -662,8 +663,22 @@ segment at *cut_end* does not exist, *H* is 0.
   awaits `credit` or `checkpoint` while holding credit; that could deadlock.
 - An open log keeps 2 MiB reserved for its I/O: a piece of a batch, and the zeros of a new segment.
   `close` gives all memory back.
-- The memory for the group and for its place in the log buffer is reserved from the budget at the
-  grant, up to the highest need so far. If that fails, the request fails with `53200`.
+- **Its two record buffers** (the one being filled, and the batch in flight or the spare that the
+  next batch reuses) are allocated and reserved once, from the opening on, at the most one batch
+  can hold: *L*, one checkpoint, a block of prefix, and for each segment end a batch can cross a
+  filler and the 24 bytes skipped there (`batch_capacity`). Placing never grows them, which the
+  writer checks in debug builds. 2 × that capacity is charged for the life of the log; untouched
+  pages are not resident (review 3B, EGM below).
+- The memory for a group is reserved from the budget at the grant, and the group is allocated at
+  that size, so it never grows. If that fails, the request fails with `53200`.
+- **EGM review of the record buffers** (review 3B). `egm-design`, `egm-inventive-catalyst`,
+  `egm-zoom-out` and `egm-codebase-details` read a note with four options: fixed buffers, counting
+  capacities, no spare with exact growth, and a bounded spare. Three chose fixed buffers; the
+  inventive catalyst preferred growing inside the grant, which keeps the cost lower when idle but
+  ties the credit to the buffer's internals. Adopted from all: two buffers live, not three; the
+  bound includes fillers and a checkpoint past *L*, which the credit now limits to one; groups are
+  allocated at their size. Rejected: counting capacities after placing (allocates before reserving,
+  M6) and exact growth (a copy for every grant on the commit path).
 
 #### Segments
 
@@ -1602,7 +1617,10 @@ and the copies of a group that goes on (`fn open` in `columnite_wal`).
 **Consequences.** The opening peak follows how far the log reaches, not the size of a segment. A
 log full of records still needs one segment of resident memory while it opens. That fits in the
 256 MB a machine must have at least. The saving depends on the allocator, so the gate report
-gives the peak measured on the rig next to the memory of the idle database.
+gives the peak measured on the rig next to the memory of the idle database. Review 3B measured it
+with glibc: a 64 MiB segment is above glibc's largest `mmap` threshold (32 MiB), so its untouched
+pages stay unmapped; a 1 MiB segment may come from the heap, zeroed and resident. Its Linux test
+checks the 64 MiB case.
 
 **EGM review.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` read a first draft that
 only documented the peak. No blocker. Adopted: the sparse read (inventive catalyst); the correct
