@@ -219,7 +219,7 @@ closes while a row here is pending.
 | 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-02-lens-a.md) |
 | 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | B | done | `e581ecb` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-02-lens-b.md) |
 | 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-03-lens-a.md) |
-| 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | B | pending | | | |
+| 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | B | done | `86a74b7` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-03-lens-b.md) |
 | 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-a.md) |
 | 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | B | done | `9a49b29` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-b.md) |
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | A | pending | | | |
