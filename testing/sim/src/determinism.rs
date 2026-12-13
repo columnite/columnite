@@ -170,6 +170,8 @@ mod tests {
     }
 
     // Updated when a crash began to decide the fate of name changes in
-    // flight, with the dropped write, and after review 1A (see above).
-    const GOLDEN_DIGEST_1000: u64 = 1_651_255_828_604_797_738;
+    // flight, with the dropped write, after review 1A (see above), and after
+    // review 4A, when a crash under strict syncs began to keep any closed set
+    // of name changes instead of a prefix (seed 1 has no pending one).
+    const GOLDEN_DIGEST_1000: u64 = 13_096_765_562_332_448_850;
 }

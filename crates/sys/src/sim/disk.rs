@@ -17,7 +17,8 @@
 //!   journal; `sync_dir` commits it and a crash keeps a random prefix, as
 //!   with an ordered metadata journal (ext4, xfs). With
 //!   [`DiskFaults::strict_dir_sync`], `sync_dir(d)` commits only the changes
-//!   to entries of `d`, so a missing per-directory sync is caught.
+//!   to entries of `d`, and a crash keeps each change or not by itself (as
+//!   far as what it depends on is kept), so a missing sync is caught.
 //! * Phase 1 faults (decision P1-D12): a write that completes but never
 //!   becomes durable (lost after `fsync`), a write that lands at another
 //!   sector (misdirected), a bit flipped in durable data at a crash (bit
@@ -100,7 +101,8 @@ pub struct DiskFaults {
     /// Probability that an operation takes 100 times the normal latency.
     pub slow_io_ppm: u32,
     /// `sync_dir(d)` commits only metadata changes to entries of `d`
-    /// (rename: of either parent) instead of the whole journal.
+    /// (rename: of either parent) instead of the whole journal, and a crash
+    /// keeps any set of pending changes that is closed under dependencies.
     pub strict_dir_sync: bool,
 }
 
@@ -787,9 +789,8 @@ impl SimDisk {
             inode.current = inode.durable.clone();
             inode.current_len = len;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let keep = rng.below(st.meta_log.len() as u64 + 1) as usize;
-        for op in &st.meta_log[..keep] {
+        let keep = crash_keeps(&st.meta_log, st.faults.strict_dir_sync, rng);
+        for (op, _) in st.meta_log.iter().zip(&keep).filter(|(_, k)| **k) {
             apply_meta(&mut st.durable_names, op);
         }
         st.meta_retired += st.meta_log.len() as u64;
@@ -831,7 +832,8 @@ impl SimDisk {
             st.record(FaultKind::BitRot, ino, s, 1, None);
         }
         st.restart();
-        self.core.trace.record(Tag::Crash, st.io_count, keep as u64);
+        let kept = keep.iter().filter(|k| **k).count() as u64;
+        self.core.trace.record(Tag::Crash, st.io_count, kept);
     }
 
     /// Draws whether a completed write of `ino` lands elsewhere in the file.
@@ -997,10 +999,28 @@ fn strict_commit_set(log: &[MetaOp], seqs: &[u64], dir: &str, cutoff: u64) -> Ve
             }
         }
     }
-    // Committed: wanted changes whose ancestors' creations and same-path
-    // predecessors are durable already or committed in this pass.
-    let mut commit = vec![false; n];
-    for i in 0..n {
+    committable(log, &want)
+}
+
+/// Which pending name changes a crash keeps. An ordered journal keeps a
+/// prefix; under strict directory syncs each change is kept or not by
+/// itself (D5), as far as what it depends on was kept too.
+fn crash_keeps(log: &[MetaOp], strict: bool, rng: &impl Rng) -> Vec<bool> {
+    if strict {
+        let want: Vec<bool> = log.iter().map(|_| rng.below(2) == 1).collect();
+        committable(log, &want)
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        let n = rng.below(log.len() as u64 + 1) as usize;
+        (0..log.len()).map(|i| i < n).collect()
+    }
+}
+
+/// Of the `wanted` journal entries, those whose ancestors' creations and
+/// same-path predecessors are durable already or committed with them.
+fn committable(log: &[MetaOp], want: &[bool]) -> Vec<bool> {
+    let mut commit = vec![false; log.len()];
+    for i in 0..log.len() {
         commit[i] = want[i]
             && (0..i).all(|k| {
                 commit[k] || !(creates_ancestor(&log[k], &log[i]) || shares_path(&log[k], &log[i]))
