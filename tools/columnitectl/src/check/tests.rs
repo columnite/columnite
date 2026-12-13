@@ -451,3 +451,234 @@ async fn contents<D: Disk>(disk: &D, file: columnite_sys::FileId) -> Vec<u8> {
     read.unwrap();
     bytes
 }
+
+#[test]
+fn readonly_files_unchanged_and_flock_excludes_concurrent_holder() {
+    let directory = database(true);
+    let snapshot = || {
+        let mut meta = BTreeMap::new();
+        for sub in ["", "wal", "pages"] {
+            for entry in std::fs::read_dir(directory.0.join(sub)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    let rel = path
+                        .strip_prefix(&directory.0)
+                        .unwrap()
+                        .display()
+                        .to_string();
+                    let m = std::fs::metadata(&path).unwrap();
+                    meta.insert(
+                        rel,
+                        (m.len(), m.modified().ok(), std::fs::read(&path).unwrap()),
+                    );
+                }
+            }
+        }
+        meta
+    };
+    let before = snapshot();
+    // Make every real file 0o444 read-only so the OS itself forbids any write open.
+    for rel in before.keys() {
+        let path = directory.0.join(rel);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    let (out, code) = directory.check();
+    let after = snapshot();
+    // Restore write permissions before assertions so Drop can clean up.
+    for rel in before.keys() {
+        let path = directory.0.join(rel);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&path, perms);
+    }
+    assert_eq!(code, ExitCode::SUCCESS, "{out}");
+    assert_eq!(before, after, "check modified file metadata or contents");
+
+    // While an exclusive flock is held on the directory, check must refuse with exit 1.
+    let lock = File::open(&directory.0).unwrap();
+    lock.try_lock().unwrap();
+    let (locked_out, locked_code) = directory.check();
+    assert_eq!(locked_code, ExitCode::from(1), "{locked_out}");
+    assert!(
+        locked_out.contains("a server or another check uses it"),
+        "{locked_out}"
+    );
+    drop(lock);
+
+    // On Linux, also prove mutual exclusion against the server's real `UringRuntime` lock.
+    #[cfg(target_os = "linux")]
+    {
+        let rt = columnite_sys::uring::UringRuntime::new(&directory.0).unwrap();
+        let (rt_out, rt_code) = directory.check();
+        assert_eq!(rt_code, ExitCode::from(1), "{rt_out}");
+        assert!(
+            rt_out.contains("a server or another check uses it"),
+            "{rt_out}"
+        );
+        drop(rt);
+        assert_eq!(directory.check().1, ExitCode::SUCCESS);
+    }
+}
+
+#[test]
+fn page_ahead_of_log_refused_by_server_but_passed_by_check() {
+    use columnite_storage::table::FIRST_ROW;
+
+    let directory = database(false);
+    let manifest = super::manifest(&directory.0).unwrap().0.unwrap();
+    let codec = PageCodec::new(manifest.log.cluster_id);
+
+    // Measure the exact WAL insert position right after `Database::open` (as on a starting server).
+    let probe_env = OverlayEnv::new(&directory.0, MAX_OVERLAY).unwrap();
+    let probe_cfg = Config {
+        geometry: manifest.log.geometry,
+        log_buffer: MIN_LOG_BUFFER,
+        budget: MemoryBudget::root("probe", Limit::Unlimited),
+        max_frames: FRAMES,
+        grow_by: 1 << 20,
+        apply: |_, _| false,
+        checkpoints: Checkpoints::OFF,
+    };
+    let server_open_end = probe_env
+        .run({
+            let e = probe_env.clone();
+            async move {
+                let db = Database::open(e, probe_cfg).await.unwrap();
+                let pos = db.store().wal().insert_position();
+                db.close().await.unwrap();
+                pos
+            }
+        })
+        .unwrap();
+
+    // Stamp a hot-row page (`type == 5`) with `page_lsn = server_open_end + 8` and reseal it.
+    let future_lsn = server_open_end.get() + 8;
+    let mut patched = false;
+    directory.edit(PAGE_FILE, |bytes| {
+        for (slot, page) in (0u64..).zip(bytes.chunks_mut(PAGE_SIZE)).skip(3) {
+            if page[4] == 5 && !patched {
+                page[8..16].copy_from_slice(&future_lsn.to_le_bytes());
+                codec.seal(columnite_base::id::Slot::new(slot).unwrap(), page);
+                patched = true;
+            }
+        }
+    });
+    assert!(patched, "expected at least one hot-row page");
+
+    // 1. The engine itself (`Database::open` + `table.scan`) refuses this page with `XX001`.
+    let srv_env = OverlayEnv::new(&directory.0, MAX_OVERLAY).unwrap();
+    let srv_cfg = Config {
+        geometry: manifest.log.geometry,
+        log_buffer: MIN_LOG_BUFFER,
+        budget: MemoryBudget::root("srv", Limit::Unlimited),
+        max_frames: FRAMES,
+        grow_by: 1 << 20,
+        apply: |_, _| false,
+        checkpoints: Checkpoints::DEFAULT,
+    };
+    let schema = Schema {
+        version: 1,
+        columns: vec![Column {
+            data_type: DataType::Int8,
+            nullable: false,
+        }],
+        indexes: vec![IndexSchema {
+            columns: vec![(0, false)],
+            unique: true,
+        }],
+    };
+    let srv_state = srv_env
+        .run({
+            let e = srv_env.clone();
+            async move {
+                let db = Database::open(e, srv_cfg).await.unwrap();
+                let roots = db.tables().await.unwrap().remove(0);
+                let table = db.table(roots.table, &schema).await?;
+                let mut from = Some(FIRST_ROW);
+                while let Some(next) = from {
+                    let batch = table.scan(next).await?;
+                    from = batch.peek().next;
+                }
+                Ok::<_, columnite_storage::table::TableError>(())
+            }
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        srv_state.sqlstate(),
+        SqlState::DATA_CORRUPTED,
+        "{srv_state}"
+    );
+
+    // 2. `columnitectl check` must therefore also report the database as damaged (exit 3).
+    let (out, code) = directory.check();
+    assert_eq!(
+        code,
+        ExitCode::from(3),
+        "server refused database with XX001 ({srv_state}), yet check returned {code:?}:\n{out}"
+    );
+}
+
+#[test]
+fn both_manifests_corrupt_must_exit_damaged_like_engine() {
+    let directory = database(false);
+    let manifest = super::manifest(&directory.0).unwrap().0.unwrap();
+    directory.edit("MANIFEST.a", |bytes| bytes[100] ^= 1);
+    directory.edit("MANIFEST.b", |bytes| bytes[100] ^= 2);
+
+    // Engine classifies two corrupt (readable) manifests as `XX001` (`DATA_CORRUPTED`).
+    let env = OverlayEnv::new(&directory.0, MAX_OVERLAY).unwrap();
+    let cfg = Config {
+        geometry: manifest.log.geometry,
+        log_buffer: MIN_LOG_BUFFER,
+        budget: MemoryBudget::root("m", Limit::Unlimited),
+        max_frames: FRAMES,
+        grow_by: 1 << 20,
+        apply: |_, _| false,
+        checkpoints: Checkpoints::OFF,
+    };
+    let err = env
+        .run({
+            let e = env.clone();
+            async move { Database::open(e, cfg).await.err().unwrap() }
+        })
+        .unwrap();
+    assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED, "{err}");
+
+    let (out, code) = directory.check();
+    assert_eq!(
+        code,
+        ExitCode::from(3),
+        "engine opening failed with XX001 ({err}), yet check exited {code:?}:\n{out}"
+    );
+}
+
+#[test]
+fn overlay_remove_must_reclaim_used_blocks_below_limit() {
+    let directory = Directory::new();
+    std::fs::create_dir(directory.0.join("wal")).unwrap();
+    // 64 KiB limit (16 blocks); each iteration keeps at most 16 KiB (4 blocks) live at once.
+    let overlay = OverlayEnv::new(&directory.0, 64 << 10).unwrap();
+    let o = overlay.clone();
+    overlay
+        .run(async move {
+            let disk = o.disk();
+            for i in 0..10 {
+                let f = disk.create("wal/seg.tmp").await.unwrap();
+                let buf = AlignedBuf::from_slice(&[0xAB; 16 << 10]);
+                let (res, _) = disk.write_at(f, 0, buf).await;
+                assert_eq!(
+                    res,
+                    Ok(16 << 10),
+                    "iteration {i}: live overlay data is 16 KiB (<= 64 KiB limit), failed with {:?}",
+                    o.failure()
+                );
+                disk.close(f).await.unwrap();
+                disk.remove("wal/seg.tmp").await.unwrap();
+            }
+        })
+        .unwrap();
+}

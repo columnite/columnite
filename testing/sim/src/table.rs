@@ -1100,4 +1100,98 @@ mod tests {
         assert!(!names_slot("pages/main.db: slot 5 belongs to no page", 0));
         assert!(!names_slot("MANIFEST.a: checksum mismatch", 0));
     }
+
+    fn test_world(seed: u64) -> World {
+        let env = SimEnv::new(seed, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let budget = MemoryBudget::root("test", Limit::Unlimited);
+        let e = env.clone();
+        let b = budget.clone();
+        env.block_on(async move { create(e, geometry, &b).await.unwrap() })
+            .unwrap();
+        World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget,
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: schema(&env),
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            crashed: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: true,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        }
+    }
+
+    #[test]
+    fn explain_rejects_wrong_slot_substring_on_bit_rot() {
+        // Seed until `BitRot` hits slot 1 or slot 2 of `pages/main.db`.
+        for seed in 0..50 {
+            let world = test_world(seed);
+            world.env.sim_disk().set_faults(DiskFaults {
+                bit_rot_ppm: 1_000_000,
+                bit_rot_in: PAGE_FILE,
+                ..DiskFaults::default()
+            });
+            world.env.crash();
+            let faults = world.env.sim_disk().injected();
+            let per_slot = (PAGE_SIZE / SECTOR) as u64;
+            if let Some(f) = faults.first()
+                && f.sector / per_slot >= 1
+            {
+                let flipped_slot = f.sector / per_slot;
+                let untouched_slot = flipped_slot * 10;
+                let unrelated = format!(
+                    "page 99 in slot {untouched_slot} of pages/main.db: \
+                     checksum mismatch: stored 0x1, computed 0x2"
+                );
+                let res = world.explain(Trouble::Corrupt(unrelated), true);
+                assert!(
+                    res.is_err(),
+                    "bit rot in slot {flipped_slot} falsely excused checksum failure in untouched slot {untouched_slot}"
+                );
+                return;
+            }
+        }
+        panic!("expected a seed hitting slot >= 1");
+    }
+
+    #[test]
+    fn explain_rejects_single_manifest_bit_rot_refusal() {
+        let world = test_world(1);
+        // Both `MANIFEST.a` and `MANIFEST.b` are durable and untouched; inject bit rot in `.a` only.
+        world.env.sim_disk().set_faults(DiskFaults {
+            bit_rot_ppm: 1_000_000,
+            bit_rot_in: "MANIFEST.a",
+            ..DiskFaults::default()
+        });
+        world.env.crash();
+        let faults = world.env.sim_disk().injected();
+        assert_eq!(faults.len(), 1);
+        assert!(
+            !expect(&faults, 0).may_refuse,
+            "P1-D12 requires tolerating one damaged manifest copy"
+        );
+
+        let res = world.explain(
+            Trouble::Corrupt("no valid manifest: MANIFEST.a: bad; MANIFEST.b: bad".into()),
+            true,
+        );
+        assert!(
+            res.is_err(),
+            "explain accepted refusal of the database when only one manifest copy had bit rot"
+        );
+    }
 }
