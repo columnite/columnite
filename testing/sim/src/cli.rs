@@ -160,6 +160,7 @@ pub fn execute(o: &Options, out: &mut dyn Write) -> u8 {
             .map(|f| f.regression_line() + "\n")
             .collect();
         let appended = std::fs::OpenOptions::new()
+            .create(true)
             .append(true)
             .open(path)
             .and_then(|mut file| file.write_all(lines.as_bytes()));

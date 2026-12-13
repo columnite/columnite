@@ -152,16 +152,11 @@ where
                     let seed = from.wrapping_add(i);
                     let result =
                         catch_unwind(AssertUnwindSafe(|| scenario(seed))).unwrap_or_else(|panic| {
-                            let msg = panic
-                                .downcast_ref::<String>()
-                                .cloned()
-                                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                                .unwrap_or_else(|| "non-string panic".to_owned());
                             Err(Failure {
                                 scenario: name,
                                 seed,
-                                ops: 0,
-                                message: format!("panicked: {msg}"),
+                                ops: rounds_of(name, seed).unwrap_or(0),
+                                message: format!("panicked: {}", panic_message(&*panic)),
                             })
                         });
                     if let Err(f) = result {
@@ -270,10 +265,10 @@ pub fn shrink_failure(failure: &Failure) -> Failure {
         catch_unwind(AssertUnwindSafe(|| {
             run_rounds(failure.scenario, failure.seed, rounds)
         }))
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|panic| {
             Err(Failure {
                 ops: rounds,
-                message: "panicked".into(),
+                message: format!("panicked: {}", panic_message(&*panic)),
                 ..failure.clone()
             })
         })
@@ -285,6 +280,15 @@ pub fn shrink_failure(failure: &Failure) -> Failure {
     };
     let best = shrink::shrink(case, 0, |c| attempt(c.ops).is_err());
     attempt(best.ops).err().unwrap_or_else(|| failure.clone())
+}
+
+/// The text of a caught panic.
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "non-string panic".to_owned())
 }
 
 /// When a scenario's database takes checkpoints by itself (P1-A26): small
