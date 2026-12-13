@@ -169,6 +169,9 @@ pub(crate) struct LogBuffer {
     /// The capacity of both buffers, once fixed: placing never grows them
     /// then, so the budget knows their memory exactly (review 3B).
     fixed: usize,
+    /// Normal end of the last group placed, or `at` at the start. Fillers do
+    /// not move it.
+    placed: Lsn,
 }
 
 impl LogBuffer {
@@ -204,6 +207,7 @@ impl LogBuffer {
             prev_crc: Some(prev_crc),
             spare: Vec::new(),
             fixed: 0,
+            placed: at,
         }
     }
 
@@ -247,6 +251,12 @@ impl LogBuffer {
     /// Position of the next record.
     pub(crate) const fn position(&self) -> Lsn {
         self.at
+    }
+
+    /// Normal end of the last group placed; the padding of a batch does not
+    /// move it.
+    pub(crate) const fn placed(&self) -> Lsn {
+        self.placed
     }
 
     /// Everything below this position is durable.
@@ -301,6 +311,7 @@ impl LogBuffer {
             self.advance(record.len());
             ends.push(self.at);
         }
+        self.placed = self.at;
         ends
     }
 
