@@ -1,0 +1,20 @@
+[package]
+name = "columnite-bench"
+description = "Loads, verifies and measures the storage engine without a server."
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+columnite-base = { workspace = true }
+columnite-hot = { workspace = true }
+columnite-storage = { workspace = true }
+columnite-sys = { workspace = true }
+columnite-types = { workspace = true }
+columnite-wal = { workspace = true }

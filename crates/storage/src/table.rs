@@ -525,6 +525,10 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// * `index` - its number in the schema.
     /// * `from` - the first key, or [`Batch::next`] of the last call.
     ///
+    /// # Returns
+    /// The entries. There can be none although there is more to come: only
+    /// [`Batch::next`] tells the end.
+    ///
     /// # Errors
     /// [`TableError::Store`], [`TableError::Damaged`].
     ///

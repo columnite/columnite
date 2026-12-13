@@ -522,7 +522,8 @@ impl<E: Env + Clone + 'static> Tree<E> {
     /// step. Needs one pin.
     ///
     /// # Returns
-    /// A batch, which is empty if the leaf is.
+    /// A batch. It can be empty although there is more: the leaf may be, or
+    /// `from` lies behind its last entry. Only [`Batch::next`] tells the end.
     ///
     /// # Errors
     /// [`TreeError`], except [`TreeError::TooLong`].

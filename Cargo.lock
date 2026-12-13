@@ -140,6 +140,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "columnite-bench"
+version = "0.0.1"
+dependencies = [
+ "columnite-base",
+ "columnite-hot",
+ "columnite-storage",
+ "columnite-sys",
+ "columnite-types",
+ "columnite-wal",
+]
+
+[[package]]
 name = "columnite-binder"
 version = "0.0.1"
 dependencies = [
