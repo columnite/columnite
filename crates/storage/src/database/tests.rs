@@ -678,3 +678,501 @@ fn an_entry_that_is_there_already() {
         db.close().await.unwrap();
     });
 }
+
+/// Modifies the first page in `pages/main.db` matching `filter` and reseals
+/// its slot checksum.
+async fn tamper_page_where(
+    e: &SimEnv,
+    cluster_id: [u8; 16],
+    filter: impl Fn(&columnite_buffer::page::PageHeader, &[u8]) -> bool,
+    edit: impl FnOnce(&mut [u8]),
+) {
+    use columnite_base::id::Slot;
+    use columnite_buffer::page::{PageCodec, PageHeader, slot_offset};
+    use columnite_sys::buf::AlignedBuf;
+    use columnite_sys::{Disk, Env};
+
+    let disk = e.disk();
+    let file = disk.open("pages/main.db").await.unwrap();
+    let codec = PageCodec::new(cluster_id);
+    let mut found = false;
+    for raw in 1..128_u64 {
+        let slot = Slot::new(raw).unwrap();
+        let (res, buf) = disk
+            .read_at(file, slot_offset(slot), AlignedBuf::zeroed(PAGE_SIZE))
+            .await;
+        if res.unwrap_or(0) < PAGE_SIZE {
+            break;
+        }
+        if let Ok(h) = PageHeader::read_from(&buf)
+            && filter(&h, &buf)
+        {
+            let mut bytes = buf.to_vec();
+            edit(&mut bytes);
+            codec.seal(slot, &mut bytes);
+            let (w, _) = disk
+                .write_at(file, slot_offset(slot), AlignedBuf::from_slice(&bytes))
+                .await;
+            assert_eq!(w.unwrap(), PAGE_SIZE);
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "target page not found in pages/main.db");
+    disk.fsync(file).await.unwrap();
+    disk.close(file).await.unwrap();
+}
+
+/// A damaged `GARBAGE` header value on a sealed hot page must return
+/// `TableError::Damaged`, not log `COMPACT` + `INSERT` and panic in
+/// `Writer::change` (Questions 2 and 7).
+#[test]
+fn damaged_garbage_does_not_panic_after_logging() {
+    run(|e| async move {
+        let s = Schema {
+            version: 1,
+            columns: vec![column(DataType::Text, false)],
+            indexes: vec![],
+        };
+        let db = start(&e).await;
+        let table = db.create_table(s.clone()).await.unwrap();
+        // First row is empty -> capacity ~439 slots, ~14,048 bytes of heap.
+        insert(&table, &[Datum::Text("".into())]).await.unwrap();
+        let chunk = "x".repeat(1950);
+        for _ in 0..7 {
+            insert(&table, &[Datum::Text(chunk.as_str().into())])
+                .await
+                .unwrap();
+        }
+        let cluster_id = db.store().log().cluster_id;
+        drop(table);
+        db.close().await.unwrap();
+
+        // Inflate `GARBAGE` (offset 48..50) to 1,000 bytes (still <= END - heap,
+        // so `HotPage::open` and `find_end` accept it).
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |_, b| b[4] == 5,
+            |bytes| bytes[48..50].copy_from_slice(&1000_u16.to_le_bytes()),
+        )
+        .await;
+
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let table = db.table(TableId::new(1), &s).await.unwrap();
+        // Needs 600 variable bytes (> ~398 gap, <= ~1,398 claimed room).
+        let res = table.insert(&[Datum::Text("y".repeat(600).into())]).await;
+        assert!(matches!(res, Err(TableError::Damaged(_))), "{res:?}");
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+/// An older hot page whose directory has fewer columns than `Schema` must
+/// return `TableError::Damaged`, not panic out of bounds in `Table::update`
+/// (Questions 2 and 7).
+#[test]
+fn damaged_older_page_schema_does_not_panic() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        for n in 0..400 {
+            insert(&table, &row(n, "text", None)).await.unwrap();
+        }
+        let cluster_id = db.store().log().cluster_id;
+        drop(table);
+        db.close().await.unwrap();
+
+        // Replace the first hot page (`base == 1`, not `last`) with a valid
+        // 1-column hot page of the same table ID, page ID and page LSN.
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |_, b| b[4] == 5 && u64::from_le_bytes(b[32..40].try_into().unwrap()) == 1,
+            |bytes| {
+                let id = PageId::new(u64::from_le_bytes(bytes[16..24].try_into().unwrap()));
+                let lsn = Lsn::new(u64::from_le_bytes(bytes[8..16].try_into().unwrap()));
+                let owner = Owner::table(TableId::new(1)).unwrap();
+                let one_col = [column(DataType::Int4, false)];
+                let mut page = PageMut::empty(bytes, id).unwrap();
+                assert!(hot::apply(
+                    Change {
+                        rm: hot::RM_HOT,
+                        kind: hot::INIT,
+                        body: &hot::init_body(owner, 1, FIRST_ROW, 4, &one_col),
+                    },
+                    &mut page,
+                ));
+                assert!(hot::apply(
+                    Change {
+                        rm: hot::RM_HOT,
+                        kind: hot::INSERT,
+                        body: &hot::insert_body(0, &[Datum::Int4(0)]),
+                    },
+                    &mut page,
+                ));
+                bytes[8..16].copy_from_slice(&lsn.get().to_le_bytes());
+            },
+        )
+        .await;
+
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let table = db.table(TableId::new(1), &schema()).await.unwrap();
+        let res = table.update(FIRST_ROW, &[(2, Datum::Float8(1.0))]).await;
+        assert!(matches!(res, Err(TableError::Damaged(_))), "{res:?}");
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+/// A hot page with `base = u64::MAX` and `count = 2` must be rejected as
+/// `TableError::Damaged`, not panic on `base + slot` overflow in `Table::scan`
+/// (Questions 5 and 7).
+#[test]
+fn damaged_base_overflow_does_not_panic() {
+    run(|e| async move {
+        let s = Schema {
+            version: 1,
+            columns: vec![column(DataType::Int4, false)],
+            indexes: vec![],
+        };
+        let db = start(&e).await;
+        let table = db.create_table(s.clone()).await.unwrap();
+        insert(&table, &[Datum::Int4(1)]).await.unwrap();
+        insert(&table, &[Datum::Int4(2)]).await.unwrap();
+
+        let roots = db.tables().await.unwrap().remove(0);
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), roots.rows, Owner::table(roots.table).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        let key1 = 1_u64.to_be_bytes();
+        let (target, _) = tree.get(&permit, &key1).await.unwrap();
+        assert!(tree.delete(&permit, &key1).await.unwrap().0);
+        tree.put(&permit, &u64::MAX.to_be_bytes(), &target.unwrap())
+            .await
+            .unwrap();
+        drop(permit);
+        let cluster_id = db.store().log().cluster_id;
+        drop(table);
+        db.close().await.unwrap();
+
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |_, b| b[4] == 5,
+            |bytes| bytes[32..40].copy_from_slice(&u64::MAX.to_le_bytes()),
+        )
+        .await;
+
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        // The page is refused when it is first read, here as the last page of
+        // the table when it is opened.
+        let res = db.table(TableId::new(1), &s).await.err();
+        assert!(matches!(res, Some(TableError::Damaged(_))), "{res:?}");
+        db.close().await.unwrap();
+    });
+}
+
+/// `Database::tables` must not expose a newly created table before its WAL
+/// group is durable (Question 4).
+#[test]
+fn tables_does_not_expose_unconfirmed_table() {
+    let env = SimEnv::new(9, SimConfig::default());
+    let e = env.clone();
+    let listed = env
+        .block_on(async move {
+            let c = Config {
+                checkpoints: crate::store::Checkpoints::OFF,
+                ..config()
+            };
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let db = Database::open(e.clone(), c).await.unwrap();
+            let mut creating = std::pin::pin!(db.create_table(schema()));
+            std::future::poll_fn(|cx| {
+                // First poll appends `system::ADD` to `SYSTEM_ROOT` and
+                // suspends inside `wal.wait_durable`.
+                assert!(creating.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            db.tables().await.unwrap().len()
+        })
+        .unwrap();
+    env.crash();
+    let e = env.clone();
+    let survived = env
+        .block_on(async move {
+            let db = Database::open(e, config()).await.unwrap();
+            let count = db.tables().await.unwrap().len();
+            db.close().await.unwrap();
+            count
+        })
+        .unwrap();
+    assert!(
+        listed == 0 || survived == listed,
+        "Database::tables() returned {listed} unconfirmed table(s), then crash left {survived}"
+    );
+}
+
+/// Kills and crashes at every I/O across `add_page` and `commit`: any empty
+/// hot page left behind is reused (even when the next row needs a different
+/// layout), row IDs have no gaps, and `verify` finds no leaked page
+/// (Questions 1, 2 and 5).
+#[test]
+fn kill_and_crash_after_add_page_reuses_empty_page_without_gaps() {
+    use columnite_sys::sim::DiskFaults;
+
+    let wide = Schema {
+        version: 1,
+        columns: vec![column(DataType::Text, false); 7],
+        // Non-unique so `conflict` does not preload the index leaf; `commit`
+        // then suspends on loading it right after `add_page`'s group finishes.
+        indexes: vec![index(&[(0, false)], false)],
+    };
+    let mut reused_empty = 0;
+    for use_kill in [false, true] {
+        for cut in 1..=12_u64 {
+            let env = SimEnv::new(100 + cut, SimConfig::default());
+            {
+                let (e, s) = (env.clone(), wide.clone());
+                env.block_on(async move {
+                    let db = start(&e).await;
+                    let _ = db.create_table(s).await.unwrap();
+                    db.close().await.unwrap();
+                })
+                .unwrap();
+            }
+            {
+                let (e, s) = (env.clone(), wide.clone());
+                let _ = env.block_on(async move {
+                    let db = Database::open(e.clone(), config()).await.unwrap();
+                    let t = db.table(TableId::new(1), &s).await.unwrap();
+                    let base_io = e.sim_disk().io_count();
+                    e.sim_disk().set_faults(DiskFaults {
+                        crash_after_io: Some(base_io + cut),
+                        torn_ppm: 500_000,
+                        ..DiskFaults::default()
+                    });
+                    // A concurrent waiter on another operation triggers group
+                    // commit while `t.insert` is suspended loading the index
+                    // leaf between `add_page` and `commit`.
+                    let wal = db.store().wal().clone();
+                    let e2 = e.clone();
+                    let _flusher = e.spawn(async move {
+                        for _ in 0..8 {
+                            let pos = wal.insert_position();
+                            let _ = wal.wait_durable(pos).await;
+                            e2.sleep(std::time::Duration::from_nanos(1)).await;
+                        }
+                    });
+                    let small = vec![Datum::Text("a".into()); 7];
+                    if let Ok(u) = t.insert(&small).await {
+                        let _ = t.confirm(u).await;
+                    }
+                });
+            }
+            if use_kill {
+                env.kill();
+            } else {
+                env.crash();
+            }
+            env.sim_disk().set_faults(DiskFaults::default());
+
+            let (e, s) = (env.clone(), wide.clone());
+            let empty_hit = env
+                .block_on(async move {
+                    let db = Database::open(e.clone(), config()).await.unwrap();
+                    let table = db.table(TableId::new(1), &s).await.unwrap();
+                    let before = rows(&table).await;
+                    let summary_before = checked(&db).await.unwrap();
+                    // 1 system root + 2 tree roots = 3 pages without hot pages;
+                    // 4 pages with 0 rows means `add_page` survived alone.
+                    let empty_page_present = before.is_empty() && summary_before.pages == 4;
+
+                    let mut big = vec![Datum::Text("z".repeat(2048).into()); 7];
+                    big[0] = Datum::Text("z".repeat(1900).into());
+                    let id = insert(&table, &big).await.unwrap();
+                    assert_eq!(id, RowId::new(before.len() as u64 + 1));
+
+                    let after = rows(&table).await;
+                    let ids: Vec<u64> = after.iter().map(|(r, _)| r.get()).collect();
+                    let expected: Vec<u64> = (1..=after.len() as u64).collect();
+                    assert_eq!(ids, expected, "gap in row IDs at cut={cut} kill={use_kill}");
+
+                    db.checkpoint().await.unwrap();
+                    let cluster_id = db.store().log().cluster_id;
+                    let end = db.store().wal().insert_position();
+                    drop(table);
+                    db.close().await.unwrap();
+                    let report = crate::verify::verify(&e, cluster_id, end).await.unwrap();
+                    assert_eq!(report.tables.pages, 3 + after.len() as u64);
+                    empty_page_present
+                })
+                .unwrap();
+            reused_empty += usize::from(empty_hit);
+        }
+    }
+    assert!(
+        reused_empty > 0,
+        "sweep never landed between add_page and commit"
+    );
+}
+
+/// Two tasks concurrently insert the same unique key while a third deletes the
+/// row holding it, with index leaf page misses in a minimum-sized pool
+/// (`MAX_PINS` frames). At most one live row ever holds the key (Question 3).
+#[test]
+fn concurrent_unique_inserts_and_delete_under_eviction() {
+    run(|e| async move {
+        // 51 frames lets three 3-index writers (`3 * pins(3) = 51`) hold pool
+        // permits concurrently while >120 database pages force real evictions.
+        let c = Config {
+            max_frames: 51,
+            ..config()
+        };
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        let pad = "p".repeat(1400);
+        let target = row(42, &format!("target{pad}"), Some(3.25));
+        let mut holder = insert(&table, &target).await.unwrap();
+        for n in 100..360 {
+            insert(&table, &row(n, &format!("{n}{pad}"), Some(f64::from(n))))
+                .await
+                .unwrap();
+        }
+        db.checkpoint().await.unwrap();
+        let (mut acked, mut refused) = (0_usize, 0_usize);
+
+        for round in 0..15 {
+            if round % 3 == 0 {
+                // Also test two concurrent inserts after the holder was deleted
+                // and its leaves evicted from the pool.
+                let u = table.delete(holder).await.unwrap();
+                assert!(table.confirm(u).await.unwrap());
+            }
+            // Sweep >51 clean background pages to evict `target`'s leaves.
+            let _ = rows(&table).await;
+            let mut cursor = Some(Vec::new());
+            while let Some(from) = cursor.take() {
+                let batch = table.scan_index(1, &from).await.unwrap();
+                cursor.clone_from(&batch.peek().next);
+            }
+
+            let (t1, r1) = (table.clone(), target.clone());
+            let (t2, r2) = (table.clone(), target.clone());
+            let t3 = table.clone();
+            let c_del = (round % 3 != 0).then(|| {
+                e.spawn(async move {
+                    let u = t3.delete(holder).await.unwrap();
+                    t3.confirm(u).await.unwrap()
+                })
+            });
+            let a = e.spawn(async move { insert(&t1, &r1).await });
+            let b = e.spawn(async move { insert(&t2, &r2).await });
+
+            if let Some(c_del) = c_del {
+                assert!(c_del.await);
+            }
+            let (ra, rb) = (a.await, b.await);
+            for res in [ra, rb] {
+                match res {
+                    Ok(_) => acked += 1,
+                    Err(TableError::Unique { .. }) => refused += 1,
+                    Err(other) => panic!("unexpected error: {other}"),
+                }
+            }
+
+            let live: Vec<(RowId, Row)> = rows(&table)
+                .await
+                .into_iter()
+                .filter(|(_, r)| r[0] == Datum::Int4(42))
+                .collect();
+            assert!(
+                live.len() <= 1,
+                "duplicate unique key acknowledged: {}",
+                live.len()
+            );
+            holder = match live.first() {
+                Some((id, _)) => *id,
+                None => insert(&table, &target).await.unwrap(),
+            };
+        }
+        assert!(acked > 0 && refused > 0, "acked={acked} refused={refused}");
+        checked(&db).await.unwrap();
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+/// An update that grows a `Text` column to `MAX_VALUE` (2,048 bytes) in a full
+/// page of a table with 16 indexes and 2,032-byte keys (`MAX_KEY` = 2,040 with
+/// the row ID), touching 34 existing pages with full page images under
+/// `MIN_LOG_BUFFER` (1 MiB) and `MAX_PINS` (43 frames) (Questions 8 and 9).
+#[test]
+fn largest_moving_update_with_16_indexes_at_min_limits() {
+    run(|e| async move {
+        let mut columns = vec![column(DataType::Text, false)];
+        columns.extend((0..16).map(|_| column(DataType::Int2, false)));
+        columns.push(column(DataType::Text, false));
+        let indexes = (0..16)
+            .map(|i| index(&[(0, i % 2 == 0), (1 + i, false)], true))
+            .collect();
+        let max_schema = Schema {
+            version: 1,
+            columns,
+            indexes,
+        };
+        let make_row = |ch: char, n: i16, extra: usize| {
+            // 2,026 ASCII bytes -> 2,029 encoded bytes; Int2 -> 3 encoded bytes;
+            // total key = 2,032 bytes (+ 8-byte RowId = 2,040 == MAX_KEY).
+            let mut r = vec![Datum::Text(ch.to_string().repeat(2026).into())];
+            r.extend((0..16).map(|i| Datum::Int2(n * 32 + i)));
+            r.push(Datum::Text("g".repeat(extra).into()));
+            r
+        };
+        for idx in 0..16 {
+            assert_eq!(
+                max_schema.key(idx, &make_row('a', 0, 0)).unwrap().len(),
+                2032
+            );
+        }
+
+        let db = start(&e).await;
+        let table = db.create_table(max_schema.clone()).await.unwrap();
+        // 7 rows fill Page 1; 5 `'y'` rows + 2 `'b'`/`'d'` rows fill Page 2
+        // and open Page 3 while filling index 15's rightmost (`'m'..'y'`) leaf
+        // to 6 entries + 1 low fence (14,316 bytes), so moving `FIRST_ROW` to
+        // `'z'` splits index 15's leaf inside `commit` with 32 pins held.
+        for n in 0..7_i16 {
+            let ch = char::from(b'a' + u8::try_from(n * 2).unwrap());
+            insert(&table, &make_row(ch, n, 0)).await.unwrap();
+        }
+        for n in 7..12_i16 {
+            insert(&table, &make_row('y', n, 0)).await.unwrap();
+        }
+        insert(&table, &make_row('b', 12, 0)).await.unwrap();
+        insert(&table, &make_row('d', 13, 0)).await.unwrap();
+        // Force every one of the 34 pages touched next to log a full page image.
+        db.checkpoint().await.unwrap();
+
+        let updates = [
+            (0, Datum::Text("z".repeat(2026).into())),
+            (17, Datum::Text("g".repeat(2048).into())),
+        ];
+        let moved_id = update(&table, FIRST_ROW, &updates).await.unwrap().unwrap();
+        assert_ne!(moved_id, FIRST_ROW, "row did not move out of full page");
+        assert_eq!(get(&table, FIRST_ROW).await, None);
+        assert_eq!(get(&table, moved_id).await.unwrap()[17], updates[1].1);
+
+        let summary = checked(&db).await.unwrap();
+        assert_eq!((summary.indexes, summary.rows), (16, 14));
+        db.checkpoint().await.unwrap();
+        let cluster_id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        drop(table);
+        db.close().await.unwrap();
+        let report = crate::verify::verify(&e, cluster_id, end).await.unwrap();
+        assert_eq!(report.tables.rows, 14);
+    });
+}
