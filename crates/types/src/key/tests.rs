@@ -329,3 +329,676 @@ proptest! {
         }
     }
 }
+
+fn check_ordered_chain(data_type: DataType, chain: &[Datum<'_>]) {
+    for col in [asc(data_type), desc(data_type)] {
+        let encoded: Vec<Vec<u8>> = chain
+            .iter()
+            .map(|v| enc(&[col], std::slice::from_ref(v)))
+            .collect();
+        for (i, a) in chain.iter().enumerate() {
+            let mut with_id = encoded[i].clone();
+            encode_row_id(RowId::new(i as u64 + 1), &mut with_id);
+            let (decoded, rest) = decode(&[col], &with_id).unwrap();
+            assert_eq!(
+                a.sql_cmp(&decoded[0]),
+                Some(Ordering::Equal),
+                "{col:?} {a:?}"
+            );
+            assert_eq!(enc(&[col], &decoded), encoded[i]);
+            assert_eq!(decode_row_id(rest), Some(RowId::new(i as u64 + 1)));
+
+            for (j, b) in chain.iter().enumerate() {
+                let expected = compare(&[col], std::slice::from_ref(a), std::slice::from_ref(b));
+                assert_eq!(
+                    encoded[i].cmp(&encoded[j]),
+                    expected,
+                    "{col:?}: {a:?} vs {b:?}"
+                );
+                if expected == Ordering::Equal {
+                    assert_eq!(encoded[i], encoded[j]);
+                } else {
+                    assert!(
+                        !encoded[j].starts_with(&encoded[i]),
+                        "{col:?}: {a:?} prefix of {b:?}"
+                    );
+                    assert!(
+                        !with_id.starts_with(&encoded[j]),
+                        "{col:?}: {b:?} prefix of {a:?}||id"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn check_fixed_chains() {
+    check_ordered_chain(
+        DataType::Bool,
+        &[Datum::Bool(false), Datum::Bool(true), Datum::Null],
+    );
+    check_ordered_chain(
+        DataType::Int2,
+        &[
+            Datum::Int2(i16::MIN),
+            Datum::Int2(i16::MIN + 1),
+            Datum::Int2(-1),
+            Datum::Int2(0),
+            Datum::Int2(1),
+            Datum::Int2(i16::MAX - 1),
+            Datum::Int2(i16::MAX),
+            Datum::Null,
+        ],
+    );
+    for mk in [Datum::Int4 as fn(i32) -> Datum<'static>, Datum::Date] {
+        let dt = mk(0).data_type().unwrap();
+        check_ordered_chain(
+            dt,
+            &[
+                mk(i32::MIN),
+                mk(i32::MIN + 1),
+                mk(-1),
+                mk(0),
+                mk(1),
+                mk(i32::MAX - 1),
+                mk(i32::MAX),
+                Datum::Null,
+            ],
+        );
+    }
+    for mk in [
+        Datum::Int8 as fn(i64) -> Datum<'static>,
+        Datum::Timestamp,
+        Datum::TimestampTz,
+    ] {
+        let dt = mk(0).data_type().unwrap();
+        check_ordered_chain(
+            dt,
+            &[
+                mk(i64::MIN),
+                mk(i64::MIN + 1),
+                mk(-1),
+                mk(0),
+                mk(1),
+                mk(i64::MAX - 1),
+                mk(i64::MAX),
+                Datum::Null,
+            ],
+        );
+    }
+    check_ordered_chain(
+        DataType::Uuid,
+        &[
+            Datum::Uuid([0; 16]),
+            Datum::Uuid([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            Datum::Uuid([
+                0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0xFF,
+            ]),
+            Datum::Uuid([0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Datum::Uuid([0xFF; 16]),
+            Datum::Null,
+        ],
+    );
+}
+
+fn check_variable_chains() {
+    let long = "x".repeat(64);
+    let (long_z, long_zz, long_a) = (
+        format!("{long}\0"),
+        format!("{long}\0\0"),
+        format!("{long}a"),
+    );
+    let texts = [
+        "",
+        "\0",
+        "\0\0",
+        "\0\0\0",
+        "\0a",
+        "a",
+        "a\0",
+        "a\0\0",
+        "a\0b",
+        "a\x01",
+        "aa",
+        long.as_str(),
+        long_z.as_str(),
+        long_zz.as_str(),
+        long_a.as_str(),
+        "\u{7F}",
+        "\u{80}",
+        "\u{7FF}",
+        "\u{800}",
+        "\u{D7FF}",
+        "\u{E000}",
+        "\u{FFFF}",
+        "\u{10000}",
+        "\u{10FFFF}",
+    ];
+    let mut text_chain: Vec<Datum<'_>> = texts.into_iter().map(|s| Datum::Text(s.into())).collect();
+    text_chain.push(Datum::Null);
+    check_ordered_chain(DataType::Text, &text_chain);
+
+    let bytea_slices: [&[u8]; 12] = [
+        b"",
+        b"\0",
+        b"\0\0",
+        b"\0\xFF",
+        b"a",
+        b"a\0",
+        b"a\0\xFF",
+        b"a\x01",
+        b"\xFE",
+        b"\xFF",
+        b"\xFF\0",
+        b"\xFF\xFF",
+    ];
+    let mut bytea_chain: Vec<Datum<'_>> = bytea_slices
+        .into_iter()
+        .map(|b| Datum::Bytea(b.into()))
+        .collect();
+    bytea_chain.push(Datum::Null);
+    check_ordered_chain(DataType::Bytea, &bytea_chain);
+}
+
+#[test]
+fn adversarial_order_and_prefix_freedom() {
+    check_variable_chains();
+    check_fixed_chains();
+
+    // 1-column key is never a prefix of a 2-column key with a longer first column.
+    for dir in [asc(DataType::Text), desc(DataType::Text)] {
+        let one = enc(&[dir], &[Datum::Text("a".into())]);
+        for longer in ["a\0", "a\0\0", "aa", "a\x01"] {
+            let two = enc(
+                &[dir, asc(DataType::Int4)],
+                &[Datum::Text(longer.into()), Datum::Int4(0)],
+            );
+            assert!(!two.starts_with(&one), "{dir:?}: {longer:?}");
+        }
+    }
+
+    // 3-column mixed-direction composite ordering and RowId suffix isolation.
+    let cols = [
+        desc(DataType::Date),
+        asc(DataType::Text),
+        desc(DataType::Float4),
+    ];
+    let tuples = [
+        [Datum::Null, Datum::Text("".into()), Datum::Float4(f32::NAN)],
+        [Datum::Date(i32::MAX), Datum::Text("".into()), Datum::Null],
+        [
+            Datum::Date(i32::MAX),
+            Datum::Text("".into()),
+            Datum::Float4(f32::NAN),
+        ],
+        [
+            Datum::Date(i32::MAX),
+            Datum::Text("".into()),
+            Datum::Float4(0.0),
+        ],
+        [
+            Datum::Date(i32::MAX),
+            Datum::Text("\0".into()),
+            Datum::Float4(-0.0),
+        ],
+        [Datum::Date(0), Datum::Text("a".into()), Datum::Float4(1.0)],
+        [
+            Datum::Date(0),
+            Datum::Text("a\0".into()),
+            Datum::Float4(1.0),
+        ],
+        [Datum::Date(0), Datum::Null, Datum::Float4(1.0)],
+        [
+            Datum::Date(i32::MIN),
+            Datum::Text("z".into()),
+            Datum::Float4(f32::NEG_INFINITY),
+        ],
+    ];
+    for (i, a) in tuples.iter().enumerate() {
+        for (j, b) in tuples.iter().enumerate() {
+            let (mut ea, mut eb) = (enc(&cols, a), enc(&cols, b));
+            assert_eq!(ea.cmp(&eb), compare(&cols, a, b), "{i} vs {j}");
+            if i != j {
+                assert!(!eb.starts_with(&ea));
+                encode_row_id(RowId::MAX, &mut ea);
+                encode_row_id(RowId::ZERO, &mut eb);
+                assert_eq!(ea.cmp(&eb), compare(&cols, a, b), "{i} vs {j} with RowId");
+            }
+        }
+    }
+}
+
+fn check_float4_bit_sweep() {
+    let mut prev_asc: Option<(Datum<'static>, [u8; 5])> = None;
+    let mut buf = Vec::with_capacity(5);
+    for hi in 0..=u16::MAX {
+        for lo in [0x0000_u16, 0x0001, 0x7FFF, 0xFFFF] {
+            let encoded_bits = (u32::from(hi) << 16) | u32::from(lo);
+            let mut candidate = [1u8, 0, 0, 0, 0];
+            candidate[1..].copy_from_slice(&encoded_bits.to_be_bytes());
+            let candidate_desc = candidate.map(|b| !b);
+            let raw_bits = if encoded_bits >> 31 == 0 {
+                !encoded_bits
+            } else {
+                encoded_bits ^ (1 << 31)
+            };
+            let f = f32::from_bits(raw_bits);
+            let is_canonical = raw_bits != 0x8000_0000 && (!f.is_nan() || raw_bits == 0x7FC0_0000);
+
+            match decode(&[asc(DataType::Float4)], &candidate) {
+                Ok((vals, rest)) => {
+                    assert!(
+                        is_canonical,
+                        "accepted non-canonical asc {encoded_bits:#010x}"
+                    );
+                    assert!(rest.is_empty());
+                    buf.clear();
+                    encode(&[asc(DataType::Float4)], &vals, &mut buf).unwrap();
+                    assert_eq!(buf.as_slice(), &candidate[..]);
+                    if let Some((ref pv, ref pb)) = prev_asc {
+                        assert_eq!(pb.cmp(&candidate), pv.sql_cmp(&vals[0]).unwrap());
+                    }
+                    prev_asc = Some((vals[0].clone().into_owned(), candidate));
+                }
+                Err(e) => {
+                    assert!(!is_canonical, "rejected canonical asc {encoded_bits:#010x}");
+                    assert_eq!(e, KeyError::Corrupt { column: 0 });
+                }
+            }
+            assert_eq!(
+                decode(&[desc(DataType::Float4)], &candidate_desc).is_ok(),
+                is_canonical,
+                "desc {encoded_bits:#010x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn adversarial_float_canonicality_and_bit_sweep() {
+    // Pin explicit NaN and zero bit patterns against docs/format/key.md.
+    for nan32 in [
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7FC0_0000),
+        f32::from_bits(0x7FC0_0001),
+        f32::from_bits(0x7FFF_FFFF),
+        f32::from_bits(0x7F80_0001),
+        f32::from_bits(0xFF80_0001),
+        f32::from_bits(0xFFFF_FFFF),
+    ] {
+        assert_eq!(
+            enc(&[asc(DataType::Float4)], &[Datum::Float4(nan32)]),
+            [1, 0xFF, 0xC0, 0, 0],
+            "bits={:#010x}",
+            nan32.to_bits()
+        );
+        assert_eq!(
+            enc(&[desc(DataType::Float4)], &[Datum::Float4(nan32)]),
+            [0xFE, 0x00, 0x3F, 0xFF, 0xFF],
+            "desc bits={:#010x}",
+            nan32.to_bits()
+        );
+    }
+    for nan64 in [
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7FF8_0000_0000_0000),
+        f64::from_bits(0x7FF8_0000_0000_0001),
+        f64::from_bits(0x7FFF_FFFF_FFFF_FFFF),
+        f64::from_bits(0x7FF0_0000_0000_0001),
+        f64::from_bits(0xFFF0_0000_0000_0001),
+        f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+    ] {
+        assert_eq!(
+            enc(&[asc(DataType::Float8)], &[Datum::Float8(nan64)]),
+            [1, 0xFF, 0xF8, 0, 0, 0, 0, 0, 0],
+            "bits={:#018x}",
+            nan64.to_bits()
+        );
+        assert_eq!(
+            enc(&[desc(DataType::Float8)], &[Datum::Float8(nan64)]),
+            [0xFE, 0x00, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            "desc bits={:#018x}",
+            nan64.to_bits()
+        );
+    }
+    assert_eq!(
+        enc(&[asc(DataType::Float4)], &[Datum::Float4(-0.0)]),
+        enc(&[asc(DataType::Float4)], &[Datum::Float4(0.0)])
+    );
+    assert_eq!(
+        enc(&[desc(DataType::Float8)], &[Datum::Float8(-0.0)]),
+        enc(&[desc(DataType::Float8)], &[Datum::Float8(0.0)])
+    );
+
+    // Every non-canonical Float8 pattern (in both ASC and DESC) must be refused.
+    for bad_bits in [
+        0x7FFF_FFFF_FFFF_FFFF_u64, // -0.0
+        0xFFF8_0000_0000_0001,     // +qNaN with payload
+        0xFFFF_FFFF_FFFF_FFFF,     // +qNaN max payload
+        0xFFF0_0000_0000_0001,     // +sNaN min payload
+        0xFFF7_FFFF_FFFF_FFFF,     // +sNaN max payload
+        0x0000_0000_0000_0000,     // -qNaN max payload
+        0x0007_FFFF_FFFF_FFFF,     // -qNaN zero payload
+        0x0008_0000_0000_0000,     // -sNaN max payload
+        0x000F_FFFF_FFFF_FFFE,     // -sNaN min payload
+    ] {
+        let mut asc_bytes = [1u8; 9];
+        asc_bytes[1..].copy_from_slice(&bad_bits.to_be_bytes());
+        assert_eq!(
+            decode(&[asc(DataType::Float8)], &asc_bytes),
+            Err(KeyError::Corrupt { column: 0 }),
+            "asc Float8 {bad_bits:#018x}"
+        );
+        let desc_bytes = asc_bytes.map(|b| !b);
+        assert_eq!(
+            decode(&[desc(DataType::Float8)], &desc_bytes),
+            Err(KeyError::Corrupt { column: 0 }),
+            "desc Float8 {bad_bits:#018x}"
+        );
+    }
+    check_float4_bit_sweep();
+}
+
+#[test]
+fn exhaustive_short_descending_text_and_damaged_keys() {
+    // Exhaustively decode every byte string of length 0..=6 over an 8-byte critical
+    // alphabet covering markers, flipped/unflipped 0x00 & 0xFF, bad escapes, ASCII,
+    // and 2-byte UTF-8 ("à" = C3 A0, flipped = 3C 5F), in both DESC and ASC.
+    const ALPHABET: [u8; 8] = [0x00, 0x01, 0x3C, 0x5F, 0x9E, 0xFD, 0xFE, 0xFF];
+    let mut buf = [0u8; 6];
+    let mut reencoded = Vec::with_capacity(8);
+    for len in 0..=6 {
+        let total = 1usize << (3 * len);
+        for mut code in 0..total {
+            for slot in &mut buf[..len] {
+                *slot = ALPHABET[code & 7];
+                code >>= 3;
+            }
+            let input = &buf[..len];
+            for col in [desc(DataType::Text), asc(DataType::Text)] {
+                if let Ok((values, rest)) = decode(&[col], input) {
+                    let consumed = &input[..input.len() - rest.len()];
+                    reencoded.clear();
+                    encode(&[col], &values, &mut reencoded).unwrap();
+                    assert_eq!(reencoded.as_slice(), consumed, "{col:?} {input:?}");
+                }
+            }
+        }
+    }
+
+    // Exhaustively decode all 65,536 two-byte payloads in a descending Text column.
+    for b0 in 0..=u8::MAX {
+        for b1 in 0..=u8::MAX {
+            let input = [0xFE, b0, b1, 0xFF, 0xFF];
+            if let Ok((values, rest)) = decode(&[desc(DataType::Text)], &input) {
+                let consumed = &input[..input.len() - rest.len()];
+                reencoded.clear();
+                encode(&[desc(DataType::Text)], &values, &mut reencoded).unwrap();
+                assert_eq!(reencoded.as_slice(), consumed);
+            }
+        }
+    }
+
+    // Specific Q3 & Q7 edge cases in DESC and multi-column error reporting.
+    let (vals, rest) = decode(&[desc(DataType::Text)], &[0xFE, 0xFF, 0x00, 0xFF, 0xFF]).unwrap();
+    assert_eq!(vals, [Datum::Text("\0".into())]);
+    assert!(rest.is_empty());
+
+    for (col, bad) in [
+        (desc(DataType::Text), &[][..]),
+        (desc(DataType::Text), &[0xFF]),
+        (desc(DataType::Text), &[0xFC]),
+        (desc(DataType::Text), &[0xFE]),
+        (desc(DataType::Text), &[0xFE, 0xFF]), // flipped zero at very end
+        (desc(DataType::Text), &[0xFE, 0x9E, 0xFF]), // payload + flipped zero at end
+        (desc(DataType::Text), &[0xFE, 0xFF, 0x00]), // escaped zero, missing terminator
+        (desc(DataType::Text), &[0xFE, 0xFF, 0x00, 0xFF]), // escaped zero + half terminator
+        (desc(DataType::Text), &[0xFE, 0xFF, 0xFE, 0xFF, 0xFF]), // invalid escape byte
+        (desc(DataType::Text), &[0xFE, !0xC3, 0xFF, 0xFF]), // invalid UTF-8
+        (
+            desc(DataType::Text),
+            &[0xFE, !0xED, !0xA0, !0x80, 0xFF, 0xFF],
+        ), // UTF-16 surrogate
+        (desc(DataType::Bytea), &[0xFE, 0xFF]),
+        (desc(DataType::Bool), &[0xFE]),
+        (desc(DataType::Bool), &[0xFE, 0xFD]), // boolean byte 2 flipped
+        (desc(DataType::Int2), &[0xFE, 0x00]),
+        (desc(DataType::Int8), &[0xFE, 0, 0, 0, 0, 0, 0, 0]),
+        (desc(DataType::Uuid), &[0xFE; 16]),
+    ] {
+        assert_eq!(
+            decode(&[col], bad),
+            Err(KeyError::Corrupt { column: 0 }),
+            "{col:?} {bad:?}"
+        );
+        // Also in column 1 after a valid column 0.
+        let mut two = vec![2u8]; // column 0 = asc Null
+        two.extend_from_slice(bad);
+        assert_eq!(
+            decode(&[asc(DataType::Int4), col], &two),
+            Err(KeyError::Corrupt { column: 1 })
+        );
+    }
+
+    // decode_row_id accepts only exact 8-byte slices.
+    assert_eq!(decode_row_id(&[]), None);
+    assert_eq!(decode_row_id(&[0; 7]), None);
+    assert_eq!(decode_row_id(&[0; 9]), None);
+
+    // Large descending escaped-zero payload (16,384 zero bytes -> 32,771 encoded bytes)
+    // decodes linearly and rejects truncation at the final byte.
+    let zeros = vec![0u8; 16_384];
+    let large = enc(
+        &[desc(DataType::Bytea)],
+        &[Datum::Bytea(zeros.as_slice().into())],
+    );
+    assert_eq!(large.len(), 1 + 16_384 * 2 + 2);
+    let (decoded_large, rest) = decode(&[desc(DataType::Bytea)], &large).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(decoded_large, [Datum::Bytea(zeros.into())]);
+    assert_eq!(
+        decode(&[desc(DataType::Bytea)], &large[..large.len() - 1]),
+        Err(KeyError::Corrupt { column: 0 })
+    );
+}
+
+fn ref_encode_col(col: KeyColumn, val: &Datum<'_>) -> Vec<u8> {
+    let mut b = Vec::new();
+    match val {
+        Datum::Null => b.push(0x02),
+        Datum::Bool(v) => b.extend([0x01, u8::from(*v)]),
+        Datum::Int2(v) => {
+            b.push(0x01);
+            b.extend(u16::try_from(i32::from(*v) + 0x8000).unwrap().to_be_bytes());
+        }
+        Datum::Int4(v) | Datum::Date(v) => {
+            b.push(0x01);
+            b.extend(
+                u32::try_from(i64::from(*v) + 0x8000_0000)
+                    .unwrap()
+                    .to_be_bytes(),
+            );
+        }
+        Datum::Int8(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => {
+            b.push(0x01);
+            b.extend(
+                u64::try_from(i128::from(*v) + 0x8000_0000_0000_0000)
+                    .unwrap()
+                    .to_be_bytes(),
+            );
+        }
+        Datum::Float4(v) => {
+            b.push(0x01);
+            let raw = if v.is_nan() {
+                0x7FC0_0000_u32
+            } else if *v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            };
+            let ord = if raw & 0x8000_0000 != 0 {
+                !raw
+            } else {
+                raw | 0x8000_0000
+            };
+            b.extend(ord.to_be_bytes());
+        }
+        Datum::Float8(v) => {
+            b.push(0x01);
+            let raw = if v.is_nan() {
+                0x7FF8_0000_0000_0000_u64
+            } else if *v == 0.0 {
+                0
+            } else {
+                v.to_bits()
+            };
+            let ord = if raw & (1 << 63) != 0 {
+                !raw
+            } else {
+                raw | (1 << 63)
+            };
+            b.extend(ord.to_be_bytes());
+        }
+        Datum::Text(s) => {
+            b.push(0x01);
+            for &ch in s.as_bytes() {
+                if ch == 0 {
+                    b.extend([0x00, 0xFF]);
+                } else {
+                    b.push(ch);
+                }
+            }
+            b.extend([0x00, 0x00]);
+        }
+        Datum::Bytea(s) => {
+            b.push(0x01);
+            for &ch in s.iter() {
+                if ch == 0 {
+                    b.extend([0x00, 0xFF]);
+                } else {
+                    b.push(ch);
+                }
+            }
+            b.extend([0x00, 0x00]);
+        }
+        Datum::Uuid(u) => {
+            b.push(0x01);
+            b.extend_from_slice(u);
+        }
+    }
+    if col.descending {
+        for byte in &mut b {
+            *byte ^= 0xFF;
+        }
+    }
+    b
+}
+
+fn next_rng(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn draw_ref_datum(state: &mut u64, dt: DataType) -> Datum<'static> {
+    let r = next_rng(state);
+    if r.is_multiple_of(7) {
+        return Datum::Null;
+    }
+    let idx = r as usize;
+    match dt {
+        DataType::Bool => Datum::Bool(r & 1 == 1),
+        DataType::Int2 => Datum::Int2([i16::MIN, -1, 0, 1, i16::MAX][idx % 5]),
+        DataType::Int4 => Datum::Int4([i32::MIN, -1, 0, 1, i32::MAX][idx % 5]),
+        DataType::Date => Datum::Date([i32::MIN, -1, 0, 1, i32::MAX][idx % 5]),
+        DataType::Int8 => Datum::Int8([i64::MIN, -1, 0, 1, i64::MAX][idx % 5]),
+        DataType::Timestamp => Datum::Timestamp([i64::MIN, 0, i64::MAX][idx % 3]),
+        DataType::TimestampTz => Datum::TimestampTz([i64::MIN, 0, i64::MAX][idx % 3]),
+        DataType::Float4 => Datum::Float4(
+            [
+                f32::NEG_INFINITY,
+                -1.0,
+                -0.0,
+                0.0,
+                1.0,
+                f32::INFINITY,
+                f32::NAN,
+                -f32::NAN,
+                f32::from_bits(0x7F80_0001),
+            ][idx % 9],
+        ),
+        DataType::Float8 => Datum::Float8(
+            [
+                f64::NEG_INFINITY,
+                -1.0,
+                -0.0,
+                0.0,
+                1.0,
+                f64::INFINITY,
+                f64::NAN,
+                -f64::NAN,
+                f64::from_bits(0xFFF0_0000_0000_0001),
+            ][idx % 9],
+        ),
+        DataType::Text => Datum::Text(
+            ["", "\0", "a", "a\0", "a\0b", "ab", "xxxxxxxxxxxxxxxxxxxx\0"][idx % 7].into(),
+        ),
+        DataType::Bytea => Datum::Bytea(
+            [&b""[..], b"\0", b"\0\xFF", b"\xFF", b"abc\0def"][idx % 5]
+                .to_vec()
+                .into(),
+        ),
+        DataType::Uuid => Datum::Uuid(u128::from(r).to_be_bytes()),
+    }
+}
+
+#[test]
+fn independent_reference_model_differential() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    for _ in 0..1500 {
+        let cols: Vec<KeyColumn> = (0..3)
+            .map(|_| {
+                #[allow(clippy::cast_possible_truncation)]
+                let dt_idx = (next_rng(&mut state) as usize) % DataType::ALL.len();
+                KeyColumn {
+                    data_type: DataType::ALL[dt_idx],
+                    descending: next_rng(&mut state) & 1 == 1,
+                }
+            })
+            .collect();
+        let a: Vec<Datum<'static>> = cols
+            .iter()
+            .map(|c| draw_ref_datum(&mut state, c.data_type))
+            .collect();
+        let mut b: Vec<Datum<'static>> = cols
+            .iter()
+            .map(|c| draw_ref_datum(&mut state, c.data_type))
+            .collect();
+        #[allow(clippy::cast_possible_truncation)]
+        let shared = (next_rng(&mut state) as usize) % 3;
+        b[..shared].clone_from_slice(&a[..shared]);
+
+        let expected_a: Vec<u8> = cols
+            .iter()
+            .zip(&a)
+            .flat_map(|(&c, v)| ref_encode_col(c, v))
+            .collect();
+        let expected_b: Vec<u8> = cols
+            .iter()
+            .zip(&b)
+            .flat_map(|(&c, v)| ref_encode_col(c, v))
+            .collect();
+        let (actual_a, actual_b) = (enc(&cols, &a), enc(&cols, &b));
+        assert_eq!(actual_a, expected_a);
+        assert_eq!(actual_b, expected_b);
+        assert_eq!(actual_a.cmp(&actual_b), compare(&cols, &a, &b));
+        let (decoded, rest) = decode(&cols, &actual_a).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(compare(&cols, &a, &decoded), Ordering::Equal);
+    }
+}
