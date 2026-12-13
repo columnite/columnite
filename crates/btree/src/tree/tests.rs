@@ -80,7 +80,7 @@ async fn start_with(
         grow_by: 1 << 20,
         apply,
     };
-    let pool = Pool::start(e, config, anchor.redo, opening.end());
+    let pool = Pool::start(e, config, anchor.redo, opening.end(), geometry);
     let wal = opening.into_wal();
     pool.attach(wal.clone());
     let root = create(&pool).await;
