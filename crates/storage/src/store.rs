@@ -169,7 +169,13 @@ impl<E: Env + Clone + 'static> Store<E> {
             grow_by: config.grow_by,
             apply: config.apply,
         };
-        let pool = Pool::start(&env, pages, anchor.redo, opening.end());
+        let pool = Pool::start(
+            &env,
+            pages,
+            anchor.redo,
+            opening.end(),
+            manifests.log().geometry,
+        );
         if let Err(e) = redo(&pool, &opening).await {
             // The first error counts.
             let _ = pool.close().await;

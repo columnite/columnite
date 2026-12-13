@@ -25,8 +25,9 @@ use columnite_base::id::{Lsn, PageId, Slot};
 use columnite_base::memory::{MemoryBudget, MemoryReservation, OutOfBudget};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::{read_all, write_all};
-use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
+use columnite_sys::{Disk, Env, FileId, SysError};
 use columnite_wal::record::Record;
+use columnite_wal::segment::Geometry;
 use columnite_wal::writer::{Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
@@ -177,8 +178,9 @@ impl Hasher for PageHasher {
 }
 
 enum Log<E: Env> {
-    /// Recovery: everything that is applied is durable. The log ends here.
-    Recovering(Lsn),
+    /// Recovery: everything that is applied is durable. The log ends here,
+    /// and its segments have this geometry.
+    Recovering(Lsn, Geometry),
     Open(Wal<E>),
 }
 
@@ -214,23 +216,38 @@ struct State<E: Env> {
     reads: usize,
     error: Option<PoolError>,
     closing: bool,
-    closer: Option<Waker>,
+    /// Writer tasks that have not ended.
+    writing: usize,
+    /// Tasks waiting in [`Pool::close`]; there may be several, or one that
+    /// was dropped (review 5A).
+    closers: Vec<Waker>,
     /// To be woken when the borrow of the state has ended.
     wake: Vec<Waker>,
 }
 
 impl<E: Env> State<E> {
-    fn check(&self) -> Result<(), PoolError> {
+    fn check(&mut self) -> Result<(), PoolError> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
         if self.closing {
             return Err(PoolError::Closed);
         }
-        match &self.log {
-            Log::Recovering(_) => Ok(()),
-            Log::Open(wal) => wal.check().map_err(PoolError::Log),
+        self.failed().map_or(Ok(()), Err)
+    }
+
+    /// Why no I/O may be started any more: the pool's error, or the log's,
+    /// which stops the pool too. A failure on either side stops both
+    /// (review 5A).
+    fn failed(&mut self) -> Option<PoolError> {
+        if self.error.is_none()
+            && let Log::Open(wal) = &self.log
+            && let Err(e) = wal.check()
+        {
+            self.error = Some(PoolError::Log(e));
+            self.wake_all();
         }
+        self.error.clone()
     }
 
     /// Changes a frame and everything that is derived from it.
@@ -378,7 +395,7 @@ impl<E: Env> State<E> {
         self.wake
             .extend(self.flush.as_mut().and_then(|f| f.waiting.take()));
         self.wake.extend(self.growth.waiting.take());
-        self.wake.extend(self.closer.take());
+        self.wake.append(&mut self.closers);
     }
 
     fn begin_fsync(&mut self) {
@@ -410,7 +427,7 @@ impl<E: Env> State<E> {
         let wanted =
             !self.frames_wanted.waiting.is_empty() && self.evictable == 0 && self.free.is_empty();
         let durable = match &self.log {
-            Log::Recovering(end) => *end,
+            Log::Recovering(end, _) => *end,
             Log::Open(wal) => wal.durable(),
         };
         let mut found = None;
@@ -449,7 +466,18 @@ struct Inner<E: Env> {
     env: E,
     config: Config,
     state: RefCell<State<E>>,
-    writers: RefCell<Vec<JoinHandle<()>>>,
+}
+
+/// Counts the end of a writer task, however it ends.
+struct WriterEnded<'a, E: Env>(&'a Pool<E>);
+
+impl<E: Env> Drop for WriterEnded<'_, E> {
+    fn drop(&mut self) {
+        self.0.with(|state| {
+            state.writing -= 1;
+            state.wake.append(&mut state.closers);
+        });
+    }
 }
 
 /// The pool. Clones are handles of the same one.
@@ -483,7 +511,7 @@ impl<E: Env> Pool<E> {
             state.error.get_or_insert_with(|| error.clone());
             state.wake_all();
             match &state.log {
-                Log::Recovering(_) => None,
+                Log::Recovering(..) => None,
                 Log::Open(wal) => Some(wal.clone()),
             }
         });
@@ -542,7 +570,7 @@ impl<E: Env> Pool<E> {
     /// # Panics
     /// Before [`Pool::attach`].
     pub async fn credit(&self, bytes: usize, pages: usize) -> Result<WalCredit<E>, PoolError> {
-        self.with(|state| state.check())?;
+        self.with(State::check)?;
         let credit = self.wal().credit(bytes + pages * IMAGE).await;
         credit.map_err(PoolError::Log)
     }
@@ -550,7 +578,7 @@ impl<E: Env> Pool<E> {
     fn wal(&self) -> Wal<E> {
         match &self.0.state.borrow().log {
             Log::Open(wal) => wal.clone(),
-            Log::Recovering(_) => panic!("the pool has no log yet"),
+            Log::Recovering(..) => panic!("the pool has no log yet"),
         }
     }
 
@@ -620,6 +648,12 @@ impl<E: Env> Pool<E> {
         if let Some(new) = new {
             pins.push(&new.space);
             pins.extend(new.nodes.iter().map(|node| &node.pin));
+        }
+        for pin in &pins {
+            assert!(
+                Rc::ptr_eq(&pin.share.0.pool.0, &self.0),
+                "a pin of another pool"
+            );
         }
         self.with(|state| {
             state.check()?;
@@ -724,10 +758,10 @@ impl<E: Env> Pool<E> {
                     }
                     _ => false,
                 };
-                if done {
-                    Poll::Ready(Ok(()))
-                } else if let Err(e) = state.check() {
+                if let Err(e) = state.check() {
                     Poll::Ready(Err(e))
+                } else if done {
+                    Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
                 }
@@ -746,16 +780,16 @@ impl<E: Env> Pool<E> {
             state.closing = true;
             state.wake_all();
         });
-        let writers = std::mem::take(&mut *self.0.writers.borrow_mut());
-        for writer in writers {
-            writer.await;
-        }
+        // The state counts the tasks, so that a second call, or one after a
+        // dropped call, also waits for them.
         poll_fn(|cx| {
             self.with(|state| {
-                if state.reads == 0 {
+                if state.reads == 0 && state.writing == 0 {
                     return Poll::Ready(());
                 }
-                state.closer = Some(cx.waker().clone());
+                if !state.closers.iter().any(|w| w.will_wake(cx.waker())) {
+                    state.closers.push(cx.waker().clone());
+                }
                 Poll::Pending
             })
         })
@@ -765,10 +799,7 @@ impl<E: Env> Pool<E> {
 
     /// The page file, if I/O may still be started.
     fn file(&self) -> Result<FileId, PoolError> {
-        self.with(|state| match &state.error {
-            Some(error) => Err(error.clone()),
-            None => Ok(self.0.config.file),
-        })
+        self.with(|state| state.failed().map_or(Ok(self.0.config.file), Err))
     }
 
     async fn write(&self, at: usize, mut buf: AlignedBuf) -> (Result<(), PoolError>, AlignedBuf) {
@@ -779,7 +810,7 @@ impl<E: Env> Pool<E> {
                 buf.copy_from_slice(page);
             }
             let wal = match &state.log {
-                Log::Recovering(_) => None,
+                Log::Recovering(..) => None,
                 Log::Open(wal) => Some(wal.clone()),
             };
             (frame.slot, Page::new(&buf).page_lsn(), wal)
@@ -817,11 +848,12 @@ impl<E: Env> Pool<E> {
     }
 
     async fn run_writer(self) {
+        let _ended = WriterEnded(&self);
         let mut buf = AlignedBuf::zeroed(PAGE_SIZE);
         loop {
             let work = poll_fn(|cx| {
                 self.with(|state| {
-                    if state.closing || state.error.is_some() {
+                    if state.closing || state.failed().is_some() {
                         return Poll::Ready(None);
                     }
                     let work = state.work();
@@ -916,12 +948,12 @@ impl<E: Env> Pool<E> {
         };
         self.with(|state| {
             let end = match &state.log {
-                Log::Recovering(end) => *end,
+                Log::Recovering(end, _) => *end,
                 Log::Open(wal) => wal.insert_position(),
             };
             let result = result.and_then(|header| {
-                if let Some(error) = &state.error {
-                    return Err(error.clone());
+                if let Some(error) = state.failed() {
+                    return Err(error);
                 }
                 if header.page_lsn > end {
                     return Err(PoolError::AheadOfLog {
@@ -950,7 +982,7 @@ impl<E: Env> Pool<E> {
             let mut waiting = std::mem::take(&mut state.frames[at].waiting);
             state.wake.append(&mut waiting);
             state.reads -= 1;
-            state.wake.extend(state.closer.take());
+            state.wake.append(&mut state.closers);
         });
     }
 }
@@ -964,10 +996,11 @@ impl<E: Env + Clone + 'static> Pool<E> {
     ///   changed since then need an image at their first change, because the
     ///   log has none.
     /// * `log_end` - where the log ended. All of it is durable.
+    /// * `geometry` - that of the log's segments, to normalize positions.
     ///
     /// # Panics
     /// If the configuration allows no frame or no growth.
-    pub fn start(env: &E, config: Config, redo: Lsn, log_end: Lsn) -> Self {
+    pub fn start(env: &E, config: Config, redo: Lsn, log_end: Lsn, geometry: Geometry) -> Self {
         assert!(config.max_frames > 0, "a pool without frames");
         assert!(config.grow_by > 0, "a file that cannot grow");
         let pool = Self(Rc::new(Inner {
@@ -981,7 +1014,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 evictable: 0,
                 hand: 0,
                 memory: Vec::new(),
-                log: Log::Recovering(log_end),
+                log: Log::Recovering(log_end, geometry),
                 image_from: redo,
                 permitted: 0,
                 permits: Queue::default(),
@@ -996,18 +1029,26 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 reads: 0,
                 error: None,
                 closing: false,
-                closer: None,
+                writing: WRITERS,
+                closers: Vec::new(),
                 wake: Vec::new(),
             }),
-            writers: RefCell::default(),
         }));
-        let writers = (0..WRITERS).map(|_| env.spawn(pool.clone().run_writer()));
-        *pool.0.writers.borrow_mut() = writers.collect();
+        for _ in 0..WRITERS {
+            // Detached: `State::writing` tells when they have ended.
+            drop(env.spawn(pool.clone().run_writer()));
+        }
         pool
     }
 
     /// Ends recovery: pages can be changed from now on, and not be redone.
+    ///
+    /// If a write of the file failed during recovery, `wal` is stopped too
+    /// (review 5A).
     pub fn attach(&self, wal: Wal<E>) {
+        if let Some(PoolError::Io { operation, cause }) = self.with(|state| state.error.clone()) {
+            wal.stop(operation, "pages/main.db", cause);
+        }
         self.with(|state| state.log = Log::Open(wal));
     }
 
@@ -1025,6 +1066,10 @@ impl<E: Env + Clone + 'static> Pool<E> {
         let decoded = decode(h.page_images, record.body());
         let (id, slot, base, body) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
         let corrupt = || PoolError::Redo(record.start(), Some(id));
+        assert!(
+            Rc::ptr_eq(&permit.0.pool.0, &self.0),
+            "a permit of another pool"
+        );
         let (pin, loaded) = match permit.try_pin(id) {
             Some(pin) => (pin, false),
             // What is in the file may be torn. It is not needed.
@@ -1032,10 +1077,9 @@ impl<E: Env + Clone + 'static> Pool<E> {
             None => (permit.load(id, slot).await?, true),
         };
         self.with(|state| {
-            assert!(
-                matches!(state.log, Log::Recovering(_)),
-                "redo after recovery"
-            );
+            let Log::Recovering(_, geometry) = state.log else {
+                panic!("redo after recovery");
+            };
             state.check()?;
             let frame = &mut state.frames[pin.frame];
             let (Some(buf), true) = (&mut frame.buf, frame.slot == slot) else {
@@ -1063,7 +1107,8 @@ impl<E: Env + Clone + 'static> Pool<E> {
             if !apply(self.0.config.apply, change, &mut page) {
                 return Err(corrupt());
             }
-            page.set_lsn(record.end());
+            // Normal, as the live change gave it (review 5A).
+            page.set_lsn(geometry.normalize(record.end()));
             state.changed(pin.frame, record.start());
             Ok(())
         })
@@ -1218,7 +1263,7 @@ impl<E: Env> Permit<E> {
             state.pin(at);
             Some(Ok((at, false)))
         };
-        pool.with(|state| state.check())?;
+        pool.with(State::check)?;
         if let Some(found) = pool.with(found) {
             return found;
         }
@@ -1314,8 +1359,8 @@ impl<E: Env> Pin<E> {
     /// # Errors
     /// [`PoolError`] if the pool or the log has stopped.
     pub fn read<R>(&self, f: impl FnOnce(Page<'_>) -> R) -> Result<R, PoolError> {
+        self.share.0.pool.with(State::check)?;
         let state = self.share.0.pool.0.state.borrow();
-        state.check()?;
         Ok(f(state.page(self.frame)))
     }
 }

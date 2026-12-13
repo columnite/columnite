@@ -1240,7 +1240,7 @@ image, `finish`, setting `page_lsn` and taking *R* are one atomic step now witho
 #### Interface
 
 ```rust
-let pool = Pool::start(&env, config, redo, log_end);    // recovery: redo works, with_write does not
+let pool = Pool::start(&env, config, redo, log_end, geometry); // recovery: redo works, with_write does not
 pool.redo(&permit, &record).await?;                     // a page record of the log
 pool.attach(wal);                                       // from now on the other way round
 
@@ -1267,7 +1267,8 @@ pool.close().await?;                                    // before the log is clo
 - `page_lsn` is the version. Every change is logged, so it always rises, and it survives eviction. Changes that
   are not logged (hint bits) are therefore not possible.
 - An `Err` from the closure after the first change panics. `Ok` without a change logs nothing. Calls into the
-  pool from inside a closure panic.
+  pool from inside a closure panic, and so does a pin or permit of another pool (review 5A).
+- Redo sets `page_lsn` to the record's end normalized, as the live change does (review 5A).
 
 #### Page records
 
@@ -1311,9 +1312,11 @@ needs no knowledge of resource managers to find the page. A record changes one p
   changes made after the copy. The fsync is needed without dirty frames too.
 - **After any error of a write or an fsync the pool stops, and the log with it.** Nothing is written, and nothing
   can be read: after a failed fsync the file may hold an older page with a right checksum. It stops as well
-  when the log has stopped.
+  when the log has stopped: a writer that sees it starts no I/O, and `flush_before` fails although its fsync
+  may have succeeded. An error during recovery stops the log when it is attached (review 5A).
 - **`close`** ends the tasks after their I/O. Otherwise an old write could land after the next opening.
-  Order: pool, log, file.
+  Order: pool, log, file. The pool counts its writer tasks, so a second `close`, or one after a dropped
+  `close`, waits for them too, and every task that waits is woken (review 5A).
 
 #### EGM review
 
