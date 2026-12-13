@@ -140,6 +140,8 @@ struct World {
     base: RefCell<Rows>,
     since: RefCell<Vec<Change>>,
     acked: Cell<Lsn>,
+    /// How many faults had been injected at the last successful opening.
+    opened: Cell<usize>,
     /// Highest ID of a row since the opening, also if it was deleted.
     highest: Cell<RowId>,
     silent: bool,
@@ -184,10 +186,18 @@ fn change(rows: &mut Rows, change: &Change) {
     }
 }
 
-/// Whether an opening failed because of the manifest, and a fault has hit it.
+/// Whether an opening failed because of the manifest within what P1-D12
+/// leaves out of scope: a copy lost or rotten while a crash tore the other.
+/// After a lost write the older copy it hides may name a removed segment.
 fn manifest(faults: &[InjectedFault], error: &str) -> bool {
-    let hit = |f: &InjectedFault| file_class(f.path.as_deref()) == FileClass::Manifest;
-    error.starts_with("no valid manifest") && faults.iter().any(hit)
+    let hit = |f: &InjectedFault| {
+        file_class(f.path.as_deref()) == FileClass::Manifest
+            && matches!(f.kind, FaultKind::LostWrite | FaultKind::BitRot)
+    };
+    let lost = |f: &InjectedFault| hit(f) && f.kind == FaultKind::LostWrite;
+    let missing = error.starts_with("WAL segment") && error.contains("is missing");
+    (error.starts_with("no valid manifest") && faults.iter().any(hit))
+        || (missing && faults.iter().any(lost))
 }
 
 fn pick(env: &SimEnv, n: usize) -> usize {
@@ -302,7 +312,7 @@ impl World {
     /// The violation.
     fn explain(&self, trouble: Trouble, may_fail: bool) -> Result<(), String> {
         let faults = self.env.sim_disk().injected();
-        let expected = expect(&faults);
+        let expected = expect(&faults, self.opened.get());
         match trouble {
             Trouble::Fault | Trouble::Full if may_fail => Ok(()),
             Trouble::Fault => Err("an I/O error without faults".into()),
@@ -312,7 +322,10 @@ impl World {
                 Ok(())
             }
             Trouble::Wrong(e) => Err(e),
-            Trouble::Corrupt(e) if !expected.may_refuse && !manifest(&faults, &e) => {
+            Trouble::Corrupt(e)
+                if !expected.may_refuse
+                    && !manifest(faults.get(self.opened.get()..).unwrap_or_default(), &e) =>
+            {
                 Err(format!("refused without a reason: {e}"))
             }
             Trouble::Corrupt(e) => {
@@ -324,7 +337,8 @@ impl World {
                 });
                 // A flipped bit in one copy, and a crash while the other was
                 // written: the scenario `manifest` knows when this is right.
-                let others = others || manifest(&faults, &e);
+                let recent = faults.get(self.opened.get()..).unwrap_or_default();
+                let others = others || manifest(recent, &e);
                 let per_slot = (PAGE_SIZE / SECTOR) as u64;
                 let named = faults.iter().any(|f| {
                     f.kind == FaultKind::BitRot
@@ -653,10 +667,11 @@ impl World {
         let mut state = self.base.borrow().clone();
         let since = std::mem::take(&mut *self.since.borrow_mut());
         let faults = self.env.sim_disk().injected();
-        if expect(&faults).state != StateCheck::Exact {
+        if expect(&faults, self.opened.get()).state != StateCheck::Exact {
             // The end of the log can be gone.
             self.acked.set(Lsn::ZERO);
         }
+        self.opened.set(faults.len());
         let acked = since.iter().take_while(|c| c.end <= self.acked.get());
         let acked = acked.count();
         for done in &since[..acked] {
@@ -821,7 +836,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let fail = |message: String| Failure {
         scenario: p.scenario(),
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message,
     };
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
@@ -842,6 +857,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         base: RefCell::default(),
         since: RefCell::default(),
         acked: Cell::new(Lsn::ZERO),
+        opened: Cell::new(0),
         highest: Cell::new(RowId::ZERO),
         silent: p.silent,
         corrupt: Cell::new(false),
