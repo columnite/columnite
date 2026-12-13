@@ -248,16 +248,24 @@ pub fn expect(faults: &[InjectedFault]) -> Expectation {
         state: StateCheck::Exact,
     };
     let mut manifest_copies = std::collections::BTreeSet::new();
-    for f in faults {
-        let class = file_class(f.path.as_deref());
-        match (class, f.kind) {
+    // A write that went into another file damages that file too.
+    let hits = faults.iter().flat_map(|f| {
+        let elsewhere = f.landed_in.as_deref().map(|to| (Some(to), f.kind));
+        std::iter::once((f.path.as_deref(), f.kind)).chain(elsewhere)
+    });
+    for (path, kind) in hits {
+        let class = file_class(path);
+        match (class, kind) {
             (_, FaultKind::DiskFull) | (FileClass::Other, _) => {}
             (FileClass::Manifest, _) => {
-                manifest_copies.insert(
-                    f.path
-                        .as_deref()
-                        .map_or(String::new(), |p| p.trim_end_matches(".tmp").to_owned()),
-                );
+                // The first copy is written as MANIFEST.new, then renamed.
+                let copy = path.map_or("", |p| p.trim_end_matches(".tmp"));
+                let copy = if copy == "MANIFEST.new" {
+                    "MANIFEST.a"
+                } else {
+                    copy
+                };
+                manifest_copies.insert(copy.to_owned());
             }
             (FileClass::Pages, FaultKind::BitRot) => e.may_refuse = true,
             (FileClass::Pages, _) => {
@@ -417,6 +425,20 @@ mod tests {
             exact
         );
         assert!(expect(&[fault(BitRot, "MANIFEST.a"), fault(BitRot, "MANIFEST.b")]).may_refuse);
+        // The creation mark becomes copy a; a write that went into the other
+        // copy hits both.
+        assert_eq!(
+            expect(&[
+                fault(LostWrite, "MANIFEST.new"),
+                fault(BitRot, "MANIFEST.a")
+            ]),
+            exact
+        );
+        let mut stray = fault(MisdirectedWrite, "MANIFEST.a");
+        stray.landed_in = Some("MANIFEST.b".into());
+        assert!(expect(&[stray.clone()]).may_refuse);
+        stray.landed_in = Some("pages/main.db".into());
+        assert_eq!(expect(&[stray]), refused(StateCheck::Skip));
         assert_eq!(
             expect(&[InjectedFault {
                 kind: BitRot,
