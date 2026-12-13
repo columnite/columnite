@@ -227,7 +227,7 @@ closes while a row here is pending.
 | 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | A | done | `192deb5` | reject; fixed, one gap documented | [report](2026-12-13-gemini-phase-1-step-06-lens-a.md) |
 | 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-06-lens-b.md) |
 | 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | A | done | `192deb5` | reject; fixed, one limit documented | [report](2026-12-13-gemini-phase-1-step-07-lens-a.md) |
-| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | B | pending | | | |
+| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-07-lens-b.md) |
 | 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-08-lens-a.md) |
 | 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | B | pending | | | |
 | 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | A | done | `192deb5` | approve with findings; fixed | [report](2026-12-13-gemini-phase-1-step-09-lens-a.md) |
