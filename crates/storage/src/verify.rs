@@ -17,7 +17,7 @@ use columnite_buffer::access::Page;
 use columnite_buffer::mapping::{
     FANOUT, ROOT_LEVEL, SPACE, counters, entry, node, root_slot, space_slot,
 };
-use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, slot_offset};
+use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageError, slot_offset};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::read_all;
 use columnite_sys::{Disk, Env, FileId, SysError};
@@ -108,8 +108,25 @@ impl<D: Disk> Reader<'_, D> {
         let (mut io, mut page) = (AlignedBuf::zeroed(PAGE_SIZE), Vec::new());
         let at = slot_offset(slot);
         read_all(self.disk, self.file, at, PAGE_SIZE, &mut io, &mut page).await?;
-        let header = self.codec.verify(slot, &page, id);
-        let header = header.map_err(|e| fault(id, format!("slot {}: {e}", slot.get())))?;
+        let header = match self.codec.verify(slot, &page, id) {
+            Ok(header) => header,
+            Err(e @ PageError::Checksum { .. }) => {
+                let slots = self.disk.len(self.file).await? / PAGE_SIZE as u64;
+                let others = (1..slots)
+                    .filter(|&s| s != slot.get())
+                    .filter_map(Slot::new);
+                let problem = match self.codec.sealed_for(&page, others) {
+                    Some(meant) => format!(
+                        "slot {}: it was written for slot {}, a write that landed in the wrong place",
+                        slot.get(),
+                        meant.get()
+                    ),
+                    None => format!("slot {}: {e}", slot.get()),
+                };
+                return Err(fault(id, problem));
+            }
+            Err(e) => return Err(fault(id, format!("slot {}: {e}", slot.get()))),
+        };
         if header.page_lsn > self.log_end {
             return Err(fault(id, "it is newer than the log"));
         }

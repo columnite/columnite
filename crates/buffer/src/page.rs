@@ -353,6 +353,23 @@ impl PageCodec {
         )
     }
 
+    /// The slot among `slots` that `page` was sealed for, if its checksum
+    /// matches one: for a page that fails in its own slot, a write that
+    /// landed in the wrong place (P1-A13).
+    ///
+    /// # Complexity
+    /// One CRC32C pass per slot tried.
+    #[must_use]
+    pub fn sealed_for(&self, page: &[u8], slots: impl IntoIterator<Item = Slot>) -> Option<Slot> {
+        if page.len() != PAGE_SIZE {
+            return None;
+        }
+        let stored = u32_at(page, 0);
+        slots
+            .into_iter()
+            .find(|&slot| self.checksum(slot, page) == stored)
+    }
+
     /// Writes the checksum of a page whose other bytes are final.
     ///
     /// # Arguments
