@@ -230,7 +230,7 @@ closes while a row here is pending.
 | 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | B | pending | | | |
 | 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-08-lens-a.md) |
 | 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | B | pending | | | |
-| 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | A | pending | | | |
+| 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | A | done | `192deb5` | approve with findings; fixed | [report](2026-12-13-gemini-phase-1-step-09-lens-a.md) |
 | 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | B | pending | | | |
 | 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | A | pending | | | |
 | 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | B | pending | | | |
