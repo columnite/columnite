@@ -46,7 +46,7 @@ use columnite_base::id::Lsn;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::rng::Rng;
-use columnite_sys::sim::{DiskFaults, FaultKind, SECTOR, SimConfig, SimEnv};
+use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimConfig, SimEnv};
 use columnite_sys::time::Instant;
 use columnite_sys::{Disk, Env, FileId, JoinHandle, Result as SysResult, SysError};
 use columnite_wal::error::WalError;
@@ -124,11 +124,12 @@ struct BugDisk {
 struct Written {
     open: BTreeMap<FileId, String>,
     files: BTreeMap<String, Vec<u8>>,
-    /// Number of writes to segments that were there already.
-    writes: u64,
     /// Every creation, write, removal and renaming of a segment, under its
     /// own name (leftover `.tmp` files are not part of the log).
     changes: u64,
+    /// Writes that took effect, as (path, end offset), and fsyncs that
+    /// succeeded, as (path, `None`).
+    events: Vec<(String, Option<u64>)>,
 }
 
 impl Written {
@@ -137,7 +138,6 @@ impl Written {
         let Some(contents) = path.and_then(|p| self.files.get_mut(p)) else {
             return;
         };
-        self.writes += u64::from(path.is_some_and(|p| p.contains(".wal")));
         let (from, to) = (index(offset), index(offset) + bytes.len());
         if contents.len() < to {
             contents.resize(to, 0);
@@ -175,6 +175,13 @@ impl Env for BugEnv {
     {
         self.sim.spawn(fut)
     }
+}
+
+/// Whether `path` names a file in which a segment is made.
+fn is_tmp(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e == "tmp")
 }
 
 /// Whether `path` names a segment of the log.
@@ -226,10 +233,18 @@ impl Disk for BugDisk {
                 return (read, buf);
             }
         }
-        {
+        // A write at the crash point, or after the crash, does nothing
+        // (review 3B); one in flight when the crash comes may still land.
+        let disk = self.sim.sim_disk();
+        let takes_effect =
+            !disk.has_crashed() && disk.faults().crash_after_io != Some(disk.io_count() + 1);
+        if takes_effect {
             let w = &mut *self.written.borrow_mut();
             w.write(file, offset, &buf);
             w.changes += u64::from(w.open.get(&file).is_some_and(|p| is_segment(p)));
+            if let Some(path) = w.open.get(&file).cloned() {
+                w.events.push((path, Some(offset + buf.len() as u64)));
+            }
         }
         self.sim.disk().write_at(file, offset, buf).await
     }
@@ -238,7 +253,12 @@ impl Disk for BugDisk {
         if self.bug == Bug::SkipFsync && self.fsyncs.get().is_multiple_of(8) {
             return Ok(());
         }
-        self.sim.disk().fsync(file).await
+        self.sim.disk().fsync(file).await?;
+        let w = &mut *self.written.borrow_mut();
+        if let Some(path) = w.open.get(&file).cloned() {
+            w.events.push((path, None));
+        }
+        Ok(())
     }
     async fn set_len(&self, file: FileId, len: u64) -> SysResult<()> {
         self.sim.disk().set_len(file, len).await
@@ -544,6 +564,40 @@ impl World {
         Ok(files)
     }
 
+    /// Whether what happened since event `since` loses the damaged record at
+    /// `at`: an fsync of its segment makes damage that only the page cache
+    /// held durable, and a write over it may land even without one
+    /// (review 3B). Writes below it, without an fsync, lose nothing.
+    fn lost_by(&self, at: Lsn, since: usize) -> bool {
+        let (number, offset) = self.log.geometry.locate(at);
+        let path = format!("wal/{}", file_name(number));
+        let written = self.env.disk.written.borrow();
+        written.events[since..]
+            .iter()
+            .any(|(p, end)| *p == path && end.is_none_or(|end| end > offset as u64))
+    }
+
+    /// After an opening, `wal/` holds no `.tmp` file and the segments form
+    /// one run that starts no lower than what the opening keeps (review 3B).
+    async fn check_files(&self, anchor: Anchor, keep: Lsn) -> Result<(), String> {
+        let names = self.env.sim.disk().list("wal").await;
+        let names = names.map_err(|e| format!("cannot list the log: {e}"))?;
+        if let Some(tmp) = names.iter().find(|n| is_tmp(n)) {
+            return Err(format!("the opening left {tmp}"));
+        }
+        let mut numbers: Vec<u64> = names.iter().filter_map(|n| parse_file_name(n)).collect();
+        numbers.sort_unstable();
+        let geometry = self.log.geometry;
+        let oldest = geometry.locate(keep).0.min(geometry.locate(anchor.redo).0);
+        let run = numbers.windows(2).all(|w| w[1] == w[0] + 1);
+        if !run || numbers.first().is_some_and(|&n| n < oldest) {
+            return Err(format!(
+                "after the opening the log has segments {numbers:?}, keeps from {oldest}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks that a silent fault hit one of the sectors `from..to` of a
     /// segment, or what was meant for them. A fault counts for ever, also
     /// after its sector was written again.
@@ -552,8 +606,17 @@ impl World {
         let stem = name.trim_end_matches(".wal");
         let hits = |first: u64, sectors: u64| first < to as u64 && (from as u64) < first + sectors;
         let faults = self.env.sim.sim_disk().injected();
+        // A segment is made as a `.tmp` file of zeros with a header: a write
+        // of zeros that is lost or dropped there changes nothing, unless it
+        // was the header's (review 3B).
+        let harmless = |f: &InjectedFault| {
+            f.path.as_deref().is_some_and(is_tmp)
+                && matches!(f.kind, FaultKind::LostWrite | FaultKind::DroppedWrite)
+                && f.sector > 0
+        };
         let explained = faults.iter().any(|f| {
             f.kind != FaultKind::DiskFull
+                && !harmless(f)
                 && f.path.as_deref().is_some_and(|p| p.contains(stem))
                 && (hits(f.sector, f.sectors) || f.landed.is_some_and(|l| hits(l, f.sectors)))
         });
@@ -594,9 +657,9 @@ impl World {
         };
         let mut first = Reader::default();
         let mut visit = |r: &Record<'_>| first.record(geometry, r);
-        let writes = || self.env.disk.written.borrow().writes;
+        let events = || self.env.disk.written.borrow().events.len();
         let changes = || self.env.disk.written.borrow().changes;
-        let (before, unchanged) = (writes(), changes());
+        let (before, unchanged) = (events(), changes());
         let opened = Opening::start(self.env.clone(), config, anchor, keep, &mut visit).await;
         // A damaged log is refused before anything is written or removed.
         if opened.is_err() && (verdict.header || verdict.proof) && changes() != unchanged {
@@ -609,12 +672,11 @@ impl World {
             Ok(opening) => opening,
             Err(WalError::Stopped { .. } | WalError::DiskFull) if may_fail => {
                 self.count(|c| c.not_opened += 1);
-                // If it has begun to write, the model has taken the bytes that
-                // were read, damaged or not, for the intended ones, and cannot
-                // see the damage any more. The loss, which could not be
-                // noticed, has happened now.
-                let cut = writes() > before;
-                if cut && verdict.first.is_some() && !verdict.header && !verdict.proof {
+                // If it has made the damage durable, or written over what was
+                // damaged, the model cannot see the damage any more. The
+                // loss, which could not be noticed, has happened now.
+                let cut = verdict.first.is_some_and(|at| self.lost_by(at, before));
+                if cut && !verdict.header && !verdict.proof {
                     let m = &mut *self.model.borrow_mut();
                     m.durable = m.durable.min(verdict.end);
                     m.silent_loss = true;
@@ -635,6 +697,7 @@ impl World {
                 "the log opened although it is damaged: {verdict:?}"
             ));
         }
+        self.check_files(anchor, keep).await?;
         self.check(&first, &opening, verdict)?;
         let mut second = Reader::default();
         let read = async {
@@ -1551,8 +1614,9 @@ mod tests {
 
     /// The last durable batch is lost silently, and
     /// the next opening is cut off after each of its I/Os. The model gives up
-    /// the batch only if that opening had begun to write, and the log then
-    /// opens in any case.
+    /// the batch only if that opening fsynced its segment or wrote over it
+    /// (review 3B), and the log then opens in any case: a model that kept a
+    /// batch it should have given up would refuse the next opening.
     #[test]
     fn s4_a_failed_opening_relaxes_the_model_only_after_a_write() {
         let mut kinds = [0; 2];
@@ -1596,7 +1660,7 @@ mod tests {
                     break;
                 }
                 let durable = world.model.borrow().durable;
-                let writes = world.env.disk.written.borrow().writes;
+                let events = world.env.disk.written.borrow().events.len();
                 sim.sim_disk().set_faults(DiskFaults {
                     crash_after_io: Some(sim.sim_disk().io_count() + cut),
                     ..DiskFaults::default()
@@ -1609,7 +1673,7 @@ mod tests {
                 if !matches!(opened, Opened::NotNow) {
                     break;
                 }
-                let wrote = world.env.disk.written.borrow().writes > writes;
+                let wrote = verdict.first.is_some_and(|at| world.lost_by(at, events));
                 if world.coverage.get().opened == 1 && world.coverage.get().not_opened == 1 {
                     let m = world.model.borrow();
                     assert_eq!(m.silent_loss, wrote, "seed {seed} cut {cut}");
@@ -1724,6 +1788,168 @@ mod tests {
         assert!(
             !leaked_incomplete_accepted,
             "checker accepted an incomplete tail group (`!first.open.is_empty()`) in both reads"
+        );
+    }
+
+    /// Review Lens B adversarial test (Q12, Blocking Finding 2):
+    /// When a durable, acknowledged group (`g2` at `e2`, sector 3) is temporarily
+    /// hidden in the OS page cache (`SimDisk::current`) across `sim.kill()` by an
+    /// unsynced misdirected write while `SimDisk::durable` still holds intact `g2`,
+    /// and the next `World::open(true)` fails at Step 6's `write_at` (`crash_after_io`
+    /// in `SimDisk::begin`, writing ZERO bytes to `SimDisk` and never reaching Step 7),
+    /// a subsequent power failure (`sim.crash()`) restores intact `g2` on disk.
+    /// Because the failed opening never overwrote `verdict.end` (in fact wrote 0 bytes
+    /// to `SimDisk`), `World` must NOT drop its demand `model.durable >= e2` or set
+    /// `model.silent_loss = true` (which disables false-corruption detection).
+    #[test]
+    #[allow(clippy::too_many_lines)] // one scenario, step by step
+    fn a_failed_opening_that_did_not_reach_the_damage_keeps_the_model() {
+        let mut reproduced = false;
+        for seed in 0..300u64 {
+            let sim = SimEnv::new(seed, SimConfig::default());
+            let world = silent_world(&sim);
+            let (env, log) = (world.env.clone(), world.log);
+            let e2 = sim
+                .block_on({
+                    let world = Rc::clone(&world);
+                    async move {
+                        env.sim.disk().create_dir("wal").await.unwrap();
+                        env.sim.disk().sync_dir("").await.unwrap();
+                        create(&env, &log, &MemoryBudget::root("wal", Limit::Unlimited))
+                            .await
+                            .unwrap();
+                        let Opened::Log(wal) = world.open(false).await.unwrap() else {
+                            panic!("expected open log");
+                        };
+                        env.sleep(Duration::from_millis(50)).await;
+                        let hdr = RecordHeader {
+                            rm: 9,
+                            kind: 1,
+                            ..RecordHeader::OPEN
+                        };
+                        // g1 (sector 2, file offset 8192..12288) and g2 (sector 3, 12288..16384):
+                        // both acknowledged and durable in `SimDisk::durable`.
+                        let mut last_ack = Lsn::ZERO;
+                        for tag in [1u8, 2u8] {
+                            let c = wal.credit(hdr.record_len(100).unwrap()).await.unwrap();
+                            let mut grp = wal.begin(c).unwrap();
+                            grp.append(&hdr, &[tag; 100]).unwrap();
+                            let end = grp.finish().last();
+                            wal.wait_durable(end).await.unwrap();
+                            world.model.borrow_mut().groups.push(Group {
+                                end,
+                                records: vec![(end, 9, padded(vec![tag; 100]))],
+                            });
+                            world.acknowledge(end);
+                            last_ack = end;
+                        }
+                        // Unacknowledged g3: flusher's `write_at` is misdirected, and its `fsync`
+                        // hits `crash_after_io` before completing.
+                        let base_io = env.sim.sim_disk().io_count();
+                        env.sim.sim_disk().set_faults(DiskFaults {
+                            misdirected_write_ppm: 1_000_000,
+                            crash_after_io: Some(base_io + 2),
+                            ..DiskFaults::default()
+                        });
+                        let c3 = wal.credit(hdr.record_len(100).unwrap()).await.unwrap();
+                        let mut grp3 = wal.begin(c3).unwrap();
+                        grp3.append(&hdr, &[3u8; 100]).unwrap();
+                        let _ = grp3.finish();
+                        env.sleep(Duration::from_millis(10)).await;
+                        last_ack
+                    }
+                })
+                .unwrap();
+
+            // Pick a seed where g3's unsynced write landed on sector 3 (g2's sector).
+            let hit_g2 = sim
+                .sim_disk()
+                .injected()
+                .iter()
+                .any(|f| f.kind == FaultKind::MisdirectedWrite && f.landed == Some(3));
+            if !hit_g2 {
+                continue;
+            }
+            sim.kill();
+            sim.sim_disk().set_faults(DiskFaults::default());
+
+            let v_before = sim
+                .block_on({
+                    let w = Rc::clone(&world);
+                    async move { w.judge().await }
+                })
+                .unwrap()
+                .unwrap();
+            assert!(v_before.first.is_some() && !v_before.header && !v_before.proof);
+
+            // Cut off `World::open(true)` at Step 6's `write_at` (`SimDisk::begin` fails
+            // with `SysError::Crashed`, so 0 bytes are written to `SimDisk`!).
+            let n_segs = sim
+                .block_on({
+                    let env = world.env.clone();
+                    async move { env.sim.disk().list("wal").await.unwrap().len() as u64 }
+                })
+                .unwrap();
+            // In `Opening::start`: 1 (`list`) + 1 (`sync_dir`) + `n_segs` (`read_at`) + 1 (`rewrite` `write_at`).
+            let cut_at_step6_write = sim.sim_disk().io_count() + 2 + n_segs + 1;
+            sim.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(cut_at_step6_write),
+                torn_ppm: 0,
+                ..DiskFaults::default()
+            });
+            let res = sim
+                .block_on({
+                    let w = Rc::clone(&world);
+                    async move { w.open(true).await }
+                })
+                .unwrap()
+                .unwrap();
+            assert!(matches!(res, Opened::NotNow));
+
+            // Power failure (`torn_ppm = 0`): pick seed where `SimDisk::crash` restores
+            // `SimDisk::durable[3]` (intact `g2`) rather than the unsynced pending sector.
+            sim.crash();
+            sim.sim_disk().set_faults(DiskFaults::default());
+
+            let found_on_disk = sim
+                .block_on({
+                    let env = world.env.clone();
+                    let anchor = world.model.borrow().anchor;
+                    async move {
+                        let cfg = Config {
+                            log,
+                            buffer_limit: 64 << 10,
+                            budget: MemoryBudget::root("wal", Limit::Unlimited),
+                        };
+                        let mut reader = Reader::default();
+                        let opening = Opening::start(env, cfg, anchor, anchor.redo, &mut |r| {
+                            reader.record(log.geometry, r);
+                        })
+                        .await
+                        .unwrap();
+                        opening.close().await;
+                        reader.groups.len()
+                    }
+                })
+                .unwrap();
+            if found_on_disk < 2 {
+                continue;
+            }
+
+            // Both `g1` and `g2` survived intact on disk and the failed opening wrote 0 bytes!
+            reproduced = true;
+            let m = world.model.borrow();
+            assert!(
+                m.durable >= e2 && !m.silent_loss,
+                "seed {seed}: failed opening wrote 0 bytes to SimDisk and g2 ({e2:?}) is intact on disk, yet checker dropped model.durable to {:?} and set silent_loss={}",
+                m.durable,
+                m.silent_loss
+            );
+            break;
+        }
+        assert!(
+            reproduced,
+            "no seed in 0..300 hit the misdirected-onto-sector-3 + durable-win path"
         );
     }
 }
