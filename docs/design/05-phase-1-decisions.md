@@ -982,9 +982,12 @@ starts with a mark and ends by consuming it:
   three directories and refuses, before it changes anything, if there is something that steps 1 to 3
   do not make. It keeps the mark and the directories, replaces the files, and goes on with step 2.
   The mark is never removed, only renamed.
-- **It also refuses, with `XX001`, if `wal/` has a segment other than 1, or segment 1 has a non-zero
-  byte anywhere after its header, or a header that is not zero and not that of a first segment of
-  this format; or if `pages/main.db` is longer than its three slots, or of a newer format.** Every
+- **It also refuses, with `XX001`, if `wal/` has a segment other than 1, or segment 1, or the `.tmp`
+  file it is made in, has a non-zero byte anywhere after its header, or a header that is not zero and
+  not that of a first segment of this format; or if `pages/main.db` is longer than its three slots,
+  or its first slot is neither a header of this format nor never written (review 4B: a creation cut
+  off leaves nothing else, so a file of another program is kept).** A directory in their place is
+  refused as not empty, before anything is written. Every
   opening writes a record to segment 1 and every allocation grows the page file, so this is a
   database that was used. If the device lost the rename of step 3, the mark comes back after a
   power failure beside a full database. A file that can hold nothing (empty, or all zero) is
