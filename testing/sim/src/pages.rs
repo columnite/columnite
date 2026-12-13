@@ -212,12 +212,22 @@ impl World {
                 Err(e) => return Err(e.into()),
             }
         }
-        // Space that the log has given out survives a crash.
+        // IDs are given out without gaps, and every slot that the log has
+        // given out, to pages and to the mapping, survives a crash (review
+        // 7A).
+        let (next_id, next_slot) = store.pool().permit(1).await?.counters().await?;
+        if next_id != self.first + found.len() as u64 {
+            return Err(Trouble::Wrong(format!(
+                "the next page ID is {next_id}, after {} pages from {}",
+                found.len(),
+                self.first
+            )));
+        }
         let disk = self.env.disk();
         let file = disk.open(PAGE_FILE).await?;
         let len = disk.len(file).await;
         disk.close(file).await?;
-        if len? < (3 + found.len() as u64) * PAGE_SIZE as u64 {
+        if len? < next_slot * PAGE_SIZE as u64 {
             return Err(Trouble::Wrong("the page file is too short".into()));
         }
         let matching = states.iter().rposition(|s| *s == found);
