@@ -78,7 +78,7 @@ async fn start_at(
         grow_by: 4 * PAGE_SIZE as u64,
         apply,
     };
-    let pool = Pool::start(e, config, anchor.redo, opening.end());
+    let pool = Pool::start(e, config, anchor.redo, opening.end(), geometry);
     let wal = opening.into_wal();
     pool.attach(wal.clone());
     (pool, wal)
@@ -732,7 +732,7 @@ fn redo_refuses_a_page_without_an_image() {
                 apply,
             };
             let end = Lsn::new(redo.get() + (1 << 20));
-            let pool = Pool::start(&e, config, redo, end);
+            let pool = Pool::start(&e, config, redo, end, Geometry::new(128 << 10).unwrap());
             let permit = pool.permit(1).await.unwrap();
             let mut at = redo;
             if image_first {
@@ -753,5 +753,798 @@ fn redo_refuses_a_page_without_an_image() {
             let _ = pool.close().await;
             e.disk().close(file).await.unwrap();
         }
+    });
+}
+
+/// Q4: A background page-file write failure during recovery before `attach`
+/// must stop the attached WAL as well.
+#[test]
+fn a_failed_write_before_attach_stops_the_log() {
+    use columnite_wal::record::{Record, Seed, stamp};
+    let mut hit = false;
+    for seed_num in 1..=30 {
+        let env = SimEnv::new(seed_num, SimConfig::default());
+        let e = env.clone();
+        let triggered = env
+            .block_on(async move {
+                let geometry = Geometry::new(128 << 10).unwrap();
+                let log = LogId {
+                    cluster_id: [3; 16],
+                    timeline: 1,
+                    geometry,
+                };
+                let root = MemoryBudget::root("log", Limit::Unlimited);
+                e.disk().create_dir("wal").await.unwrap();
+                open::create(&e, &log, &root).await.unwrap();
+                let anchor = Anchor::new_log(geometry.segment_start(1).unwrap());
+                let wal_cfg = open::Config {
+                    log,
+                    buffer_limit: 256 << 10,
+                    budget: root,
+                };
+                let opening = Opening::start(e.clone(), wal_cfg, anchor, anchor.redo, &mut |_| {})
+                    .await
+                    .unwrap();
+                let file = e.disk().create(FILE).await.unwrap();
+                let config = Config {
+                    file,
+                    codec: PageCodec::new([3; 16]),
+                    budget: unlimited(),
+                    max_frames: 2,
+                    grow_by: 4 * PAGE_SIZE as u64,
+                    apply,
+                };
+                let end = Lsn::new(anchor.redo.get() + 4096);
+                let pool = Pool::start(&e, config, anchor.redo, end, geometry);
+                e.sim_disk().set_faults(DiskFaults {
+                    short_io_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                let permit = pool.permit(1).await.unwrap();
+                let seed = Seed::new(&log);
+                let mut at = anchor.redo;
+                for n in 1..=3 {
+                    let (id, slot) = page(n);
+                    let body = encode(id, slot, Base::Empty, &[]);
+                    let mut bytes = Vec::new();
+                    header(9, 1, false).append_to(&body, &mut bytes).unwrap();
+                    stamp(seed, &mut bytes, at, 0, at);
+                    let rec = Record::decode(seed, &bytes, at).unwrap();
+                    pool.redo(&permit, &rec).await.unwrap();
+                    at = rec.end();
+                }
+                drop(permit);
+                let writing = pool.with(|s| s.frames.iter().any(|f| f.writing));
+                if !writing {
+                    let _ = pool.close().await;
+                    opening.close().await;
+                    let _ = e.disk().close(file).await;
+                    return false;
+                }
+                e.sim_disk().set_faults(DiskFaults {
+                    short_io_ppm: 1_000_000,
+                    io_error_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                e.sleep(Duration::from_millis(5)).await;
+                e.sim_disk().set_faults(DiskFaults::default());
+
+                let wal = opening.into_wal();
+                pool.attach(wal.clone());
+
+                let expected = PoolError::Io {
+                    operation: "write",
+                    cause: SysError::Io,
+                };
+                assert_eq!(pool.permit(1).await.err(), Some(expected));
+                assert!(
+                    matches!(wal.check(), Err(WalError::Stopped { .. })),
+                    "WAL was not stopped after recovery write error: {:?}",
+                    wal.check()
+                );
+                assert!(wal.checkpoint(Vec::new).await.is_err());
+                let _ = pool.close().await;
+                let _ = wal.close().await;
+                let _ = e.disk().close(file).await;
+                true
+            })
+            .unwrap();
+        if triggered {
+            hit = true;
+            break;
+        }
+    }
+    assert!(hit, "no seed caught an in-flight second writer");
+}
+
+/// Q4: If a WAL fsync fails while `flush_before` is in progress, the pool must
+/// not complete `flush_before` with `Ok(())`.
+#[test]
+fn a_failed_wal_fsync_during_flush_before_is_not_reported_done() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 4, unlimited()).await;
+        make(&pool, 1).await;
+        wal.wait_durable(wal.insert_position()).await.unwrap();
+
+        let redo = pool.begin_checkpoint();
+        // Multi-sector page writes split under `short_io_ppm`, whereas a 1-block
+        // WAL write reaches `fsync` after a single `write_at` and fails first.
+        e.sim_disk().set_faults(DiskFaults {
+            short_io_ppm: 1_000_000,
+            fsync_error_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let mut flush = Box::pin(pool.flush_before(redo));
+        assert!(poll_fn(|cx| Poll::Ready(flush.as_mut().poll(cx).is_pending())).await);
+
+        make(&pool, 2).await;
+        while wal.check().is_ok() {
+            e.sleep(Duration::from_micros(10)).await;
+        }
+        assert!(matches!(wal.check(), Err(WalError::Stopped { .. })));
+        e.sim_disk().set_faults(DiskFaults::default());
+        // Let the pool writer finish its post-failure page write and fsync.
+        e.sleep(Duration::from_millis(5)).await;
+
+        let outcome = flush.await;
+        assert!(
+            matches!(outcome, Err(PoolError::Log(WalError::Stopped { .. }))),
+            "flush_before reported Ok after WAL fsync failed: {outcome:?}"
+        );
+        let _ = pool.close().await;
+        let _ = wal.close().await;
+    });
+}
+
+/// Q8 & Q6: `Pool::close` must wait for in-flight writer I/O even if an earlier
+/// `close` future was dropped at `Pending` (or called concurrently).
+#[test]
+fn close_waits_for_writers_after_a_dropped_close() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 4, unlimited()).await;
+        make(&pool, 1).await;
+        wal.wait_durable(wal.insert_position()).await.unwrap();
+
+        e.sim_disk().set_faults(DiskFaults {
+            short_io_ppm: 1_000_000,
+            slow_io_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        {
+            let mut flush = Box::pin(pool.flush_before(pool.begin_checkpoint()));
+            assert!(poll_fn(|cx| Poll::Ready(flush.as_mut().poll(cx).is_pending())).await);
+            while !pool.with(|s| s.frames.iter().any(|f| f.writing)) {
+                e.sleep(Duration::from_micros(5)).await;
+            }
+        }
+        {
+            let mut dropped_close = Box::pin(pool.close());
+            assert!(poll_fn(|cx| Poll::Ready(dropped_close.as_mut().poll(cx).is_pending())).await);
+        }
+        pool.close().await.unwrap();
+        let io_at_close = e.sim_disk().io_count();
+        e.sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            e.sim_disk().io_count(),
+            io_at_close,
+            "writer I/O continued after Pool::close returned"
+        );
+        wal.close().await.unwrap();
+    });
+}
+
+/// Q6 & Q8: A dropped second `close` future while a `read` task is running
+/// must not steal the waker and deadlock the awaiting `close`.
+#[test]
+fn close_does_not_hang_when_a_second_close_is_dropped_during_read() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let (pool, wal) = start(&e, 1, unlimited()).await;
+        make(&pool, 1).await;
+        make(&pool, 2).await;
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+
+        e.sim_disk().set_faults(DiskFaults {
+            slow_io_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        {
+            let permit = pool.permit(1).await.unwrap();
+            let mut load = Box::pin(permit.load(page(1).0, page(1).1));
+            assert!(poll_fn(|cx| Poll::Ready(load.as_mut().poll(cx).is_pending())).await);
+        }
+        assert_eq!(pool.with(|s| s.reads), 1);
+
+        let p = pool.clone();
+        let closer = e.spawn(async move { p.close().await });
+        while pool.with(|s| s.closers.is_empty()) {
+            e.sleep(Duration::from_micros(10)).await;
+        }
+        let (p2, e2) = (pool.clone(), e.clone());
+        e.spawn(async move {
+            let mut second = Box::pin(p2.close());
+            assert!(poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending())).await);
+            // Let `closer` process the `wake_all` from `second`'s entry, then
+            // poll `second` once more (as in a `select!`) before dropping it.
+            e2.sleep(Duration::from_micros(20)).await;
+            assert!(poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending())).await);
+        })
+        .await;
+        closer.await.unwrap();
+        wal.close().await.unwrap();
+    })
+    .expect("awaiting close deadlocked after a dropped second close");
+}
+
+/// Q5: `Pool::redo` must normalize `page_lsn` near the end of a segment so it
+/// agrees with `GroupEnds` and `Pool::with_write`.
+#[test]
+fn redo_normalizes_page_lsn_at_segment_end() {
+    use columnite_wal::record::RM_LOG;
+    run(1, |e| async move {
+        let geometry = Geometry::new(128 << 10).unwrap();
+        let seg2 = geometry.segment_start(2).unwrap();
+        let (pool, wal) = start(&e, 4, unlimited()).await;
+
+        // Advance the log to 48 bytes before `seg2`, so a 40-byte `init` record
+        // leaves 8 unused bytes in segment 1 and normalizes to `seg2`.
+        let target = seg2.get() - 48;
+        let pad_hdr = header(9, 3, false);
+        while wal.insert_position().get() < target {
+            let rem = usize::try_from(target - wal.insert_position().get()).unwrap();
+            let rec_len = if rem > 8192 {
+                4096
+            } else if rem > 48 && rem - 24 < 24 {
+                24
+            } else {
+                rem
+            };
+            let credit = wal.credit(rec_len).await.unwrap();
+            let mut group = wal.begin(credit).unwrap();
+            group.append(&pad_hdr, &vec![0; rec_len - 24]).unwrap();
+            let _ = group.finish();
+        }
+        assert_eq!(wal.insert_position().get(), target);
+
+        let permit = pool.permit(1).await.unwrap();
+        let (id, slot) = page(50);
+        let pin = permit.create(id, slot).await.unwrap();
+        let credit = pool.credit(change_len(0).unwrap(), 0).await.unwrap();
+        let ((), end) = pool
+            .with_write(&[&pin], credit, |w| {
+                w.init(0, 9, 1, &[]);
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(end, Some(seg2));
+        assert_eq!(pin.read(|p| p.page_lsn()).unwrap(), seg2);
+        drop((pin, permit));
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        close(pool, wal).await;
+
+        let log = LogId {
+            cluster_id: [3; 16],
+            timeline: 1,
+            geometry,
+        };
+        let anchor = Anchor::new_log(geometry.segment_start(1).unwrap());
+        let wal_cfg = open::Config {
+            log,
+            buffer_limit: 256 << 10,
+            budget: MemoryBudget::root("log2", Limit::Unlimited),
+        };
+        let opening = Opening::start(e.clone(), wal_cfg, anchor, anchor.redo, &mut |_| {})
+            .await
+            .unwrap();
+        let file = e.disk().open(FILE).await.unwrap();
+        let config = Config {
+            file,
+            codec: PageCodec::new([3; 16]),
+            budget: unlimited(),
+            max_frames: 4,
+            grow_by: 4 * PAGE_SIZE as u64,
+            apply,
+        };
+        let recovered = Pool::start(&e, config, anchor.redo, opening.end(), geometry);
+        let permit = recovered.permit(1).await.unwrap();
+        let mut replay = opening.replay().unwrap();
+        while let Some(groups) = replay.next().await.unwrap() {
+            for rec in groups.records() {
+                if rec.header().rm != RM_LOG && rec.header().kind != 3 {
+                    recovered.redo(&permit, &rec).await.unwrap();
+                }
+            }
+        }
+        drop(replay);
+        let pin = permit.try_pin(id).unwrap();
+        let lsn = pin.read(|p| p.page_lsn()).unwrap();
+        drop((pin, permit));
+        let _ = recovered.close().await;
+        opening.close().await;
+        e.disk().close(file).await.unwrap();
+
+        assert_eq!(geometry.normalize(lsn), lsn, "non-normal page_lsn {lsn:?}");
+        assert_eq!(lsn, seg2);
+    });
+}
+
+/// Q12: Passing a `Pin` from one `Pool` to another `Pool::with_write` must
+/// panic (rule C4) rather than corrupting the second pool's frame at the same
+/// index.
+#[test]
+#[should_panic(expected = "a pin of another pool")]
+fn foreign_pin_in_with_write_panics() {
+    run(1, |e| async move {
+        let (pool_a, wal_a) = start(&e, 4, unlimited()).await;
+        make(&pool_a, 1).await;
+        let permit_a = pool_a.permit(1).await.unwrap();
+        let pin_a = permit_a.try_pin(page(1).0).unwrap();
+
+        let file_b = e.disk().create("other.db").await.unwrap();
+        let config_b = Config {
+            file: file_b,
+            codec: PageCodec::new([3; 16]),
+            budget: unlimited(),
+            max_frames: 4,
+            grow_by: 4 * PAGE_SIZE as u64,
+            apply,
+        };
+        let pool_b = Pool::start(
+            &e,
+            config_b,
+            Lsn::new(1),
+            wal_a.insert_position(),
+            Geometry::new(128 << 10).unwrap(),
+        );
+        pool_b.attach(wal_a.clone());
+        make(&pool_b, 2).await;
+
+        let credit = pool_b.credit(1000, 1).await.unwrap();
+        std::mem::forget((pin_a.share.0.clone(), permit_a, pool_a, wal_a));
+        let pin_a = std::mem::ManuallyDrop::new(pin_a);
+        let _ = pool_b.with_write(&[&pin_a], credit, |w| {
+            w.change(0, 9, 2, &99_u64.to_le_bytes());
+            Ok::<_, ()>(())
+        });
+    });
+}
+
+/// Q2 & Q3: A change between a writer's copy and the end of its write survives
+/// a crash right after `flush_before` returns, and a change at the exact
+/// `page_lsn == image_from` boundary logs one full pre-image.
+#[test]
+#[allow(clippy::too_many_lines)] // one scenario, step by step
+fn change_during_write_and_image_boundary_survive_crash() {
+    use columnite_wal::scan::LogScanner;
+    let env = SimEnv::new(7, SimConfig::default());
+    let e = env.clone();
+    let r_boundary = env
+        .block_on(async move {
+            let (pool, wal) = start(&e, 4, unlimited()).await;
+            make(&pool, 1).await;
+            wal.wait_durable(wal.insert_position()).await.unwrap();
+
+            e.sim_disk().set_faults(DiskFaults {
+                short_io_ppm: 1_000_000,
+                slow_io_ppm: 1_000_000,
+                ..DiskFaults::default()
+            });
+            // Start writing version 1 (value = 1), and mutate to version 2
+            // (value = 22) while `frame.writing` is true.
+            let r1 = pool.begin_checkpoint();
+            let mut first_flush = Box::pin(pool.flush_before(r1));
+            assert!(poll_fn(|cx| Poll::Ready(first_flush.as_mut().poll(cx).is_pending())).await);
+            while !pool.with(|s| s.frames.iter().any(|f| f.writing)) {
+                e.sleep(Duration::from_micros(5)).await;
+            }
+            let permit = pool.permit(1).await.unwrap();
+            let pin = permit.try_pin(page(1).0).unwrap();
+            let credit = pool.credit(change_len(8).unwrap(), 1).await.unwrap();
+            pool.with_write(&[&pin], credit, |w| {
+                w.change(0, 9, 2, &22_u64.to_le_bytes());
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap();
+            assert!(pool.with(|s| s.frames[pin.frame].later.is_some()));
+            first_flush.await.unwrap();
+
+            // Flush version 2 of page 1 (`dirty == later < r_v2`); page 1 is
+            // never touched again before the crash, so losing `later` leaves
+            // version 1 on disk after `env.crash()`.
+            let r_v2 = pool.begin_checkpoint();
+            e.sim_disk().set_faults(DiskFaults::default());
+            pool.flush_before(r_v2).await.unwrap();
+            drop((pin, permit));
+
+            // On page 2, take `begin_checkpoint` synchronously after a change
+            // so `r_boundary == v3_end` (`page_lsn == image_from`), then apply
+            // two changes in one closure.
+            make(&pool, 2).await;
+            let permit2 = pool.permit(1).await.unwrap();
+            let pin2 = permit2.try_pin(page(2).0).unwrap();
+            let credit = pool.credit(change_len(8).unwrap(), 1).await.unwrap();
+            let ((), v3_end) = pool
+                .with_write(&[&pin2], credit, |w| {
+                    w.change(0, 9, 2, &25_u64.to_le_bytes());
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            let r_boundary = pool.begin_checkpoint();
+            assert_eq!(Some(r_boundary), v3_end);
+            pool.flush_before(r_boundary).await.unwrap();
+
+            let credit = pool.credit(2 * change_len(8).unwrap(), 1).await.unwrap();
+            let ((), v4_end) = pool
+                .with_write(&[&pin2], credit, |w| {
+                    w.change(0, 9, 2, &33_u64.to_le_bytes());
+                    w.change(0, 9, 2, &44_u64.to_le_bytes());
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            wal.wait_durable(v4_end.unwrap()).await.unwrap();
+            drop((pin2, permit2));
+            (r_v2, r_boundary)
+        })
+        .unwrap();
+
+    // Crash immediately after `flush_before` returns.
+    env.crash();
+
+    let (_r_v2, r_boundary) = r_boundary;
+    let e = env.clone();
+    env.block_on(async move {
+        let codec = PageCodec::new([3; 16]);
+        let f = e.disk().open(FILE).await.unwrap();
+        let (res, buf1) = e
+            .disk()
+            .read_at(f, PAGE_SIZE as u64, AlignedBuf::zeroed(PAGE_SIZE))
+            .await;
+        assert_eq!(res.unwrap(), PAGE_SIZE);
+        codec
+            .verify(Slot::new(1).unwrap(), &buf1, PageId::new(1))
+            .unwrap();
+        assert_eq!(Page::new(&buf1).u64_at(32), 22);
+        e.disk().close(f).await.unwrap();
+
+        // Check the WAL records at `r_boundary`: first has image of 25, second has none.
+        let geometry = Geometry::new(128 << 10).unwrap();
+        let log = LogId {
+            cluster_id: [3; 16],
+            timeline: 1,
+            geometry,
+        };
+        let seg = e.disk().open("wal/0000000000000001.wal").await.unwrap();
+        let mut io = AlignedBuf::zeroed(16 << 10);
+        let mut raw = Vec::new();
+        read_all(e.disk(), seg, 0, 128 << 10, &mut io, &mut raw)
+            .await
+            .unwrap();
+        e.disk().close(seg).await.unwrap();
+        // Read records from `r_boundary`, skipping any batch-padding filler.
+        let seed = columnite_wal::record::Seed::new(&log);
+        let (_, mut off) = geometry.locate(r_boundary);
+        let mut at = r_boundary;
+        let first = loop {
+            let rec = Record::decode(seed, &raw[off..], at).unwrap();
+            if !rec.is_filler() {
+                break rec;
+            }
+            off += rec.bytes().len();
+            at = rec.end();
+        };
+        assert!(
+            first.header().page_images,
+            "missing image at lsn == image_from"
+        );
+        let (_, _, base1, _) = decode(true, first.body()).unwrap();
+        let Base::Image(img) = base1 else {
+            panic!("expected Base::Image");
+        };
+        assert_eq!(u64::from_le_bytes(img[32..40].try_into().unwrap()), 25);
+        let second_off = off + first.bytes().len();
+        let second = Record::decode(seed, &raw[second_off..], first.end()).unwrap();
+        assert!(
+            !second.header().page_images,
+            "second change in closure had image"
+        );
+        let _ = LogScanner::new(log, Anchor::new_log(geometry.segment_start(1).unwrap())).unwrap();
+    })
+    .unwrap();
+}
+
+/// Q1: Across crashes during concurrent writes and evictions, no page slot in
+/// `main.db` ever has a `page_lsn` above the durable end of the WAL.
+#[test]
+fn page_is_never_written_ahead_of_durable_wal() {
+    use columnite_wal::scan::LogScanner;
+    let mut checked_pages = 0usize;
+    for crash_io in (18..=58).step_by(2) {
+        let env = SimEnv::new(crash_io, SimConfig::default());
+        let e = env.clone();
+        let _ = env.block_on(async move {
+            let (pool, _wal) = start(&e, 2, unlimited()).await;
+            e.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(e.sim_disk().io_count() + crash_io),
+                slow_io_ppm: 400_000,
+                ..DiskFaults::default()
+            });
+            let mut tasks = Vec::new();
+            for t in 1..=4_u64 {
+                let p = pool.clone();
+                tasks.push(e.spawn(async move {
+                    let Ok(permit) = p.permit(1).await else {
+                        return;
+                    };
+                    let (id, slot) = page(10 + t);
+                    let Ok(pin) = permit.create(id, slot).await else {
+                        return;
+                    };
+                    let Ok(credit) = p.credit(2 * change_len(8).unwrap(), 0).await else {
+                        return;
+                    };
+                    let _ = p.with_write(&[&pin], credit, |w| {
+                        w.init(0, 9, 1, &[]);
+                        w.change(0, 9, 2, &(t * 100).to_le_bytes());
+                        Ok::<_, ()>(())
+                    });
+                }));
+            }
+            for task in tasks {
+                task.await;
+            }
+            let _ = pool.flush_before(pool.begin_checkpoint()).await;
+        });
+        env.crash();
+        env.sim_disk().set_faults(DiskFaults::default());
+
+        let e = env.clone();
+        checked_pages += env
+            .block_on(async move {
+                let geometry = Geometry::new(128 << 10).unwrap();
+                let log = LogId {
+                    cluster_id: [3; 16],
+                    timeline: 1,
+                    geometry,
+                };
+                let mut scanner =
+                    LogScanner::new(log, Anchor::new_log(geometry.segment_start(1).unwrap()))
+                        .unwrap();
+                let mut io = AlignedBuf::zeroed(16 << 10);
+                let mut seg_bytes = Vec::new();
+                for name in e.disk().list("wal").await.unwrap() {
+                    if let Some(num) = columnite_wal::segment::parse_file_name(&name) {
+                        let f = e.disk().open(&format!("wal/{name}")).await.unwrap();
+                        read_all(e.disk(), f, 0, 128 << 10, &mut io, &mut seg_bytes)
+                            .await
+                            .unwrap();
+                        e.disk().close(f).await.unwrap();
+                        scanner.segment(num, &seg_bytes, &mut |_| {}).unwrap();
+                    }
+                }
+                let wal_end = scanner.finish().unwrap().end;
+
+                let codec = PageCodec::new([3; 16]);
+                let f = e.disk().open(FILE).await.unwrap();
+                let len = e.disk().len(f).await.unwrap();
+                let mut seen = 0usize;
+                for n in 11..=14_u64 {
+                    let off = n * PAGE_SIZE as u64;
+                    if off + PAGE_SIZE as u64 > len {
+                        continue;
+                    }
+                    let (r, buf) = e
+                        .disk()
+                        .read_at(f, off, AlignedBuf::zeroed(PAGE_SIZE))
+                        .await;
+                    assert_eq!(r.unwrap(), PAGE_SIZE);
+                    if let Ok(hdr) = codec.verify(Slot::new(n).unwrap(), &buf, PageId::new(n)) {
+                        assert!(
+                            hdr.page_lsn <= wal_end,
+                            "page {n} on disk at {:?} ahead of durable WAL {:?}",
+                            hdr.page_lsn,
+                            wal_end
+                        );
+                        seen += 1;
+                    }
+                }
+                e.disk().close(f).await.unwrap();
+                seen
+            })
+            .unwrap();
+    }
+    assert!(
+        checked_pages > 0,
+        "no flushed pages were checked across crashes"
+    );
+}
+
+/// Q6, Q7 & Q4: Contention when `max_frames` equals one permit, dropped async
+/// futures at first `Pending`, failed fsync with concurrent growth + flush, and
+/// uncached multi-waiter `AheadOfLog` reads under short I/O.
+#[test]
+#[allow(clippy::too_many_lines)] // one scenario, step by step
+fn tight_pool_dropped_futures_and_uncached_ahead_of_log_reads() {
+    run(3, |e| async move {
+        // 1. Pool with `max_frames == 3` == one full permit, 5 tasks pinning and
+        // dirtying every frame in turn.
+        let (pool, wal) = start(&e, 3, unlimited()).await;
+        for n in 10..=15 {
+            make(&pool, n).await;
+        }
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+
+        let mut tasks = Vec::new();
+        for t in 0..5_u64 {
+            let p = pool.clone();
+            tasks.push(e.spawn(async move {
+                let permit = p.permit(3).await.unwrap();
+                let mut pins = Vec::new();
+                for k in 0..3 {
+                    let (id, slot) = page(10 + ((t + k) % 6));
+                    let pin = match permit.try_pin(id) {
+                        Some(pin) => pin,
+                        None => permit.load(id, slot).await.unwrap(),
+                    };
+                    pins.push(pin);
+                }
+                let credit = p.credit(3 * change_len(8).unwrap(), 3).await.unwrap();
+                let refs: Vec<&Pin<SimEnv>> = pins.iter().collect();
+                p.with_write(&refs, credit, |w| {
+                    for i in 0..3 {
+                        w.change(i, 9, 2, &(100 + t).to_le_bytes());
+                    }
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await;
+        }
+
+        // 2. Drop `permit`, `load` (waiting for frame AND waiting for disk read),
+        // and `flush_before` at their first `Pending`.
+        let held = pool.permit(3).await.unwrap();
+        let p0 = held.load(page(10).0, page(10).1).await.unwrap();
+        let p1 = held.load(page(11).0, page(11).1).await.unwrap();
+        let p2 = held.load(page(12).0, page(12).1).await.unwrap();
+        let credit = pool.credit(3 * change_len(8).unwrap(), 3).await.unwrap();
+        pool.with_write(&[&p0, &p1, &p2], credit, |w| {
+            for i in 0..3 {
+                w.change(i, 9, 2, &7_u64.to_le_bytes());
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap()
+        .unwrap();
+        {
+            let mut drop_permit = Box::pin(pool.permit(1));
+            assert!(poll_fn(|cx| Poll::Ready(drop_permit.as_mut().poll(cx).is_pending())).await);
+        }
+        drop((p0, p1, p2));
+        {
+            // All 3 frames are dirty, so `load` of evicted page 15 hits `frames_wanted`.
+            let mut drop_frame_wait = Box::pin(held.load(page(15).0, page(15).1));
+            assert!(
+                poll_fn(|cx| Poll::Ready(drop_frame_wait.as_mut().poll(cx).is_pending())).await
+            );
+        }
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        {
+            // Clean frames exist, so `load` of evicted page 15 reaches `Contents::Loading`.
+            let mut drop_read_wait = Box::pin(held.load(page(15).0, page(15).1));
+            assert!(poll_fn(|cx| Poll::Ready(drop_read_wait.as_mut().poll(cx).is_pending())).await);
+        }
+        drop(held);
+        make(&pool, 16).await;
+        {
+            let mut drop_flush = Box::pin(pool.flush_before(pool.begin_checkpoint()));
+            assert!(poll_fn(|cx| Poll::Ready(drop_flush.as_mut().poll(cx).is_pending())).await);
+        }
+        e.sleep(Duration::from_millis(5)).await;
+        pool.with(|s| {
+            assert_eq!(s.permitted, 0);
+            assert!(s.permits.waiting.is_empty());
+            assert!(s.frames_wanted.waiting.is_empty());
+            assert_eq!(s.reads, 0);
+            assert!(s.flush.is_none());
+            assert!(s.frames.iter().all(|f| f.buf.is_some()));
+        });
+
+        // 3. Multi-waiter `AheadOfLog` under short reads is never cached and can retry.
+        let ahead_lsn = Lsn::new(wal.insert_position().get() + 64);
+        let (bad_id, bad_slot) = page(20);
+        let mut raw_page = AlignedBuf::zeroed(PAGE_SIZE);
+        let mut hdr = crate::page::PageHeader::new(PageType::HotRow, bad_id, Owner::SYSTEM);
+        hdr.page_lsn = ahead_lsn;
+        hdr.write_to(&mut raw_page);
+        PageCodec::new([3; 16]).seal(bad_slot, &mut raw_page);
+        let f = pool.0.config.file;
+        write_all(e.disk(), &|| Ok(f), &|e| e, slot_offset(bad_slot), raw_page)
+            .await
+            .0
+            .unwrap();
+
+        e.sim_disk().set_faults(DiskFaults {
+            short_io_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let p = pool.clone();
+                e.spawn(async move { value(&p, 20).await })
+            })
+            .collect();
+        for w in waiters {
+            assert_eq!(
+                w.await,
+                Err(PoolError::AheadOfLog {
+                    id: bad_id,
+                    slot: bad_slot,
+                    lsn: ahead_lsn,
+                })
+            );
+        }
+        e.sim_disk().set_faults(DiskFaults::default());
+        let check_permit = pool.permit(1).await.unwrap();
+        assert!(check_permit.try_pin(bad_id).is_none());
+        drop(check_permit);
+        assert!(pool.with(|s| s.frames.iter().all(|fr| fr.buf.is_some())));
+
+        // Fix the page on disk; a later `load` must try again and succeed.
+        let mut good_page = AlignedBuf::zeroed(PAGE_SIZE);
+        hdr.page_lsn = wal.insert_position();
+        hdr.write_to(&mut good_page);
+        good_page[32..40].copy_from_slice(&2020_u64.to_le_bytes());
+        PageCodec::new([3; 16]).seal(bad_slot, &mut good_page);
+        write_all(
+            e.disk(),
+            &|| Ok(f),
+            &|e| e,
+            slot_offset(bad_slot),
+            good_page,
+        )
+        .await
+        .0
+        .unwrap();
+        assert_eq!(value(&pool, 20).await, Ok(2020));
+        close(pool, wal).await;
+    });
+}
+
+/// Q3 & Q4: When `fsync` fails while both a file growth (`allocate`) and
+/// `flush_before` wait for their fsyncs, neither returns success and the log
+/// stops.
+#[test]
+fn failed_fsync_during_concurrent_growth_and_flush() {
+    run(4, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        // Let the log finish creating its initial spare segments first.
+        e.sleep(Duration::from_millis(100)).await;
+        make(&pool, 50).await;
+        wal.wait_durable(wal.insert_position()).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults {
+            fsync_error_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let p1 = pool.clone();
+        let growing = e.spawn(async move { grow(&p1, 9).await });
+        let flushing = pool.flush_before(pool.begin_checkpoint()).await;
+        let grown = growing.await;
+        let expected = PoolError::Io {
+            operation: "fsync",
+            cause: SysError::Io,
+        };
+        assert_eq!(flushing, Err(expected.clone()));
+        assert_eq!(grown, Err(expected));
+        assert!(matches!(wal.check(), Err(WalError::Stopped { .. })));
+        let _ = pool.close().await;
+        let _ = wal.close().await;
     });
 }
