@@ -404,3 +404,65 @@ fn overlapping_hot_row_variable_values_are_rejected() {
         );
     });
 }
+
+/// Review 11A: an index key has at least one byte before the row ID.
+#[test]
+fn index_keys_hold_more_than_the_row_id() {
+    use columnite_btree::tree::{SPLIT_PINS, Tree};
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        let ins = table.insert(&[Datum::Int8(7)]).await.unwrap();
+        table.confirm(ins).await.unwrap();
+
+        // Only the row ID is left of the key.
+        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+            .0
+            .clone();
+        let roots = db.tables().await.unwrap().remove(0);
+        let (idx_id, idx_root) = roots.indexes[0];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        tree.put(&permit, &key[key.len() - 8..], b"").await.unwrap();
+        drop(permit);
+
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let error = verify(&e, id, end).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("an entry of the index is damaged"),
+            "{error}"
+        );
+    });
+}
