@@ -90,9 +90,11 @@ pub const fn parse_node(id: PageId) -> Option<(u8, u64)> {
 #[must_use]
 pub fn counters(page: Page<'_>) -> Option<(u64, u64)> {
     let (id, slot) = (page.u64_at(32), page.u64_at(40));
+    // The rest of the page is zero (mapping.md, review 7A).
     let valid = page.page_type() == Some(PageType::Space)
         && (1..=END).contains(&id)
-        && (FIRST_SLOT..=END_SLOT).contains(&slot);
+        && (FIRST_SLOT..=END_SLOT).contains(&slot)
+        && page.bytes()[48..crate::page::BODY.end].iter().all(|&b| b == 0);
     valid.then_some((id, slot))
 }
 
@@ -158,39 +160,61 @@ pub(crate) fn set_body(index: u64, count: u64, slot: u64) -> [u8; 8] {
 }
 
 /// Applies the mapping's records ([`crate::change::Apply`]).
+///
+/// Refuses, before it changes anything, every record that an allocation
+/// cannot produce (review 7A): counters that do not advance, or do not
+/// advance the slots at least as far as the IDs, or of another page; an
+/// `init` of the root or of a page that is not empty; entries of a page that
+/// is not a mapping page, past its end, or for page ID 0.
 pub(crate) fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     let number = |at: usize| {
         let bytes = &change.body[at..at + 8];
         bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b))
     };
+    let id = page.as_page().page_id();
     match (change.kind, change.body.len()) {
         (COUNTERS, 16) => {
-            let Some((id, slot)) = counters(page.as_page()) else {
+            let Some((old_id, old_slot)) = counters(page.as_page()) else {
                 return false;
             };
-            page.put_u64(32, number(0));
-            page.put_u64(40, number(8));
-            number(0) >= id && number(8) >= slot && counters(page.as_page()).is_some()
+            let (new_id, new_slot) = (number(0), number(8));
+            let valid = id == SPACE
+                && new_id > old_id
+                && new_id <= END
+                && new_slot <= END_SLOT
+                && new_slot.checked_sub(old_slot) >= Some(new_id - old_id);
+            if valid {
+                page.put_u64(32, new_id);
+                page.put_u64(40, new_slot);
+            }
+            valid
         }
         (INIT, 0) => {
-            let empty = page.as_page().page_type().is_none();
-            page.set_kind(PageType::Mapping, Owner::SYSTEM);
-            empty && parse_node(page.as_page().page_id()).is_some()
+            let bytes = page.as_page().bytes();
+            let empty = page.as_page().page_type().is_none() && bytes[32..].iter().all(|&b| b == 0);
+            let valid = empty && matches!(parse_node(id), Some((1 | 2, _)));
+            if valid {
+                page.set_kind(PageType::Mapping, Owner::SYSTEM);
+            }
+            valid
         }
         (SET, 8) => {
             let body = number(0);
             let (index, count, slot) = (body & 0xFFFF, body >> 16 & 0xFFFF, body >> 32);
-            if count == 0 || slot < FIRST_SLOT || slot + count > END_SLOT {
-                return false;
-            }
-            for i in 0..count {
-                if entry(page.as_page(), index + i) != Ok(None) {
-                    return false;
+            let valid = parse_node(id).is_some()
+                && count > 0
+                && index + count <= FANOUT
+                && slot >= FIRST_SLOT
+                && slot + count <= END_SLOT
+                && !(id == node(1, 0) && index == 0)
+                && (index..index + count).all(|i| entry(page.as_page(), i) == Ok(None));
+            if valid {
+                for i in 0..count {
+                    let value = (slot + i) | u64::from(ALLOCATED) << 48;
+                    page.put_u64(offset(index + i), value);
                 }
-                let value = (slot + i) | u64::from(ALLOCATED) << 48;
-                page.put_u64(offset(index + i), value);
             }
-            true
+            valid
         }
         _ => false,
     }
@@ -272,5 +296,73 @@ mod tests {
             bad[32 + at] = 2;
             assert_eq!(entry(Page::new(&bad), 0), Err(()));
         }
+    }
+
+    #[test]
+    fn apply_refuses_records_allocate_cannot_produce() {
+        let codec = PageCodec::new([7; 16]);
+        let init_pages = initial(&codec, 1);
+        let (base_space, base_root) = init_pages.split_at(PAGE_SIZE);
+        let mut base_leaf = vec![0; PAGE_SIZE];
+        PageMut::new(&mut base_leaf).clear(node(1, 0));
+
+        // Exhaustively sweep all kinds 0..=255 and body lengths 0..=24 for
+        // wrong-length or unknown-kind acceptance.
+        for kind in 0..=u8::MAX {
+            for len in 0..=24 {
+                if matches!((kind, len), (COUNTERS, 16) | (INIT, 0) | (SET, 8)) {
+                    continue;
+                }
+                let body = vec![0; len];
+                assert!(!change(kind, &body, &mut base_space.to_vec()));
+                assert!(!change(kind, &body, &mut base_root.to_vec()));
+                assert!(!change(kind, &body, &mut base_leaf.clone()));
+            }
+        }
+
+        let mut accepted = Vec::new();
+
+        // 1. INIT on a page that is not empty (non-zero body bytes with byte 4 == 0).
+        let mut non_empty = base_leaf.clone();
+        non_empty[32..40].copy_from_slice(&(0x63_u64 | u64::from(ALLOCATED) << 48).to_le_bytes());
+        if change(INIT, &[], &mut non_empty) {
+            accepted.push("INIT on non-empty page carrying pre-populated entry");
+        }
+
+        // 2. INIT on the root mapping page node(3, 0), which creation writes and allocate never INITs.
+        let mut empty_root = vec![0; PAGE_SIZE];
+        PageMut::new(&mut empty_root).clear(node(ROOT_LEVEL, 0));
+        if change(INIT, &[], &mut empty_root) {
+            accepted.push("INIT on root mapping page node(3, 0)");
+        }
+
+        // 3. SET mapping PageId(0) (entry 0 of leaf node(1, 0)), which is never allocated.
+        let mut leaf0 = base_leaf.clone();
+        assert!(change(INIT, &[], &mut leaf0));
+        if change(SET, &set_body(0, 1, FIRST_SLOT), &mut leaf0) {
+            accepted.push("SET mapping PageId(0) at node(1, 0) index 0");
+        }
+
+        // 4. COUNTERS advancing next_id without advancing next_slot (or leaving both unchanged).
+        if change(
+            COUNTERS,
+            &counters_body(5, FIRST_SLOT),
+            &mut base_space.to_vec(),
+        ) {
+            accepted
+                .push("COUNTERS advancing next_id (1 -> 5) without advancing next_slot (3 -> 3)");
+        }
+
+        // 5. COUNTERS on a page with PageType::Space whose page_id != SPACE.
+        let mut impostor_space = base_space.to_vec();
+        impostor_space[16..24].copy_from_slice(&PageId::new(42).get().to_le_bytes());
+        if change(COUNTERS, &counters_body(2, 4), &mut impostor_space) {
+            accepted.push("COUNTERS on non-SPACE page_id");
+        }
+
+        assert!(
+            accepted.is_empty(),
+            "mapping::apply accepted records allocate cannot produce: {accepted:?}"
+        );
     }
 }

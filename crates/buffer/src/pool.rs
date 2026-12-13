@@ -33,7 +33,7 @@ use columnite_wal::writer::{Wal, WalCredit, WalGroup};
 use crate::access::{Page, PageMut};
 use crate::change::{Apply, Base, Change, IMAGE, decode, encode, header};
 use crate::mapping::{COUNTERS, INIT, RM_MAPPING, SET};
-use crate::page::{PAGE_SIZE, PageCodec, PageHeader, slot_offset};
+use crate::page::{PAGE_SIZE, PageCodec, PageError, PageHeader, slot_offset};
 
 mod error;
 mod mapping;
@@ -153,8 +153,9 @@ struct Growth {
     /// may be lost in a crash.
     durable: u64,
     wanted: Option<u64>,
-    /// The disk was full.
-    failed: bool,
+    /// The disk was full for a growth to this length. A smaller one may
+    /// still fit (review 7A).
+    failed: Option<u64>,
     waiting: Option<Waker>,
 }
 
@@ -908,7 +909,7 @@ impl<E: Env> Pool<E> {
                         Ok(()) => self.with(|state| state.growth.durable = to),
                         Err(SysError::NoSpace) => self.with(|state| {
                             state.syncing = false;
-                            state.growth.failed = true;
+                            state.growth.failed = Some(to);
                             state.wake.append(&mut state.writers);
                         }),
                         Err(cause) => {
@@ -940,7 +941,22 @@ impl<E: Env> Pool<E> {
                 PAGE_SIZE
             });
         }
+        // A slot past the end of the file is damage, not an I/O error: the
+        // file was made at least as long as every slot in use (review 7A).
+        let size = match &result {
+            Err(_) => disk.len(config.file).await.ok(),
+            Ok(_) => None,
+        };
+        let end = slot_offset(slot) + PAGE_SIZE as u64;
         let result = match result {
+            Err(_) if size.is_some_and(|size| size < end) => Err(PoolError::Page {
+                id,
+                slot,
+                error: PageError::WrongSize(
+                    usize::try_from(size.unwrap_or(0).saturating_sub(slot_offset(slot)))
+                        .unwrap_or(0),
+                ),
+            }),
             Err(cause) => Err(PoolError::Io {
                 operation: "read",
                 cause,
@@ -1070,19 +1086,46 @@ impl<E: Env + Clone + 'static> Pool<E> {
     pub async fn redo(&self, permit: &Permit<E>, record: &Record<'_>) -> Result<(), PoolError> {
         let h = record.header();
         let decoded = decode(h.page_images, record.body());
-        let (id, slot, base, body) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
+        let (id, slot, base, _) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
         let corrupt = || PoolError::Redo(record.start(), Some(id));
         assert!(
             Rc::ptr_eq(&permit.0.pool.0, &self.0),
             "a permit of another pool"
         );
-        let (pin, loaded) = match permit.try_pin(id) {
+        let (pin, loaded) = match permit.pin_cached(id) {
+            // A page starts from empty once only, when it is created
+            // (review 7A).
+            Some(_) if base == Base::Empty => return Err(corrupt()),
             Some(pin) => (pin, false),
             // What is in the file may be torn. It is not needed.
             None if base != Base::Page => (permit.create(id, slot).await?, false),
             None => (permit.load(id, slot).await?, true),
         };
         self.with(|state| {
+            let redone = Self::redo_in(state, &self.0.config, &pin, record, loaded);
+            if let Err(e) = &redone {
+                // The frame may hold half a change; no writer may write it
+                // (review 7A).
+                state.error.get_or_insert_with(|| e.clone());
+                state.wake_all();
+            }
+            redone
+        })
+    }
+
+    /// The synchronous part of [`Pool::redo`].
+    fn redo_in(
+        state: &mut State<E>,
+        config: &Config,
+        pin: &Pin<E>,
+        record: &Record<'_>,
+        loaded: bool,
+    ) -> Result<(), PoolError> {
+        let h = record.header();
+        let decoded = decode(h.page_images, record.body());
+        let (id, slot, base, body) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
+        let corrupt = || PoolError::Redo(record.start(), Some(id));
+        {
             let Log::Recovering(_, geometry) = state.log else {
                 panic!("redo after recovery");
             };
@@ -1113,12 +1156,12 @@ impl<E: Env + Clone + 'static> Pool<E> {
             // same log. This catches a page from before the redo LSN; a log
             // that breaks the rule is not caught when the file holds a later
             // page (P1-A19, review 6A).
-            let stale = loaded && found.page_lsn() <= state.image_from;
+            let old = loaded && found.page_lsn() <= state.image_from;
             // An image must have a header that the format allows; it is
             // sealed into the file as it is (review 6A).
             let bad_image =
                 matches!(base, Base::Image(_)) && PageHeader::read_from(found.bytes()).is_err();
-            if found.page_id() != id || found.page_lsn() > record.start() || stale || bad_image {
+            if found.page_id() != id || found.page_lsn() > record.start() || old || bad_image {
                 return Err(corrupt());
             }
             let change = Change {
@@ -1126,14 +1169,14 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 kind: h.kind,
                 body,
             };
-            if !apply(self.0.config.apply, change, &mut page) {
+            if !apply(config.apply, change, &mut page) {
                 return Err(corrupt());
             }
             // Normal, as the live change gave it (review 5A).
             page.set_lsn(geometry.normalize(record.end()));
             state.changed(pin.frame, record.start());
             Ok(())
-        })
+        }
     }
 }
 
@@ -1245,12 +1288,21 @@ impl<E: Env> Permit<E> {
         Share(Rc::clone(&self.0))
     }
 
-    /// Pins a page if it is in memory.
+    /// Pins a page if it is in memory. Pages of the mapping are never
+    /// returned: only an allocation changes them (review 7A).
     ///
     /// # Panics
     /// If the permit has no pin left.
     #[must_use]
     pub fn try_pin(&self, id: PageId) -> Option<Pin<E>> {
+        if !(1..crate::mapping::END).contains(&id.get()) {
+            return None;
+        }
+        self.pin_cached(id)
+    }
+
+    /// [`Permit::try_pin`] for any page, also those of the mapping.
+    pub(crate) fn pin_cached(&self, id: PageId) -> Option<Pin<E>> {
         let frame = self.0.pool.with(|state| {
             let at = *state.table.get(&id)?;
             (state.frames[at].contents == Contents::Ready).then(|| {
@@ -1427,6 +1479,12 @@ impl<E: Env> Writer<E> {
     /// # Panics
     /// If it is one already, or as [`Writer::change`] does.
     pub fn init(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
+        assert_ne!(rm, RM_MAPPING, "only an allocation changes the mapping");
+        self.init_any(index, rm, kind, body);
+    }
+
+    /// [`Writer::init`], also of the mapping.
+    fn init_any(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert!(self.pages[index].fresh, "a page is initialised twice");
         self.record(index, Change { rm, kind, body });
         self.pages[index].fresh = false;
@@ -1446,6 +1504,12 @@ impl<E: Env> Writer<E> {
     /// If the page is not initialised, or the change cannot be applied, does
     /// not fit into a record or exceeds the credit.
     pub fn change(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
+        assert_ne!(rm, RM_MAPPING, "only an allocation changes the mapping");
+        self.change_any(index, rm, kind, body);
+    }
+
+    /// [`Writer::change`], also of the mapping.
+    fn change_any(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert!(!self.pages[index].fresh, "a page is not initialised");
         self.record(index, Change { rm, kind, body });
     }
@@ -1455,13 +1519,13 @@ impl<E: Env> Writer<E> {
     fn map(&mut self, new: &Allocation<E>, at: usize) {
         let fresh = self.pages[..at].iter().any(|page| page.fresh);
         assert!(!fresh, "a new page was not initialised");
-        self.change(at, RM_MAPPING, COUNTERS, &new.counters);
+        self.change_any(at, RM_MAPPING, COUNTERS, &new.counters);
         for (index, node) in (at + 1..).zip(&new.nodes) {
             if node.fresh {
-                self.init(index, RM_MAPPING, INIT, &[]);
+                self.init_any(index, RM_MAPPING, INIT, &[]);
             }
             for run in &node.runs {
-                self.change(index, RM_MAPPING, SET, run);
+                self.change_any(index, RM_MAPPING, SET, run);
             }
         }
     }

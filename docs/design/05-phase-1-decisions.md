@@ -1375,7 +1375,25 @@ right after the mapping page was released, and finding a page needs one pin in a
 - **The length that the file system reports is not trusted.** After a kill between `allocate` and fsync the file is
   long, but not after a power loss. So the pool counts only what its own fsync has made durable, starts at 0 at each
   opening, and repeats `allocate` from there. Assumption: after a failed fsync and a new opening, `allocate` over the whole range
-  followed by fsync makes the length durable.
+  followed by fsync makes the length durable. **It is assumed on journaled file systems only** (ext4 with its journal,
+  the default; xfs; btrfs): ext4 without a journal (`^has_journal`) is not supported. Review 7A found, by reading kernel
+  code, that there a failed writeback may leave the inode clean, so that the second `allocate` changes nothing and its
+  fsync writes no length; the same doubt holds for any fsync after a failed one on such a file system, not only for
+  growth. A slot past the end of the file is then refused as damage (XX001), not read as zeros.
+  **EGM review (review 7A).** `egm-design` and `egm-zoom-out` chose to document the requirement and to change code only
+  once the failure is reproduced (ext4 `^has_journal` on dm-flakey, which the review container cannot create);
+  `egm-design` doubted the kernel claim (ext4 may mark the inode dirty on every `fallocate` loop). `egm-inventive-catalyst`
+  proposed that the first growth after an opening always raise the length past the file's, which needs no extra call;
+  not adopted, since every opening would then leave up to one `grow_by` step (64 MiB) unused. Rejected: a truncate after
+  the growth (shrinks a longer file), writing a block past the high-water mark (needs the mark), doing nothing (an
+  unwritten operator requirement). The reproduction is an item of the Phase 1 gate report.
+- **Only an allocation changes the mapping (review 7A).** `mapping::apply` checks a whole record before it changes
+  anything and refuses what an allocation cannot produce: counters that do not advance, that advance the slots less than
+  the IDs, or of another page; an `init` of the root or of a page that is not empty; entries of a page that is not a
+  mapping page, past its end, or for page ID 0. Redo refuses a second start from empty of a page in memory, and any
+  error of redo stops the pool, since a frame may hold half a change. `Permit::try_pin` never returns a mapping page,
+  and `Writer::init` and `Writer::change` refuse its resource manager. A slot past the end of the file is damage
+  (XX001). Running out of IDs or slots is `53100`, as P1-D3 has it. The space page's unused bytes must be zero.
 - **One fsync of the page file at a time.** The system may report an error to one of two only, and a checkpoint must not
   end while the growth has received the error for its pages.
 
