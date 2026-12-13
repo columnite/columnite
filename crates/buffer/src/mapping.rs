@@ -94,7 +94,9 @@ pub fn counters(page: Page<'_>) -> Option<(u64, u64)> {
     let valid = page.page_type() == Some(PageType::Space)
         && (1..=END).contains(&id)
         && (FIRST_SLOT..=END_SLOT).contains(&slot)
-        && page.bytes()[48..crate::page::BODY.end].iter().all(|&b| b == 0);
+        && page.bytes()[48..crate::page::BODY.end]
+            .iter()
+            .all(|&b| b == 0);
     valid.then_some((id, slot))
 }
 
