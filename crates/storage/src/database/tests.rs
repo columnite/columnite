@@ -1176,3 +1176,57 @@ fn largest_moving_update_with_16_indexes_at_min_limits() {
         assert_eq!(report.tables.rows, 14);
     });
 }
+
+/// Whether a page is a page of rows whose first row ID is `base`.
+fn hot_page_from(bytes: &[u8], base: u64) -> bool {
+    bytes[4] == 5 && bytes[32..40] == base.to_le_bytes()
+}
+
+/// A page of rows of another schema version is damage, an older one as the
+/// last one: it is refused before anything is logged.
+#[test]
+fn pages_of_another_schema_version_are_refused() {
+    for last in [false, true] {
+        let env = SimEnv::new(1, SimConfig::default());
+        let e = env.clone();
+        env.block_on(async move {
+            let db = start(&e).await;
+            let table = db.create_table(schema()).await.unwrap();
+            for n in 0..400 {
+                insert(&table, &row(n, "text", None)).await.unwrap();
+            }
+            // The first row of the last page: where the last scan begins.
+            let (mut base, mut from) = (FIRST_ROW, Some(FIRST_ROW));
+            while let Some(next) = from {
+                base = next;
+                from = table.scan(next).await.unwrap().peek().next;
+            }
+            let base = base.get();
+            assert_ne!(base, 1, "one page only");
+            let cluster_id = db.store().log().cluster_id;
+            drop(table);
+            db.close().await.unwrap();
+            let base = if last { base } else { 1 };
+            let page = move |_: &_, bytes: &[u8]| hot_page_from(bytes, base);
+            tamper_page_where(&e, cluster_id, page, |bytes| bytes[40] = 2).await;
+
+            let db = Database::open(e.clone(), config()).await.unwrap();
+            let opened = db.table(TableId::new(1), &schema()).await;
+            if last {
+                assert_eq!(opened.err(), Some(TableError::Schema));
+            } else {
+                let table = opened.unwrap();
+                let damaged = |r| matches!(r, Err(TableError::Damaged(_)));
+                assert!(damaged(table.get(FIRST_ROW).await.map(|_| ())));
+                assert!(damaged(table.delete(FIRST_ROW).await.map(|_| ())));
+                let changed = [(1, Datum::Null)];
+                assert!(damaged(table.update(FIRST_ROW, &changed).await.map(|_| ())));
+                // Rows elsewhere can still be added.
+                insert(&table, &row(1000, "new", None)).await.unwrap();
+                drop(table);
+            }
+            db.close().await.unwrap();
+        })
+        .unwrap();
+    }
+}
