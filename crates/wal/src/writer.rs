@@ -65,9 +65,9 @@ struct State {
     removal: Vec<Waker>,
     /// Waiters for [`State::space_short`].
     space: Vec<Waker>,
-    /// The waiters of [`Wal::watch`], each with the position it waits for;
-    /// one per task.
-    watch: Vec<(Lsn, Waker)>,
+    /// The waiters of [`Wal::watch`], each with the position it waits for
+    /// and whether the disk was full when it began; one per task.
+    watch: Vec<(Lsn, bool, Waker)>,
     /// Waiters for a [`Wal::close`] under way.
     closers: Vec<Waker>,
     /// To be woken when the borrow ends.
@@ -151,11 +151,12 @@ impl State {
         }
         if ending || self.space_short() {
             self.wake.append(&mut self.space);
-            self.wake.extend(self.watch.drain(..).map(|(_, w)| w));
+            self.wake.extend(self.watch.drain(..).map(|(_, _, w)| w));
         }
         let (position, wake) = (self.buffer.position(), &mut self.wake);
-        self.watch.retain(|(at, waker)| {
-            let reached = position >= *at;
+        let full = self.credit.is_full();
+        self.watch.retain(|(at, was_full, waker)| {
+            let reached = position >= *at || *was_full && !full;
             if reached {
                 wake.push(waker.clone());
             }
@@ -385,25 +386,28 @@ impl<E: Env> Wal<E> {
             .await
     }
 
-    /// Waits until the log is short of space, as [`Wal::space_short`], or
-    /// its insert position has reached `at`. Several tasks may wait at once
-    /// (review 3B).
+    /// Waits until the log is short of space, as [`Wal::space_short`], its
+    /// insert position has reached `at`, or the disk is no longer full if it
+    /// was when this began ([`Wal::is_full`], review 6B). Several tasks may
+    /// wait at once (review 3B).
     ///
     /// # Errors
     /// [`WalError::Stopped`] or [`WalError::Closed`].
     pub async fn watch(&self, at: Lsn) -> Result<(), WalError> {
+        let was_full = self.is_full();
         poll_fn(|cx| {
             self.with(|state| {
-                if state.space_short() || state.buffer.position() >= at {
+                let cleared = was_full && !state.credit.is_full();
+                if cleared || state.space_short() || state.buffer.position() >= at {
                     return Poll::Ready(Ok(()));
                 }
                 if let Some(error) = state.refusal() {
                     return Poll::Ready(Err(error));
                 }
                 let waker = cx.waker();
-                match state.watch.iter_mut().find(|(_, w)| w.will_wake(waker)) {
-                    Some(entry) => *entry = (at, waker.clone()),
-                    None => state.watch.push((at, waker.clone())),
+                match state.watch.iter_mut().find(|(_, _, w)| w.will_wake(waker)) {
+                    Some(entry) => *entry = (at, was_full, waker.clone()),
+                    None => state.watch.push((at, was_full, waker.clone())),
                 }
                 Poll::Pending
             })
@@ -2203,6 +2207,42 @@ mod tests {
                 live_record_bytes <= reserved_record_bytes,
                 "live WAL record buffers ({live_record_bytes} B = spare {spare_cap} + buffer {buf_cap} + group {group_cap}) exceed MemoryBudget reservation ({reserved_record_bytes} B)"
             );
+        });
+    }
+
+    /// A watcher that began while the disk was full wakes when it is no
+    /// longer full, though the log has not moved (review 6B).
+    #[test]
+    fn a_full_disk_that_clears_wakes_the_watchers() {
+        let e = new_env(1);
+        run(&e, |e| async move {
+            let wal = open_new(&e).await;
+            wal.with(|state| state.credit.creation_failed());
+            assert!(wal.is_full() && !wal.is_space_short());
+            let woke = Rc::new(std::cell::Cell::new(false));
+            let task = {
+                let (wal, woke) = (wal.clone(), Rc::clone(&woke));
+                e.spawn(async move {
+                    wal.watch(Lsn::new(u64::MAX)).await.unwrap();
+                    woke.set(true);
+                })
+            };
+            e.sleep(Duration::from_millis(1)).await;
+            assert!(!woke.get(), "it waits while the disk is full");
+            wal.with(|state| {
+                state.credit.space_freed();
+                state.update();
+            });
+            task.await;
+            assert!(woke.get());
+            // One that began on a disk that was not full waits for its
+            // position.
+            let waits = wal.clone();
+            let mut later = Box::pin(async move { waits.watch(Lsn::new(u64::MAX)).await });
+            let pending =
+                std::future::poll_fn(|cx| Poll::Ready(later.as_mut().poll(cx).is_pending()));
+            assert!(pending.await);
+            wal.close().await.unwrap();
         });
     }
 }

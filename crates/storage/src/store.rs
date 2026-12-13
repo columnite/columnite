@@ -54,8 +54,13 @@ pub enum StoreError {
     Log(WalError),
     /// The pages.
     Pages(PoolError),
-    /// The page file could not be opened.
-    Open(SysError),
+    /// An operation on the page file itself failed: `open` or `close`.
+    PageFile {
+        /// What was done.
+        operation: &'static str,
+        /// Why it failed.
+        cause: SysError,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -64,7 +69,7 @@ impl fmt::Display for StoreError {
             Self::Manifest(e) => e.fmt(f),
             Self::Log(e) => e.fmt(f),
             Self::Pages(e) => e.fmt(f),
-            Self::Open(e) => write!(f, "open of {PAGE_FILE}: {e}"),
+            Self::PageFile { operation, cause } => write!(f, "{operation} of {PAGE_FILE}: {cause}"),
         }
     }
 }
@@ -75,7 +80,7 @@ impl std::error::Error for StoreError {
             Self::Manifest(e) => e,
             Self::Log(e) => e,
             Self::Pages(e) => e,
-            Self::Open(e) => e,
+            Self::PageFile { cause, .. } => cause,
         })
     }
 }
@@ -86,7 +91,7 @@ impl SqlError for StoreError {
             Self::Manifest(e) => e.sqlstate(),
             Self::Log(e) => e.sqlstate(),
             Self::Pages(e) => e.sqlstate(),
-            Self::Open(_) => SqlState::IO_ERROR,
+            Self::PageFile { .. } => SqlState::IO_ERROR,
         }
     }
 
@@ -95,7 +100,7 @@ impl SqlError for StoreError {
             Self::Manifest(e) => e.hint(),
             Self::Log(e) => e.hint(),
             Self::Pages(e) => e.hint(),
-            Self::Open(e) => e
+            Self::PageFile { cause, .. } => cause
                 .hint()
                 .or(Some("check the device and the system log, then try again")),
         }
@@ -160,7 +165,10 @@ impl<E: Env + Clone + 'static> Store<E> {
             Ok(file) => file,
             Err(e) => {
                 opening.close().await;
-                return Err(StoreError::Open(e));
+                return Err(StoreError::PageFile {
+                    operation: "open",
+                    cause: e,
+                });
             }
         };
         let pages = pool::Config {
@@ -242,8 +250,10 @@ impl<E: Env + Clone + 'static> Store<E> {
     /// only the wait (P1-A26).
     ///
     /// # Errors
-    /// [`StoreError`]. After [`WalError::DiskFull`] it can be tried again;
-    /// after any other the database has to be closed.
+    /// [`StoreError`]. After a full disk or a lack of memory
+    /// ([`WalError::DiskFull`], [`WalError::OutOfMemory`],
+    /// [`PoolError::OutOfMemory`]) it can be tried again; after any other the
+    /// database has to be closed (review 6B).
     pub async fn checkpoint(&self) -> Result<(), StoreError> {
         self.shared.request().await
     }
@@ -267,7 +277,10 @@ impl<E: Env + Clone + 'static> Store<E> {
         last?;
         pages?;
         log?;
-        file.map_err(StoreError::Open)
+        file.map_err(|cause| StoreError::PageFile {
+            operation: "close",
+            cause,
+        })
     }
 }
 

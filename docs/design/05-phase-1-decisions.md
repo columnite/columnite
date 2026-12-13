@@ -1798,14 +1798,19 @@ checkpoint that never came, and a closed database still depended on its last WAL
    - `interval` (5 min) has passed since the last checkpoint;
    - the log has not grown for `idle` (5 s).
    While the log is marked full, only a request and a lack of space start one: the reserve of P1-A17
-   pays for checkpoints that free space, not for the others. Until the log grows, the task waits for
-   the next group even on a full disk; once it has grown on a full disk, it looks again every second
-   until the disk is no longer full (review 6A: it used to wait for nothing then, for ever).
+   pays for checkpoints that free space, not for the others. The mark stays while the headroom
+   lasts: only a request that does not fit, a hopeless checkpoint or a removal clears it. Then the
+   log wakes the task, which takes what has come due meanwhile (review 6B; 6A had it look again
+   every second, which kept an idle database awake for ever).
 3. **No polling.** The task sleeps on three things at once (a hand-written select): its own waker
    for requests and stopping; `Wal::watch(at)`, which `State::update` wakes when the log is short of
-   space or reaches `at`; and a timer for the earlier of the interval and idle deadlines. The timer
-   is set only while the log has grown, so an idle database has no timer and the simulator still
-   reports a deadlock instead of running into its step limit.
+   space, reaches `at`, or is no longer full when it was at the start of the watch; and a timer for
+   the earlier of the interval and idle deadlines. The timer is set only while the log has grown
+   and is not full, so an idle database has no timer and the simulator still reports a deadlock
+   instead of running into its step limit. EGM review of 6B (`egm-design`,
+   `egm-inventive-catalyst`, `egm-zoom-out`): waking on the end of the mark, rather than waiting
+   for the next group, because a cleared mark is not always followed by a group (a request that is
+   cancelled, refused for memory, or never written).
 4. **Errors.** After `DiskFull` or `OutOfMemory`, an automatic checkpoint is tried again after a
    second; a requested one reports the error. `Closed` ends the task quietly. Any other error has
    already stopped the log (a failed manifest update, an I/O error of the pool); the task keeps it,

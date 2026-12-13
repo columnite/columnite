@@ -287,8 +287,9 @@ impl<E: Env + Clone + 'static> Shared<E> {
         if !c.enabled || self.wal.last_group_end() <= t.last_end {
             return None;
         }
+        // The log wakes the task when the disk is no longer full (review 6B).
         if self.wal.is_full() {
-            return Some(self.env.now() + RETRY);
+            return None;
         }
         let interval = (!c.interval.is_zero()).then(|| t.last_at + c.interval);
         let idle = (!c.idle.is_zero()).then(|| still_since + c.idle);
@@ -299,16 +300,16 @@ impl<E: Env + Clone + 'static> Shared<E> {
     ///
     /// It must lie beyond the insert position whenever [`Shared::cause`]
     /// finds nothing, or the task would never wait. Whether the log has
-    /// grown comes first: a full disk that clears later wakes nobody, but a
-    /// group appended then does, and [`Shared::deadline`] retries from then
-    /// on (review 6A).
+    /// grown comes first. While the disk is full only a lack of space
+    /// counts, and the log wakes the task also when the disk is no longer
+    /// full ([`Wal::watch`], review 6B).
     fn watch_at(&self, t: &Turn) -> Lsn {
         if self.wal.last_group_end() <= t.last_end {
             // The next group moves the insert position; a batch's padding
             // may too, and then the task looks once more and waits again.
             Lsn::new(self.wal.insert_position().get().saturating_add(1))
         } else if self.wal.is_full() {
-            // Only a lack of space counts then, which wakes it anyway.
+            // A lack of space or the end of it wakes it.
             Lsn::new(u64::MAX)
         } else if self.config.wal_bytes > 0 {
             Lsn::new(t.last_redo.get().saturating_add(self.config.wal_bytes))

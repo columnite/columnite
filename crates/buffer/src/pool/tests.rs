@@ -693,6 +693,12 @@ fn texts_states_and_hints() {
         assert_eq!(error.source().is_some(), source, "{error}");
         assert_eq!(error.hint().is_some(), hint, "{error}");
     }
+    // A link or mount below the directory says what to do (review 6B).
+    let foreign = PoolError::Io {
+        operation: "write",
+        cause: SysError::Foreign,
+    };
+    assert_eq!(foreign.hint(), SysError::Foreign.hint());
 }
 
 /// A record without an image for a page that this redo has not written is
