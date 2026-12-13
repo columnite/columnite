@@ -226,7 +226,7 @@ closes while a row here is pending.
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | B | pending | | | |
 | 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | A | done | `192deb5` | reject; fixed, one gap documented | [report](2026-12-13-gemini-phase-1-step-06-lens-a.md) |
 | 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | B | pending | | | |
-| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | A | pending | | | |
+| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | A | done | `192deb5` | reject; fixed, one limit documented | [report](2026-12-13-gemini-phase-1-step-07-lens-a.md) |
 | 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | B | pending | | | |
 | 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | A | pending | | | |
 | 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | B | pending | | | |
