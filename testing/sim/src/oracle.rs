@@ -206,7 +206,10 @@ pub fn file_class(path: Option<&str>) -> FileClass {
 /// How strictly the recovered state is checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StateCheck {
-    /// [`History::check`] must pass.
+    /// The recovered state is the state after a prefix of the operations
+    /// that holds every acknowledged one. Each scenario checks this against
+    /// its own model; [`History::check`] is the generic form, kept for the
+    /// scenarios of transactions (Phase 2).
     Exact,
     /// Every operation must be wholly present or absent, but acknowledged
     /// ones may be missing: the fault is outside what Phase 1 detects
