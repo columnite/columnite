@@ -224,7 +224,7 @@ closes while a row here is pending.
 | 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | B | done | `9a49b29` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-b.md) |
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-05-lens-a.md) |
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | B | pending | | | |
-| 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | A | pending | | | |
+| 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | A | done | `192deb5` | reject; fixed, one gap documented | [report](2026-12-13-gemini-phase-1-step-06-lens-a.md) |
 | 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | B | pending | | | |
 | 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | A | pending | | | |
 | 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | B | pending | | | |
