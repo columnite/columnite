@@ -64,7 +64,8 @@ COMMANDS:
                      file header unless --cluster-id (32 hex digits) is given;
                      for slot 0 the given ID is compared with the header's;
                      the checksum is not checked if the file has a format this
-                     version does not read; never modifies the file
+                     version does not read; never modifies the file, and
+                     exits 0 also for a damaged slot
     dump-wal <FILE>  List the intact records of one WAL segment (wal/*.wal), also
                      those after damage; never modifies the file
     help             Print this help (also -h, --help)
@@ -244,23 +245,13 @@ where
 /// ```
 /// let slot = columnite_base::id::Slot::new(3);
 /// let out = columnitectl::dump_page(slot, &[], &Err("unused".into()));
-/// assert_eq!(out, "slot: 3\nstatus: past the end of the file\n");
+/// assert_eq!(out, "slot: 3\nnote: unused\nstatus: past the end of the file\n");
 /// ```
 pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, String>) -> String {
     use std::fmt::Write as _;
     let mut out = format!("slot: {}\n", slot.map_or(0, Slot::get));
     if bytes.len() != PAGE_SIZE {
-        let status = if bytes.is_empty() {
-            "past the end of the file".to_owned()
-        } else if let (None, Err(e @ PageError::UnknownFileFormat(_))) =
-            (slot, FileHeader::decode(bytes))
-        {
-            // A newer format may have smaller pages.
-            e.to_string()
-        } else {
-            format!("truncated: {} of {PAGE_SIZE} bytes", bytes.len())
-        };
-        let _ = writeln!(out, "status: {status}");
+        short_slot(&mut out, slot, bytes, codec);
         return out;
     }
     let Some(slot) = slot else {
@@ -351,6 +342,35 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
     out
 }
 
+/// The verdict on a slot that is not 16384 bytes long: past the end of the
+/// file, a newer format's slot 0, or truncated; with slot 0's verdict first
+/// for any other slot, since a file of another format may have smaller
+/// pages.
+fn short_slot(
+    out: &mut String,
+    slot: Option<Slot>,
+    bytes: &[u8],
+    codec: &Result<PageCodec, String>,
+) {
+    use std::fmt::Write as _;
+    let status = if bytes.is_empty() {
+        "past the end of the file".to_owned()
+    } else if let (None, Err(e @ PageError::UnknownFileFormat(_))) =
+        (slot, FileHeader::decode(bytes))
+    {
+        // A newer format may have smaller pages.
+        e.to_string()
+    } else {
+        format!("truncated: {} of {PAGE_SIZE} bytes", bytes.len())
+    };
+    if slot.is_some()
+        && let Err(why) = codec
+    {
+        let _ = writeln!(out, "note: {why}");
+    }
+    let _ = writeln!(out, "status: {status}");
+}
+
 /// Validates configuration text and renders the effective settings.
 ///
 /// # Arguments
@@ -391,7 +411,8 @@ pub type ReadFn<'a> = dyn Fn(&str, Option<(u64, usize)>) -> std::io::Result<Vec<
 /// # Returns
 /// Success; 1 when the file cannot be read (the `read` error is reported
 /// on `err`), the configuration is invalid or a database cannot be checked; 2
-/// for a usage error; 3 if a database is damaged. `check` reads the directory
+/// for a usage error; 3 if `check` finds a database damaged (the `dump-*`
+/// commands report damage and exit 0). `check` reads the directory
 /// itself, without `read`.
 pub fn run_with<I, S>(
     args: I,
@@ -1173,7 +1194,7 @@ mod dump_tests {
     fn unsupported_header_never_yields_a_page_verdict() {
         let id = "ab".repeat(16);
         let with = ["dump-page", "f", "1", "--cluster-id", &id];
-        for (at, v) in [(8, 2u32), (8, u32::MAX), (12, 8192)] {
+        for (at, v) in [(8, 2u32), (8, u32::MAX)] {
             for t in [4u8, 6] {
                 let mut f = file();
                 f[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -1190,6 +1211,15 @@ mod dump_tests {
                 assert_eq!(out.ends_with("status: ok\n"), t == 4, "{out}");
             }
         }
+        // Another page size in format 1 is damage too (review 2B).
+        let mut f = file();
+        f[12..16].copy_from_slice(&8192u32.to_le_bytes());
+        let crc = columnite_base::crc32c::crc32c(&f[..32]);
+        f[32..36].copy_from_slice(&crc.to_le_bytes());
+        f[PAGE_SIZE + 4] = 4;
+        seal(&mut f[PAGE_SIZE..]);
+        let (out, _, _) = exec_bytes(&with, &f);
+        assert!(out.ends_with("status: ok\n"), "{out}");
     }
 
     /// An empty range of a newer file may not be a slot at all.
@@ -1508,5 +1538,149 @@ mod dump_tests {
             })
         );
         assert!(parse_args(["dump-page", "main.db", "4294967296"]).is_err());
+    }
+
+    // ---- Tests from the review of step 2 (lens B, 2B) ----
+
+    /// Verifies `dump-page` with a non-palindromic cluster ID, foreign/damaged/newer
+    /// slot 0 with and without `--cluster-id`, slot boundaries `0`, `2^32 - 1` and
+    /// `2^32`, common-header rendering on newer page-type formats, and exact refusal
+    /// agreement with `PageCodec::verify` (including set reserved bytes).
+    #[test]
+    fn the_cluster_id_in_file_order_and_the_last_slot() {
+        use std::cell::RefCell;
+
+        let asym_id: [u8; 16] = std::array::from_fn(|i| u8::try_from(i + 1).unwrap());
+        let asym_hex = "0102030405060708090a0b0c0d0e0f10";
+        let rev_hex = "100f0e0d0c0b0a090807060504030201";
+
+        let mut db = FileHeader {
+            cluster_id: asym_id,
+        }
+        .encode();
+        let mut p1 = vec![0u8; PAGE_SIZE];
+        let mut h1 = PageHeader::new(PageType::Space, PageId::new(1 << 63), Owner::SYSTEM);
+        (h1.flags, h1.page_lsn, h1.count, h1.free) = (0x7E, Lsn::new(8192), 11, 48);
+        h1.write_to(&mut p1);
+        let codec = PageCodec::new(asym_id);
+        codec.seal(Slot::MIN, &mut p1);
+        db.extend_from_slice(&p1);
+
+        // 1. Asymmetric `--cluster-id` byte order matches file bytes `16..32` on slot 0 and slot 1.
+        let (out0_ok, _, c0) = exec_bytes(
+            &["dump-page", "main.db", "0", "--cluster-id", asym_hex],
+            &db,
+        );
+        assert_eq!(c0, ExitCode::SUCCESS);
+        assert!(out0_ok.contains(asym_hex) && out0_ok.ends_with("status: ok\n"));
+        let (out0_rev, _, _) =
+            exec_bytes(&["dump-page", "main.db", "0", "--cluster-id", rev_hex], &db);
+        assert!(out0_rev.ends_with("status: file header of another database\n"));
+        let (out1_ok, _, _) = exec_bytes(
+            &["dump-page", "main.db", "1", "--cluster-id", asym_hex],
+            &db,
+        );
+        assert!(out1_ok.contains("type: space (2)\n") && out1_ok.ends_with("status: ok\n"));
+        let (out1_rev, _, _) =
+            exec_bytes(&["dump-page", "main.db", "1", "--cluster-id", rev_hex], &db);
+        assert!(out1_rev.contains("status: checksum mismatch"));
+
+        // 2. Foreign slot 0 overwritten onto database `asym_id`: `--cluster-id` recovers slot 1.
+        let mut foreign_s0 = db.clone();
+        foreign_s0[..PAGE_SIZE].copy_from_slice(
+            &FileHeader {
+                cluster_id: [9; 16],
+            }
+            .encode(),
+        );
+        let (out_no_flag, _, _) = exec_bytes(&["dump-page", "main.db", "1"], &foreign_s0);
+        assert!(out_no_flag.contains("status: checksum mismatch"));
+        let (out_with_flag, _, _) = exec_bytes(
+            &["dump-page", "main.db", "1", "--cluster-id", asym_hex],
+            &foreign_s0,
+        );
+        assert!(out_with_flag.ends_with("status: ok\n"));
+
+        // 3. Slot `2^32 - 1` reads only `(Slot::MAX * 16384, 16384)` and `(0, 16384)`; `2^32` exits 2.
+        let mut p_max = vec![0u8; PAGE_SIZE];
+        h1.write_to(&mut p_max);
+        codec.seal(Slot::MAX, &mut p_max);
+        let max_off = slot_offset(Slot::MAX);
+        let calls = RefCell::new(Vec::new());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let sparse_read = |_: &str, range: Option<(u64, usize)>| {
+            calls.borrow_mut().push(range);
+            match range {
+                Some((0, PAGE_SIZE)) => Ok(db[..PAGE_SIZE].to_vec()),
+                Some((off, PAGE_SIZE)) if off == max_off => Ok(p_max.clone()),
+                _ => Ok(Vec::new()),
+            }
+        };
+        let code = run_with(
+            ["dump-page", "main.db", "4294967295"],
+            &sparse_read,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!((code, err.is_empty()), (ExitCode::SUCCESS, true));
+        assert_eq!(
+            calls.into_inner(),
+            vec![Some((max_off, PAGE_SIZE)), Some((0, PAGE_SIZE))]
+        );
+        let out_max = String::from_utf8(out).unwrap();
+        assert!(out_max.starts_with("slot: 4294967295\n") && out_max.ends_with("status: ok\n"));
+        let (_, err_oob, code_oob) = exec_bytes(&["dump-page", "main.db", "4294967296"], &db);
+        assert_eq!(code_oob, ExitCode::from(2));
+        assert!(err_oob.contains("beyond the last slot"));
+
+        // 4. Sealed page with reserved byte set or newer page-type format: never `status: ok`.
+        let mut res_set = p1.clone();
+        res_set[16_320] = 0x01;
+        let mut crc_input = asym_id.to_vec();
+        crc_input.extend_from_slice(&1u64.to_le_bytes());
+        crc_input.extend_from_slice(&res_set[4..]);
+        let crc = columnite_base::crc32c::crc32c(&crc_input);
+        res_set[..4].copy_from_slice(&crc.to_le_bytes());
+        let out_res = dump_page(Some(Slot::MIN), &res_set, &Ok(codec));
+        assert!(
+            out_res.ends_with("status: reserved bytes at the end of the page are not zero\n"),
+            "{out_res}"
+        );
+
+        let mut v2_type = p1;
+        v2_type[6..8].copy_from_slice(&2u16.to_le_bytes());
+        codec.seal(Slot::MIN, &mut v2_type);
+        let out_v2 = dump_page(Some(Slot::MIN), &v2_type, &Ok(codec));
+        assert!(!out_v2.ends_with("status: ok\n") && out_v2.contains("page_lsn: 8192\n"));
+    }
+
+    /// Reproduces Finding 2 (`docs/format/page.md`, Inspecting a file, lines 193-195):
+    /// when slot 0 is intact with `format > 1` (e.g. a 5-page 4 KiB Format 2 file of
+    /// 20,480 bytes), `dump-page` on `slot >= 1` must always report the unsupported
+    /// file format / `"checksum not checked"` rather than silently dropping slot 0's
+    /// Format 2 diagnosis and claiming `status: truncated: 4096 of 16384 bytes`.
+    #[test]
+    fn a_short_slot_of_a_newer_file_names_the_format() {
+        let mut v2_4k = vec![0xCCu8; 5 * 4_096]; // 5 intact 4 KiB pages = 20,480 bytes
+        v2_4k[..8].copy_from_slice(b"CLMNPAGE");
+        v2_4k[8..12].copy_from_slice(&2u32.to_le_bytes());
+        v2_4k[12..16].copy_from_slice(&4_096u32.to_le_bytes());
+        v2_4k[16..32].copy_from_slice(&ID);
+        let crc = columnite_base::crc32c::crc32c(&v2_4k[..32]);
+        v2_4k[32..36].copy_from_slice(&crc.to_le_bytes());
+
+        let hex_id = "ab".repeat(16);
+        for args in [
+            &["dump-page", "main.db", "1"][..],
+            &["dump-page", "main.db", "1", "--cluster-id", &hex_id][..],
+        ] {
+            let (out, err, code) = exec_bytes(args, &v2_4k);
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(err.is_empty());
+            assert!(
+                out.contains("unknown page file format 2"),
+                "slot 0 Format 2 diagnosis dropped for {args:?}:\n{out}"
+            );
+        }
     }
 }
