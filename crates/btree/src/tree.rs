@@ -108,11 +108,14 @@ impl Place {
     }
 }
 
+/// A key and its value.
+pub type KeyValue = (Vec<u8>, Vec<u8>);
+
 /// Some entries in key order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Batch {
     /// Keys and values.
-    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    pub entries: Vec<KeyValue>,
     /// Where to continue; `None` after the last entry of the tree.
     pub next: Option<Vec<u8>>,
     /// What was read is certain once the log is durable up to here.
@@ -186,6 +189,12 @@ impl<E: Env> Tree<E> {
         Self { pool, root, owner }
     }
 
+    /// The page of its root.
+    #[must_use]
+    pub const fn root(&self) -> PageId {
+        self.root
+    }
+
     fn node<'a>(&self, page: Page<'a>) -> Result<Node<'a>, PageId> {
         let node = Node::open(page).filter(|_| page.owner() == self.owner.raw());
         node.ok_or(page.page_id())
@@ -243,6 +252,18 @@ impl<E: Env> Tree<E> {
     pub fn erase(&self, w: &mut Writer<E>, index: usize, place: Place) {
         assert!(place.found, "there is nothing to erase");
         w.change(index, RM_BTREE, REMOVE, &remove_body(place.index));
+    }
+
+    /// Like [`Tree::erase`], for a leaf that has changed since the place was
+    /// found.
+    ///
+    /// # Panics
+    /// If the leaf does not have the key.
+    pub fn erase_key(&self, w: &mut Writer<E>, index: usize, key: &[u8]) {
+        let Ok(place) = self.place(w.page(index), key, 0) else {
+            panic!("a leaf that was checked has changed");
+        };
+        self.erase(w, index, place);
     }
 }
 
@@ -520,6 +541,71 @@ impl<E: Env + Clone + 'static> Tree<E> {
                 next: node.high(),
                 lsn: page.page_lsn(),
             })
+        })?;
+        read.ok_or_else(|| damaged(&pin))
+    }
+
+    /// Looks for the first entry whose key is not less. Needs one pin.
+    ///
+    /// # Returns
+    /// The entry, and the position up to which the log must be durable before
+    /// the answer is certain.
+    ///
+    /// # Errors
+    /// [`TreeError`], except [`TreeError::TooLong`].
+    pub async fn ceiling(
+        &self,
+        permit: &Permit<E>,
+        key: &[u8],
+    ) -> Result<(Option<KeyValue>, Lsn), TreeError> {
+        let (mut from, mut lsn) = (key.to_vec(), Lsn::ZERO);
+        loop {
+            let pin = self.leaf(permit, &from).await?;
+            let read = pin.read(|page| {
+                let node = Node::open(page)?;
+                let (Ok(index) | Err(index)) = node.search(&from)?;
+                lsn = lsn.max(page.page_lsn());
+                if index == node.count() {
+                    return Some((None, node.high()));
+                }
+                let entry = node.entry(index)?;
+                Some((Some((node.bytes(entry.key), node.bytes(entry.value))), None))
+            })?;
+            match read.ok_or_else(|| damaged(&pin))? {
+                // Nothing more in this leaf.
+                (None, Some(next)) => from = next,
+                (found, _) => return Ok((found, lsn)),
+            }
+        }
+    }
+
+    /// Looks for the last entry whose key is not greater. Needs one pin.
+    ///
+    /// Only for a tree from which nothing is ever removed: it looks into one
+    /// leaf, and there is no way back to the one before.
+    ///
+    /// # Returns
+    /// The entry, and the position up to which the log must be durable before
+    /// the answer is certain.
+    ///
+    /// # Errors
+    /// [`TreeError`], except [`TreeError::TooLong`].
+    pub async fn floor(
+        &self,
+        permit: &Permit<E>,
+        key: &[u8],
+    ) -> Result<(Option<KeyValue>, Lsn), TreeError> {
+        let pin = self.leaf(permit, key).await?;
+        let read = pin.read(|page| {
+            let node = Node::open(page)?;
+            let found = match node.floor(key)? {
+                Some(index) => {
+                    let entry = node.entry(index)?;
+                    Some((node.bytes(entry.key), node.bytes(entry.value)))
+                }
+                None => None,
+            };
+            Some((found, page.page_lsn()))
         })?;
         read.ok_or_else(|| damaged(&pin))
     }

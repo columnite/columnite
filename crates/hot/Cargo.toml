@@ -1,6 +1,6 @@
 [package]
 name = "columnite-hot"
-description = "PAX-layout hot row pages and overflow pages."
+description = "PAX-layout pages of hot rows."
 license = "AGPL-3.0-only"
 version.workspace = true
 edition.workspace = true
@@ -15,6 +15,9 @@ layer = "L1"
 workspace = true
 
 [dependencies]
+columnite-base = { workspace = true }
 columnite-buffer = { workspace = true }
-columnite-wal = { workspace = true }
 columnite-types = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

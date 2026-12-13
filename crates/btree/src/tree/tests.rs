@@ -7,6 +7,8 @@ use std::future::Future;
 
 use columnite_base::id::TableId;
 use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_buffer::access::PageMut;
+use columnite_buffer::change::Change;
 use columnite_buffer::mapping;
 use columnite_buffer::page::{PAGE_SIZE, PageCodec};
 use columnite_buffer::pool;
@@ -23,6 +25,7 @@ use columnite_wal::writer::Wal;
 
 use super::*;
 use crate::check::{Fault, Stopped, Summary, check};
+use crate::node;
 
 const OWNER: Owner = match Owner::table(TableId::new(3)) {
     Some(owner) => owner,
@@ -102,7 +105,7 @@ async fn page(tree: &Tree<SimEnv>, id: PageId) -> Result<Vec<u8>, PoolError> {
 
 async fn checked(tree: &Tree<SimEnv>) -> Summary {
     let read = async |id| page(tree, id).await;
-    check(tree.root, OWNER, read, |_| {}).await.unwrap()
+    check(tree.root, OWNER, read, |_, _| {}).await.unwrap()
 }
 
 /// All entries, by scanning.
@@ -247,6 +250,72 @@ fn a_descent_that_comes_late() {
     });
 }
 
+/// A root that claims the highest level there can be.
+#[test]
+fn a_level_that_is_too_high() {
+    let root = Contents {
+        owner: OWNER,
+        level: u16::MAX,
+        sibling: None,
+        low: &[],
+        high: &[],
+        entries: vec![encode_entry(&[], &9_u64.to_le_bytes())],
+    };
+    let mut bytes = vec![0; PAGE_SIZE];
+    let mut page = PageMut::empty(&mut bytes, PageId::new(1)).unwrap();
+    let body = root.body();
+    let change = Change {
+        rm: RM_BTREE,
+        kind: REBUILD,
+        body: &body,
+    };
+    assert!(!node::apply(change, &mut page), "nobody may make one");
+    run(|_| async move {
+        // As if its level had been damaged afterwards.
+        let mut body = body;
+        body[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        let mut page = PageMut::empty(&mut bytes, PageId::new(1)).unwrap();
+        let body = &body[..];
+        let (rm, kind) = (RM_BTREE, REBUILD);
+        assert!(node::apply(Change { rm, kind, body }, &mut page));
+        bytes[40..42].copy_from_slice(&u16::MAX.to_le_bytes());
+        let read = async |_| Ok::<_, ()>(bytes.clone());
+        let checked = check(PageId::new(1), OWNER, read, |_, _| {}).await;
+        assert!(matches!(checked, Err(Stopped::Fault(_))));
+    });
+}
+
+/// The neighbours of keys that are not there.
+#[test]
+fn ceiling_and_floor() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        let key = |n: u64| [vec![b'k'; 500], n.to_be_bytes().to_vec()].concat();
+        assert_eq!(tree.ceiling(&permit, b"").await.unwrap().0, None);
+        assert_eq!(tree.floor(&permit, &key(9)).await.unwrap().0, None);
+        for n in 0..300 {
+            tree.put(&permit, &key(2 * n), b"v").await.unwrap();
+        }
+        for n in 0..599 {
+            let (found, lsn) = tree.ceiling(&permit, &key(n)).await.unwrap();
+            assert_eq!(found, Some((key(n.next_multiple_of(2)), b"v".to_vec())));
+            assert!(lsn > Lsn::ZERO);
+            let (found, _) = tree.floor(&permit, &key(n)).await.unwrap();
+            assert_eq!(found, Some((key(n / 2 * 2), b"v".to_vec())));
+        }
+        // Over leaves that have become empty.
+        for n in 100..200 {
+            assert!(tree.delete(&permit, &key(2 * n)).await.unwrap().0);
+        }
+        let (found, _) = tree.ceiling(&permit, &key(200)).await.unwrap();
+        assert_eq!(found.unwrap().0, key(400));
+        assert_eq!(tree.ceiling(&permit, &key(599)).await.unwrap().0, None);
+        drop(permit);
+        close(tree, wal).await;
+    });
+}
+
 /// What is not a node of this tree is reported.
 #[test]
 fn pages_of_others() {
@@ -280,7 +349,7 @@ fn faults_between_pages() {
         drop(permit);
         let mut ids = Vec::new();
         let read = async |id| page(&tree, id).await;
-        let summary = check(tree.root, OWNER, read, |id| ids.push(id)).await;
+        let summary = check(tree.root, OWNER, read, |id, _| ids.push(id)).await;
         assert_eq!(summary.unwrap().nodes, ids.len() as u64);
         // The second leaf in order of the keys.
         let (leaf, next) = (ids[2], ids[3]);
@@ -298,7 +367,7 @@ fn faults_between_pages() {
                 }
                 Ok::<_, PoolError>(bytes)
             };
-            let error = check(tree.root, OWNER, read, |_| {}).await.unwrap_err();
+            let error = check(tree.root, OWNER, read, |_, _| {}).await.unwrap_err();
             let at_next = problem.contains("sibling");
             let page = if at_next { next } else { leaf };
             assert_eq!(error, Stopped::Fault(Fault { page, problem }));
@@ -310,7 +379,7 @@ fn faults_between_pages() {
                 bytes[16..24].copy_from_slice(&id.get().to_le_bytes());
                 Ok::<_, PoolError>(bytes)
             };
-            let error = check(tree.root, OWNER, read, |_| {}).await.unwrap_err();
+            let error = check(tree.root, OWNER, read, |_, _| {}).await.unwrap_err();
             let problem = "its fences are not those of its parent";
             let fault = Fault {
                 page: wrong,
@@ -320,10 +389,10 @@ fn faults_between_pages() {
             assert_eq!(error, Stopped::Fault(fault));
         }
         let read = async |_| Err(PoolError::Closed);
-        let error = check(tree.root, OWNER, read, |_| {}).await;
+        let error = check(tree.root, OWNER, read, |_, _| {}).await;
         assert_eq!(error, Err(Stopped::Read(PoolError::Closed)));
         let read = async |_| Ok::<_, ()>(vec![0; 9]);
-        let error = check(tree.root, OWNER, read, |_| {}).await;
+        let error = check(tree.root, OWNER, read, |_, _| {}).await;
         assert!(matches!(error, Err(Stopped::Fault(_))));
         close(tree, wal).await;
     });

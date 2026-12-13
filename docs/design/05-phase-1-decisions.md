@@ -1419,6 +1419,59 @@ last node, bodies that could not be told from the log's padding, shortened separ
 scan with a closure. Not adopted: separators that never split a unique prefix, because Phase 2 keeps several versions of one
 key.
 
+### P1-A22. Rows, the system root and the table, reviewed before implementation
+
+Replaces P1-D10 and P1-D11 where they differ. Formats: `docs/format/hot.md`, `docs/format/system.md`. Code: `columnite-hot`
+(the page), `columnite-storage` (`system`, `table`, `database`, `check`).
+
+**Those who change a table take turns.** P1-D11 checked uniqueness inside the closure. The draft had locks on keys and rows
+instead, and the reviews found a deadlock, an endless loop and a page used twice around them. Now there is one turn per table, taken before
+the permit and given back when the group is in the log, not when it is durable. So nothing that an operation has read can change
+before it writes, and one fsync still serves many operations. Readers need no turn.
+
+- *Cost:* writers of one table wait for each other's page misses. Phase 2 replaces the turn by transactions, where the head of the version
+  chain is the lock (architecture, "Row-level conflicts"). A lock table would have been thrown away as well.
+- One object per table, owned by `Database`: it has the turn and the next row ID.
+
+**Row IDs** are given out by the last page: base + number of rows. Nothing else stores the next one, so no page changes with every insert.
+IDs have no gaps, and a new page starts where the last one ended, also if that was given up early. After a crash the IDs of lost rows
+come again; nobody has seen them, because every answer waits for the log.
+
+**Answers are `Unconfirmed`:** with the log position that has to be durable first. For reads this is the greatest `page_lsn` of the
+pages used. That may lie inside a group. It is enough, because the log becomes durable only at ends of groups (`wal.md`).
+
+**Page (PAX).** Changes against P1-D10:
+
+- No "has versions" bit: setting and clearing it would cost log each time. Phase 2 keeps a map in memory. The state byte has room.
+- A delete keeps the bytes of the row; a record of its own (`compact`) drops them. Phase 2 can then read deleted rows in place and decide
+  when they go. It must still reserve room for undoing an update that shrinks a value.
+- Columns that cannot be null have no bitmap.
+- Records rely on the page's directory: fixed values have no lengths in the log. `dump-wal` therefore shows rows only as bytes.
+- Capacity follows from the average of the last page and the new row, and at least 32 variable bytes per row. From the first row
+  alone, one empty text made pages with room for nothing else.
+
+**A row that outgrows its page** is deleted and inserted again with a new ID, in one group with all index entries. It cannot end up in the
+same page: there it needs more room than the update did.
+
+**System root:** only the roots of the trees. Columns and names belong to the catalog, whose own tables have their schemas in code.
+A missing page 1 means a new database only if the first page that is allocated gets ID 1; otherwise it is damage.
+
+**Limits.** 16 indexes, 256 columns, 2 KiB per value; `log_buffer` at least 1 MiB (the largest operation changes 34 pages), 43 pages
+in the pool. Checked when the database is opened.
+
+**For later steps:**
+
+- Step 11: unreachable pages. `storage::check` reports every page that is in use.
+- Looking up rows through an index comes with snapshots in Phase 2. Without them, a row that moves in between is missed. For the same reason a scan may
+  see a moved row twice.
+- When measured: page IDs in index values, so that a lookup need not go through the row ID tree; finding duplicates in the leaf that
+  gets the new entry; a record for several rows (COPY).
+- Phase 3: the freezer must not remove entries of the row ID tree, or `Tree::floor` needs a way to the left.
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` read a draft. Blockers: an insert that repeats with an ID
+whose page is full, an update that moves a row into its own page, the capacity from one row, and an index lookup that misses a moved
+row. Cut: locks, lookup, schemas in the system root. Not adopted: alignment to 64 bytes, which would waste 4 to 39 % of a page.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its

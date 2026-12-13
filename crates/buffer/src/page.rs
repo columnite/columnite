@@ -124,6 +124,17 @@ pub enum OwnerKind {
 const INDEX_BIT: u32 = 1 << 31;
 
 impl Owner {
+    /// The owner that a header or a record names.
+    ///
+    /// # Returns
+    /// `None` for the one value that nobody can have.
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            INDEX_BIT => None,
+            _ => Some(Self(raw)),
+        }
+    }
+
     /// System pages.
     pub const SYSTEM: Self = Self(0);
 
