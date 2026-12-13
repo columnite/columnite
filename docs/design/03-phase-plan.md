@@ -119,7 +119,7 @@ Goal: a crash-safe page store, B+tree and hot row store that do not yet have tra
 8. **Row ID tree and table skeleton.** RowId allocation; transactionless `insert`, `get`, `update`, `delete`, `scan`; secondary index maintenance.
 9. **Tools.** `columnitectl check` (checksums and tree invariants), `columnitectl dump-wal`, `columnitectl dump-page`.
 10. **Simulation scenarios.** Random operation sequences, a crash at every I/O point, an in-memory ordered map as the reference model. Faults: torn writes, lost writes, bit corruption, disk full, slow disk.
-11. **Concurrency tests.** Shuttle scenarios for latches and the B+tree; Miri for `unsafe` modules.
+11. **Concurrency tests.** Concurrent searches and inserts as tasks in the simulator; Miri for `unsafe` modules. Shuttle scenarios for latches and the B+tree come in Phase 3 (P1-A19).
 12. **Micro-benchmarks.** B+tree search and insert speed, commit latency, page miss cost; io\_uring options (registered buffers, batched submission) are chosen by measurement.
 13. **Early start of stream B.** Parser wrapper, dialect filter and draft plan representation; runs in parallel because it does not depend on storage.
 
@@ -128,7 +128,7 @@ Goal: a crash-safe page store, B+tree and hot row store that do not yet have tra
 - [ ] Simulation: across ten million seeds, no acknowledged write is lost and no unacknowledged write appears partially.
 - [ ] Every injected bit corruption is caught by a checksum; no silent corruption.
 - [ ] Full page images repair every torn page during recovery.
-- [ ] The B+tree was loaded with one billion keys and verified; concurrent search and insert are clean under shuttle.
+- [ ] The B+tree was loaded with one billion keys and verified; concurrent search and insert are clean in the simulator. (Shuttle moved to the gate of Phase 3, P1-A19.)
 - [ ] Modules containing `unsafe` are clean under Miri.
 - [ ] The empty engine's memory use was measured and compared with the 50 MB target.
 - [ ] Documentation of the four persistent formats is under `docs/format/`.
@@ -219,6 +219,7 @@ Goal: run analytical queries on the same tables at column-engine speed and publi
 - [ ] ClickBench hot total time is at most twice ClickHouse's on the same machine. The parity target is in Phase 4.
 - [ ] On the 2 vCPU / 2 GB machine the mixed workload completes without exceeding the memory limit; a comparison with the combined memory of a PostgreSQL and ClickHouse pair on the same machine was published.
 - [ ] The path equivalence test and simulation are clean across ten million seeds.
+- [ ] Concurrent search and insert in the buffer pool and the B+tree are clean under shuttle, before a second worker runs (from Phase 1, P1-A19).
 - [ ] The technical preview was released.
 
 **Out of scope.** Cost-based join ordering, spilling to disk, window functions, gems.
