@@ -191,6 +191,7 @@ pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
         "wal" => wal::run(&wal::Params::new(seed)),
         "manifest" => manifest::run(&manifest::Params::new(seed)),
         "pages" => pages::run(&pages::Params::new(seed)),
+        "storage" => table::run(&table::Params::silent(seed)),
         "table" => table::run(&table::Params::new(seed)),
         "tree" => tree::run(&tree::Params::new(seed)),
         _ => Err(Failure {

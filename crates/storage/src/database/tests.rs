@@ -238,6 +238,33 @@ fn rows_that_move() {
     });
 }
 
+/// A crash can leave the last page empty. If its layout has no room for the
+/// next row, it gets another one, and no page is lost.
+#[test]
+fn an_empty_page_gets_another_layout() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let schema = Schema {
+            version: 1,
+            columns: vec![column(DataType::Text, true); 7],
+            indexes: vec![],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        let permit = db.store().pool().permit(MAX_PINS).await.unwrap();
+        drop(table.add_page(&permit, 0, 0).await.unwrap());
+        drop(permit);
+        let long = vec![Datum::Text("x".repeat(2048).into()); 7];
+        assert_eq!(insert(&table, &long).await, Ok(FIRST_ROW));
+        assert_eq!(get(&table, FIRST_ROW).await, Some(long));
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+        let report = crate::verify::verify(&e, id, end).await.unwrap();
+        assert_eq!(report.tables.pages, 3);
+    });
+}
+
 /// Rows of very different lengths do not waste pages.
 #[test]
 fn pages_are_filled() {
@@ -461,7 +488,14 @@ fn contradictions_between_pages() {
         let Err(Stopped::Fault(fault)) = checked(&db).await else {
             panic!("not noticed");
         };
-        assert_eq!(fault.problem, "the index has not one entry per row");
+        assert_eq!(fault.problem, "the index lacks the entry of a row");
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, b"another12345678", &[]).await.unwrap();
+        let Err(Stopped::Fault(fault)) = checked(&db).await else {
+            panic!("not noticed");
+        };
+        assert_eq!(fault.problem, "an entry of the index belongs to no row");
+        drop(permit);
         // The operation that meets it changes nothing.
         let answer = table.delete(8.into()).await;
         assert!(matches!(answer, Err(TableError::Damaged(_))));

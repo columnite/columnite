@@ -15,6 +15,7 @@
 //! | [`store`] | Below the tables: recovery, checkpoints |
 //! | [`system`] | The system root: where the tables are |
 //! | [`table`] | A table: rows and indexes |
+//! | [`verify`] | Checks the page file of a closed database |
 
 #![forbid(unsafe_code)]
 
@@ -27,3 +28,4 @@ pub mod store;
 pub mod system;
 pub mod table;
 mod turn;
+pub mod verify;

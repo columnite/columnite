@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![expect(
+    clippy::disallowed_methods,
+    reason = "a tool, not the engine (rule M2 scope)"
+)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use columnite_buffer::page::{PAGE_SIZE, PageCodec};
+use columnite_hot::page::Column;
+use columnite_storage::create::create;
+use columnite_storage::manifests::PAGE_FILE;
+use columnite_storage::table::{IndexSchema, Schema};
+use columnite_sys::buf::{ALIGN, AlignedBuf};
+use columnite_sys::io::read_all;
+use columnite_sys::rng::Rng;
+use columnite_sys::sim::{SimConfig, SimEnv};
+use columnite_sys::{Disk, Env, SysError};
+use columnite_types::{DataType, Datum};
+use columnite_wal::segment::Geometry;
+
+use super::*;
+
+/// A directory that goes away with it.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("columnitectl-{}-{number}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    /// All files with their contents.
+    fn contents(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for directory in ["", "wal", "pages"] {
+            for file in std::fs::read_dir(self.0.join(directory)).unwrap() {
+                let path = file.unwrap().path();
+                if path.is_file() {
+                    let name = path.strip_prefix(&self.0).unwrap().display().to_string();
+                    files.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        files
+    }
+
+    /// Changes a file.
+    fn edit(&self, file: &str, f: impl FnOnce(&mut Vec<u8>)) {
+        let path = self.0.join(file);
+        let mut bytes = std::fs::read(&path).unwrap();
+        f(&mut bytes);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Checks it as the command does, and that nothing has changed.
+    fn check(&self) -> (String, ExitCode) {
+        let before = self.contents();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let read = |_: &str, _: Option<(u64, usize)>| unreachable!();
+        let args = ["check", self.0.to_str().unwrap()];
+        let code = crate::run_with(args, &read, &mut out, &mut err);
+        assert!(self.contents() == before, "the check changed a file");
+        out.extend(err);
+        (String::from_utf8(out).unwrap(), code)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn config() -> Config {
+    Config {
+        geometry: Geometry::new(1 << 20).unwrap(),
+        log_buffer: MIN_LOG_BUFFER,
+        budget: MemoryBudget::root("test", Limit::Unlimited),
+        max_frames: 64,
+        grow_by: 1 << 18,
+        apply: |_, _| false,
+    }
+}
+
+/// Makes a database in the simulator, and puts its files into a real
+/// directory.
+///
+/// # Arguments
+/// * `crash` - whether the power fails before the last rows are in the pages.
+fn database(crash: bool) -> Directory {
+    let env = SimEnv::new(7, SimConfig::default());
+    let e = env.clone();
+    let made = env.block_on(async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e, c).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        for n in 0..4000 {
+            if n == 1000 {
+                db.checkpoint().await.unwrap();
+            }
+            let row = table.insert(&[Datum::Int8(n)]).await.unwrap();
+            if n == 3999 {
+                table.confirm(row).await.unwrap();
+            }
+        }
+        if !crash {
+            db.checkpoint().await.unwrap();
+            db.close().await.unwrap();
+        }
+    });
+    made.unwrap();
+    if crash {
+        env.crash();
+    }
+    let directory = Directory::new();
+    let (e, root) = (env.clone(), directory.0.clone());
+    let copied = env.block_on(async move {
+        let disk = e.disk();
+        for part in ["", "wal", "pages"] {
+            for name in disk.list(part).await.unwrap() {
+                let path = [part, &name].join("/");
+                let path = path.trim_start_matches('/');
+                if matches!(path, "wal" | "pages") {
+                    std::fs::create_dir(root.join(path)).unwrap();
+                    continue;
+                }
+                let file = disk.open(path).await.unwrap();
+                let len = usize::try_from(disk.len(file).await.unwrap()).unwrap();
+                let (mut io, mut bytes) = (AlignedBuf::zeroed(1 << 16), Vec::new());
+                let read = read_all(disk, file, 0, len, &mut io, &mut bytes).await;
+                read.unwrap();
+                std::fs::write(root.join(path), bytes).unwrap();
+            }
+        }
+    });
+    copied.unwrap();
+    directory
+}
+
+#[test]
+fn good_databases() {
+    for crash in [false, true] {
+        let (out, code) = database(crash).check();
+        assert_eq!(code, ExitCode::SUCCESS, "{out}");
+        for line in [
+            "tables: 1\n",
+            "indexes: 1\n",
+            "rows: 4000\n",
+            "status: ok\n",
+        ] {
+            assert!(out.contains(line), "{out}");
+        }
+    }
+}
+
+#[test]
+fn damaged_databases() {
+    let damaged = ExitCode::from(3);
+    // A copy of the manifest, as a crash can leave it.
+    let directory = database(false);
+    directory.edit("MANIFEST.a", |bytes| bytes[100] ^= 1);
+    let (out, code) = directory.check();
+    assert_eq!(code, ExitCode::SUCCESS, "{out}");
+    assert!(out.contains("\nnote: MANIFEST.a: "), "{out}");
+    // Both.
+    directory.edit("MANIFEST.b", |bytes| bytes.truncate(10));
+    let (out, code) = directory.check();
+    assert_eq!(code, ExitCode::from(1));
+    assert!(out.contains("no usable manifest"), "{out}");
+
+    // A flipped bit anywhere in the pages.
+    for slot in 1..9 {
+        let directory = database(false);
+        directory.edit(PAGE_FILE, |bytes| bytes[slot * PAGE_SIZE + 5000] ^= 4);
+        let (out, code) = directory.check();
+        assert_eq!(code, damaged, "{out}");
+        assert!(out.ends_with("status: damaged\n"), "{out}");
+    }
+    // A page of the index with a right checksum and one entry too few.
+    let directory = database(false);
+    let id = Manifest::decode(&std::fs::read(directory.0.join(FILES[0])).unwrap());
+    let codec = PageCodec::new(id.unwrap().log.cluster_id);
+    let mut changed = false;
+    directory.edit(PAGE_FILE, |bytes| {
+        for (slot, page) in (0..).zip(bytes.chunks_mut(PAGE_SIZE)).skip(3) {
+            let count = u16::from_le_bytes([page[28], page[29]]);
+            // A leaf of an index.
+            if page[4] == 4 && page[27] == 0x80 && !changed {
+                page[28..30].copy_from_slice(&(count - 1).to_le_bytes());
+                codec.seal(columnite_base::id::Slot::new(slot).unwrap(), page);
+                changed = true;
+            }
+        }
+    });
+    let (out, code) = directory.check();
+    assert_eq!(code, damaged, "{out}");
+    assert!(out.contains("the sizes do not add up"), "{out}");
+}
+
+#[test]
+fn what_cannot_be_checked() {
+    let unable = ExitCode::from(1);
+    let directory = Directory(std::env::temp_dir().join("columnitectl-none"));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let read = |_: &str, _: Option<(u64, usize)>| unreachable!();
+    let args = ["check", directory.0.to_str().unwrap()];
+    assert_eq!(crate::run_with(args, &read, &mut out, &mut err), unable);
+
+    let directory = Directory::new();
+    let none = check(directory.0.to_str().unwrap()).unwrap_err();
+    assert!(matches!(none, CheckError::Unable(_)), "{none:?}");
+
+    let directory = database(true);
+    // Too little memory for what the recovery changes.
+    let Err(CheckError::Unable(e)) = check_with(&directory.0, 1 << 16) else {
+        panic!("64 KiB are enough");
+    };
+    assert!(e.contains("the limit of this check"), "{e}");
+    // Somebody else has it.
+    let lock = File::open(&directory.0).unwrap();
+    lock.lock().unwrap();
+    let (out, code) = directory.check();
+    assert_eq!(code, unable);
+    assert!(out.contains("a server or another check uses it"), "{out}");
+    drop(lock);
+    assert_eq!(directory.check().1, ExitCode::SUCCESS);
+
+    #[cfg(unix)]
+    {
+        let wal = directory.0.join("wal");
+        let moved = Directory::new();
+        std::fs::rename(&wal, moved.0.join("wal")).unwrap();
+        std::os::unix::fs::symlink(moved.0.join("wal"), &wal).unwrap();
+        let (out, code) = directory.check();
+        assert_eq!(code, unable);
+        assert!(out.contains("neither file nor directory"), "{out}");
+    }
+}
+
+/// The overlay behaves like the simulator's disk, whatever is done.
+#[test]
+fn the_overlay_is_a_disk() {
+    for seed in 0..60 {
+        let directory = Directory::new();
+        let rng = SimEnv::new(seed, SimConfig::default());
+        // Files that exist: their lengths are no multiples of a block.
+        for (name, len) in [("a", 10_000), ("b", 4096), ("c", 0)] {
+            let bytes: Vec<u8> = (0..len).map(|_| rng.next_u64().to_le_bytes()[0]).collect();
+            std::fs::write(directory.0.join(name), &bytes).unwrap();
+        }
+        std::fs::create_dir(directory.0.join("wal")).unwrap();
+        let before = std::fs::read(directory.0.join("a")).unwrap();
+        let overlay = OverlayEnv::new(&directory.0, 1 << 30).unwrap();
+        let root = directory.0.clone();
+        let o = overlay.clone();
+        let compared = overlay.run(async move {
+            // The model is in a directory of the simulator's own disk, which
+            // has the handles of the overlay as well.
+            let (a, b) = (o.sim.disk(), o.disk());
+            a.create_dir("m").await.unwrap();
+            b.sync_dir("").await.unwrap();
+            // The model starts with the same files.
+            a.create_dir("m/wal").await.unwrap();
+            for name in ["a", "b", "c"] {
+                let bytes = std::fs::read(root.join(name)).unwrap();
+                copy(a, &format!("m/{name}"), &bytes).await;
+            }
+            for _ in 0..300 {
+                step(&rng, a, b).await;
+            }
+        });
+        compared.unwrap();
+        let after = std::fs::read(directory.0.join("a")).unwrap();
+        assert!(after.iter().eq(&before));
+    }
+}
+
+async fn copy<D: Disk>(disk: &D, name: &str, bytes: &[u8]) {
+    let file = disk.create(name).await.unwrap();
+    let mut padded = bytes.to_vec();
+    padded.resize(bytes.len().next_multiple_of(ALIGN), 0);
+    if !padded.is_empty() {
+        let (written, _) = disk
+            .write_at(file, 0, AlignedBuf::from_slice(&padded))
+            .await;
+        assert_eq!(written, Ok(padded.len()));
+    }
+    disk.set_len(file, bytes.len() as u64).await.unwrap();
+    disk.close(file).await.unwrap();
+}
+
+/// Does the same on both, and compares. The files of `a` are in `m`.
+async fn step<A: Disk, B: Disk>(rng: &SimEnv, a: &A, b: &B) {
+    const NAMES: [&str; 6] = ["a", "b", "c", "wal/x", "wal/y", "none/z"];
+    let name = || NAMES[usize::try_from(rng.below(6)).unwrap()];
+    let (from, to) = (name(), name());
+    let (a_from, a_to) = (&format!("m/{from}"), &format!("m/{to}"));
+    match rng.below(9) {
+        0 => {
+            let (x, y) = (a.create(a_from).await, b.create(from).await);
+            assert_eq!(x.is_ok(), y.is_ok(), "create {from}");
+            if let (Ok(x), Ok(y)) = (x, y) {
+                a.close(x).await.unwrap();
+                b.close(y).await.unwrap();
+            }
+        }
+        1 => assert_eq!(a.remove(a_from).await.is_ok(), b.remove(from).await.is_ok()),
+        2 if from != to => {
+            let (x, y) = (a.rename(a_from, a_to).await, b.rename(from, to).await);
+            assert_eq!(x.is_ok(), y.is_ok(), "rename {from} {to}");
+        }
+        3 => {
+            for directory in ["", "wal", "none"] {
+                let model = format!("m/{directory}");
+                let x = a.list(model.trim_end_matches('/')).await;
+                assert_eq!(x.ok(), b.list(directory).await.ok());
+            }
+        }
+        _ => {
+            let (x, y) = (a.open(a_from).await, b.open(from).await);
+            assert_eq!(x.is_ok(), y.is_ok(), "open {from}");
+            let (Ok(x), Ok(y)) = (x, y) else {
+                return;
+            };
+            // Both have it open while its name may go.
+            let gone = rng.below(6) == 0;
+            if gone {
+                a.remove(a_from).await.unwrap();
+                b.remove(from).await.unwrap();
+            }
+            for _ in 0..4 {
+                change(rng, a, x, b, y).await;
+            }
+            assert!(contents(a, x).await == contents(b, y).await, "{from}");
+            a.close(x).await.unwrap();
+            b.close(y).await.unwrap();
+            assert_eq!(b.len(y).await, Err(SysError::BadHandle));
+        }
+    }
+}
+
+async fn change<A: Disk, B: Disk>(
+    rng: &SimEnv,
+    a: &A,
+    x: columnite_sys::FileId,
+    b: &B,
+    y: columnite_sys::FileId,
+) {
+    let offset = rng.below(6) * ALIGN as u64;
+    match rng.below(4) {
+        0 | 1 => {
+            let len = usize::try_from(1 + rng.below(3)).unwrap() * ALIGN;
+            let mut bytes = vec![0; len];
+            if rng.below(4) != 0 {
+                rng.fill(&mut bytes);
+            }
+            for (done, _) in [
+                a.write_at(x, offset, AlignedBuf::from_slice(&bytes)).await,
+                b.write_at(y, offset, AlignedBuf::from_slice(&bytes)).await,
+            ] {
+                assert_eq!(done, Ok(len));
+            }
+        }
+        2 => {
+            let len = rng.below(30_000);
+            a.set_len(x, len).await.unwrap();
+            b.set_len(y, len).await.unwrap();
+        }
+        _ => {
+            a.allocate(x, offset, 5000).await.unwrap();
+            b.allocate(y, offset, 5000).await.unwrap();
+            b.fsync(y).await.unwrap();
+            let odd = b.read_at(y, 1, AlignedBuf::zeroed(ALIGN)).await.0;
+            assert!(odd.is_err());
+        }
+    }
+}
+
+async fn contents<D: Disk>(disk: &D, file: columnite_sys::FileId) -> Vec<u8> {
+    let len = usize::try_from(disk.len(file).await.unwrap()).unwrap();
+    let (mut io, mut bytes) = (AlignedBuf::zeroed(3 * ALIGN), Vec::new());
+    let read = read_all(disk, file, 0, len, &mut io, &mut bytes).await;
+    read.unwrap();
+    bytes
+}
