@@ -426,6 +426,10 @@ async fn check_names<D: Disk>(disk: &D) -> Result<(), ManifestError> {
     }
     let parts = [segment::DIRECTORY, PAGES];
     if !manifest {
+        // Somebody may have prepared a link or a mount, which says so.
+        for part in parts.into_iter().filter(|p| there(p)) {
+            disk.list(part).await.map_err(failed("list", part))?;
+        }
         return Err(if parts.iter().any(|p| there(p)) {
             ManifestError::Lost("the manifest")
         } else {

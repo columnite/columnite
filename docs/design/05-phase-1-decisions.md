@@ -982,9 +982,13 @@ starts with a mark and ends by consuming it:
   do not make. It keeps the mark and the directories, replaces the files, and goes on with step 2.
   The mark is never removed, only renamed.
 - **It also refuses, with `XX001`, if `wal/` has a segment other than 1, or segment 1 has a non-zero
-  byte in the 4 KiB after its header.** Every opening writes a record there, so this is a database
-  that was used. If the device lost the rename of step 3, the mark comes back after a power failure
-  beside a full database.
+  byte anywhere after its header, or a header that is not zero and not that of a first segment of
+  this format; or if `pages/main.db` is longer than its three slots, or of a newer format.** Every
+  opening writes a record to segment 1 and every allocation grows the page file, so this is a
+  database that was used. If the device lost the rename of step 3, the mark comes back after a
+  power failure beside a full database. A file that can hold nothing (empty, or all zero) is
+  replaced: nothing is lost. A mark that is a directory or longer than a manifest is not a mark,
+  and the creation refuses before it writes anything (review 4A).
 - The data directory itself is made by the operator, mode 0700: who may open it can also lock it. The
   server refuses another mode when it starts (the step that adds the server's start).
 
