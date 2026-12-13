@@ -234,4 +234,72 @@ mod tests {
         f[20] ^= 1;
         assert!(dump(&f).starts_with("status: header checksum mismatch"));
     }
+
+    /// Review Lens B adversarial test (Q11): hostile segment inputs — a 24-byte
+    /// minimum-length record with `flags::TXN` set and a valid CRC (shorter than
+    /// `RECORD_HEADER + TXN_FIELDS = 40`), a segment header claiming 1 GiB at
+    /// `k_max` over a truncated 4,160-byte slice, and an oversized record length
+    /// cut off by EOF — must never panic, overflow, or loop in `Record::decode`,
+    /// `LogScanner`, or `dump_wal`.
+    #[test]
+    fn hostile_segment_files() {
+        use columnite_wal::record::{MAX_RECORD, RECORD_HEADER, RuleError, flags};
+        use columnite_wal::scan::{Anchor, LogError, LogScanner};
+
+        let gib = Geometry::new(1 << 30).unwrap();
+        let data_len = (1u64 << 30) - SEGMENT_HEADER as u64;
+        let k_max = (u64::MAX / data_len) - 1;
+        let big_log = LogId {
+            cluster_id: [0x42; 16],
+            timeline: 1,
+            geometry: gib,
+        };
+        let hdr = SegmentHeader::new(big_log, k_max).unwrap();
+        let mut hostile = hdr.encode();
+
+        // At offset 4096: valid 24-byte record (no room for 16-byte TXN fields!)
+        // with `flags::TXN | flags::GROUP_END` set and a valid CRC.
+        let at0 = hdr.first_lsn;
+        let mut short_txn = vec![0u8; RECORD_HEADER];
+        short_txn[..4].copy_from_slice(&u32::try_from(RECORD_HEADER).unwrap().to_le_bytes());
+        short_txn[16] = 7; // rm
+        short_txn[17] = 3; // kind
+        short_txn[18..20].copy_from_slice(&(flags::TXN | flags::GROUP_END).to_le_bytes());
+        let crc0 = stamp(Seed::new(&big_log), &mut short_txn, at0, 0, at0);
+        hostile.extend_from_slice(&short_txn);
+
+        // At offset 4120: claims `MAX_RECORD` (32,768) bytes, but file ends 40 bytes later.
+        let mut truncated = vec![0xFFu8; 40];
+        truncated[..4].copy_from_slice(&u32::try_from(MAX_RECORD).unwrap().to_le_bytes());
+        hostile.extend_from_slice(&truncated);
+        assert_eq!(hostile.len(), 4160);
+
+        let text = dump(&hostile);
+        assert!(text.contains("note: the file has 4160 bytes\n"), "{text}");
+        assert!(
+            text.contains("[transaction fields, which this format reserves]\n"),
+            "{text}"
+        );
+        assert!(text.ends_with("records: 1\n"), "{text}");
+
+        // Also feed a full-sized 128 KiB segment holding the 24-byte `flags::TXN`
+        // record into `LogScanner`: must return `Err(LogError::Rule { rule: ReservedTxn })`.
+        let small_hdr = SegmentHeader::new(LOG, 1).unwrap();
+        let mut full_seg = small_hdr.encode();
+        let s_at0 = small_hdr.first_lsn;
+        let _ = crc0;
+        stamp(Seed::new(&LOG), &mut short_txn, s_at0, 0, s_at0);
+        full_seg.extend_from_slice(&short_txn);
+        full_seg.resize(LOG.geometry.segment_size(), 0);
+
+        let mut scanner = LogScanner::new(LOG, Anchor::new_log(s_at0)).unwrap();
+        let err = scanner.segment(1, &full_seg, &mut |_| {}).unwrap_err();
+        assert_eq!(
+            err,
+            LogError::Rule {
+                at: s_at0,
+                rule: RuleError::ReservedTxn,
+            }
+        );
+    }
 }
