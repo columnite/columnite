@@ -215,7 +215,7 @@ closes while a row here is pending.
 | Step | Part | Brief | Lens | Status | Reviewed commit | Verdict | Report |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | simulator faults and the checker skeleton | [step-01-sim-faults-checker.md](../phase-1/step-01-sim-faults-checker.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-01-lens-a.md) |
-| 1 | simulator faults and the checker skeleton | [step-01-sim-faults-checker.md](../phase-1/step-01-sim-faults-checker.md) | B | pending | | | |
+| 1 | simulator faults and the checker skeleton | [step-01-sim-faults-checker.md](../phase-1/step-01-sim-faults-checker.md) | B | done | `3fe8960` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-01-lens-b.md) |
 | 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-02-lens-a.md) |
 | 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | B | pending | | | |
 | 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | A | pending | | | |
