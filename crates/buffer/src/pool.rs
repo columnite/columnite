@@ -214,6 +214,10 @@ struct State<E: Env> {
     growth: Growth,
     /// Reads under way.
     reads: usize,
+    /// The pages redo has written, and their slots: in debug builds only,
+    /// to check the image rule of the log exactly (P1-A19, review 6A).
+    #[cfg(debug_assertions)]
+    redone: HashMap<PageId, Slot, BuildHasherDefault<PageHasher>>,
     error: Option<PoolError>,
     closing: bool,
     /// Writer tasks that have not ended.
@@ -1027,6 +1031,8 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 turns: Queue::default(),
                 growth: Growth::default(),
                 reads: 0,
+                #[cfg(debug_assertions)]
+                redone: HashMap::default(),
                 error: None,
                 closing: false,
                 writing: WRITERS,
@@ -1081,6 +1087,15 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 panic!("redo after recovery");
             };
             state.check()?;
+            #[cfg(debug_assertions)]
+            {
+                // The first record of a page after the redo LSN has an
+                // image or an `init`, and a page keeps its slot.
+                let first = base == Base::Page && !state.redone.contains_key(&id);
+                if first || *state.redone.entry(id).or_insert(slot) != slot {
+                    return Err(corrupt());
+                }
+            }
             let frame = &mut state.frames[pin.frame];
             let (Some(buf), true) = (&mut frame.buf, frame.slot == slot) else {
                 return Err(corrupt());

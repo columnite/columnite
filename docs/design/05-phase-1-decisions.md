@@ -1278,9 +1278,13 @@ pool.close().await?;                                    // before the log is clo
   gap; `egm-design` agreed for now; `egm-inventive-catalyst` and `egm-design` both proposed that
   each record without an image carry the `page_lsn` it was applied to, which closes the first case
   exactly without memory, and catches lost and reordered records too, for 8 bytes per record and a
-  change of the log format. That is left to the maintainer as a format decision. Rejected: a set of
-  the pages redo wrote (unbudgeted memory or new 53200 failures, M6), a filter (not exact), a mark
-  in the page (a page format change that must be cleared).
+  change of the log format. The maintainer left the choice to the author, who kept the format: the
+  chained checksums already catch lost and reordered records, so the field would only catch writer
+  bugs, for an estimated 5-15 % more log (8 bytes on records of about 50-200 bytes; not measured). Writer bugs are caught at the
+  source instead: debug builds keep the pages redo wrote and refuse both cases exactly, so every
+  test and the simulator with debug assertions check the log the writer made. Rejected: that set
+  in release builds (unbudgeted memory or new 53200 failures, M6), a filter (not exact), a mark in
+  the page (a page format change that must be cleared).
 
 #### Page records
 
