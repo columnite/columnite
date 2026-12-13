@@ -437,4 +437,71 @@ mod tests {
         })
         .unwrap();
     }
+
+    /// Review Lens B adversarial test (Q9): `read_sparse` at a non-zero offset
+    /// with blocks whose only non-zero byte is at the very end of the block or
+    /// range, and mid-read truncation to both 0-progress EOF and sub-range tail,
+    /// must match `read_all` and leave `into` empty on error rather than half-filled.
+    #[test]
+    fn sparse_reads_at_an_offset_with_bytes_at_block_ends() {
+        let env = SimEnv::new(9303, SimConfig::default());
+        let e = env.clone();
+        env.block_on(async move {
+            let base = e.disk();
+            let f = base.create("review_b_sparse.bin").await.unwrap();
+            let mut raw = vec![0u8; 7 * ALIGN];
+            // Only the final byte of block 1, block 3, and the unaligned end in block 6 are non-zero.
+            raw[2 * ALIGN - 1] = 0x11;
+            raw[4 * ALIGN - 1] = 0x22;
+            raw[6 * ALIGN + 511] = 0x33;
+            let (w, _) = write_all(base, &|| Ok(f), &|e| e, 0, AlignedBuf::from_slice(&raw)).await;
+            w.unwrap();
+            let file_len = 6 * ALIGN + 512;
+            base.set_len(f, file_len as u64).await.unwrap();
+
+            let off = ALIGN as u64;
+            let want_len = 5 * ALIGN + 512;
+            let script = vec![2 * ALIGN, ALIGN, 512, 3 * ALIGN];
+            let d_s = ShrinkAndShortDisk {
+                inner: base.clone(),
+                reads: std::cell::Cell::new(0),
+                shrink_after_first: None,
+                scripted_max: script.clone(),
+            };
+            let d_a = ShrinkAndShortDisk {
+                inner: base.clone(),
+                reads: std::cell::Cell::new(0),
+                shrink_after_first: None,
+                scripted_max: script,
+            };
+            let (mut io_s, mut io_a) =
+                (AlignedBuf::zeroed(2 * ALIGN), AlignedBuf::zeroed(2 * ALIGN));
+            let (mut got_s, mut got_a) = (vec![0xCC; 12_288], vec![0xDD; 12_288]);
+            assert_eq!(
+                read_sparse(&d_s, f, off, want_len, &mut io_s, &mut got_s).await,
+                Ok(())
+            );
+            assert_eq!(
+                read_all(&d_a, f, off, want_len, &mut io_a, &mut got_a).await,
+                Ok(())
+            );
+            assert_eq!(got_s, got_a);
+
+            // Truncate mid-read so the second read hits EOF after 2 * ALIGN already copied.
+            let d_trunc = ShrinkAndShortDisk {
+                inner: base.clone(),
+                reads: std::cell::Cell::new(0),
+                shrink_after_first: Some(off + (2 * ALIGN) as u64),
+                scripted_max: vec![2 * ALIGN],
+            };
+            let err = read_sparse(&d_trunc, f, off, want_len, &mut io_s, &mut got_s).await;
+            assert_eq!(err, Err(SysError::Io));
+            assert!(
+                got_s.is_empty(),
+                "caller left with {} stale/partial bytes on error",
+                got_s.len()
+            );
+        })
+        .unwrap();
+    }
 }

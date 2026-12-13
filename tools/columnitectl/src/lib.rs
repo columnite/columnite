@@ -569,8 +569,11 @@ fn read_file(path: &str, range: Option<(u64, usize)>) -> std::io::Result<Vec<u8>
         return std::fs::read(path);
     };
     let mut f = std::fs::File::open(path)?;
+    // Sized from the file, one byte over so that a longer file shows: the
+    // buffer never doubles past the cap (review 3B).
+    let size = f.metadata()?.len().saturating_sub(offset).saturating_add(1);
     f.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::with_capacity(len.min(1 << 20));
+    let mut buf = Vec::with_capacity(usize::try_from(size).map_or(len, |s| s.min(len)));
     f.take(len as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }
