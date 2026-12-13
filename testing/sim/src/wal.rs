@@ -126,6 +126,9 @@ struct Written {
     files: BTreeMap<String, Vec<u8>>,
     /// Number of writes to segments that were there already.
     writes: u64,
+    /// Every creation, write, removal and renaming of a segment, under its
+    /// own name (leftover `.tmp` files are not part of the log).
+    changes: u64,
 }
 
 impl Written {
@@ -174,6 +177,14 @@ impl Env for BugEnv {
     }
 }
 
+/// Whether `path` names a segment of the log.
+fn is_segment(path: &str) -> bool {
+    path.starts_with("wal/")
+        && std::path::Path::new(path)
+            .extension()
+            .is_some_and(|e| e == "wal")
+}
+
 impl Disk for BugDisk {
     async fn create_dir(&self, path: &str) -> SysResult<()> {
         self.sim.disk().create_dir(path).await
@@ -183,6 +194,7 @@ impl Disk for BugDisk {
         let w = &mut *self.written.borrow_mut();
         w.open.insert(file, path.to_owned());
         w.files.insert(path.to_owned(), Vec::new());
+        w.changes += u64::from(is_segment(path));
         Ok(file)
     }
     async fn open(&self, path: &str) -> SysResult<FileId> {
@@ -214,7 +226,11 @@ impl Disk for BugDisk {
                 return (read, buf);
             }
         }
-        self.written.borrow_mut().write(file, offset, &buf);
+        {
+            let w = &mut *self.written.borrow_mut();
+            w.write(file, offset, &buf);
+            w.changes += u64::from(w.open.get(&file).is_some_and(|p| is_segment(p)));
+        }
         self.sim.disk().write_at(file, offset, buf).await
     }
     async fn fsync(&self, file: FileId) -> SysResult<()> {
@@ -234,6 +250,7 @@ impl Disk for BugDisk {
         self.sim.disk().len(file).await
     }
     async fn remove(&self, path: &str) -> SysResult<()> {
+        self.written.borrow_mut().changes += u64::from(is_segment(path));
         self.sim.disk().remove(path).await
     }
     async fn rename(&self, from: &str, to: &str) -> SysResult<()> {
@@ -241,6 +258,7 @@ impl Disk for BugDisk {
             // Under both names until the next creation: a process that dies
             // here may have renamed the file or not.
             let w = &mut *self.written.borrow_mut();
+            w.changes += u64::from(is_segment(from) || is_segment(to));
             if let Some(contents) = w.files.get(from).cloned() {
                 w.files.insert(to.to_owned(), contents);
             }
@@ -577,8 +595,16 @@ impl World {
         let mut first = Reader::default();
         let mut visit = |r: &Record<'_>| first.record(geometry, r);
         let writes = || self.env.disk.written.borrow().writes;
-        let before = writes();
+        let changes = || self.env.disk.written.borrow().changes;
+        let (before, unchanged) = (writes(), changes());
         let opened = Opening::start(self.env.clone(), config, anchor, keep, &mut visit).await;
+        // A damaged log is refused before anything is written or removed.
+        if opened.is_err() && (verdict.header || verdict.proof) && changes() != unchanged {
+            return Err(format!(
+                "the opening changed a damaged log: {verdict:?} {:?}",
+                opened.as_ref().err()
+            ));
+        }
         let opening = match opened {
             Ok(opening) => opening,
             Err(WalError::Stopped { .. } | WalError::DiskFull) if may_fail => {
@@ -609,7 +635,7 @@ impl World {
                 "the log opened although it is damaged: {verdict:?}"
             ));
         }
-        self.check(&first.groups, &opening, verdict)?;
+        self.check(&first, &opening, verdict)?;
         let mut second = Reader::default();
         let read = async {
             let mut replay = opening.replay()?;
@@ -643,10 +669,17 @@ impl World {
     /// them: what was found once must be found again.
     fn check(
         &self,
-        found: &[Group],
+        read: &Reader,
         opening: &Opening<BugEnv>,
         verdict: Verdict,
     ) -> Result<(), String> {
+        if !read.open.is_empty() {
+            let n = read.open.len();
+            return Err(format!(
+                "{n} records of a group that is not whole were read"
+            ));
+        }
+        let found = &read.groups[..];
         let m = &mut *self.model.borrow_mut();
         m.groups.retain(|g| g.end > m.older.redo);
         let before = m.groups.partition_point(|g| g.end <= m.anchor.redo);
@@ -670,6 +703,14 @@ impl World {
         let end = found.last().map_or(m.anchor.redo, |g| g.end);
         if opening.end() < end || opening.durable() <= opening.end() {
             return Err(format!("impossible end of the log {:?}", opening.end()));
+        }
+        // With silent faults the judge knows where a reader must stop.
+        if self.silent && opening.end() != verdict.end {
+            return Err(format!(
+                "the log ends at {:?}, a reader at {:?}",
+                opening.end(),
+                verdict.end
+            ));
         }
         let lost = groups.len() - found.len();
         let silently = found.len() < acknowledged;
@@ -1591,5 +1632,98 @@ mod tests {
             }
         }
         assert!(kinds.iter().all(|&n| n > 10), "{kinds:?}");
+    }
+
+    /// Adversarial test (Q12): verifies that the scenario checker does not
+    /// silently accept an incomplete atomic group (`group_end == false`)
+    /// emitted at the tail of both `Opening::start` (`first`) and
+    /// `Opening::replay` (`second`).
+    #[test]
+    fn a_group_that_is_not_whole_is_refused() {
+        let sim = SimEnv::new(777, SimConfig::default());
+        let world = silent_world(&sim);
+        let (env, log) = (world.env.clone(), world.log);
+        let geometry = log.geometry;
+
+        let leaked_incomplete_accepted = sim
+            .block_on({
+                let world = Rc::clone(&world);
+                async move {
+                    env.sim.disk().create_dir("wal").await.unwrap();
+                    env.sim.disk().sync_dir("").await.unwrap();
+                    create(&env, &log, &MemoryBudget::root("wal", Limit::Unlimited))
+                        .await
+                        .unwrap();
+                    let Opened::Log(wal) = world.open(false).await.unwrap() else {
+                        panic!("expected open log");
+                    };
+                    let header = RecordHeader {
+                        rm: 9,
+                        kind: 1,
+                        ..RecordHeader::OPEN
+                    };
+                    let c1 = wal.credit(header.record_len(64).unwrap()).await.unwrap();
+                    let mut grp1 = wal.begin(c1).unwrap();
+                    grp1.append(&header, &[0xAB; 64]).unwrap();
+                    let e1 = grp1.finish().last();
+                    wal.wait_durable(e1).await.unwrap();
+                    world.model.borrow_mut().groups.push(Group {
+                        end: e1,
+                        records: vec![(e1, 9, padded(vec![0xAB; 64]))],
+                    });
+                    world.acknowledge(e1);
+                    wal.close().await.unwrap();
+
+                    let anchor = world.model.borrow().anchor;
+                    let cfg = Config {
+                        log,
+                        buffer_limit: 64 << 10,
+                        budget: MemoryBudget::root("wal", Limit::Unlimited),
+                    };
+                    let mut first = Reader::default();
+                    let opening = Opening::start(env, cfg, anchor, anchor.redo, &mut |r| {
+                        first.record(geometry, r);
+                    })
+                    .await
+                    .unwrap();
+                    let mut second = Reader::default();
+                    let mut replay = opening.replay().unwrap();
+                    while let Some(groups) = replay.next().await.unwrap() {
+                        for r in groups.records() {
+                            second.record(geometry, &r);
+                        }
+                    }
+                    drop(replay);
+
+                    // Simulate a buggy scanner + replayer that both leaked a half-group record (`group_end = false`).
+                    let mut raw_half = Vec::new();
+                    RecordHeader {
+                        rm: 9,
+                        kind: 1,
+                        group_end: false,
+                        page_images: false,
+                        space: 0,
+                        txn: None,
+                    }
+                    .append_to(b"half_grp", &mut raw_half)
+                    .unwrap();
+                    let at = opening.end();
+                    columnite_wal::record::stamp(Seed::new(&log), &mut raw_half, at, 0, at);
+                    let half_rec = Record::decode(Seed::new(&log), &raw_half, at).unwrap();
+                    first.record(geometry, &half_rec);
+                    second.record(geometry, &half_rec);
+
+                    let check_ok = world.check(&first, &opening, Verdict::default()).is_ok();
+                    let eq_ok = second == first;
+                    opening.close().await;
+                    check_ok && eq_ok
+                }
+            })
+            .unwrap();
+
+        assert!(
+            !leaked_incomplete_accepted,
+            "checker accepted an incomplete tail group (`!first.open.is_empty()`) in both reads"
+        );
     }
 }
