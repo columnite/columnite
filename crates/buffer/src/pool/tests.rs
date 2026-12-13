@@ -414,11 +414,11 @@ fn the_last_page_ids() {
     let end = crate::mapping::END;
     run(1, move |e| async move {
         let (pool, wal) = start_at(&e, 20, unlimited(), end - 3).await;
-        assert_eq!(grow(&pool, 4).await, Err(PoolError::Full));
+        assert_eq!(grow(&pool, 4).await, Err(PoolError::NoMorePages));
         assert_eq!(grow(&pool, 2).await, Ok(end - 3));
-        assert_eq!(grow(&pool, 2).await, Err(PoolError::Full));
+        assert_eq!(grow(&pool, 2).await, Err(PoolError::NoMorePages));
         assert_eq!(grow(&pool, 1).await, Ok(end - 1));
-        assert_eq!(grow(&pool, 1).await, Err(PoolError::Full));
+        assert_eq!(grow(&pool, 1).await, Err(PoolError::NoMorePages));
         assert_eq!(mapped(&pool, end - 1).await, Ok(end - 1));
         close(pool, wal).await;
     });
@@ -586,6 +586,7 @@ fn a_change_that_cannot_be_applied() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines, reason = "one row per error")]
 fn texts_states_and_hints() {
     use std::error::Error as _;
     let (id, slot) = page(7);
@@ -648,6 +649,13 @@ fn texts_states_and_hints() {
             PoolError::Full,
             "no space for new pages",
             SqlState::DISK_FULL,
+            false,
+            true,
+        ),
+        (
+            PoolError::NoMorePages,
+            "the most pages",
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
             false,
             true,
         ),

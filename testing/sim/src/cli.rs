@@ -94,7 +94,8 @@ fn cross_process(from: u64, count: u64) -> Vec<Failure> {
             message: "no current_exe".into(),
         }];
     };
-    (from..from + count)
+    (0..count)
+        .map(|i| from.wrapping_add(i))
         .filter_map(|seed| {
             let local = determinism::trace(seed);
             let out = Command::new(&exe)

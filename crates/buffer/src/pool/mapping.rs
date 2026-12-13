@@ -188,7 +188,8 @@ impl<E: Env + Clone + 'static> Permit<E> {
     ///   [`ALLOCATION_PINS`] more.
     ///
     /// # Errors
-    /// [`PoolError::Full`] if the disk or the space is full; otherwise those
+    /// [`PoolError::Full`] if the disk is full, [`PoolError::NoMorePages`] if
+    /// the IDs or slots are used up; otherwise those
     /// of [`Permit::page`].
     ///
     /// # Panics
@@ -213,7 +214,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         let (first, first_slot) = found.ok_or(PoolError::Mapping(SPACE))?;
         let end = first + count as u64;
         if end > END {
-            return Err(PoolError::Full);
+            return Err(PoolError::NoMorePages);
         }
         // The new pages get the first slots, and new mapping pages the next.
         let mut slot = first_slot + count as u64;
@@ -227,7 +228,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
             id += run;
         }
         if slot > END_SLOT {
-            return Err(PoolError::Full);
+            return Err(PoolError::NoMorePages);
         }
         pool.reserve(slot * PAGE_SIZE as u64).await?;
         let mut pages = Vec::with_capacity(count);
@@ -245,7 +246,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
     }
 
     async fn fresh(&self, id: PageId, slot: u64) -> Result<Pin<E>, PoolError> {
-        let slot = Slot::new(slot).ok_or(PoolError::Full)?;
+        let slot = Slot::new(slot).ok_or(PoolError::NoMorePages)?;
         match self.create(id, slot).await {
             // An unused ID is in use.
             Err(PoolError::InUse(id)) => Err(PoolError::Mapping(id)),
