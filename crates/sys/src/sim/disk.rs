@@ -103,6 +103,9 @@ pub struct DiskFaults {
     /// Total bytes the device can hold, summed over file lengths. Growing a
     /// file beyond it fails with [`SysError::NoSpace`].
     pub capacity: Option<u64>,
+    /// The largest length of a file. Growing a file beyond it fails with
+    /// [`SysError::TooLarge`], as `EFBIG` does on Linux.
+    pub max_file_len: Option<u64>,
     /// Probability that an operation takes 100 times the normal latency.
     pub slow_io_ppm: u32,
     /// `sync_dir(d)` commits only metadata changes to entries of `d`
@@ -433,6 +436,9 @@ impl State {
     /// Fails with `NoSpace` if growing `ino` to `new_len` exceeds capacity;
     /// the refusal is a fault in the trace too.
     fn check_space(&mut self, trace: &Trace, ino: usize, new_len: u64) -> Result<()> {
+        if self.faults.max_file_len.is_some_and(|max| new_len > max) {
+            return Err(SysError::TooLarge);
+        }
         let Some(cap) = self.faults.capacity else {
             return Ok(());
         };

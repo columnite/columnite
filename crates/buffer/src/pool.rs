@@ -156,6 +156,8 @@ struct Growth {
     /// The disk was full for a growth to this length. A smaller one may
     /// still fit (review 7A).
     failed: Option<u64>,
+    /// The file system refused a file of that length (review 7B).
+    too_large: bool,
     waiting: Option<Waker>,
 }
 
@@ -559,6 +561,7 @@ impl<E: Env> Pool<E> {
             pool: self.clone(),
             pins,
             used: Cell::new(0),
+            allocating: Cell::new(false),
         })))
     }
 
@@ -907,11 +910,14 @@ impl<E: Env> Pool<E> {
                     match grown {
                         Ok(()) if !self.fsync().await => return,
                         Ok(()) => self.with(|state| state.growth.durable = to),
-                        Err(SysError::NoSpace) => self.with(|state| {
-                            state.syncing = false;
-                            state.growth.failed = Some(to);
-                            state.wake.append(&mut state.writers);
-                        }),
+                        Err(cause @ (SysError::NoSpace | SysError::TooLarge)) => {
+                            self.with(|state| {
+                                state.syncing = false;
+                                state.growth.failed = Some(to);
+                                state.growth.too_large = cause == SysError::TooLarge;
+                                state.wake.append(&mut state.writers);
+                            });
+                        }
                         Err(cause) => {
                             let operation = "allocate";
                             return self.stop(PoolError::Io { operation, cause });
@@ -1269,6 +1275,8 @@ struct Permitted<E: Env> {
     pool: Pool<E>,
     pins: usize,
     used: Cell<usize>,
+    /// Whether an allocation of this permit holds the turn (review 7B).
+    allocating: Cell<bool>,
 }
 
 impl<E: Env> Drop for Permitted<E> {

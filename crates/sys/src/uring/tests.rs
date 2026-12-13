@@ -875,6 +875,7 @@ fn close_with_an_operation_in_flight() {
 fn errors_map_to_portable_kinds() {
     assert_eq!(errno(libc::ENOENT), SysError::NotFound);
     assert_eq!(errno(libc::EEXIST), SysError::AlreadyExists);
+    assert_eq!(errno(libc::EFBIG), SysError::TooLarge);
     assert!(matches!(errno(libc::EINVAL), SysError::InvalidInput(_)));
     assert!(matches!(errno(libc::EISDIR), SysError::InvalidInput(_)));
     assert!(matches!(errno(libc::ENOTDIR), SysError::InvalidInput(_)));

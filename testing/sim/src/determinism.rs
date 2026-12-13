@@ -37,6 +37,7 @@ pub fn trace(seed: u64) -> (u64, u64) {
         bit_rot_in: "",
         // Four files of six sectors do not fit: some writes are refused.
         capacity: Some(20 * SECTOR as u64),
+        max_file_len: None,
         slow_io_ppm: 50_000,
         strict_dir_sync: true,
     };

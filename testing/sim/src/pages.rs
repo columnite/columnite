@@ -251,6 +251,18 @@ impl World {
     }
 
     /// One operation: changes up to three pages, and may allocate some.
+    /// Takes the pages of an operation into the model; the first `old` were
+    /// there before, and the others must be new (review 7B).
+    fn record(&self, pages: &[(u64, Cells)], old: usize) -> Result<(), Trouble> {
+        let mut now = self.now.borrow_mut();
+        for (i, &(id, cells)) in pages.iter().enumerate() {
+            if now.insert(id, cells).is_some() && i >= old {
+                return Err(Trouble::Wrong(format!("page {id} was given out twice")));
+            }
+        }
+        Ok(())
+    }
+
     async fn operate(&self, store: &Store_) -> Result<(), Trouble> {
         let env = &self.env;
         let pool = store.pool();
@@ -334,7 +346,7 @@ impl World {
                 self.count(|c| c.restarted += 1);
                 continue;
             };
-            self.now.borrow_mut().extend(pages.iter().copied());
+            self.record(&pages, old)?;
             self.since.borrow_mut().push(Operation { end, pages });
             drop(permit);
             store
@@ -1016,5 +1028,36 @@ mod tests {
             res.is_err(),
             "checker accepted a round whose Store::close failed with XX001 (ManifestError::Exhausted)"
         );
+    }
+
+    /// The model refuses a new page whose ID it already holds; a page that
+    /// was there before may be changed again (review 7B).
+    #[test]
+    fn a_page_given_out_twice_is_wrong() {
+        let env = SimEnv::new(1, SimConfig::default());
+        let world = World {
+            env: env.clone(),
+            config: Config {
+                geometry: Geometry::new(SEGMENT).unwrap(),
+                log_buffer: 128 << 10,
+                budget: MemoryBudget::root("pages-model", Limit::Unlimited),
+                max_frames: OPERATION_PINS,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+                checkpoints: columnite_storage::store::Checkpoints::OFF,
+            },
+            first: 1,
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            values: Cell::new(0),
+            coverage: Cell::default(),
+        };
+        let cells = [0; CELLS];
+        assert!(world.record(&[(1, cells), (2, cells)], 0).is_ok());
+        assert!(world.record(&[(1, cells)], 1).is_ok());
+        let again = world.record(&[(1, cells), (2, cells)], 1);
+        assert!(matches!(again, Err(Trouble::Wrong(text)) if text.contains("page 2")));
     }
 }
