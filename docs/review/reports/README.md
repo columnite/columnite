@@ -204,3 +204,35 @@ Brief: [`manifest-files-s4.md`](../manifest-files-s4.md).
 
 **S4 status:** review pending (ADR 0021). Lens B by another model family and the follow-up of lens A come with
 the review of Phase 1. Creation (`crates/storage/src/create.rs`, fifth part) has had no review yet.
+
+## Phase 1: two Gemini reviews of every step (ADR 0021)
+
+Each step is reviewed twice by Gemini 4 Carbon, high effort, run by the maintainer, each time in a
+fresh session with the [prompt](../s4-review-prompt.md), the step's brief and one lens. The reviews
+of the parts above that are marked **review pending** are covered by these. No gate of Phase 1
+closes while a row here is pending.
+
+| Step | Part | Brief | Lens | Status | Reviewed commit | Verdict | Report |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | simulator faults and the checker skeleton | [step-01-sim-faults-checker.md](../phase-1/step-01-sim-faults-checker.md) | A | pending | | | |
+| 1 | simulator faults and the checker skeleton | [step-01-sim-faults-checker.md](../phase-1/step-01-sim-faults-checker.md) | B | pending | | | |
+| 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | A | pending | | | |
+| 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | B | pending | | | |
+| 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | A | pending | | | |
+| 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | B | pending | | | |
+| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | A | pending | | | |
+| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | B | pending | | | |
+| 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | A | pending | | | |
+| 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | B | pending | | | |
+| 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | A | pending | | | |
+| 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | B | pending | | | |
+| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | A | pending | | | |
+| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | B | pending | | | |
+| 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | A | pending | | | |
+| 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | B | pending | | | |
+| 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | A | pending | | | |
+| 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | B | pending | | | |
+| 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | A | pending | | | |
+| 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | B | pending | | | |
+| 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | A | pending | | | |
+| 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | B | pending | | | |
