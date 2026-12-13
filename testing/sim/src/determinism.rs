@@ -35,7 +35,8 @@ pub fn trace(seed: u64) -> (u64, u64) {
         misdirected_write_ppm: 5_000,
         bit_rot_ppm: 100_000,
         bit_rot_in: "",
-        capacity: None,
+        // Four files of six sectors do not fit: some writes are refused.
+        capacity: Some(20 * SECTOR as u64),
         slow_io_ppm: 50_000,
         strict_dir_sync: true,
     };
@@ -50,6 +51,9 @@ pub fn trace(seed: u64) -> (u64, u64) {
         crash_after_io: Some(5 + env.below(30)),
         ..env.sim_disk().faults()
     });
+    #[allow(clippy::cast_possible_truncation)] // below(4) < 4
+    env.sim_disk()
+        .misdirect_write("d/0", "d/1", env.below(4) as u32);
     let e = env.clone();
     let _ = env.block_on(async move {
         let d = e.disk();
@@ -87,6 +91,14 @@ pub fn trace(seed: u64) -> (u64, u64) {
         }
         for t in tasks {
             t.await;
+        }
+    });
+    // The process dies, a new one writes again, then the machine crashes.
+    env.kill();
+    let e = env.clone();
+    let _ = env.block_on(async move {
+        if let Ok(f) = e.disk().open("d/2").await {
+            let _ = e.disk().write_at(f, 0, AlignedBuf::zeroed(SECTOR)).await;
         }
     });
     env.crash();
@@ -139,10 +151,11 @@ mod tests {
         assert_eq!(trace(1), GOLDEN_SEED_1);
     }
 
-    // Updated when the workload gained the Phase 1 faults, the last of them
-    // the dropped write; with a new fault off the previous values still hold
-    // (checked each time).
-    const GOLDEN_SEED_1: (u64, u64) = (5_077_690_328_891_925_960, 182);
+    // Updated when the workload gained the Phase 1 faults, and again after
+    // review 1A: a full disk, a misdirection and a kill joined the workload,
+    // and the device changed (tears on a failed fsync, strays, rot only of
+    // named files). The regression list replays by rounds and still passes.
+    const GOLDEN_SEED_1: (u64, u64) = (14_726_081_433_914_704_556, 186);
 
     /// Seeds 0..1000 folded into one value. Every CI runner (x86-64 and
     /// aarch64 Linux) and every developer machine checks it, which turns
@@ -157,8 +170,6 @@ mod tests {
     }
 
     // Updated when a crash began to decide the fate of name changes in
-    // flight, and with the dropped write; without them the previous value
-    // still holds (checked), and the regression list had no entries that
-    // could be invalidated.
-    const GOLDEN_DIGEST_1000: u64 = 10_545_495_774_754_227_349;
+    // flight, with the dropped write, and after review 1A (see above).
+    const GOLDEN_DIGEST_1000: u64 = 1_651_255_828_604_797_738;
 }
