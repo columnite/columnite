@@ -52,6 +52,8 @@ pub enum PoolError {
     Mapping(PageId),
     /// The disk is full, or the page file has reached its largest size.
     Full,
+    /// The file has the most pages or slots that the format allows.
+    NoMorePages,
     /// Somebody else is creating this page: start the operation again.
     InUse(PageId),
     /// The record at this position cannot be applied, to this page if the
@@ -87,6 +89,9 @@ impl fmt::Display for PoolError {
             Self::Unmapped(id) => write!(f, "page {} does not exist", id.get()),
             Self::Mapping(id) => write!(f, "mapping page {:#x} is damaged", id.get()),
             Self::Full => f.write_str("no space for new pages in pages/main.db"),
+            Self::NoMorePages => {
+                f.write_str("pages/main.db has the most pages that this format allows")
+            }
             Self::InUse(id) => write!(f, "page {} is being created", id.get()),
             Self::Redo(lsn, None) => write!(f, "the WAL record at {} cannot be applied", lsn.get()),
             Self::Redo(lsn, Some(id)) => write!(
@@ -121,6 +126,7 @@ impl SqlError for PoolError {
                 SqlState::DATA_CORRUPTED
             }
             Self::Full => SqlState::DISK_FULL,
+            Self::NoMorePages => SqlState::PROGRAM_LIMIT_EXCEEDED,
             Self::Io { .. } => SqlState::IO_ERROR,
             Self::OutOfMemory(_) | Self::TooManyPins(_) => SqlState::OUT_OF_MEMORY,
             Self::InUse(_) => SqlState::INTERNAL_ERROR,
@@ -139,6 +145,7 @@ impl SqlError for PoolError {
                 Some("check the device and the system log, then restart the database")
             }
             Self::Full => Some("free space on the device"),
+            Self::NoMorePages => Some("move tables to another database"),
             Self::OutOfMemory(_) | Self::TooManyPins(_) => Some("raise memory_limit"),
             Self::Log(e) => e.hint(),
             Self::InUse(_) | Self::Closed => None,
