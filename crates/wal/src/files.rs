@@ -6,7 +6,7 @@
 //! or none: a file gets the name `.wal` only after all of it is durable.
 
 use columnite_sys::buf::AlignedBuf;
-use columnite_sys::io::{read_all, write_all};
+use columnite_sys::io::{read_all, read_sparse, write_all};
 use columnite_sys::{Disk, FileId, SysError};
 
 use crate::buffer::PIECE;
@@ -178,17 +178,15 @@ pub(crate) async fn read_segment<D: Disk>(
     let size = log.geometry.segment_size();
     let len = disk.len(file).await.map_err(failed("stat", &path))?;
     let len = usize::try_from(len).unwrap_or(usize::MAX);
-    let wanted = if len == size {
-        size
-    } else {
-        len.min(SEGMENT_HEADER)
-    };
-    read_all(disk, file, 0, wanted, io, into)
+    if len == size {
+        // Mostly zeros where the log is short: they stay untouched memory.
+        return read_sparse(disk, file, 0, size, io, into)
+            .await
+            .map_err(failed("read", &path));
+    }
+    read_all(disk, file, 0, len.min(SEGMENT_HEADER), io, into)
         .await
         .map_err(failed("read", &path))?;
-    if len == size {
-        return Ok(());
-    }
     let error = match SegmentHeader::verify(into, log, number) {
         Ok(()) | Err(SegmentError::WrongLength(_)) => SegmentError::WrongLength(len),
         Err(error) => error,
