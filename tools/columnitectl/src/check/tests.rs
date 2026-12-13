@@ -184,11 +184,11 @@ fn damaged_databases() {
     let (out, code) = directory.check();
     assert_eq!(code, ExitCode::SUCCESS, "{out}");
     assert!(out.contains("\nnote: MANIFEST.a: "), "{out}");
-    // Both.
+    // Both: damaged, as the server says (review 11A).
     directory.edit("MANIFEST.b", |bytes| bytes.truncate(10));
     let (out, code) = directory.check();
-    assert_eq!(code, ExitCode::from(1));
-    assert!(out.contains("no usable manifest"), "{out}");
+    assert_eq!(code, damaged, "{out}");
+    assert!(out.contains("no valid manifest"), "{out}");
 
     // A flipped bit anywhere in the pages.
     for slot in 1..9 {
@@ -295,6 +295,52 @@ fn the_overlay_is_a_disk() {
         let after = std::fs::read(directory.0.join("a")).unwrap();
         assert!(after.iter().eq(&before));
     }
+}
+
+/// Blocks of files that are gone leave the count of what is in memory, and
+/// a name of a directory is not taken over (review 11A).
+#[test]
+fn the_overlay_forgets_what_is_gone() {
+    let directory = Directory::new();
+    std::fs::create_dir(directory.0.join("wal")).unwrap();
+    let overlay = OverlayEnv::new(&directory.0, 4 * ALIGN as u64).unwrap();
+    let o = overlay.clone();
+    let done = overlay.run(async move {
+        let disk = o.disk();
+        let block = || AlignedBuf::from_slice(&[7; 2 * ALIGN]);
+        for round in 0..10 {
+            // Removed while open, renamed over, and cut off.
+            let (x, y) = (
+                disk.create("x").await.unwrap(),
+                disk.create("y").await.unwrap(),
+            );
+            assert_eq!(
+                disk.write_at(x, 0, block()).await.0,
+                Ok(2 * ALIGN),
+                "{round}"
+            );
+            assert_eq!(
+                disk.write_at(y, 0, block()).await.0,
+                Ok(2 * ALIGN),
+                "{round}"
+            );
+            disk.remove("x").await.unwrap();
+            disk.close(x).await.unwrap();
+            disk.close(y).await.unwrap();
+            let z = disk.create("z").await.unwrap();
+            disk.close(z).await.unwrap();
+            disk.rename("y", "z").await.unwrap();
+            disk.remove("z").await.unwrap();
+        }
+        assert_eq!(
+            disk.rename("wal", "wal").await,
+            Err(SysError::AlreadyExists)
+        );
+        let w = disk.create("w").await.unwrap();
+        disk.close(w).await.unwrap();
+        assert_eq!(disk.rename("w", "wal").await, Err(SysError::AlreadyExists));
+    });
+    done.unwrap();
 }
 
 async fn copy<D: Disk>(disk: &D, name: &str, bytes: &[u8]) {

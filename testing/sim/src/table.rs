@@ -38,7 +38,8 @@ use columnite_hot::page::Column;
 use columnite_storage::check::check;
 use columnite_storage::create::create;
 use columnite_storage::database::{Database, MIN_LOG_BUFFER};
-use columnite_storage::manifests::PAGE_FILE;
+use columnite_storage::manifest::Manifest;
+use columnite_storage::manifests::{FILES, PAGE_FILE};
 use columnite_storage::store::Config;
 use columnite_storage::table::{
     FIRST_ROW, IndexSchema, MAX_PINS, Row, Schema, Table, TableError, Unconfirmed,
@@ -142,6 +143,8 @@ struct World {
     acked: Cell<Lsn>,
     /// How many faults had been injected at the last successful opening.
     opened: Cell<usize>,
+    /// How many faults had been injected at the last crash.
+    crashed: Cell<usize>,
     /// Highest ID of a row since the opening, also if it was deleted.
     highest: Cell<RowId>,
     /// Highest ID of a row that the database has had for certain, also if
@@ -191,16 +194,45 @@ fn change(rows: &mut Rows, change: &Change) {
 
 /// Whether an opening failed because of the manifest within what P1-D12
 /// leaves out of scope: a copy lost or rotten while a crash tore the other.
-/// After a lost write the older copy it hides may name a removed segment.
-fn manifest(faults: &[InjectedFault], error: &str) -> bool {
+/// Torn writes are no injected faults, so the other copy is looked at: it
+/// must be unusable on the disk (review 11A). After a lost write the older
+/// copy it hides may name a removed segment.
+fn manifest(env: &SimEnv, faults: &[InjectedFault], error: &str) -> bool {
     let hit = |f: &InjectedFault| {
         file_class(f.path.as_deref()) == FileClass::Manifest
             && matches!(f.kind, FaultKind::LostWrite | FaultKind::BitRot)
     };
     let lost = |f: &InjectedFault| hit(f) && f.kind == FaultKind::LostWrite;
     let missing = error.starts_with("WAL segment") && error.contains("is missing");
-    (error.starts_with("no valid manifest") && faults.iter().any(hit))
-        || (missing && faults.iter().any(lost))
+    let copies: BTreeSet<_> = faults
+        .iter()
+        .filter(|f| hit(f))
+        .map(|f| f.path.as_deref())
+        .collect();
+    let torn = match copies.into_iter().collect::<Vec<_>>()[..] {
+        [Some(copy)] => FILES.iter().filter(|&&other| other != copy).all(|other| {
+            let bytes = env.sim_disk().contents(other);
+            bytes.is_none_or(|bytes| Manifest::decode(&bytes).is_err())
+        }),
+        _ => false,
+    };
+    (error.starts_with("no valid manifest") && torn) || (missing && faults.iter().any(lost))
+}
+
+/// Whether a refusal names the slot that a flipped bit hit: slot 0 is the
+/// header of the page file, which is told without a page.
+fn names_slot(error: &str, slot: u64) -> bool {
+    if slot == 0 {
+        let header = error
+            .strip_prefix(PAGE_FILE)
+            .and_then(|e| e.strip_prefix(": "));
+        return header.is_some_and(|e| !e.starts_with("page ") && !e.starts_with("slot "));
+    }
+    let named = |e: &str| {
+        e.contains(&format!("in slot {slot} of {PAGE_FILE}:"))
+            || e.contains(&format!(": slot {slot}:"))
+    };
+    named(error) && error.contains("checksum")
 }
 
 fn pick(env: &SimEnv, n: usize) -> usize {
@@ -313,9 +345,31 @@ impl World {
     ///
     /// # Errors
     /// The violation.
+    /// The faults injected so far, and how many of them came before the last
+    /// successful opening. A lost write counts only from the crash that
+    /// loses it: until then it reads back.
+    fn injected(&self) -> (Vec<InjectedFault>, usize) {
+        let (all, crashed) = (self.env.sim_disk().injected(), self.crashed.get());
+        let counts =
+            |(i, f): &(usize, &InjectedFault)| f.kind != FaultKind::LostWrite || *i < crashed;
+        let opened = all
+            .iter()
+            .enumerate()
+            .take(self.opened.get())
+            .filter(counts)
+            .count();
+        let faults = all
+            .iter()
+            .enumerate()
+            .filter(counts)
+            .map(|(_, f)| f.clone())
+            .collect();
+        (faults, opened)
+    }
+
     fn explain(&self, trouble: Trouble, may_fail: bool) -> Result<(), String> {
-        let faults = self.env.sim_disk().injected();
-        let expected = expect(&faults, self.opened.get());
+        let (faults, opened) = self.injected();
+        let expected = expect(&faults, opened);
         match trouble {
             Trouble::Fault | Trouble::Full if may_fail => Ok(()),
             Trouble::Fault => Err("an I/O error without faults".into()),
@@ -327,29 +381,27 @@ impl World {
             Trouble::Wrong(e) => Err(e),
             Trouble::Corrupt(e)
                 if !expected.may_refuse
-                    && !manifest(faults.get(self.opened.get()..).unwrap_or_default(), &e) =>
+                    && !manifest(&self.env, faults.get(opened..).unwrap_or_default(), &e) =>
             {
                 Err(format!("refused without a reason: {e}"))
             }
             Trouble::Corrupt(e) => {
-                // Both copies of the manifest, or the log.
-                let others = faults.iter().any(|f| {
+                // Both copies of the manifest, or the log. A copy hit before
+                // the last opening was repaired by it.
+                let recent = faults.get(opened..).unwrap_or_default();
+                let others = faults.iter().enumerate().any(|(i, f)| {
+                    let class = file_class(f.path.as_deref());
                     f.kind != FaultKind::DiskFull
-                        && (f.kind, file_class(f.path.as_deref()))
-                            != (FaultKind::BitRot, FileClass::Pages)
+                        && (f.kind, class) != (FaultKind::BitRot, FileClass::Pages)
+                        && (class != FileClass::Manifest || i >= opened)
                 });
                 // A flipped bit in one copy, and a crash while the other was
                 // written: the scenario `manifest` knows when this is right.
-                let recent = faults.get(self.opened.get()..).unwrap_or_default();
-                let others = others || manifest(recent, &e);
+                let others = others || manifest(&self.env, recent, &e);
                 let per_slot = (PAGE_SIZE / SECTOR) as u64;
-                let named = faults.iter().any(|f| {
-                    f.kind == FaultKind::BitRot
-                        && match f.sector / per_slot {
-                            0 => e.starts_with(PAGE_FILE),
-                            slot => e.contains(&format!("slot {slot}")) && e.contains("checksum"),
-                        }
-                });
+                let named = faults
+                    .iter()
+                    .any(|f| f.kind == FaultKind::BitRot && names_slot(&e, f.sector / per_slot));
                 if !others && !named {
                     return Err(format!("no flipped bit explains this: {e}"));
                 }
@@ -674,12 +726,12 @@ impl World {
         // The state after each prefix that has all that was acknowledged.
         let mut state = self.base.borrow().clone();
         let since = std::mem::take(&mut *self.since.borrow_mut());
-        let faults = self.env.sim_disk().injected();
-        if expect(&faults, self.opened.get()).state != StateCheck::Exact {
+        let (faults, opened) = self.injected();
+        if expect(&faults, opened).state != StateCheck::Exact {
             // The end of the log can be gone.
             self.acked.set(Lsn::ZERO);
         }
-        self.opened.set(faults.len());
+        self.opened.set(self.env.sim_disk().injected().len());
         let acked = since.iter().take_while(|c| c.end <= self.acked.get());
         let acked = acked.count();
         for done in &since[..acked] {
@@ -869,6 +921,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         since: RefCell::default(),
         acked: Cell::new(Lsn::ZERO),
         opened: Cell::new(0),
+        crashed: Cell::new(0),
         highest: Cell::new(RowId::ZERO),
         kept: Cell::new(RowId::ZERO),
         silent: p.silent,
@@ -891,6 +944,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             env.kill();
         } else {
             env.crash();
+            world.crashed.set(env.sim_disk().injected().len());
         }
         env.sim_disk().set_faults(DiskFaults::default());
     }
@@ -962,6 +1016,7 @@ mod tests {
             since: RefCell::default(),
             acked: Cell::new(Lsn::ZERO),
             opened: Cell::new(0),
+            crashed: Cell::new(0),
             highest: Cell::new(RowId::ZERO),
             kept: Cell::new(RowId::ZERO),
             silent: false,
@@ -1029,5 +1084,20 @@ mod tests {
             reused,
             "checker failed to reject acknowledged RowId({id2}) re-issued after crash"
         );
+    }
+
+    #[test]
+    fn a_flipped_bit_explains_only_its_own_slot() {
+        let pool = "page 3 in slot 1 of pages/main.db: checksum mismatch: stored 0x1, computed 0x2";
+        let verify = "pages/main.db: page 3: slot 12: checksum mismatch: stored 0x1, computed 0x2";
+        assert!(names_slot(pool, 1) && !names_slot(pool, 10) && !names_slot(pool, 0));
+        assert!(names_slot(verify, 12) && !names_slot(verify, 1) && !names_slot(verify, 0));
+        assert!(!names_slot(
+            "pages/main.db: page 3: slot 12: it is newer than the log",
+            12
+        ));
+        assert!(names_slot("pages/main.db: checksum mismatch", 0));
+        assert!(!names_slot("pages/main.db: slot 5 belongs to no page", 0));
+        assert!(!names_slot("MANIFEST.a: checksum mismatch", 0));
     }
 }

@@ -780,6 +780,30 @@ fn bit_rot_helper() {
     .unwrap();
 }
 
+#[test]
+fn contents_are_what_reads_return() {
+    let e = env(1);
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.sim_disk();
+        let f = d.create("f").await.unwrap();
+        assert_eq!(d.contents("f"), Some(Vec::new()));
+        let _ = d.write_at(f, ALIGN as u64, sector(7)).await;
+        d.set_len(f, ALIGN as u64 + 100).await.unwrap();
+        let all = d.contents("f").unwrap();
+        assert_eq!(all.len(), ALIGN + 100);
+        assert!(
+            all[..ALIGN].iter().all(|&b| b == 0),
+            "a hole reads as zeros"
+        );
+        assert_eq!(&all[ALIGN..], &read_sector(d, f, 1).await.1[..100]);
+        assert_eq!(d.contents("missing"), None);
+        d.create_dir("dir").await.unwrap();
+        assert_eq!(d.contents("dir"), None);
+    })
+    .unwrap();
+}
+
 // ---- network -------------------------------------------------------------------
 
 #[test]

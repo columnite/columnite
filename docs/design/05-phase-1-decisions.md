@@ -1656,6 +1656,41 @@ repeats the runs, a change of documents or tools does not.
   database on `uring`. Criterion stays for pure functions.
 - Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1 (P1-A24).
 
+**Review 11A.** The review found that `check` was more lenient than the server, and the
+oracle of `storage` more lenient than P1-D12:
+
+- `check` compared `page_lsn` with the end of the log after its own checkpoint, whose record
+  lies a block or more beyond. It now uses the position right after the opening, which is what
+  the server compares a page with when it reads it. That is also what it prints as `log_end`.
+- It read the manifest before the opening and gave up (exit 1) when no copy could be used, or
+  one could not be read. Now such a copy is a note, the opening judges as the server does
+  (both damaged: exit 3), and a copy is read up to its size and one byte.
+- Index entries must have an empty value and a key longer than the row ID. Pages of the
+  mapping need owner, flags, count and free 0; pages of rows flags 0, and zeros in the states,
+  values and null bits of slots not used yet and in all padding. Faults found by
+  `storage::check` and `page_lsn` beyond the log name the slot.
+- The overlay forgets the blocks of a file that is gone, refuses a rename onto a directory, and
+  refuses a file that was replaced between looking at it and opening it.
+- The oracle: a flipped bit explains only an error that names its own slot (`in slot 1 of`,
+  not `slot 10`), and slot 0 only an error of the file header. One hit copy of the manifest
+  excuses a refusal only if the other copy is unusable on the disk: torn writes are not
+  injected faults, so the checker reads it. A manifest fault before the last opening, which
+  repaired it, no longer excuses anything, and a lost write counts from the crash that loses
+  it, since until then it reads back.
+- `check` says in its help and output that index keys are not compared with the rows' values,
+  nor unique indexes for doubles.
+
+**EGM review of the fixes.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` reviewed
+the note. Adopted: the position after the opening rather than the end that recovery found
+(the design review showed pages may legitimately lie above that end after a fault in the last
+batch of the log, which the server serves); decoding the other copy of the manifest instead of
+new bookkeeping of unsynced writes at a crash (zoom-out); counting lost writes in the oracle
+rather than moving their record in `SimDisk`, which the scenarios `wal` and `manifest` rely on.
+Deferred: refusing, in the pool, a page whose `page_lsn` lies between the recovered end and the
+position after the opening, and a bit per slot for pages written since the opening, which
+would catch stale pages that look plausible (Phase 3, with the expected `page_lsn` of P1-D14);
+an error that carries the slot as data instead of text (Phase 2, with the error codes).
+
 ### P1-A24. No links or mounts below the data directory
 
 The last part of P1-A18. It ends the trust in links of Phase 0 and takes `openat2` out of P1-A12.

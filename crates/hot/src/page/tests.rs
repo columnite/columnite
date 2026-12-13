@@ -502,3 +502,28 @@ fn problem_finds_what_a_record_would_trip_over() {
     let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
     assert_eq!(hot.problem(), Some("it has no slots"));
 }
+
+#[test]
+fn slots_not_used_yet_and_padding_are_zero() {
+    let bytes = sample().0[0].clone();
+    let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert_eq!(hot.problem(), None);
+    let (_, nulls, texts) = hot.arrays(0).unwrap();
+    let (_, _, numbers) = hot.arrays(1).unwrap();
+    let states = DIRECTORY + ENTRY * 2;
+    // Three of eight slots are used.
+    for (at, mask, what) in [
+        (5, 1, "the flags are not zero"),
+        (states + 3, 1, "unused bytes are not zero"),
+        (states + 7, 2, "unused bytes are not zero"),
+        (nulls, 1 << 3, "unused bytes are not zero"),
+        (nulls + 1, 1, "unused bytes are not zero"),
+        (texts + 4 * 3, 1, "unused bytes are not zero"),
+        (numbers + 4 * 7 + 3, 1, "unused bytes are not zero"),
+    ] {
+        let mut bytes = bytes.clone();
+        bytes[at] ^= mask;
+        let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+        assert_eq!(hot.problem(), Some(what), "byte {at}");
+    }
+}
