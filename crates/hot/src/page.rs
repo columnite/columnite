@@ -624,6 +624,10 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
 }
 
 fn init(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
+    // A new page, or one without rows (hot.md).
+    if page.as_page().count() != 0 {
+        return None;
+    }
     let owner = Owner::from_raw(u32::try_from(body.number(4)?).ok()?);
     let owner = owner.filter(|&owner| is_table(owner))?;
     let schema = u32::try_from(body.number(4)?).ok()?;

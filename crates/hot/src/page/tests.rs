@@ -292,7 +292,10 @@ fn records_that_do_not_fit() {
     assert!(!twin.apply(INIT, &init_body(index, 0, first, 1, &columns)));
     assert!(!twin.apply(INIT, &init_body(OWNER, 0, first, 0, &columns)));
     assert!(!twin.apply(INIT, &init_body(OWNER, 0, first, 9999, &columns)));
-    // An empty page can get another layout.
+    // A page that has had rows keeps its layout; one without rows can get
+    // another.
+    assert!(!twin.apply(INIT, &init_body(OWNER, 4, first, 7, &columns[..1])));
+    let mut twin = Twin::new(&columns, 2);
     assert!(twin.apply(INIT, &init_body(OWNER, 4, first, 7, &columns[..1])));
     let page = twin.page();
     assert_eq!((page.capacity(), page.columns(), page.count()), (7, 1, 0));
