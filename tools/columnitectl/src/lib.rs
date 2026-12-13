@@ -36,6 +36,10 @@ use columnite_buffer::page::{
 };
 use columnite_storage::manifest::MANIFEST_SIZE;
 
+/// The most bytes `dump-wal` reads: one more than the largest segment, so
+/// that a longer file is reported as having the wrong length.
+const MAX_SEGMENT_FILE: usize = (1 << 30) + 1;
+
 /// Text printed by `help`.
 pub const USAGE: &str = "\
 columnitectl — Columnite administration tool (pre-alpha)
@@ -476,7 +480,7 @@ where
                 ExitCode::from(1)
             }
         },
-        Ok(Command::DumpWal { path }) => match read(&path, None) {
+        Ok(Command::DumpWal { path }) => match read(&path, Some((0, MAX_SEGMENT_FILE))) {
             Ok(b) => {
                 let _ = dump_wal(&b, out);
                 ExitCode::SUCCESS
@@ -540,7 +544,7 @@ fn read_file(path: &str, range: Option<(u64, usize)>) -> std::io::Result<Vec<u8>
     };
     let mut f = std::fs::File::open(path)?;
     f.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::with_capacity(len);
+    let mut buf = Vec::with_capacity(len.min(1 << 20));
     f.take(len as u64).read_to_end(&mut buf)?;
     Ok(buf)
 }

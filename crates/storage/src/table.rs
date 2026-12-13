@@ -205,7 +205,9 @@ impl SqlError for TableError {
         match self {
             Self::Store(e) => e.hint(),
             Self::Damaged(_) => Some("restore from a backup"),
-            Self::Limits => Some("log_buffer needs 1 MiB at least"),
+            Self::Limits => Some(
+                "log_buffer needs 1 MiB at least, and max_frames room for the pins of a change",
+            ),
             _ => None,
         }
     }

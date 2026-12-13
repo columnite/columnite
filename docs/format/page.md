@@ -159,7 +159,7 @@ A page read for logical page *p* is accepted only if, in this order:
    slot it was read from (a mismatch means damage, or a page of another database or
    another slot);
 2. its [reserved bytes](#reserved-bytes) are zero;
-3. its type is one of 1, 3, 4, 5, 7;
+3. its type is one of 1 to 5 and 7;
 4. its owner is not the invalid value `0x8000_0000`;
 5. its format is one this release reads (1);
 6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
