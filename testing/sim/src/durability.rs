@@ -390,7 +390,11 @@ mod tests {
                 let f = d.create("db/f0").await.unwrap();
                 for (s, v) in sectors.into_iter().enumerate() {
                     let at = s as u64 * SECTOR_U64;
-                    let buf = if v == 0 { AlignedBuf::zeroed(SECTOR) } else { stamp(v) };
+                    let buf = if v == 0 {
+                        AlignedBuf::zeroed(SECTOR)
+                    } else {
+                        stamp(v)
+                    };
                     d.write_at(f, at, buf).await.0.unwrap();
                 }
                 d.set_len(f, len).await.unwrap();
@@ -407,5 +411,4 @@ mod tests {
         commit_sync(&mut m);
         assert!(outcome(5, vec![v1, v2], 2 * SECTOR_U64, m).is_err());
     }
-
 }
