@@ -1021,15 +1021,15 @@ impl<E: Env + Clone + 'static> Pool<E> {
     /// # Panics
     /// After [`Pool::attach`].
     pub async fn redo(&self, permit: &Permit<E>, record: &Record<'_>) -> Result<(), PoolError> {
-        let corrupt = || PoolError::Redo(record.start());
         let h = record.header();
         let decoded = decode(h.page_images, record.body());
-        let (id, slot, base, body) = decoded.ok_or_else(corrupt)?;
-        let pin = match permit.try_pin(id) {
-            Some(pin) => pin,
+        let (id, slot, base, body) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
+        let corrupt = || PoolError::Redo(record.start(), Some(id));
+        let (pin, loaded) = match permit.try_pin(id) {
+            Some(pin) => (pin, false),
             // What is in the file may be torn. It is not needed.
-            None if base != Base::Page => permit.create(id, slot).await?,
-            None => permit.load(id, slot).await?,
+            None if base != Base::Page => (permit.create(id, slot).await?, false),
+            None => (permit.load(id, slot).await?, true),
         };
         self.with(|state| {
             assert!(
@@ -1048,7 +1048,11 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 Base::Image(image) => page.restore(image),
             }
             let found = page.as_page();
-            if found.page_id() != id || found.page_lsn() > record.start() {
+            // The first record of a page after the redo LSN has an image or
+            // starts from an empty page (wal.md), so a page read from the
+            // file must have been written by this redo.
+            let stale = loaded && found.page_lsn() <= state.image_from;
+            if found.page_id() != id || found.page_lsn() > record.start() || stale {
                 return Err(corrupt());
             }
             let change = Change {

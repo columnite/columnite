@@ -54,8 +54,9 @@ pub enum PoolError {
     Full,
     /// Somebody else is creating this page: start the operation again.
     InUse(PageId),
-    /// The record at this position cannot be applied.
-    Redo(Lsn),
+    /// The record at this position cannot be applied, to this page if the
+    /// record names one.
+    Redo(Lsn, Option<PageId>),
     /// The log failed.
     Log(WalError),
     /// The pool is closed or closing.
@@ -87,7 +88,13 @@ impl fmt::Display for PoolError {
             Self::Mapping(id) => write!(f, "mapping page {:#x} is damaged", id.get()),
             Self::Full => f.write_str("no space for new pages in pages/main.db"),
             Self::InUse(id) => write!(f, "page {} is being created", id.get()),
-            Self::Redo(lsn) => write!(f, "the WAL record at {} cannot be applied", lsn.get()),
+            Self::Redo(lsn, None) => write!(f, "the WAL record at {} cannot be applied", lsn.get()),
+            Self::Redo(lsn, Some(id)) => write!(
+                f,
+                "the WAL record at {} cannot be applied to page {}",
+                lsn.get(),
+                id.get()
+            ),
             Self::Log(e) => e.fmt(f),
             Self::Closed => f.write_str("the page pool is closed"),
         }
@@ -110,7 +117,7 @@ impl SqlError for PoolError {
     fn sqlstate(&self) -> SqlState {
         match self {
             Self::Page { error, .. } => error.sqlstate(),
-            Self::AheadOfLog { .. } | Self::Redo(_) | Self::Unmapped(_) | Self::Mapping(_) => {
+            Self::AheadOfLog { .. } | Self::Redo(..) | Self::Unmapped(_) | Self::Mapping(_) => {
                 SqlState::DATA_CORRUPTED
             }
             Self::Full => SqlState::DISK_FULL,
@@ -125,7 +132,7 @@ impl SqlError for PoolError {
     fn hint(&self) -> Option<&str> {
         match self {
             Self::Page { error, .. } => Some(error.hint()),
-            Self::AheadOfLog { .. } | Self::Redo(_) | Self::Unmapped(_) | Self::Mapping(_) => {
+            Self::AheadOfLog { .. } | Self::Redo(..) | Self::Unmapped(_) | Self::Mapping(_) => {
                 Some("restore from a backup; do not delete WAL or manifest files")
             }
             Self::Io { .. } => {
