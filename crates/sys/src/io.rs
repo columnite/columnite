@@ -118,8 +118,8 @@ pub async fn read_all<D: Disk>(
 ///   freed first, so that both are not held at once.
 ///
 /// # Errors
-/// As [`read_all`]. On an error `into` holds what was read so far, and
-/// zeros after it.
+/// As [`read_all`]. On an error, or if the future is dropped, `into` is
+/// empty, so that a part read is never taken for a whole (review 3A).
 ///
 /// # Complexity
 /// O(`len`): every byte read is compared with zero once.
@@ -132,7 +132,7 @@ pub async fn read_sparse<D: Disk>(
     into: &mut Vec<u8>,
 ) -> Result<(), SysError> {
     *into = Vec::new();
-    *into = vec![0; len];
+    let mut out = vec![0; len];
     let (mut done, mut stalled) = (0, false);
     while done < len {
         let mut buf = std::mem::replace(io, AlignedBuf::zeroed(0));
@@ -150,11 +150,12 @@ pub async fn read_sparse<D: Disk>(
         for (i, block) in io[..n].chunks(ALIGN).enumerate() {
             if block.iter().any(|&b| b != 0) {
                 let at = done + i * ALIGN;
-                into[at..at + block.len()].copy_from_slice(block);
+                out[at..at + block.len()].copy_from_slice(block);
             }
         }
         done += n;
     }
+    *into = out;
     Ok(())
 }
 
@@ -267,5 +268,173 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    /// Wraps a [`Disk`] to script short reads, single sub-block stalls, and
+    /// mid-read file truncation after the first `read_at` completes.
+    struct ShrinkAndShortDisk<D> {
+        inner: D,
+        reads: std::cell::Cell<u32>,
+        shrink_after_first: Option<u64>,
+        scripted_max: Vec<usize>,
+    }
+
+    impl<D: Disk> Disk for ShrinkAndShortDisk<D> {
+        async fn create_dir(&self, path: &str) -> crate::Result<()> {
+            self.inner.create_dir(path).await
+        }
+        async fn create(&self, path: &str) -> crate::Result<FileId> {
+            self.inner.create(path).await
+        }
+        async fn open(&self, path: &str) -> crate::Result<FileId> {
+            self.inner.open(path).await
+        }
+        async fn close(&self, file: FileId) -> crate::Result<()> {
+            self.inner.close(file).await
+        }
+        async fn read_at(
+            &self,
+            file: FileId,
+            offset: u64,
+            buf: AlignedBuf,
+        ) -> (crate::Result<usize>, AlignedBuf) {
+            let idx = self.reads.get() as usize;
+            self.reads.set(self.reads.get() + 1);
+            let (res, back) = self.inner.read_at(file, offset, buf).await;
+            let res = res.map(|n| {
+                self.scripted_max
+                    .get(idx)
+                    .copied()
+                    .map_or(n, |cap| n.min(cap))
+            });
+            if idx == 0
+                && let Some(new_len) = self.shrink_after_first
+            {
+                self.inner.set_len(file, new_len).await.unwrap();
+            }
+            (res, back)
+        }
+        async fn write_at(
+            &self,
+            file: FileId,
+            offset: u64,
+            buf: AlignedBuf,
+        ) -> (crate::Result<usize>, AlignedBuf) {
+            self.inner.write_at(file, offset, buf).await
+        }
+        async fn fsync(&self, file: FileId) -> crate::Result<()> {
+            self.inner.fsync(file).await
+        }
+        async fn set_len(&self, file: FileId, len: u64) -> crate::Result<()> {
+            self.inner.set_len(file, len).await
+        }
+        async fn allocate(&self, file: FileId, offset: u64, len: u64) -> crate::Result<()> {
+            self.inner.allocate(file, offset, len).await
+        }
+        async fn len(&self, file: FileId) -> crate::Result<u64> {
+            self.inner.len(file).await
+        }
+        async fn remove(&self, path: &str) -> crate::Result<()> {
+            self.inner.remove(path).await
+        }
+        async fn rename(&self, from: &str, to: &str) -> crate::Result<()> {
+            self.inner.rename(from, to).await
+        }
+        async fn list(&self, dir: &str) -> crate::Result<Vec<String>> {
+            self.inner.list(dir).await
+        }
+        async fn sync_dir(&self, dir: &str) -> crate::Result<()> {
+            self.inner.sync_dir(dir).await
+        }
+    }
+
+    /// Adversarial test (Q9): compares `read_sparse` and `read_all` across
+    /// non-zero `offset`, unaligned range end inside a block, blocks whose only
+    /// non-zero byte is the last byte, scripted short reads + sub-block stalls,
+    /// and a file truncated mid-read (both to a block boundary and intra-block).
+    #[test]
+    fn short_reads_and_a_file_that_shrinks_while_read() {
+        let env = SimEnv::new(4242, SimConfig::default());
+        let e = env.clone();
+        env.block_on(async move {
+            let base = e.disk();
+            let f = base.create("sparse.bin").await.unwrap();
+            let total = 8 * ALIGN;
+            let mut raw = vec![0u8; total];
+            // Block 2 (at offset 2 * ALIGN): only its very last byte is non-zero.
+            raw[3 * ALIGN - 1] = 0xE1;
+            // Block 4: all zero.
+            // Block 5: first and middle bytes non-zero.
+            raw[5 * ALIGN] = 0xA5;
+            raw[5 * ALIGN + 2048] = 0x5A;
+            // Block 7: only the final byte of the unaligned read range is non-zero.
+            let offset = 2 * ALIGN as u64;
+            let req_len = 5 * ALIGN + 313; // ends inside block 7 at 7 * ALIGN + 313
+            raw[7 * ALIGN + 312] = 0x7F;
+            let (w, _) = write_all(base, &|| Ok(f), &|e| e, 0, AlignedBuf::from_slice(&raw)).await;
+            w.unwrap();
+            base.set_len(f, (7 * ALIGN + 313) as u64).await.unwrap();
+
+            // 1. Non-zero offset, unaligned end, short reads + one sub-block stall (512 B).
+            let script = vec![ALIGN, 512, 2 * ALIGN + 777, ALIGN, 512, 4 * ALIGN];
+            let d_all = ShrinkAndShortDisk {
+                inner: base.clone(),
+                reads: std::cell::Cell::new(0),
+                shrink_after_first: None,
+                scripted_max: script.clone(),
+            };
+            let d_sparse = ShrinkAndShortDisk {
+                inner: base.clone(),
+                reads: std::cell::Cell::new(0),
+                shrink_after_first: None,
+                scripted_max: script,
+            };
+            let (mut io_a, mut io_s) =
+                (AlignedBuf::zeroed(3 * ALIGN), AlignedBuf::zeroed(3 * ALIGN));
+            let (mut got_all, mut got_sparse) = (vec![0xFF; 19], vec![0xEE; 23]);
+            assert_eq!(
+                read_all(&d_all, f, offset, req_len, &mut io_a, &mut got_all).await,
+                Ok(())
+            );
+            assert_eq!(
+                read_sparse(&d_sparse, f, offset, req_len, &mut io_s, &mut got_sparse).await,
+                Ok(())
+            );
+            assert_eq!(got_sparse, got_all);
+            assert_eq!(got_sparse, &raw[2 * ALIGN..7 * ALIGN + 313]);
+
+            // 2. File shrinks mid-read (between `len` check / first `read_at` and second `read_at`),
+            // both to a block boundary (`3 * ALIGN`) and inside a block (`3 * ALIGN + 137`).
+            for shrunk_to in [3 * ALIGN as u64, (3 * ALIGN + 137) as u64] {
+                let (w, _) =
+                    write_all(base, &|| Ok(f), &|e| e, 0, AlignedBuf::from_slice(&raw)).await;
+                w.unwrap();
+                base.set_len(f, (7 * ALIGN + 313) as u64).await.unwrap();
+                assert_eq!(base.len(f).await.unwrap(), (7 * ALIGN + 313) as u64);
+                let d_s = ShrinkAndShortDisk {
+                    inner: base.clone(),
+                    reads: std::cell::Cell::new(0),
+                    shrink_after_first: Some(shrunk_to),
+                    scripted_max: vec![2 * ALIGN],
+                };
+                let r_sparse = read_sparse(&d_s, f, 0, 6 * ALIGN, &mut io_s, &mut got_sparse).await;
+
+                let (w, _) =
+                    write_all(base, &|| Ok(f), &|e| e, 0, AlignedBuf::from_slice(&raw)).await;
+                w.unwrap();
+                base.set_len(f, (7 * ALIGN + 313) as u64).await.unwrap();
+                let d_a = ShrinkAndShortDisk {
+                    inner: base.clone(),
+                    reads: std::cell::Cell::new(0),
+                    shrink_after_first: Some(shrunk_to),
+                    scripted_max: vec![2 * ALIGN],
+                };
+                let r_all = read_all(&d_a, f, 0, 6 * ALIGN, &mut io_a, &mut got_all).await;
+                assert_eq!(r_sparse, Err(SysError::Io), "shrunk_to={shrunk_to}");
+                assert!(got_sparse.is_empty(), "a part read is left as a whole");
+                assert_eq!(r_sparse, r_all, "shrunk_to={shrunk_to}");
+            }
+        })
+        .unwrap();
     }
 }
