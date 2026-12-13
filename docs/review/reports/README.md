@@ -221,7 +221,7 @@ closes while a row here is pending.
 | 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-03-lens-a.md) |
 | 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | B | pending | | | |
 | 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-a.md) |
-| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | B | pending | | | |
+| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | B | done | `9a49b29` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-b.md) |
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | A | pending | | | |
 | 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | B | pending | | | |
 | 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | A | pending | | | |
