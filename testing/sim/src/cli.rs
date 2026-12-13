@@ -23,7 +23,7 @@
 use std::io::Write;
 use std::process::{Command, ExitCode};
 
-use crate::{Failure, determinism, run_named, run_seeds};
+use crate::{Failure, determinism, run_named, run_seeds, shrink_failure};
 
 /// Parsed options.
 #[derive(Debug, PartialEq, Eq)]
@@ -80,6 +80,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     }
     Ok(o)
 }
+
+/// How many failures of a run are shrunk.
+const SHRUNK: usize = 5;
 
 /// Compares `count` seeds' traces with a child `columnite-sim trace` process.
 fn cross_process(from: u64, count: u64) -> Vec<Failure> {
@@ -140,6 +143,10 @@ pub fn execute(o: &Options, out: &mut dyn Write) -> u8 {
     });
     if name == "determinism" && o.cross_process > 0 {
         failures.extend(cross_process(o.from, o.cross_process.min(o.seeds)));
+    }
+    // The first few, so that many failures do not take hours.
+    for f in failures.iter_mut().take(SHRUNK) {
+        *f = shrink_failure(f);
     }
     for f in &failures {
         let _ = writeln!(out, "FAIL {f}");
