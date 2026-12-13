@@ -172,6 +172,15 @@ fn every_contradiction_is_named() {
         write(&e, 1, &space).await;
         write(&e, leaf, &mapping).await;
 
+        // The page of another slot, written here: it names the slot it was
+        // meant for.
+        let intact = read(&e, leaf + 1).await;
+        write(&e, leaf + 1, &read(&e, middle).await).await;
+        let error = verify(&e, id, end).await.unwrap_err();
+        let meant = format!("it was written for slot {middle}");
+        assert!(error.to_string().contains(&meant), "{error}");
+        write(&e, leaf + 1, &intact).await;
+
         // A flipped bit, a damaged header, a file that was cut off.
         let mut page = read(&e, leaf + 1).await;
         page[999] ^= 1;
