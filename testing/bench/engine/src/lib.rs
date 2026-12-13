@@ -22,7 +22,7 @@ use columnite_hot::page::Column;
 use columnite_storage::create::create;
 use columnite_storage::database::Database;
 use columnite_storage::manifests::FILES;
-use columnite_storage::store::Config;
+use columnite_storage::store::{Checkpoints, Config};
 use columnite_storage::table::{FIRST_ROW, IndexSchema, Schema, Table};
 
 use columnite_sys::{Disk, Env};
@@ -184,6 +184,7 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
         grow_by: 64 << 20,
         // The database sets it.
         apply: |_, _| false,
+        checkpoints: Checkpoints::DEFAULT,
     };
     let start = env.now();
     let db = Database::open(env.clone(), config).await.map_err(text)?;

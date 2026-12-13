@@ -65,6 +65,8 @@ struct State {
     removal: Vec<Waker>,
     /// Waiters for [`State::space_short`].
     space: Vec<Waker>,
+    /// The waiter of [`Wal::watch`], and the position it waits for.
+    watch: (Lsn, Option<Waker>),
     /// Waiters for a [`Wal::close`] under way.
     closers: Vec<Waker>,
     /// To be woken when the borrow ends.
@@ -146,6 +148,10 @@ impl State {
         }
         if ending || self.space_short() {
             self.wake.append(&mut self.space);
+            self.wake.extend(self.watch.1.take());
+        }
+        if self.buffer.position() >= self.watch.0 {
+            self.wake.extend(self.watch.1.take());
         }
     }
 
@@ -356,6 +362,40 @@ impl<E: Env> Wal<E> {
             .await
     }
 
+    /// Waits until the log is short of space, as [`Wal::space_short`], or
+    /// its insert position has reached `at`. For one waiter: a second call
+    /// takes the place of the first, which then waits for ever.
+    ///
+    /// # Errors
+    /// [`WalError::Stopped`] or [`WalError::Closed`].
+    pub async fn watch(&self, at: Lsn) -> Result<(), WalError> {
+        poll_fn(|cx| {
+            self.with(|state| {
+                if state.space_short() || state.buffer.position() >= at {
+                    return Poll::Ready(Ok(()));
+                }
+                if let Some(error) = state.refusal() {
+                    return Poll::Ready(Err(error));
+                }
+                state.watch = (at, Some(cx.waker().clone()));
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
+    /// `true` if the log is short of space now, see [`Wal::space_short`].
+    pub fn is_space_short(&self) -> bool {
+        self.with(|state| state.space_short())
+    }
+
+    /// `true` while the last attempt to create a segment found the disk full.
+    /// Checkpoints that free no space should wait then: they would use the
+    /// reserve that pays for those that do (P1-A17).
+    pub fn is_full(&self) -> bool {
+        self.with(|state| state.credit.is_full())
+    }
+
     /// Waits in `list`, which [`State::update`] wakes when `done` is true.
     async fn wait_until(
         &self,
@@ -552,6 +592,7 @@ impl<E: Env + Clone + 'static> Wal<E> {
                 segment_task: None,
                 removal: Vec::new(),
                 space: Vec::new(),
+                watch: (Lsn::new(u64::MAX), None),
                 closers: Vec::new(),
                 wake: Vec::new(),
             }),

@@ -1600,6 +1600,67 @@ only documented the peak. No blocker. Adopted: the sparse read (inventive cataly
 reasons against a smaller segment, since its size is fixed in Phase 1; the full bound of the
 budget; the target's own wording. Rejected for now: the streamed look-ahead.
 
+### P1-A26. Checkpoints that nobody has to ask for
+
+**Why.** P1-D6 promises a checkpoint every 1 GiB of log or 5 minutes, and P1-A15 one at a clean
+shutdown and when the database becomes idle. None of it existed: `Store::checkpoint` ran only when
+called. So the log grew without limit, a full disk left writers waiting in `Wal::space_short` for a
+checkpoint that never came, and a closed database still depended on its last WAL block.
+
+**Decision.**
+
+1. **One task takes every checkpoint.** `Store::open` spawns the *checkpointer*. `Store::checkpoint`
+   only asks it for one and waits until a checkpoint that began after the request has ended, with
+   its result. Dropping the call drops only the wait, never a manifest update half done. So two
+   checkpoints never run at once, and nothing panics.
+2. **Triggers.** "The log has grown" means that its insert position is past the end of the last
+   checkpoint record (after opening: the position at the end of the opening). A checkpoint starts
+   when it is asked for, when the log is short of space (`Wal::space_short`), or, only while the
+   log has grown:
+   - the log has grown by `wal_bytes` (1 GiB) since the last redo LSN;
+   - `interval` (5 min) has passed since the last checkpoint;
+   - the log has not grown for `idle` (5 s).
+   While the log is marked full, only a request and a lack of space start one: the reserve of P1-A17
+   pays for checkpoints that free space, not for the others.
+3. **No polling.** The task sleeps on three things at once (a hand-written select): its own waker
+   for requests and stopping; `Wal::watch(at)`, which `State::update` wakes when the log is short of
+   space or reaches `at`; and a timer for the earlier of the interval and idle deadlines. The timer
+   is set only while the log has grown, so an idle database has no timer and the simulator still
+   reports a deadlock instead of running into its step limit.
+4. **Errors.** After `DiskFull` or `OutOfMemory`, an automatic checkpoint is tried again after a
+   second; a requested one reports the error. `Closed` ends the task quietly. Any other error has
+   already stopped the log (a failed manifest update, an I/O error of the pool); the task keeps it,
+   ends, and every later request and `close` return it.
+5. **Closing.** `close` tells the task to stop and waits for it: a checkpoint under way is finished,
+   not cancelled. Then, if the log has grown and nothing has stopped, it takes the last checkpoint
+   itself. Its error is returned, but the pool, the log and the page file are closed in any case.
+   After `DiskFull` here the database is still consistent; the next opening redoes the log.
+6. **Settings.** `store::Config::checkpoints` holds the three values; zero turns one off, and
+   `Checkpoints::OFF` turns off the checkpointer and the one at closing (`columnitectl check`).
+   The TOML keys `checkpoint.wal_bytes` and `checkpoint.interval` come with the server and its
+   duration parser (P1-D6, C 7); `idle` gets no key.
+7. **Simulator.** The `pages`, `tree` and `table` scenarios use small values, so that automatic
+   checkpoints run between and during their own, and count them in their coverage. The oracle needs
+   no change: a checkpoint changes no logical state.
+
+A `Store` dropped without `close` leaves its task running, as the tasks of the log do.
+
+| Alternative | Why not |
+| --- | --- |
+| Poll once a second | Wakes an idle database for nothing, delays the answer to a full disk, and hides deadlocks in the simulator |
+| Check the triggers after every commit | The idle and interval triggers need a timer anyway |
+| Explicit calls take their own checkpoint and wait for one under way | A dropped call would leave the manifests taken and every later checkpoint waiting |
+| Leave it to the server | The disk-full wait and the unbounded log are defects of the storage engine |
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and
+`egm-implementation-readiness` read a first draft that polled once a second and let explicit calls
+take their own checkpoints. Design and readiness found it not ready. Adopted: all checkpoints in the
+task (a dropped call broke every later one); "grown" measured from the end of the last checkpoint
+record (otherwise the idle trigger fires for ever); only space-freeing checkpoints on a full disk
+(the reserve); a select instead of polling, with `Wal::watch` and a timer only while the log has
+grown; retry of `OutOfMemory` as well; no new stop of the log, since every other error has stopped it
+already; small values and coverage in the simulator. Rejected: a growing back-off after `DiskFull`.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its

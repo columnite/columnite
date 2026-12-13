@@ -88,6 +88,7 @@ fn config() -> Config {
         max_frames: 64,
         grow_by: 1 << 18,
         apply: |_, _| false,
+        checkpoints: Checkpoints::DEFAULT,
     }
 }
 

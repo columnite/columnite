@@ -35,6 +35,7 @@ async fn closed(e: &SimEnv) -> ([u8; 16], Lsn) {
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
         apply: |_, _| false,
+        checkpoints: crate::store::Checkpoints::DEFAULT,
     };
     let created = create(e.clone(), config.geometry, &config.budget).await;
     created.unwrap();
