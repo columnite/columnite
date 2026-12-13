@@ -33,7 +33,7 @@ use columnite_wal::writer::{Wal, WalCredit, WalGroup};
 use crate::access::{Page, PageMut};
 use crate::change::{Apply, Base, Change, IMAGE, decode, encode, header};
 use crate::mapping::{COUNTERS, INIT, RM_MAPPING, SET};
-use crate::page::{PAGE_SIZE, PageCodec, slot_offset};
+use crate::page::{PAGE_SIZE, PageCodec, PageHeader, slot_offset};
 
 mod error;
 mod mapping;
@@ -1094,9 +1094,16 @@ impl<E: Env + Clone + 'static> Pool<E> {
             let found = page.as_page();
             // The first record of a page after the redo LSN has an image or
             // starts from an empty page (wal.md), so a page read from the
-            // file must have been written by this redo.
+            // file was written by this redo, or by an earlier one from the
+            // same log. This catches a page from before the redo LSN; a log
+            // that breaks the rule is not caught when the file holds a later
+            // page (P1-A19, review 6A).
             let stale = loaded && found.page_lsn() <= state.image_from;
-            if found.page_id() != id || found.page_lsn() > record.start() || stale {
+            // An image must have a header that the format allows; it is
+            // sealed into the file as it is (review 6A).
+            let bad_image =
+                matches!(base, Base::Image(_)) && PageHeader::read_from(found.bytes()).is_err();
+            if found.page_id() != id || found.page_lsn() > record.start() || stale || bad_image {
                 return Err(corrupt());
             }
             let change = Change {

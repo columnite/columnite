@@ -19,6 +19,11 @@ use crate::page::{BODY, HEADER_SIZE, Owner, PAGE_FORMAT, PAGE_SIZE, PageType};
 pub struct Page<'a>(&'a [u8]);
 
 impl<'a> Page<'a> {
+    /// All bytes of the page.
+    pub(crate) const fn bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         debug_assert_eq!(bytes.len(), PAGE_SIZE);
         Self(bytes)
