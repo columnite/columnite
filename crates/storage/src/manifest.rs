@@ -256,7 +256,7 @@ impl CopyError {
     pub const fn is_unsupported(&self) -> bool {
         match self {
             Self::UnknownFormat(v) => *v > FORMAT,
-            Self::PageSize(_) | Self::SegmentSize(_) => true,
+            // Format 1 fixes the sizes it can hold; others need a new format.
             _ => false,
         }
     }
@@ -283,8 +283,10 @@ impl fmt::Display for CopyError {
             ),
             Self::UnknownFormat(0) => f.write_str("impossible manifest format 0"),
             Self::UnknownFormat(v) => write!(f, "manifest format {v} is not supported"),
-            Self::PageSize(n) => write!(f, "page size {n} is not supported"),
-            Self::SegmentSize(n) => write!(f, "WAL segment size {n} is not supported"),
+            Self::PageSize(n) => write!(f, "impossible page size {n} in manifest format 1"),
+            Self::SegmentSize(n) => {
+                write!(f, "impossible WAL segment size {n} in manifest format 1")
+            }
             Self::Timeline(n) => write!(f, "impossible timeline {n}"),
             Self::Sequence => f.write_str("impossible sequence number 0"),
             Self::Padding => f.write_str("non-zero bytes after the fields"),
@@ -432,12 +434,12 @@ mod tests {
         let cases = [
             (sealed(8, &[2]), CopyError::UnknownFormat(2), "0A000"),
             (sealed(8, &[0]), CopyError::UnknownFormat(0), "XX001"),
-            (sealed(12, &[1]), CopyError::PageSize(16385), "0A000"),
-            (sealed(48, &[1]), CopyError::SegmentSize(131_073), "0A000"),
+            (sealed(12, &[1]), CopyError::PageSize(16385), "XX001"),
+            (sealed(48, &[1]), CopyError::SegmentSize(131_073), "XX001"),
             (
                 sealed(52, &[1]),
                 CopyError::SegmentSize((1 << 32) + 131_072),
-                "0A000",
+                "XX001",
             ),
             (sealed(56, &[2]), CopyError::Timeline(2), "XX001"),
             (sealed(56, &[0]), CopyError::Timeline(0), "XX001"),
@@ -497,8 +499,8 @@ mod tests {
                 "impossible manifest format 0",
                 false,
             ),
-            (CopyError::PageSize(8192), "page size 8192", true),
-            (CopyError::SegmentSize(9), "segment size 9", true),
+            (CopyError::PageSize(8192), "page size 8192", false),
+            (CopyError::SegmentSize(9), "segment size 9", false),
             (CopyError::Timeline(3), "timeline 3", false),
             (CopyError::Sequence, "sequence number 0", false),
             (CopyError::Padding, "non-zero bytes", false),

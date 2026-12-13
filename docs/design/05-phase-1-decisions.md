@@ -1095,7 +1095,8 @@ pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
 ```
 
 - SQLSTATEs beyond the table above: no valid copy `XX001`, or `58030` if one could not be read; a
-  newer format, or another page or segment size `0A000`; format 0 and all other refusals `XX001`;
+  newer format `0A000`; format 0, a page or segment size format 1 cannot hold (P1-A28) and all
+  other refusals `XX001`;
   disk full `53100`. I/O errors name the operation, the file and the cause.
 - `Anchor::is_possible(geometry)` is taken out of `LogScanner::new` and used by both. The loops for whole
   blocks in `wal::files` move to `columnite-sys`, where the manifest and `main.db` use them too.
@@ -1690,6 +1691,39 @@ seed, the workload size, the fault settings, `RNG_VERSION` and the commit; A4 mo
    since it changes every trace.
 
 Not an EGM decision: it changes the tooling, not the engine, and gives up nothing D4 records.
+
+### P1-A28. A page or segment size is versioned only through the format
+
+**Why.** `page.md` promised that a format 1 page file with another power-of-two page size from
+4096 to 65536 is intact and newer (`0A000`), so that a later release could change the size without
+a new format. Review 2B found the promise unkeepable: slot 0 is one page long, so in a 4 or 8 KiB
+file the first 16384 bytes hold slot 1 after the header, and decoding reported damaged padding
+(`XX001`, "restore from a backup") before it read the size; a 4 KiB file of three slots is shorter
+than one of our slots. Only 32 and 64 KiB worked, because readers take at most 16384 bytes. The
+manifest made the same promise for any page or segment size, even 0.
+
+**Decision.**
+
+1. Format 1 of the page file has 16384-byte pages; format 1 of the manifest has that page size and
+   the segment sizes of its table. Any other value is damage, `XX001`.
+2. A release that changes a size raises the format. The frozen bytes (magic, format, checksum)
+   then tell any older release "newer" (`0A000`), for a slot 0 of any length, which decoding
+   already handled.
+3. `PageError::is_unsupported` and `CopyError::is_unsupported` accept only a format above 1.
+   `dump-page` treats such a header as damaged slot 0, so a given cluster ID is used.
+
+| Alternative | Why not |
+| --- | --- |
+| Keep the promise: read the size first and check the padding only up to it | A second way to "newer" through a field that is not frozen, with its own read lengths in every reader, so that a release could change the size without a new format; nobody needs that |
+| Freeze the size field and always read the first 4096 bytes | One more frozen field for ever, for the same unneeded freedom |
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and
+`egm-codebase-details` read a note proposing this for the page file only. All four approved it and
+all four found that the manifest made the same promise and had to follow, or the same field would
+mean "newer" in one file and "damage" in the other; adopted. They also corrected the note: 32 and
+64 KiB pages worked as promised, since readers take at most 16384 bytes (the decision turns them
+into damage on purpose), and the rule that new page types and reserved bytes raise the format is
+in `page.md`, not in P1-D1. The full list of places to change came from `egm-codebase-details`.
 
 ## Order of work
 

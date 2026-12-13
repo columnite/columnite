@@ -103,9 +103,10 @@ can be encrypted in place.
 - They belong to the file format, not to the page type: no type, and no new format of a type, may
   use them. A release that gives them a meaning raises the file format, so that older releases
   refuse the file.
-- A writer never writes a page in which one of them is set, to this file or as a full page image
-  to the WAL. A reader refuses such a page or image as corrupt: in a file of format 1 it
-  comes from a defect in the writer, or from damage that escaped the checksum.
+- A writer never writes a page in which one of them is set. A reader refuses such a page as
+  corrupt: in a file of format 1 it comes from a defect in the writer, or from damage that escaped
+  the checksum. A full page image in the WAL leaves them out (it ends at byte 16320), and restoring
+  one zeroes them.
 
 ## Checksum
 
@@ -149,7 +150,9 @@ torn escapes with probability 2^-32, as with any 32-bit checksum):
 
 Test vector: a page of zeros with type 4, format 1 and `page_id` 7 (bytes 4, 6..8 and 16..24
 set), sealed for slot 3 with the cluster ID of 16 bytes `0x5A`, has checksum `0x2C4CB751`
-(bytes `51 B7 4C 2C` at offset 0).
+(bytes `51 B7 4C 2C` at offset 0). A second one, where the byte order of the cluster ID matters:
+type 2, format 1 and `page_id` 9, sealed for slot 5 with the cluster ID `00 01 02 … 0F` (bytes
+16..32 of slot 0 in that order), has checksum `0xC9B204FE` (bytes `FE 04 B2 C9`).
 
 ## Verification
 
@@ -170,10 +173,11 @@ first. The page ID is compared last: it tests the mapping, not the page.
 
 A failure of check 5 with a format above 1 means the page is intact but written by a newer
 release: SQLSTATE `0A000`, with the advice to use a release that supports the format. The same
-holds for a file format above 1 in slot 0, and for another page size there that is a power of two
-from 4096 to 65536: no release has written one, but the file is intact, and the size is a field
-so that a later release can. Any other size was never possible. Any other failure is corruption, SQLSTATE
-`XX001`; that includes format 0, of a page type or of the file, which was never issued.
+holds for a file format above 1 in slot 0. The page size is versioned only through the file
+format: format 1 has 16384-byte pages, and a release that changes the size raises the format, so
+that the frozen bytes tell older releases (a slot 0 of another length included). Any other
+failure is corruption, SQLSTATE `XX001`; that includes format 0, of a page type or of the file,
+which was never issued, and a format 1 header with another page size.
 
 The decoder names the check; the reader that called it adds the file, the slot and the page ID.
 During recovery, pages that redo re-initialises or restores from a full image are not read first.
@@ -188,17 +192,20 @@ the page may be written to this file only when the WAL is durable up to `page_ls
 ## Inspecting a file
 
 `columnitectl dump-page pages/main.db <slot> [--cluster-id HEX]` (slot 0 to 2^32 − 1) prints
-a slot's header fields and verification status without modifying the file. It checks the
-checksum with the cluster ID from the file's own header, or the one given. It reports the
+a slot's header fields and verification status without modifying the file. `HEX` is 32 hex
+digits, the 16 bytes of the cluster ID in file order (bytes 16..32 of slot 0), without `0x` or
+hyphens. It checks the checksum with the cluster ID from the file's own header, or the one given. It reports the
 checksum as not checked when slot 0 is unusable and no ID is given, and always when slot 0 is
-intact but has a format above 1 or another page size: the fields are then read as if the file
+intact but has a format above 1: the fields are then read as if the file
 had format 1, which may be wrong. With a damaged slot 0 (format 0 included) a given ID is used, and
 the status is that of the requested slot only. An all-zero slot is reported as never written in
-every case, with a note if slot 0 is unusable. For slot 0 itself, a given ID is compared with the
-header's.
+every case, and so is a slot that ends short of 16384 bytes, with a note if slot 0 is unusable.
+For slot 0 itself, a given ID is compared with the header's. The command exits 0 whatever the
+status, 1 if the file cannot be read and 2 for a usage error; `columnitectl check` is the one
+that exits 3 for a damaged database.
 
 ## Changes
 
 | Version | Change |
 | --- | --- |
-| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. Bytes 16320..16384 of every page are reserved (ADR 0020), also before any data existed. |
+| 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. Bytes 16320..16384 of every page are reserved (ADR 0020), also before any data existed. Another page size in format 1 is damage, not a newer file (P1-A28). |
