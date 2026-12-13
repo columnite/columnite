@@ -208,6 +208,10 @@ async fn check_empty<D: Disk>(disk: &D) -> Result<bool, CreateError> {
     }
     let parts = [segment::DIRECTORY, PAGES];
     if !started && parts.iter().any(|p| there(p)) {
+        // Somebody may have prepared a link or a mount, which is no loss.
+        for part in parts.into_iter().filter(|p| there(p)) {
+            disk.list(part).await.map_err(failed("list", part))?;
+        }
         return Err(ManifestError::Lost("the manifest").into());
     }
     // The root of an ext4 file system has `lost+found`.

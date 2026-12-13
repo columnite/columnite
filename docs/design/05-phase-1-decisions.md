@@ -434,7 +434,7 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
 | P1-A9 | 1 elastic pool, D2 hard and reclaimable bytes, leases | Pool grows in chunks, does not shrink | Phase 3 (query memory) |
 | P1-A10 | 5 prefix truncation, merge, bulk load | Deferred | Phase 3 |
 | P1-A11 | 7 overflow pages | Values over 2 KiB are an error | Phase 2 |
-| P1-A12 | 1 read-ahead; Phase 0 `uring` hand-offs (wake queue, `statx` alignment, restriction policy, `MSG_RING`, `openat2`, `TCP_NODELAY`) | Deferred | Phase 3 (workers, scans) |
+| P1-A12 | 1 read-ahead; Phase 0 `uring` hand-offs (wake queue, `statx` alignment, restriction policy, `MSG_RING`, `TCP_NODELAY`; `openat2`: P1-A24) | Deferred | Phase 3 (workers, scans) |
 | P1-A13 | (new, S4 review of the page format) a sealed page of another database, or of another slot holding the same logical page (copy-on-write branches), passed verification | The page checksum is seeded with the cluster ID and the slot (`docs/format/page.md`, Checksum). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`) chose this over a header tag (no bytes free) and over an opener check alone (misses a single foreign page). Recorded for later steps: the opener requires the cluster IDs of the manifest, the WAL segments and slot 0 to agree, and refuses a never-written slot 0 when a manifest exists (step 4); full page images are resealed at write-back, never copied verbatim (steps 3, 6); WAL record CRCs seeded with cluster ID and timeline is an open question (step 3); "restore as an independent database" mints a new ID and verifies, then reseals, every page (Phase 4); `check` diagnoses a failed checksum by its seed fingerprint (step 11) | Step 2 (done); the rest as listed |
 | P1-A14 | (new, S4 lens B review of the page format) the wrong-slot guarantee of P1-A13 was false above 2^32: slots *s* and *s* XOR `0x105EC76F1` give every page the same checksum, and slots were 48 to 64 bits wide | Page slots are 1 to 2^32 − 1, as the type `columnite_base::id::Slot` (64 TiB per file, four times what the mapping addresses). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`) chose this over a guarantee with an exception that every caller must know: no 32-bit checksum can tell more than 2^32 slots apart. Also from that review: only the magic, the format and the header CRC of slot 0 are frozen across formats; a new page type raises the file format; `PageError` is not an `SqlError`, so the reader must add file, slot and page ID. For later steps: the mapping root slot in the checkpoint record decodes through `Slot` (step 6; no longer in the manifest, P1-A18); the reader's error type, with a test of its message (step 5); slot exhaustion as `53100` (step 7) | Step 2 (done); the rest as listed |
 
@@ -1500,7 +1500,7 @@ overlay, closes the database and reads every page from its slot, without the poo
   seeds of the gate test the code of the tool too.
 - Every index entry must belong to a live row, once. Whether its key agrees with the row
   needs the schema, which the page file does not have in Phase 1; `check` does not claim it.
-- It takes the lock of the server on the directory and refuses links and other file systems.
+- It takes the lock of the server on the directory and refuses links.
 - One unusable copy of the manifest is a note, not a fault: a crash can leave it.
 - The first fault ends the check. Exit codes: 0 good, 1 cannot be checked (I/O, lock, memory,
   another version, no database), 2 usage, 3 damaged.
@@ -1525,8 +1525,46 @@ repeats the runs, a change of documents or tools does not.
 
 - The loader fills an ordinary table with one index through `Table::insert` and takes its own
   checkpoints, because nothing else does.
-- Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1, as a
-  change of their own.
+- Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1 (P1-A24).
+
+### P1-A24. No links or mounts below the data directory
+
+The last part of P1-A18. It ends the trust in links of Phase 0 and takes `openat2` out of P1-A12.
+
+**Why.** If `wal/` is a link or a mount, the log can be on a file system whose locks other
+machines do not see, or a copy of the data directory can share its log with the original. The
+check of the file system at the start looks only at the data directory itself.
+
+**Decision.** The kernel refuses them while it resolves a path: every file and directory is
+opened by `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS` and
+`RESOLVE_NO_XDEV`. `mkdirat`, `unlinkat`, `renameat` and `statx` have no such flags. They get the
+directory of the file, opened that way for this one operation, and a name without `/`.
+`openat` is no longer among the ring's operations.
+
+| Alternative | Why not |
+| --- | --- |
+| Check `wal/` and `pages/` once at the start | A later change goes unnoticed, and the next path is resolved through it |
+| Keep both directories open | Saves one request on operations that happen once per segment or checkpoint, and needs a rule for when they are opened and created |
+| `lstat` before each operation | Another process can change the path in between |
+
+**Consequences.**
+
+- `wal/` cannot be on a device of its own. Who wants another device puts the whole data
+  directory on it. A setting for the log's place could come later; it would need its own check
+  of the file system, its own lock and a rule for copies. No phase plans one yet.
+- The error is `SysError::Foreign`, and the errors of storage and the log pass on its hint.
+  Creating a database beside a prepared link or mount says the same, not that a manifest is lost.
+- The data directory itself may still be reached through a link. Hard links are not noticed.
+- Below a subdirectory, `create_dir` and `remove` take two requests and `rename` four. If the
+  future is dropped before the last one is submitted, nothing changes.
+- `columnitectl check` refuses links by itself, also on macOS, but does not look for mounts:
+  it judges the files, not whether the server would accept their place. On Btrfs a subvolume
+  inside the data directory is no mount. The server accepts it, but this is not tested.
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details`
+read the change. No blocker. Adopted: the error of its own with a hint that helps, the prepared
+link at creation, `EXDEV` read as a mount only when a path is opened, the payload in the Miri
+test. Rejected: directories that stay open, and a second place for the log now.
 
 ## Order of work
 

@@ -13,7 +13,7 @@ how to try to break the code, and which gaps are already known.
 | `crates/sys/src/buf.rs` | `AlignedBuf`: aligned `alloc_zeroed` and `dealloc`, `Deref`/`DerefMut` over raw parts, `Send`/`Sync` impls |
 | `crates/sys/src/uring/ring.rs` | Pushes SQEs whose pointers refer to memory owned by a slot; cancels; drains on drop |
 | `crates/sys/src/uring/mod.rs` | `Runtime::submit` and `run` forward the contract; `getrandom` for the seed |
-| `crates/sys/src/uring/disk.rs` | Builds file SQEs (`openat`, `read`, `write`, `statx`, …); `ftruncate` fallback |
+| `crates/sys/src/uring/disk.rs` | Builds file SQEs (`openat2`, `read`, `write`, `statx`, …); `ftruncate` fallback |
 | `crates/sys/src/uring/net.rs` | Builds socket SQEs; `socket`, `setsockopt` |
 | `crates/sys/src/uring/fd.rs` | `close` on drop and on explicit close |
 

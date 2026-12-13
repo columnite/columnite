@@ -2,10 +2,13 @@
 
 //! [`Disk`] on `io_uring` with `O_DIRECT` files.
 //!
-//! Paths are resolved relative to the data directory descriptor (`*at`
-//! calls), after [`check_path`] has rejected absolute paths and `..`. The
-//! data directory is trusted: a symbolic link an administrator placed
-//! inside it is followed.
+//! Paths are resolved relative to the data directory descriptor, after
+//! [`check_path`] has rejected absolute paths and `..`. Symbolic links and
+//! mounts below the data directory are refused (P1-A24): the kernel checks
+//! this while it resolves a path (`openat2` with [`RESOLVE`]). `mkdirat`,
+//! `unlinkat`, `renameat` and `statx` cannot be told to, so they get the
+//! directory of the file, opened that way, and a name without `/`. The last
+//! three do not follow a link with that name, and `mkdirat` fails.
 //!
 //! Everything goes through the ring except three calls recorded in D6:
 //! closing (`close(2)` once the last in-flight operation has released the
@@ -28,6 +31,13 @@ use crate::error::{Result, SysError};
 use crate::path::{check_aligned, check_dir, check_len, check_path, check_range};
 
 const _: () = assert!(MAX_IO.is_multiple_of(ALIGN));
+
+/// How paths are resolved: never through a link, to another mount or out of
+/// the data directory.
+const RESOLVE: u64 = libc::RESOLVE_BENEATH
+    | libc::RESOLVE_NO_SYMLINKS
+    | libc::RESOLVE_NO_MAGICLINKS
+    | libc::RESOLVE_NO_XDEV;
 
 /// The data directory's files, accessed through the ring.
 #[derive(Clone)]
@@ -102,18 +112,49 @@ impl UringDisk {
         unsafe { self.rt.run(entry, owned, fds, on_abandon, false) }.await
     }
 
-    /// Opens `path` relative to the data directory.
+    /// Opens `path` relative to the data directory, see [`RESOLVE`].
     async fn open_at(&self, path: &str, flags: i32, mode: u32) -> Result<Fd> {
         let p = cpath(path)?;
-        let entry = opcode::OpenAt::new(self.root(), p.as_ptr().cast())
-            .flags(flags | libc::O_CLOEXEC)
-            .mode(mode)
-            .build();
-        // SAFETY: the entry points into the owned path; the slot holds the
-        // root descriptor. A late result is closed if the future is gone.
-        let (res, _) =
-            unsafe { self.run(entry, Owned::Path(p), self.root_ref(), Abandon::CloseResult) }.await;
-        Ok(Fd::new(res?.cast_signed()))
+        let how = vec![
+            types::OpenHow::new()
+                .flags(u64::from((flags | libc::O_CLOEXEC).cast_unsigned()))
+                .mode(mode.into())
+                .resolve(RESOLVE),
+        ];
+        let entry = opcode::OpenAt2::new(self.root(), p.as_ptr().cast(), how.as_ptr()).build();
+        // SAFETY: the entry points into the path and the `OpenHow`, both
+        // `Vec`s owned by the slot, which also holds the root descriptor.
+        // Moving a `Vec` keeps its heap address and does not retag it. A
+        // late result is closed if the future is gone.
+        let (res, _) = unsafe {
+            self.run(
+                entry,
+                Owned::Open(how, p),
+                self.root_ref(),
+                Abandon::CloseResult,
+            )
+        }
+        .await;
+        match res {
+            Ok(fd) => Ok(Fd::new(fd.cast_signed())),
+            // Only here: `renameat` returns `EXDEV` for other reasons too.
+            Err(SysError::Os(libc::ELOOP | libc::EXDEV)) => Err(SysError::Foreign),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Opens the directory that `path` is in, only to name files in it.
+    ///
+    /// # Returns
+    /// The directory and the name in it, which has no `/`.
+    async fn directory_of<'p>(&self, path: &'p str) -> Result<(Rc<Fd>, &'p str)> {
+        check_path(path)?;
+        let Some((directory, name)) = path.rsplit_once('/') else {
+            return Ok((Rc::clone(&self.rt.root), path));
+        };
+        let flags = libc::O_PATH | libc::O_DIRECTORY;
+        let fd = self.open_at(directory, flags, 0).await?;
+        Ok((Rc::new(fd), name))
     }
 
     async fn open_file(&self, path: &str, flags: i32, mode: u32) -> Result<FileId> {
@@ -122,8 +163,8 @@ impl UringDisk {
         Ok(self.register(fd))
     }
 
-    /// Runs `statx` on `path` (relative to the root) or, for `""`, on the
-    /// descriptor `fd`.
+    /// Runs `statx` on the name `path` in the directory `fd` or, for `""`,
+    /// on `fd` itself.
     async fn statx(&self, fd: &Rc<Fd>, path: &str, flags: i32) -> Result<libc::statx> {
         let p = cpath(path)?;
         // SAFETY: `statx` is plain integers; all-zero is a valid value.
@@ -199,10 +240,19 @@ impl UringDisk {
         res.map(drop)
     }
 
-    async fn path_op(&self, entry: squeue::Entry, owned: Owned) -> Result<()> {
-        // SAFETY: callers build `entry` from the root descriptor and the
-        // paths in `owned`; the slot holds both.
-        let (res, _) = unsafe { self.run(entry, owned, self.root_ref(), Abandon::Free) }.await;
+    /// Runs an operation on names.
+    ///
+    /// # Safety
+    /// `entry` must point to nothing but the paths in `owned`, and use no
+    /// descriptors but those in `fds`: the slot holds both.
+    async unsafe fn path_op(
+        &self,
+        entry: squeue::Entry,
+        owned: Owned,
+        fds: [Option<Rc<Fd>>; 2],
+    ) -> Result<()> {
+        // SAFETY: the caller's contract.
+        let (res, _) = unsafe { self.run(entry, owned, fds, Abandon::Free) }.await;
         res.map(drop)
     }
 }
@@ -213,12 +263,13 @@ fn is_dir(stat: &libc::statx) -> bool {
 
 impl Disk for UringDisk {
     async fn create_dir(&self, path: &str) -> Result<()> {
-        check_path(path)?;
-        let p = cpath(path)?;
-        let entry = opcode::MkDirAt::new(self.root(), p.as_ptr().cast())
+        let (directory, name) = self.directory_of(path).await?;
+        let p = cpath(name)?;
+        let entry = opcode::MkDirAt::new(types::Fd(directory.raw()), p.as_ptr().cast())
             .mode(0o755)
             .build();
-        self.path_op(entry, Owned::Path(p)).await
+        // SAFETY: the entry uses `p` and `directory`, which are handed over.
+        unsafe { self.path_op(entry, Owned::Path(p), [Some(directory), None]) }.await
     }
 
     async fn create(&self, path: &str) -> Result<FileId> {
@@ -317,30 +368,33 @@ impl Disk for UringDisk {
     }
 
     async fn remove(&self, path: &str) -> Result<()> {
-        check_path(path)?;
-        let p = cpath(path)?;
-        let entry = opcode::UnlinkAt::new(self.root(), p.as_ptr().cast()).build();
-        self.path_op(entry, Owned::Path(p)).await
+        let (directory, name) = self.directory_of(path).await?;
+        let p = cpath(name)?;
+        let entry = opcode::UnlinkAt::new(types::Fd(directory.raw()), p.as_ptr().cast()).build();
+        // SAFETY: the entry uses `p` and `directory`, which are handed over.
+        unsafe { self.path_op(entry, Owned::Path(p), [Some(directory), None]) }.await
     }
 
     /// Renames a file. Like the simulator, refuses to rename directories
     /// (the crash model covers files only).
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
-        check_path(from)?;
         check_path(to)?;
-        let root = Rc::clone(&self.rt.root);
-        if is_dir(&self.statx(&root, from, libc::AT_SYMLINK_NOFOLLOW).await?) {
+        let (old, from) = self.directory_of(from).await?;
+        if is_dir(&self.statx(&old, from, libc::AT_SYMLINK_NOFOLLOW).await?) {
             return Err(SysError::InvalidInput("cannot rename a directory"));
         }
+        let (new, to) = self.directory_of(to).await?;
         let (a, b) = (cpath(from)?, cpath(to)?);
         let entry = opcode::RenameAt::new(
-            self.root(),
+            types::Fd(old.raw()),
             a.as_ptr().cast(),
-            self.root(),
+            types::Fd(new.raw()),
             b.as_ptr().cast(),
         )
         .build();
-        self.path_op(entry, Owned::Paths(a, b)).await
+        // SAFETY: the entry uses both names and both directories, which are
+        // handed over.
+        unsafe { self.path_op(entry, Owned::Paths(a, b), [Some(old), Some(new)]) }.await
     }
 
     /// Lists a directory, sorted. The directory is opened through the

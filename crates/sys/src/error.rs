@@ -45,6 +45,9 @@ pub enum SysError {
     /// The kernel does not provide a required facility (for example `io_uring`
     /// is disabled by sysctl or blocked by seccomp).
     Unsupported(&'static str),
+    /// A path below the data directory leads through a symbolic link or into
+    /// another mount (P1-A24).
+    Foreign,
 }
 
 impl fmt::Display for SysError {
@@ -64,6 +67,9 @@ impl fmt::Display for SysError {
             Self::Os(code) => write!(f, "operating system error {code}"),
             Self::Deadlock => f.write_str("deadlock: no runnable task and nothing in flight"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Self::Foreign => {
+                f.write_str("a symbolic link or another mount below the data directory")
+            }
         }
     }
 }
@@ -86,6 +92,9 @@ impl SqlError for SysError {
             Self::NoSpace => Some("free disk space or move the data directory"),
             Self::Unsupported(_) => Some(
                 "Columnite needs io_uring: check the kernel.io_uring_disabled sysctl and the container seccomp profile",
+            ),
+            Self::Foreign => Some(
+                "make wal/ and pages/ real directories on the mount of the data directory; to use another device, put the whole data directory on it",
             ),
             _ => None,
         }
@@ -116,6 +125,7 @@ mod tests {
             SysError::Os(5),
             SysError::Deadlock,
             SysError::Unsupported("io_uring"),
+            SysError::Foreign,
         ];
         for e in &all {
             assert!(!e.to_string().is_empty());
@@ -128,6 +138,12 @@ mod tests {
         assert_eq!(SysError::Io.sqlstate(), SqlState::IO_ERROR);
         assert!(SysError::NoSpace.hint().is_some());
         assert!(SysError::Unsupported("x").hint().is_some());
+        assert!(
+            SysError::Foreign
+                .hint()
+                .unwrap()
+                .contains("real directories")
+        );
         assert!(SysError::Io.hint().is_none());
         assert_eq!(SysError::Os(5).to_string(), "operating system error 5");
     }

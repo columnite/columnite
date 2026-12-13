@@ -106,6 +106,10 @@ impl SqlError for WalError {
 
     fn hint(&self) -> Option<&str> {
         match self {
+            Self::Stopped {
+                cause: cause @ SysError::Foreign,
+                ..
+            } => cause.hint(),
             Self::Stopped { .. } => {
                 Some("check the device and the system log, then restart the database")
             }
@@ -166,5 +170,11 @@ mod tests {
             let has_source = matches!(e, WalError::Stopped { .. } | WalError::InvalidRecord(_));
             assert_eq!(std::error::Error::source(&e).is_some(), has_source);
         }
+        let foreign = WalError::Stopped {
+            operation: "open",
+            file: "wal/1.wal".into(),
+            cause: SysError::Foreign,
+        };
+        assert_eq!(foreign.hint(), SysError::Foreign.hint());
     }
 }

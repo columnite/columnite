@@ -246,6 +246,10 @@ impl SqlError for ManifestError {
                 cause: SysError::NoSpace,
                 ..
             } => Some("free space on the device that holds the data directory, then try again"),
+            Self::Io {
+                cause: cause @ SysError::Foreign,
+                ..
+            } => cause.hint(),
             // Only for a failing device: `EACCES`, say, tells nothing about
             // the copy. This one may be the only good one.
             Self::Io {
