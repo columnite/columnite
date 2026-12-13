@@ -295,6 +295,14 @@ impl<E: Env> Wal<E> {
         self.with(|state| state.buffer.position())
     }
 
+    /// Normal end of the last group appended, or of the log when it was
+    /// opened. Unlike [`Wal::insert_position`], the padding of a batch does
+    /// not move it, so it tells whether anything was appended after a
+    /// checkpoint record (review 6A).
+    pub fn last_group_end(&self) -> Lsn {
+        self.with(|state| state.buffer.placed())
+    }
+
     /// Appends a checkpoint record and waits until it is durable.
     ///
     /// # Arguments

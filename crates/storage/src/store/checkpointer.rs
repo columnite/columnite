@@ -16,11 +16,10 @@ use columnite_sys::time::Instant;
 use columnite_sys::{Env, SysError};
 use columnite_wal::error::WalError;
 use columnite_wal::scan::Anchor;
-use columnite_wal::segment::block_end;
 use columnite_wal::writer::Wal;
 
 use super::StoreError;
-use crate::manifests::Manifests;
+use crate::manifests::{ManifestError, Manifests};
 
 /// When checkpoints are taken without being asked for (P1-D6, P1-A15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,8 +85,9 @@ struct Turn {
     finished: bool,
     task: Option<Waker>,
     waiters: Vec<Waker>,
-    /// End of the block of the last checkpoint record, or the end of the
-    /// opening: the log has grown if its insert position is past it.
+    /// End of the last checkpoint record, or of the log after the opening:
+    /// the log has grown if a group ends past it. The padding of a batch
+    /// does not count, and a group in the same block does (review 6A).
     last_end: Lsn,
     /// Redo LSN of the last checkpoint.
     last_redo: Lsn,
@@ -129,7 +129,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
             finished: false,
             task: None,
             waiters: Vec::new(),
-            last_end: wal.insert_position(),
+            last_end: wal.last_group_end(),
             last_redo: redo,
             last_at: env.now(),
             automatic: 0,
@@ -204,7 +204,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
         if let Some(e) = ended {
             return Err(e);
         }
-        let grown = self.wal.insert_position() > last_end;
+        let grown = self.wal.last_group_end() > last_end;
         if !self.config.enabled || !grown || self.wal.check().is_err() {
             return Ok(());
         }
@@ -222,7 +222,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
         *self.manifests.borrow_mut() = Some(manifests);
         let anchor = result?;
         let mut t = self.turn.borrow_mut();
-        t.last_end = block_end(anchor.end);
+        t.last_end = anchor.end;
         t.last_redo = anchor.redo;
         t.last_at = self.env.now();
         Ok(())
@@ -238,8 +238,17 @@ impl<E: Env + Clone + 'static> Shared<E> {
             crc: end.crc,
         };
         if let Err(e) = manifests.update(anchor).await {
-            // Nobody knows which copy the next opening finds.
-            self.wal.stop("update", "MANIFEST", SysError::Io);
+            // Nobody knows which copy the next opening finds. The log says
+            // what failed, with its hint (review 6A).
+            let (operation, file, cause) = match &e {
+                ManifestError::Io {
+                    operation,
+                    file,
+                    cause,
+                } => (*operation, *file, cause.clone()),
+                _ => ("update", "MANIFEST", SysError::Io),
+            };
+            self.wal.stop(operation, file, cause);
             return Err(e.into());
         }
         self.wal.remove_below(manifests.keep()).await?;
@@ -247,7 +256,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
     }
 
     /// Whether a checkpoint is to be taken now, and why.
-    fn cause(&self, t: &Turn, position: Lsn, still_since: Instant) -> Option<Cause> {
+    fn cause(&self, t: &Turn, still_since: Instant) -> Option<Cause> {
         if t.requested > t.done {
             return Some(Cause::Asked);
         }
@@ -260,6 +269,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
         }
         // On a full disk the reserve pays only for checkpoints that free
         // space (P1-A17).
+        let position = self.wal.last_group_end();
         if self.wal.is_full() || position <= t.last_end {
             return None;
         }
@@ -272,9 +282,9 @@ impl<E: Env + Clone + 'static> Shared<E> {
     }
 
     /// When the timer of the task is to go off, if at all.
-    fn deadline(&self, t: &Turn, position: Lsn, still_since: Instant) -> Option<Instant> {
+    fn deadline(&self, t: &Turn, still_since: Instant) -> Option<Instant> {
         let c = self.config;
-        if !c.enabled || position <= t.last_end {
+        if !c.enabled || self.wal.last_group_end() <= t.last_end {
             return None;
         }
         if self.wal.is_full() {
@@ -287,14 +297,19 @@ impl<E: Env + Clone + 'static> Shared<E> {
 
     /// The position at which the log is to wake the task.
     ///
-    /// It must lie beyond `position` whenever [`Shared::cause`] finds
-    /// nothing, or the task would never wait.
-    fn watch_at(&self, t: &Turn, position: Lsn) -> Lsn {
-        if self.wal.is_full() {
+    /// It must lie beyond the insert position whenever [`Shared::cause`]
+    /// finds nothing, or the task would never wait. Whether the log has
+    /// grown comes first: a full disk that clears later wakes nobody, but a
+    /// group appended then does, and [`Shared::deadline`] retries from then
+    /// on (review 6A).
+    fn watch_at(&self, t: &Turn) -> Lsn {
+        if self.wal.last_group_end() <= t.last_end {
+            // The next group moves the insert position; a batch's padding
+            // may too, and then the task looks once more and waits again.
+            Lsn::new(self.wal.insert_position().get().saturating_add(1))
+        } else if self.wal.is_full() {
             // Only a lack of space counts then, which wakes it anyway.
             Lsn::new(u64::MAX)
-        } else if position <= t.last_end {
-            Lsn::new(t.last_end.get().saturating_add(1))
         } else if self.config.wal_bytes > 0 {
             Lsn::new(t.last_redo.get().saturating_add(self.config.wal_bytes))
         } else {
@@ -381,12 +396,13 @@ fn closing(e: &StoreError) -> bool {
 /// The task: takes checkpoints when they are asked for or due, until
 /// `close` or an error that stops the database.
 pub(super) async fn run<E: Env + Clone + 'static>(shared: Rc<Shared<E>>) {
-    let mut seen = (shared.wal.insert_position(), shared.env.now());
+    // When the last group was appended, for `idle`.
+    let mut seen = (shared.wal.last_group_end(), shared.env.now());
     // Space-freeing checkpoints in a row: the second may be needed, since
     // log is kept down to the older manifest copy's redo LSN.
     let mut for_space = 0;
     loop {
-        let position = shared.wal.insert_position();
+        let position = shared.wal.last_group_end();
         if position != seen.0 {
             seen = (position, shared.env.now());
         }
@@ -396,10 +412,10 @@ pub(super) async fn run<E: Env + Clone + 'static>(shared: Rc<Shared<E>>) {
                 break;
             }
             (
-                shared.cause(&t, position, seen.1),
+                shared.cause(&t, seen.1),
                 t.requested,
-                shared.config.enabled.then(|| shared.watch_at(&t, position)),
-                shared.deadline(&t, position, seen.1),
+                shared.config.enabled.then(|| shared.watch_at(&t)),
+                shared.deadline(&t, seen.1),
             )
         };
         let Some(cause) = cause else {
