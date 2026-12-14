@@ -1266,3 +1266,50 @@ fn hints_name_the_limits() {
         "{hint}"
     );
 }
+
+#[test]
+fn an_update_in_place_on_values_that_share_bytes_is_refused() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let cluster_id = db.store().log().cluster_id;
+        let s = Schema {
+            version: 1,
+            columns: vec![column(DataType::Text, false)],
+            indexes: vec![],
+        };
+        let table = db.create_table(s.clone()).await.unwrap();
+        insert(&table, &[Datum::Text("hello".into())])
+            .await
+            .unwrap();
+        let second = insert(&table, &[Datum::Text("world".into())])
+            .await
+            .unwrap();
+        drop(table);
+        db.close().await.unwrap();
+
+        // The second value at (16310, 5) now refers to the first's bytes at
+        // (16315, 5); the sizes still add up, so only the overlap is wrong.
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |_, b| b[4] == 5,
+            |bytes| {
+                let old = [0xB6, 0x3F, 5, 0];
+                let at = bytes.windows(4).position(|w| w == old).unwrap();
+                bytes[at..at + 4].copy_from_slice(&[0xBB, 0x3F, 5, 0]);
+            },
+        )
+        .await;
+
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let table = db.table(TableId::new(1), &s).await.unwrap();
+        let same = [(0, Datum::Text("HELLO".into()))];
+        let res = update(&table, FIRST_ROW, &same).await;
+        assert!(matches!(res, Err(TableError::Damaged(_))), "{res:?}");
+        // The other row keeps its bytes.
+        let other = get(&table, second).await;
+        assert_eq!(other, Some(vec![Datum::Text("hello".into())]));
+        drop(table);
+        db.close().await.unwrap();
+    });
+}

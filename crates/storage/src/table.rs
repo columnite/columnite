@@ -12,7 +12,7 @@
 //! such an operation has read changes before it writes, and a commit still
 //! serves many operations. Readers need no turn.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -32,6 +32,7 @@ use columnite_types::key::{KeyColumn, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
 use columnite_wal::writer::Wal;
 
+use crate::check::Bits;
 use crate::store::StoreError;
 use crate::system::{MAX_INDEXES, Roots};
 use crate::turn::Turns;
@@ -343,6 +344,9 @@ struct Inner<E: Env> {
     indexes: Vec<Tree<E>>,
     turns: Turns,
     last: Cell<Option<Last>>,
+    /// Pages of rows whose whole format was checked since the table was
+    /// opened (review 10B).
+    checked: RefCell<Bits>,
 }
 
 /// An open table. Clones are the same table.
@@ -392,6 +396,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             schema,
             turns: Turns::default(),
             last: Cell::new(None),
+            checked: RefCell::default(),
         }))
     }
 
@@ -442,6 +447,28 @@ impl<E: Env + Clone + 'static> Table<E> {
         self.read_any(pin, |hot, page| {
             self.has_schema(&hot).then(|| f(hot, page)).flatten()
         })
+    }
+
+    /// Checks the whole format of a page before its first update in this
+    /// process (review 10B).
+    ///
+    /// An update writes a value that is not longer than the old one in its
+    /// place. On a damaged page whose values share bytes that would change
+    /// another row, which nothing could find after the next compaction. A
+    /// page that passed stays whole: what this process writes keeps it so,
+    /// and what it reads back from disk is what it wrote.
+    ///
+    /// # Returns
+    /// `None` if the page is damaged.
+    ///
+    /// # Complexity
+    /// O(n log n) for n values, once per page; O(1) after that.
+    fn whole(&self, hot: &HotPage<'_>, page: PageId) -> Option<()> {
+        if !self.0.checked.borrow().contains(page.get()) {
+            hot.problem().is_none().then_some(())?;
+            self.0.checked.borrow_mut().insert(page.get());
+        }
+        Some(())
     }
 
     /// Whether a page has the columns of the table's schema, and its version.
@@ -698,7 +725,8 @@ impl<E: Env + Clone + 'static> Table<E> {
             }
             keys.push((before, after));
         }
-        let (need, gap, room) = self.read(&pin, |hot, _| {
+        let (need, gap, room) = self.read(&pin, |hot, page| {
+            self.whole(&hot, page)?;
             Some((hot.update_space(slot, values)?, hot.gap(), hot.room()))
         })?;
         let mut records = Vec::new();
