@@ -17,7 +17,7 @@ use columnite_sys::io::write_all;
 use columnite_sys::{Disk, Env, FileId, SysError};
 
 use crate::buffer::{BLOCK, Batch, Group, LogBuffer, PIECE};
-use crate::credit::{batch_capacity, check_limit};
+use crate::credit::{batch_capacity, check_limit, most_outstanding};
 use crate::error::WalError;
 use crate::files::{
     clean, create_segment, creation_memory, failed, open_segment, path, read_segment,
@@ -273,7 +273,12 @@ impl<E: Env> Opening<E> {
             crc,
         };
         let fixed = log.geometry.segment_size() + PIECE;
-        let memory = self.config.budget.try_reserve(fixed);
+        // The records of a group are held until its end, and no group is
+        // larger than the credit grants: reserved now, so that the pool,
+        // which grows during redo, cannot take it (broad review B2).
+        let held =
+            usize::try_from(most_outstanding(self.config.buffer_limit)).unwrap_or(usize::MAX);
+        let memory = self.config.budget.try_reserve(fixed + held);
         Ok(Replay {
             scanner: Some(LogScanner::new(log, anchor).map_err(WalError::Corrupt)?),
             failed: None,
@@ -386,9 +391,11 @@ async fn open<E: Env>(
     if let Entry::Vacant(missing) = segments.entry(current) {
         missing.insert(Some(create_segment(disk, log, current).await?));
     }
-    // The log keeps the I/O buffer and its two record buffers (review 3B).
+    // The log keeps the I/O buffer and its two record buffers (review 3B),
+    // and the most its credit can grant (broad review B2).
     let capacity = batch_capacity(geometry, config.buffer_limit);
-    let needed = io_memory(geometry) + 2 * capacity;
+    let granted = usize::try_from(most_outstanding(config.buffer_limit)).unwrap_or(usize::MAX);
+    let needed = io_memory(geometry) + 2 * capacity + granted;
     let more = memory.size().max(needed);
     memory.try_resize(more).map_err(WalError::OutOfMemory)?;
     let buffer = write_open_record(env, log, end, &kept, segments, &mut io, capacity).await?;
@@ -538,7 +545,9 @@ impl<E: Env> Replay<'_, E> {
         let verdict = scanner.read(number, segment, &mut |_| {});
         verdict.map_err(WalError::Corrupt)?;
         let copies = scanner.held() + scanner.pending();
-        let resized = self.memory.try_resize(self.fixed + copies);
+        let resized = self
+            .memory
+            .try_resize((self.fixed + copies).max(self.memory.size()));
         resized.map_err(WalError::OutOfMemory)?;
         scanner.carry(segment);
         Ok(Some(start))
@@ -1279,7 +1288,11 @@ mod tests {
             // plus at most one copy of the 250 KB group (`265 KB` headroom).
             // The two record buffers are reserved from the opening on.
             let buffers = 2 * batch_capacity(SMALL, opening.config.buffer_limit);
-            let allow = io_memory(SMALL) + buffers + (SMALL.segment_size() + PIECE) + 265_000;
+            // The opening and the replay each reserve what the credit can
+            // grant (broad review B2).
+            let granted = usize::try_from(most_outstanding(opening.config.buffer_limit)).unwrap();
+            let allow =
+                io_memory(SMALL) + buffers + 2 * granted + (SMALL.segment_size() + PIECE) + 265_000;
             opening.config.budget.set_limit(Limit::Bytes(allow));
 
             let mut replay = opening.replay().unwrap();
@@ -1379,7 +1392,10 @@ mod tests {
     }
 
     /// The second read fails for lack of memory, and its caller goes on once
-    /// there is some. It fails again; a new one reports every group.
+    /// there is some. It fails again; a new one reports every group. It
+    /// reserves the groups that its log can write when it starts (broad
+    /// review B2): only a group larger, from a log that had a larger buffer,
+    /// needs more.
     #[test]
     fn s4_replay_goes_on_after_out_of_memory() {
         run(&new_env(60), |e| async move {
@@ -1392,7 +1408,13 @@ mod tests {
             let opening = opening.unwrap();
             let mut replay = opening.replay().unwrap();
             budget.set_limit(Limit::Bytes(budget.used()));
-            let refused = replay.next().await.err();
+            let refused = loop {
+                match replay.next().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("nothing refused"),
+                    Err(e) => break Some(e),
+                }
+            };
             assert!(matches!(refused, Some(WalError::OutOfMemory(_))));
             budget.set_limit(Limit::Bytes(1 << 30));
             for _ in 0..3 {
@@ -1400,6 +1422,43 @@ mod tests {
             }
             drop(replay);
             assert_eq!(second_read(&opening).await.0, groups);
+            opening.close().await;
+        });
+    }
+
+    /// The replay reserves, when it starts, the groups that its log can
+    /// write: a budget that the pool fills afterwards stops none of them
+    /// (broad review B2).
+    #[test]
+    fn the_replay_reserves_its_groups_when_it_starts() {
+        run(&new_env(61), |e| async move {
+            let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+            let groups: Vec<Vec<Vec<u8>>> = (0..40_u8).map(|i| vec![vec![i; 30_000]]).collect();
+            for g in &groups {
+                write(&e, &mut opening, std::slice::from_ref(g))
+                    .await
+                    .unwrap();
+            }
+            assert!(opening.segments.keys().max().copied().unwrap() >= 3);
+            opening.close().await;
+            let cfg = config(1 << 30);
+            let budget = cfg.budget.clone();
+            let keep = new_log().redo;
+            let opening = Opening::start(e, cfg, new_log(), keep, &mut |_| {}).await;
+            let opening = opening.unwrap();
+            let before = budget.used();
+            let mut replay = opening.replay().unwrap();
+            let held = usize::try_from(most_outstanding(64 << 10)).unwrap();
+            assert_eq!(budget.used(), before + SMALL.segment_size() + PIECE + held);
+            budget.set_limit(Limit::Bytes(budget.used()));
+            let mut records = 0;
+            while let Some(found) = replay.next().await.unwrap() {
+                // Not the opening's own record.
+                records += found.records().filter(|r| r.body().len() == 30_000).count();
+            }
+            assert_eq!(records, groups.len());
+            drop(replay);
+            assert_eq!(budget.used(), before);
             opening.close().await;
         });
     }
@@ -1981,7 +2040,8 @@ mod tests {
                     .await
                     .unwrap();
                 let buffers = 2 * batch_capacity(SMALL, 64 << 10);
-                assert_eq!(budget.used(), io_memory(SMALL) + buffers);
+                let granted = usize::try_from(most_outstanding(64 << 10)).unwrap();
+                assert_eq!(budget.used(), io_memory(SMALL) + buffers + granted);
                 opening.close().await;
                 assert_eq!(budget.used(), 0);
             });

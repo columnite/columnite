@@ -229,6 +229,8 @@ struct State<E: Env> {
     growth: Growth,
     /// Reads under way.
     reads: usize,
+    /// Pages read from the file so far: misses of the pool.
+    misses: u64,
     /// The pages redo has written, and their slots: in debug builds only,
     /// to check the image rule of the log exactly (P1-A19, review 6A).
     #[cfg(debug_assertions)]
@@ -346,6 +348,24 @@ impl<E: Env> State<E> {
             });
         }
         Ok(true)
+    }
+
+    /// After [`Pool::close`], once no permit and so no pin is left, gives
+    /// the pages' memory back to the budget (broad review B2). The frames
+    /// stay, empty, so that nothing indexes past them.
+    fn release_all(&mut self) {
+        if !self.closing || self.permitted > 0 || self.reads > 0 || self.writing > 0 {
+            return;
+        }
+        for frame in &mut self.frames {
+            frame.buf = None;
+            frame.contents = Contents::Free;
+            frame.dirty = None;
+        }
+        self.table.clear();
+        self.dirty.clear();
+        self.evictable = 0;
+        self.memory.clear();
     }
 
     /// Finds a frame for another page.
@@ -838,7 +858,20 @@ impl<E: Env> Pool<E> {
             })
         })
         .await;
-        self.with(|state| state.error.clone().map_or(Ok(()), Err))
+        self.with(|state| {
+            state.release_all();
+            state.error.clone().map_or(Ok(()), Err)
+        })
+    }
+
+    /// How many pages the pool has read from the file since it started:
+    /// its misses, for measurements (broad review B2).
+    ///
+    /// # Complexity
+    /// O(1).
+    #[must_use]
+    pub fn misses(&self) -> u64 {
+        self.with(|state| state.misses)
     }
 
     /// The page file, if I/O may still be started.
@@ -1098,6 +1131,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 turns: Queue::default(),
                 growth: Growth::default(),
                 reads: 0,
+                misses: 0,
                 #[cfg(debug_assertions)]
                 redone: HashMap::default(),
                 window: None,
@@ -1537,6 +1571,7 @@ impl<E: Env> Drop for Permitted<E> {
         self.pool.with(|state| {
             state.permitted -= self.pins;
             state.wake.extend(state.permits.first());
+            state.release_all();
         });
     }
 }
@@ -1577,6 +1612,10 @@ impl<E: Env> Permit<E> {
     /// [`Permit::try_pin`] for any page, also those of the mapping.
     pub(crate) fn pin_cached(&self, id: PageId) -> Option<Pin<E>> {
         let frame = self.0.pool.with(|state| {
+            // None after close, whose frames may go (broad review B2).
+            if state.closing {
+                return None;
+            }
             let at = *state.table.get(&id)?;
             (state.frames[at].contents == Contents::Ready).then(|| {
                 state.pin(at);
@@ -1670,7 +1709,10 @@ impl<E: Env + Clone + 'static> Permit<E> {
         let (frame, new) = self.occupy(id, slot, Contents::Loading).await?;
         let pin = Pin { frame, share };
         if new {
-            pool.with(|state| state.reads += 1);
+            pool.with(|state| {
+                state.reads += 1;
+                state.misses += 1;
+            });
             drop(pool.0.env.spawn(pool.clone().read(frame)));
         }
         poll_fn(|cx| {

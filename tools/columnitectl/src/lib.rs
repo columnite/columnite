@@ -450,8 +450,14 @@ where
         }
         Ok(Command::Check { path }) => run_check(&path, out, err),
         Ok(Command::CheckConfig { path, overrides }) => {
-            match read(&path, None)
+            // A configuration is small: one byte more tells a larger file
+            // without reading it all (broad review B2).
+            match read(&path, Some((0, CONFIG_LIMIT + 1)))
                 .map_err(|e| format!("cannot read {path}: {e}"))
+                .and_then(|b| match b.len() {
+                    0..=CONFIG_LIMIT => Ok(b),
+                    _ => Err(format!("{path} is larger than 64 KiB")),
+                })
                 .and_then(|b| String::from_utf8(b).map_err(|_| format!("{path} is not UTF-8")))
                 .and_then(|text| check_config(&text, &overrides))
             {
@@ -573,6 +579,9 @@ fn run_check(path: &str, out: &mut dyn std::io::Write, err: &mut dyn std::io::Wr
 }
 
 /// Reads a whole file or a range of it (see [`run_with`]).
+/// The largest configuration file that `check-config` reads.
+const CONFIG_LIMIT: usize = 64 << 10;
+
 #[expect(
     clippy::disallowed_methods,
     reason = "a tool, not the engine (rule M2 scope)"
@@ -688,6 +697,24 @@ mod tests {
 
         let (_, err, _) = exec(&["check-config", "k.toml", "--set", "nope=1"], Some(""));
         assert!(err.starts_with("error: --set nope=1:"), "{err}");
+
+        // Larger than a configuration can be (broad review B2).
+        let large = "#".repeat(CONFIG_LIMIT + 1);
+        let (_, err, code) = exec(&["check-config", "k.toml"], Some(&large));
+        assert_eq!(err, "error: k.toml is larger than 64 KiB\n");
+        assert_eq!(code, ExitCode::from(1));
+    }
+
+    /// Reading a file asks for no more than it was given (broad review B2).
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "tests of a tool use real files")]
+    fn a_range_reads_at_most_its_length() {
+        let dir = std::env::temp_dir().join(format!("columnitectl-range-{}", std::process::id()));
+        std::fs::write(&dir, vec![7_u8; 100]).unwrap();
+        let path = dir.to_str().unwrap();
+        assert_eq!(read_file(path, Some((10, 20))).unwrap(), vec![7_u8; 20]);
+        assert_eq!(read_file(path, Some((90, 20))).unwrap(), vec![7_u8; 10]);
+        std::fs::remove_file(&dir).unwrap();
     }
 }
 

@@ -2085,7 +2085,9 @@ fn review_high_mapped_page_id_must_respect_memory_budget() {
 
         craft_high_hot_page(&e, cluster_id, lsn, high_id).await;
 
-        let budget = MemoryBudget::root("strict_8mib", Limit::Bytes(8 << 20));
+        // 16 MiB since broad review B2: opening reserves what the log's
+        // credit and the replay of a group can take.
+        let budget = MemoryBudget::root("strict_16mib", Limit::Bytes(16 << 20));
         let bounded_cfg = Config {
             budget: budget.clone(),
             ..config()
@@ -2106,7 +2108,7 @@ fn review_high_mapped_page_id_must_respect_memory_budget() {
         let budgeted_mib = budget.used() / (1 << 20);
         assert!(
             rss_growth_mib <= 32,
-            "unbudgeted allocation: RSS grew by {rss_growth_mib} MiB under an 8 MiB MemoryBudget \
+            "unbudgeted allocation: RSS grew by {rss_growth_mib} MiB under a 16 MiB MemoryBudget \
              (budget.used() = {budgeted_mib} MiB) from two Table handles on a 176 KiB page file"
         );
         drop(handles);
@@ -2776,4 +2778,34 @@ fn the_system_root_type_belongs_to_its_page() {
     let rows = page_of(SYSTEM_ROOT.get(), PageType::HotRow);
     let problem = crate::database::check(Page::from_bytes(&rows).unwrap());
     assert_eq!(problem, Some("only the system root has its type"));
+}
+
+/// What the log can need is reserved when it opens: a budget that the pool
+/// has filled afterwards refuses no write and no checkpoint (broad review
+/// B2).
+#[test]
+fn a_full_budget_refuses_no_write_and_no_checkpoint() {
+    run(|e| async move {
+        let budget = MemoryBudget::root("full", Limit::Unlimited);
+        let c = Config {
+            budget: budget.clone(),
+            max_frames: 512,
+            ..config()
+        };
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        // The log grows its groups only to what it reserved at the opening.
+        budget.set_limit(Limit::Bytes(budget.used()));
+        for n in 0..200 {
+            insert(&table, &row(n, &"f".repeat(1500), None))
+                .await
+                .unwrap();
+        }
+        db.checkpoint().await.unwrap();
+        assert_eq!(rows(&table).await.len(), 200);
+        drop(table);
+        db.close().await.unwrap();
+        assert_eq!(budget.used(), 0);
+    });
 }

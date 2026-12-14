@@ -411,7 +411,9 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
   1 GiB pool; verified by `columnitectl check`, a full scan against the expected count and
   checksum, and one million random lookups; on the ADR 0018 large VM.
 - **Empty engine memory** against the 50 MB target with the rig's process-memory metric. The
-  WAL buffer and the pool grow lazily.
+  WAL buffer and the pool grow lazily. The target is resident memory, not the budget: since broad
+  review B2 the log reserves its buffers and what its credit can grant when it opens, which
+  counts against `memory.limit` but touches no page.
 
 ## P1-D14. Fields reserved for later phases
 
@@ -1668,6 +1670,36 @@ it was read, since a caller may have given up waiting for the table that filled 
 the first rule: an update's refusal must conflict in a durable state of the row it read; without the wait, 12 of
 2,000 seeds fail. Not in the simulation yet: several tables at once, 16 indexes and `close` while writers wait,
 which a unit test covers; and a disk that refuses to overwrite allocated blocks when full (copy on write).
+
+**Broad review B2.** Memory within its budget, and measurements that measure. The review approved with findings;
+decided after a review by `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details`.
+
+- *The log cannot be starved.* The log and the pool share one budget. The pool grows until the budget refuses and
+  then evicts; the log could not wait, so after a scan every write and checkpoint failed with `53200`. The log now
+  reserves, when it opens, its buffers plus the most its credit can grant (the log buffer limit and one checkpoint
+  record) and never asks again; the replay of the opening reserves a segment, its read buffer and the largest group
+  the log can write when it starts, before redo lets the pool grow. Only a group larger, from a log that had a larger
+  buffer, makes the replay ask for more. Cost: the log buffer limit is counted at rest (accounting, not resident
+  memory), and opening needs about the segment size more than running: with 64 MiB segments and a 16 MiB buffer about
+  130 MiB, within the smallest `memory.limit` (256 MiB). A log buffer near its largest (1 GiB) does not fit that
+  limit; Phase 2 ties it to the limit. Lending the reserved credit to the pool as clean frames is a Phase 3 item.
+- *Close gives memory back.* Once no permit and so no pin is left, after `close`, the pool drops its pages and its
+  reservations; the frames stay empty, so that nothing indexes past them, and no page can be pinned any more.
+- *Measurements.* `commit` makes at least one commit per client and fails on none; `empty` fails where the process
+  memory cannot be read (the rig measures cgroup memory beside it); keys cannot overflow. `verify` runs its lookups
+  on a cold pool, after reopening, confirms each read and reports the pool's misses (a new counter of pages read
+  from the file); the bench passes a bounded budget.
+- *Documented, not changed.* Criterion benches for B+tree search and insert: the gate measures through
+  `columnite-bench` (Closing Phase 1), Criterion stays for pure functions; Phase 2. `sealed_for` after a checksum
+  failure in `verify` costs one CRC per slot below the next slot (offline, on damage only); CRC32C is linear, so the
+  slot can be solved for directly, a Phase 3 item. The system root's check of shared roots is O(r²), r ≤ about
+  2,000. The look-ahead of the opening decodes at every 8-byte position whose claim is above the end; a crafted
+  segment costs time, at most a CRC of 32 KiB per position. `Kept` copies at most the undurable bytes. Groups are
+  sized for the worst case when they begin (review 3B: appending never reallocates); the CPU costs per operation in
+  the report's table are Phase 3 work. `verify` keeps 4 bytes per page ID the space page claims; `check-config`
+  reads at most 64 KiB; the overlay of `check` does not count zero blocks. Timers that are dropped stay in the
+  simulator's list and in the `uring` heap until their deadline; a `Database` dropped without `close` keeps its
+  tasks: `close` is part of the contract.
 
 **Broad review A2.** Records outside their pages' domain, `columnitectl check` more lenient than the server,
 and an oracle that excused the target of a misdirected write. Decided after a review by `egm-design`,
