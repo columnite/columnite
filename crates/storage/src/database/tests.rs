@@ -1549,3 +1549,72 @@ fn worst_case_move_concurrent_unique_and_crash_after_add_page() {
     })
     .unwrap();
 }
+
+/// A table refused for want of room waits until the tables that fill the
+/// page are durable, also one whose creator gave up waiting (broad review
+/// A1).
+#[test]
+fn a_refused_table_waits_for_the_tables_that_fill_the_page() {
+    let env = SimEnv::new(9, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let c = Config {
+            checkpoints: crate::store::Checkpoints::OFF,
+            ..config()
+        };
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let wide = Schema {
+            indexes: vec![index(&[(0, false)], true); 16],
+            ..schema()
+        };
+        for _ in 0..58 {
+            db.create_table(wide.clone()).await.unwrap();
+        }
+        // The last table that fits, given up in its wait for the log.
+        let wal = db.store().wal().clone();
+        let start = wal.insert_position();
+        {
+            let mut creating = std::pin::pin!(db.create_table(wide.clone()));
+            while wal.insert_position() == start {
+                std::future::poll_fn(|cx| {
+                    assert!(creating.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                if wal.insert_position() == start {
+                    e.sleep(std::time::Duration::from_nanos(1)).await;
+                }
+            }
+        }
+        let last = wal.insert_position();
+        assert!(wal.durable() < last);
+        let refused = db.create_table(wide).await.err();
+        assert_eq!(refused, Some(TableError::TooManyTables));
+        assert!(wal.durable() >= last, "{:?} < {last:?}", wal.durable());
+        db.close().await.unwrap();
+    })
+    .unwrap();
+}
+
+/// A refused update waits for the row it read, not only for the entry it
+/// conflicts with (broad review A1).
+#[test]
+fn a_refused_update_waits_for_the_row_it_read() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        insert(&table, &row(1, "a", None)).await.unwrap();
+        let second = insert(&table, &row(2, "b", None)).await.unwrap();
+        // Not confirmed, and the leaf of index 0 stays as it was.
+        let changed = table.update(second, &[(1, Datum::Text("c".into()))]).await;
+        let lsn = changed.unwrap().lsn();
+        let wal = db.store().wal().clone();
+        assert!(wal.durable() < lsn);
+        let refused = table.update(second, &[(0, Datum::Int4(1))]).await;
+        assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+        assert!(wal.durable() >= lsn, "{:?} < {lsn:?}", wal.durable());
+        drop(table);
+        db.close().await.unwrap();
+    });
+}

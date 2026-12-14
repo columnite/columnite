@@ -1661,6 +1661,14 @@ page types and would need resets on eviction and redo, codebase). Not adopted: a
 heap when it finds an overlap (codebase: the table sized the update for writing in place). Checking pages when they are loaded,
 in the pool, stays the Phase 2 item of 8A; it would replace this mark.
 
+**Broad review A1.** A refusal (`23505`) rests on everything it read: an update refused for a unique key waits
+until the log is durable up to both the entry it conflicts with and the row it read, which may come from a group
+that is not durable yet. A table refused for want of room in the system root waits until the page is durable as
+it was read, since a caller may have given up waiting for the table that filled it. The scenario `table` checks
+the first rule: an update's refusal must conflict in a durable state of the row it read; without the wait, 12 of
+2,000 seeds fail. Not in the simulation yet: several tables at once, 16 indexes and `close` while writers wait,
+which a unit test covers; and a disk that refuses to overwrite allocated blocks when full (copy on write).
+
 ### P1-A23. `columnitectl check`, reviewed before implementation
 
 Three EGM reviewers (design, inventive catalyst, zoom-out) read the draft.

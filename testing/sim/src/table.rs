@@ -444,17 +444,12 @@ impl World {
         &self,
         id: Option<RowId>,
         row: &Row,
-        refused: Option<(usize, Lsn)>,
+        refused: Option<usize>,
         before: usize,
         conflicted: &[bool],
     ) -> Result<(), Trouble> {
         let now = self.now.borrow();
-        if let Some((index, durable)) = refused {
-            if !self.durably_conflicts(index, id, row, before, durable) {
-                return wrong(format!(
-                    "a key of index {index} was refused before it was durable"
-                ));
-            }
+        if let Some(index) = refused {
             let since = self.since.borrow();
             let written = since[before..].iter().flat_map(|c| &c.rows);
             let written = written.filter_map(|(id, row)| Some((id, row.as_ref()?)));
@@ -475,34 +470,48 @@ impl World {
         }
     }
 
-    /// Whether a refusal rests on a row that was durable when it was made.
+    /// Checks that a refusal rests on a state that was durable when it was
+    /// made.
     ///
     /// The refusal saw a row with the key, written by some change `i` and
     /// still there when the operation began, after change `before`; and it
-    /// waited until change `i` was durable. So if `durable` covers the first
-    /// `d` changes, then `i <= d`, and the row is in the state after `j`
-    /// changes for some `j` between `before.min(d)` and `d`.
+    /// waited until change `i` was durable. An update also waited for the
+    /// last change `t` of the row it read (broad review A1). So if `durable`
+    /// covers the first `d` changes, then `i, t <= d`, and in the state
+    /// after `j` changes, for some `j` between `before.min(d)` and `d`, the
+    /// row that was refused conflicts.
     ///
     /// # Arguments
+    /// * `id` - the row that was updated, if it was an update.
+    /// * `candidate` - the row that was refused, in a state; `None` if it
+    ///   could not have been refused there.
     /// * `durable` - the durable end of the log after the refusal.
-    fn durably_conflicts(
+    fn check_durable_refusal(
         &self,
         index: usize,
         id: Option<RowId>,
-        row: &Row,
+        candidate: impl Fn(&Rows) -> Option<Row>,
         before: usize,
         durable: Lsn,
-    ) -> bool {
+    ) -> Result<(), Trouble> {
         let since = self.since.borrow();
         let d = since.iter().take_while(|c| c.end <= durable).count();
         let mut rows = self.base.borrow().clone();
+        let conflicts = |rows: &Rows| {
+            candidate(rows).is_some_and(|row| self.conflicts(index, id, &row, rows.iter()))
+        };
         for (j, done) in since[..d].iter().enumerate() {
-            if j >= before.min(d) && self.conflicts(index, id, row, rows.iter()) {
-                return true;
+            if j >= before.min(d) && conflicts(&rows) {
+                return Ok(());
             }
             change(&mut rows, done);
         }
-        self.conflicts(index, id, row, rows.iter())
+        if conflicts(&rows) {
+            return Ok(());
+        }
+        wrong(format!(
+            "a key of index {index} was refused before it was durable"
+        ))
     }
 
     /// One operation: most change the table.
@@ -530,8 +539,9 @@ impl World {
                         self.changed(table, &answer, vec![(id, Some(row))]).await
                     }
                     Err(TableError::Unique { index }) => {
-                        let refused = Some((index, wal.durable()));
-                        self.check_unique(None, &row, refused, before, &conflicted)
+                        let same = |_: &Rows| Some(row.clone());
+                        self.check_durable_refusal(index, None, same, before, wal.durable())?;
+                        self.check_unique(None, &row, Some(index), before, &conflicted)
                     }
                     Err(e) => Err(e.into()),
                 }
@@ -628,13 +638,19 @@ impl World {
                 (answer, _) => wrong(format!("update of {id}: {answer:?}")),
             },
             Err(TableError::Unique { index }) => {
+                // The row as it was read, if that changes the key.
+                let candidate = |rows: &Rows| {
+                    let old = rows.get(&id)?;
+                    let new = updated(old);
+                    (self.key(index, old).0 != self.key(index, &new).0).then_some(new)
+                };
+                self.check_durable_refusal(index, Some(id), candidate, before, wal.durable())?;
                 // If the row was changed as well, nobody knows any more
-                // what it was compared with.
+                // what it was compared with now.
                 match (was, found == old, found) {
                     (Some(was), true, Some(found)) => {
                         let new = updated(&found);
-                        let refused = Some((index, wal.durable()));
-                        self.check_unique(Some(id), &new, refused, before, &was)
+                        self.check_unique(Some(id), &new, Some(index), before, &was)
                     }
                     _ => Ok(()),
                 }
