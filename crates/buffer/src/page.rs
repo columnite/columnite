@@ -63,6 +63,8 @@ pub const fn slot_offset(slot: Slot) -> u64 {
 pub enum PageType {
     /// A node of the logical-to-physical mapping tree.
     Mapping = 1,
+    /// The space page: which IDs and slots are unused.
+    Space = 2,
     /// An inner B+tree node.
     BtreeInner = 3,
     /// A B+tree leaf.
@@ -81,6 +83,7 @@ impl PageType {
     pub const fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
             1 => Self::Mapping,
+            2 => Self::Space,
             3 => Self::BtreeInner,
             4 => Self::BtreeLeaf,
             5 => Self::HotRow,
@@ -93,6 +96,7 @@ impl PageType {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Mapping => "mapping",
+            Self::Space => "space",
             Self::BtreeInner => "btree-inner",
             Self::BtreeLeaf => "btree-leaf",
             Self::HotRow => "hot-row",
@@ -716,7 +720,7 @@ mod tests {
             Err(PageError::NeverWritten)
         );
         // Type 0, reserved types and an unknown format, each correctly sealed.
-        for t in [0u8, 2, 6, 8, 255] {
+        for t in [0u8, 6, 8, 255] {
             let mut p = sealed(&sample());
             p[4] = t;
             codec().seal(SLOT, &mut p);
@@ -1167,14 +1171,14 @@ mod tests {
         assert_eq!(tv_hdr.page_type, PageType::BtreeLeaf);
         assert_eq!(tv_hdr.owner, Owner::SYSTEM);
 
-        // 2. Every possible type byte 0..=255: only 1, 3, 4, 5, 7 accepted;
-        //    0, reserved 2 and 6, and 8..=255 refused with BadType.
+        // 2. Every possible type byte 0..=255: only 1 to 5 and 7 accepted;
+        //    0, reserved 6, and 8..=255 refused with BadType.
         for t in 0u8..=255 {
             let mut p = sealed(&sample());
             p[4] = t;
             codec().seal(SLOT, &mut p);
             let res = codec().verify(SLOT, &p, sample().page_id);
-            if matches!(t, 1 | 3 | 4 | 5 | 7) {
+            if matches!(t, 1..=5 | 7) {
                 assert!(res.is_ok(), "valid type {t} rejected: {res:?}");
             } else {
                 assert_eq!(res, Err(PageError::BadType(t)), "type {t}");
@@ -1272,7 +1276,7 @@ mod tests {
         // 1. Multi-fault rejection precedence on pages (`page.md`
         //    Verification 1..6): every fault at once, then repaired in order.
         let mut multi = vec![0u8; PAGE_SIZE];
-        multi[4] = 2;
+        multi[4] = 6;
         multi[6..8].copy_from_slice(&9u16.to_le_bytes());
         multi[16..24].copy_from_slice(&999u64.to_le_bytes());
         multi[24..28].copy_from_slice(&INDEX_BIT.to_le_bytes());
@@ -1284,7 +1288,7 @@ mod tests {
         ));
         let steps: [(PageError, Edit); 5] = [
             (PageError::ReservedBytes, |p| p[PAGE_SIZE - 1] = 0),
-            (PageError::BadType(2), |p| p[4] = PageType::HotRow as u8),
+            (PageError::BadType(6), |p| p[4] = PageType::HotRow as u8),
             (PageError::BadOwner(INDEX_BIT), |p| p[27] = 0),
             (
                 PageError::UnknownFormat {
@@ -1442,13 +1446,14 @@ mod tests {
 
     /// The accepted page types belong to the file format: a new type must
     /// raise `FILE_FORMAT` (`docs/format/page.md`, Page header), and both
-    /// change here together.
+    /// change here together. Type 2 came without that, before any release had
+    /// written a file.
     #[test]
     fn page_types_are_tied_to_the_file_format() {
         let types: Vec<u8> = (0..=255)
             .filter(|&t| PageType::from_u8(t).is_some())
             .collect();
-        assert_eq!((FILE_FORMAT, types), (1, vec![1, 3, 4, 5, 7]));
+        assert_eq!((FILE_FORMAT, types), (1, vec![1, 2, 3, 4, 5, 7]));
     }
 
     /// Proof, not a sample, for every pair of valid slots: the checksum is
@@ -1747,7 +1752,7 @@ mod tests {
         if page[16_320..16_384].iter().any(|&b| b != 0) {
             return Err(("ReservedBytes", SqlState::DATA_CORRUPTED));
         }
-        if !matches!(page[4], 1 | 3 | 4 | 5 | 7) {
+        if !matches!(page[4], 1..=5 | 7) {
             return Err(("BadType", SqlState::DATA_CORRUPTED));
         }
         if u32::from_le_bytes([page[24], page[25], page[26], page[27]]) == 0x8000_0000 {
@@ -1956,7 +1961,7 @@ mod tests {
                         for id in [77u64, 78] {
                             let want = if reserve.is_some() {
                                 Some(("reserved bytes at", "XX001"))
-                            } else if !matches!(t, 1 | 3 | 4 | 5 | 7) {
+                            } else if !matches!(t, 1..=5 | 7) {
                                 Some(("invalid page type", "XX001"))
                             } else if owner == 0x8000_0000 {
                                 Some(("invalid owner", "XX001"))

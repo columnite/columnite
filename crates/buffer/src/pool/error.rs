@@ -46,6 +46,12 @@ pub enum PoolError {
     /// An operation needs this many pages at once, more than the pool may
     /// hold.
     TooManyPins(usize),
+    /// There is no page with this ID: what points to it is wrong.
+    Unmapped(PageId),
+    /// This page of the mapping contradicts itself or others.
+    Mapping(PageId),
+    /// The disk is full, or the page file has reached its largest size.
+    Full,
     /// Somebody else is creating this page: start the operation again.
     InUse(PageId),
     /// The record at this position cannot be applied.
@@ -77,6 +83,9 @@ impl fmt::Display for PoolError {
             Self::TooManyPins(n) => {
                 write!(f, "an operation needs {n} pages at once, more than fit")
             }
+            Self::Unmapped(id) => write!(f, "page {} does not exist", id.get()),
+            Self::Mapping(id) => write!(f, "mapping page {:#x} is damaged", id.get()),
+            Self::Full => f.write_str("no space for new pages in pages/main.db"),
             Self::InUse(id) => write!(f, "page {} is being created", id.get()),
             Self::Redo(lsn) => write!(f, "the WAL record at {} cannot be applied", lsn.get()),
             Self::Log(e) => e.fmt(f),
@@ -101,7 +110,10 @@ impl SqlError for PoolError {
     fn sqlstate(&self) -> SqlState {
         match self {
             Self::Page { error, .. } => error.sqlstate(),
-            Self::AheadOfLog { .. } | Self::Redo(_) => SqlState::DATA_CORRUPTED,
+            Self::AheadOfLog { .. } | Self::Redo(_) | Self::Unmapped(_) | Self::Mapping(_) => {
+                SqlState::DATA_CORRUPTED
+            }
+            Self::Full => SqlState::DISK_FULL,
             Self::Io { .. } => SqlState::IO_ERROR,
             Self::OutOfMemory(_) | Self::TooManyPins(_) => SqlState::OUT_OF_MEMORY,
             Self::InUse(_) => SqlState::INTERNAL_ERROR,
@@ -113,12 +125,13 @@ impl SqlError for PoolError {
     fn hint(&self) -> Option<&str> {
         match self {
             Self::Page { error, .. } => Some(error.hint()),
-            Self::AheadOfLog { .. } | Self::Redo(_) => {
+            Self::AheadOfLog { .. } | Self::Redo(_) | Self::Unmapped(_) | Self::Mapping(_) => {
                 Some("restore from a backup; do not delete WAL or manifest files")
             }
             Self::Io { .. } => {
                 Some("check the device and the system log, then restart the database")
             }
+            Self::Full => Some("free space on the device"),
             Self::OutOfMemory(_) | Self::TooManyPins(_) => Some("raise memory_limit"),
             Self::Log(e) => e.hint(),
             Self::InUse(_) | Self::Closed => None,
