@@ -717,11 +717,13 @@ impl<E: Env + Clone + 'static> Table<E> {
             let before = t.schema.key(index, &old)?;
             let after = t.schema.key(index, &new)?;
             // The keys count, not the values: 0.0 and -0.0 have the same.
+            // The refusal rests on the row as it was read too, which may come
+            // from a group that is not durable yet (broad review A1).
             if before != after
-                && let Some(lsn) = self.conflict(&permit, index, &new, &after).await?
+                && let Some(conflict) = self.conflict(&permit, index, &new, &after).await?
             {
                 drop((pin, permit, turn));
-                return self.refuse(index, lsn).await;
+                return self.refuse(index, lsn.max(conflict)).await;
             }
             keys.push((before, after));
         }

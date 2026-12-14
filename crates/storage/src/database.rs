@@ -144,9 +144,9 @@ impl<E: Env + Clone + 'static> Database<E> {
         let trees = 1 + schema.indexes.len();
         let permit = pool.permit(1 + trees + ALLOCATION_PINS).await?;
         let pin = permit.page(SYSTEM_ROOT).await?;
-        let (system, fits) = pin.read(|page| {
+        let (system, fits, seen) = pin.read(|page| {
             let fits = system::has_room(page, trees - 1);
-            (System::read(page), fits)
+            (System::read(page), fits, page.page_lsn())
         })?;
         let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
         let table = TableId::new(system.next_table);
@@ -155,6 +155,11 @@ impl<E: Env + Clone + 'static> Database<E> {
         let owners = std::iter::once(Owner::table(table)).chain(ids.clone().map(Owner::index));
         let owners: Option<Vec<Owner>> = owners.collect();
         let Some(owners) = owners.filter(|_| fits) else {
+            // The tables that fill the page may not be durable yet, if a
+            // caller gave up waiting for its own (broad review A1).
+            drop((pin, permit));
+            let durable = self.store.wal().wait_durable(seen).await;
+            durable.map_err(PoolError::Log)?;
             return Err(TableError::TooManyTables);
         };
         let new = permit.allocate(trees).await?;
