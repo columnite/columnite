@@ -312,15 +312,23 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
         }
         Err(e) if checksum.is_ok() || codec.is_err() => {
             let _ = writeln!(out, "header: {e}");
-            if let (PageError::UnknownFormat { .. }, Some(page)) = (e, Page::from_bytes(bytes)) {
+            if let (PageError::UnknownFormat { page_type, format }, Some(page)) =
+                (e, Page::from_bytes(bytes))
+            {
                 // The header is the same in all formats of a type.
+                let owner = match columnite_buffer::page::Owner::from_raw(page.owner()) {
+                    Some(owner) => format!("{:?}", owner.kind()),
+                    None => format!("{:#x}", page.owner()),
+                };
                 let _ = write!(
                     out,
-                    "flags: {:#04x}\npage_lsn: {}\npage_id: {}\nowner: {:#x}\ncount: {}\nfree: {}\n",
+                    "type: {} ({})\nflags: {:#04x}\nformat: {format}\npage_lsn: {}\npage_id: {}\n\
+                     owner: {owner}\ncount: {}\nfree: {}\n",
+                    page_type.name(),
+                    *page_type as u8,
                     page.flags(),
                     page.page_lsn(),
                     page.page_id(),
-                    page.owner(),
                     page.count(),
                     page.free()
                 );
@@ -338,6 +346,10 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
     let status = match (checksum, reserved.and(header.map(|_| ()))) {
         (Ok(()), Ok(())) => "ok".to_owned(),
         (Err(e), _) => e,
+        // Format 0 was never issued: damage, not a newer release (review 11B).
+        (Ok(()), Err(e)) if matches!(e, PageError::UnknownFormat { .. }) && !e.is_unsupported() => {
+            format!("damaged: {e}")
+        }
         (Ok(()), Err(e)) => e.to_string(),
     };
     let _ = writeln!(out, "status: {status}");
@@ -1394,6 +1406,25 @@ mod dump_tests {
                 out.ends_with("status: reserved bytes at the end of the page are not zero\n"),
                 "{out}"
             );
+        }
+    }
+
+    /// Page format 0 is damage; a newer one is not. Both show the header,
+    /// with the owner by kind (review 11B).
+    #[test]
+    fn page_format_zero_is_damage_and_a_newer_one_shows_the_header() {
+        for (format, status) in [
+            (0, "status: damaged: unknown btree-leaf page format 0\n"),
+            (2, "status: unknown btree-leaf page format 2\n"),
+        ] {
+            let mut f = file();
+            f[PAGE_SIZE + 6] = format;
+            force_seal(&mut f[PAGE_SIZE..]);
+            let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
+            assert!(out.ends_with(status), "{out}");
+            let shown = format!("type: btree-leaf (4)\nflags: 0x00\nformat: {format}\n");
+            assert!(out.contains(&shown), "{out}");
+            assert!(out.contains("owner: Table(TableId("), "{out}");
         }
     }
 
