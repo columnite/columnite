@@ -355,3 +355,334 @@ fn texts_hints_and_sources() {
     }
     assert!(Problem::Missing.to_string().contains("not exist"));
 }
+
+#[test]
+fn a_used_first_segment_is_not_replaced() {
+    let first = "wal/0000000000000001.wal";
+    let env = almost(1);
+    run(&env, |e| async move {
+        let mut block = vec![0; 4096];
+        block[0] = 0x20;
+        put(&e, first, (SEGMENT_HEADER + 4096) as u64, &block).await;
+    });
+    assert!(
+        try_create(&env).is_err(),
+        "create overwrote a used segment 1 whose records lay after offset 8192"
+    );
+}
+
+#[test]
+fn a_first_segment_is_replaced_only_if_it_can_hold_nothing() {
+    let first = "wal/0000000000000001.wal";
+    let other_g = Geometry::new(256 << 10).unwrap();
+    let other_log = LogId {
+        cluster_id: [9; 16],
+        timeline: TIMELINE,
+        geometry: other_g,
+    };
+    let mut other_seg = SegmentHeader::new(other_log, 1).unwrap().encode();
+    other_seg.resize(other_g.segment_size(), 0);
+    let mut newer_seg = SegmentHeader::new(
+        LogId {
+            geometry: G,
+            ..other_log
+        },
+        1,
+    )
+    .unwrap()
+    .encode();
+    newer_seg[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let crc = columnite_base::crc32c::crc32c(&newer_seg[..56]);
+    newer_seg[56..60].copy_from_slice(&crc.to_le_bytes());
+    newer_seg.resize(G.segment_size(), 0);
+
+    // Files that can hold no record are replaced: nothing is lost. A header
+    // of a newer format, or another segment's, is not ours to replace.
+    let mut misjudged = Vec::new();
+    let mut numbered = SegmentHeader::new(
+        LogId {
+            geometry: G,
+            ..other_log
+        },
+        2,
+    )
+    .unwrap()
+    .encode();
+    numbered.resize(G.segment_size(), 0);
+    for (label, raw, replaced) in [
+        ("empty", vec![], true),
+        ("all-zero", vec![0; G.segment_size()], true),
+        ("other-geometry", other_seg, true),
+        ("short-4k", newer_seg[..SEGMENT_HEADER].to_vec(), false),
+        ("format-2", newer_seg, false),
+        ("segment-2", numbered, false),
+    ] {
+        let env = fresh(7);
+        run(&env, |e| async move {
+            e.disk().create_dir(segment::DIRECTORY).await.unwrap();
+            put(&e, MARK, 0, &[]).await;
+            let f = e.disk().create(first).await.unwrap();
+            if !raw.is_empty() {
+                let buf = AlignedBuf::from_slice(&raw);
+                e.disk().write_at(f, 0, buf).await.0.unwrap();
+            }
+            e.disk().fsync(f).await.unwrap();
+            e.disk().close(f).await.unwrap();
+        });
+        if try_create(&env).is_ok() != replaced {
+            misjudged.push(label);
+        }
+    }
+    assert!(misjudged.is_empty(), "misjudged: {misjudged:?}");
+}
+
+#[test]
+fn a_used_page_file_is_not_replaced() {
+    let env = almost(2);
+    run(&env, |e| async move {
+        e.disk().remove("wal/0000000000000001.wal").await.unwrap();
+        // Grow `pages/main.db` beyond the 3-slot initial file with user data.
+        let user_page = vec![0xCD; 16 * 1024];
+        put(&e, PAGE_FILE, 3 * 16 * 1024, &user_page).await;
+    });
+    assert!(
+        try_create(&env).is_err(),
+        "create deleted and overwrote a used pages/main.db"
+    );
+}
+
+#[test]
+fn a_mark_that_is_a_directory_changes_nothing() {
+    let env = fresh(3);
+    run(&env, |e| async move {
+        e.disk().create_dir(MARK).await.unwrap();
+    });
+    assert!(try_create(&env).is_err());
+    let left = run(&env, |e| async move { e.disk().list("").await.unwrap() });
+    assert_eq!(
+        left,
+        vec![MARK.to_owned()],
+        "create wrote directories and data files before checking MANIFEST.new: {left:?}"
+    );
+}
+
+#[derive(Clone)]
+struct ForeignMark(SimEnv);
+
+impl Rng for ForeignMark {
+    fn next_u64(&self) -> u64 {
+        self.0.next_u64()
+    }
+}
+
+impl Env for ForeignMark {
+    type Disk = Self;
+    type Net = <SimEnv as Env>::Net;
+    fn disk(&self) -> &Self {
+        self
+    }
+    fn net(&self) -> &Self::Net {
+        self.0.net()
+    }
+    fn now(&self) -> columnite_sys::time::Instant {
+        self.0.now()
+    }
+    fn sleep(&self, d: std::time::Duration) -> impl Future<Output = ()> + 'static {
+        self.0.sleep(d)
+    }
+    fn spawn<F>(&self, f: F) -> columnite_sys::JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        self.0.spawn(f)
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)]
+impl Disk for ForeignMark {
+    async fn create_dir(&self, p: &str) -> columnite_sys::Result<()> {
+        self.0.disk().create_dir(p).await
+    }
+    async fn create(&self, p: &str) -> columnite_sys::Result<columnite_sys::FileId> {
+        self.0.disk().create(p).await
+    }
+    async fn open(&self, p: &str) -> columnite_sys::Result<columnite_sys::FileId> {
+        if p == MARK {
+            return Err(SysError::Foreign);
+        }
+        self.0.disk().open(p).await
+    }
+    async fn close(&self, f: columnite_sys::FileId) -> columnite_sys::Result<()> {
+        self.0.disk().close(f).await
+    }
+    async fn read_at(
+        &self,
+        f: columnite_sys::FileId,
+        off: u64,
+        buf: AlignedBuf,
+    ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+        self.0.disk().read_at(f, off, buf).await
+    }
+    async fn write_at(
+        &self,
+        f: columnite_sys::FileId,
+        off: u64,
+        buf: AlignedBuf,
+    ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+        self.0.disk().write_at(f, off, buf).await
+    }
+    async fn fsync(&self, f: columnite_sys::FileId) -> columnite_sys::Result<()> {
+        self.0.disk().fsync(f).await
+    }
+    async fn set_len(&self, f: columnite_sys::FileId, len: u64) -> columnite_sys::Result<()> {
+        self.0.disk().set_len(f, len).await
+    }
+    async fn allocate(
+        &self,
+        f: columnite_sys::FileId,
+        off: u64,
+        len: u64,
+    ) -> columnite_sys::Result<()> {
+        self.0.disk().allocate(f, off, len).await
+    }
+    async fn len(&self, f: columnite_sys::FileId) -> columnite_sys::Result<u64> {
+        self.0.disk().len(f).await
+    }
+    async fn remove(&self, p: &str) -> columnite_sys::Result<()> {
+        self.0.disk().remove(p).await
+    }
+    async fn rename(&self, from: &str, to: &str) -> columnite_sys::Result<()> {
+        self.0.disk().rename(from, to).await
+    }
+    async fn list(&self, dir: &str) -> columnite_sys::Result<Vec<String>> {
+        self.0.disk().list(dir).await
+    }
+    async fn sync_dir(&self, dir: &str) -> columnite_sys::Result<()> {
+        self.0.disk().sync_dir(dir).await
+    }
+}
+
+#[test]
+fn an_unfinished_creation_keeps_what_it_did_not_write() {
+    let mut bugs = Vec::new();
+
+    // 1. `wal/0000000000000001.tmp` is a directory beside `MANIFEST.new` (with no
+    // `pages/` directory yet). `create` must refuse it as `NotEmpty` (`55000`)
+    // BEFORE creating `pages/` on disk.
+    {
+        let env = fresh(10);
+        run(&env, |e| async move {
+            put(&e, MARK, 0, &[]).await;
+            e.disk().create_dir(segment::DIRECTORY).await.unwrap();
+            e.disk()
+                .create_dir("wal/0000000000000001.tmp")
+                .await
+                .unwrap();
+        });
+        let before = run(&env, |e| async move { e.disk().list("").await.unwrap() });
+        let res = try_create(&env);
+        let after = run(&env, |e| async move { e.disk().list("").await.unwrap() });
+        if after != before {
+            bugs.push(format!(
+                "create wrote to the data directory before refusing directory wal/0000000000000001.tmp: before={before:?}, after={after:?}"
+            ));
+        }
+        if res != Err(CreateError::NotEmpty("wal/0000000000000001.tmp".into())) {
+            bugs.push(format!(
+                "directory wal/0000000000000001.tmp returned {res:?} instead of NotEmpty"
+            ));
+        }
+    }
+
+    // 1b. `wal/0000000000000001.tmp` holds a Format 2 WAL segment header (left by an
+    // interrupted creation of a newer Columnite release). `create` must not silently
+    // delete it and overwrite the directory with a Format 1 database.
+    {
+        let mut newer_tmp = SegmentHeader::new(
+            LogId {
+                cluster_id: [0x22; 16],
+                timeline: TIMELINE,
+                geometry: G,
+            },
+            1,
+        )
+        .unwrap()
+        .encode();
+        newer_tmp[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let crc = columnite_base::crc32c::crc32c(&newer_tmp[..56]);
+        newer_tmp[56..60].copy_from_slice(&crc.to_le_bytes());
+        newer_tmp.resize(G.segment_size(), 0);
+
+        let env = fresh(13);
+        run(&env, |e| async move {
+            put(&e, MARK, 0, &[]).await;
+            e.disk().create_dir(segment::DIRECTORY).await.unwrap();
+            put(&e, "wal/0000000000000001.tmp", 0, &newer_tmp).await;
+        });
+        if try_create(&env).is_ok() {
+            bugs.push(
+                "create deleted Format 2 wal/0000000000000001.tmp and overwrote directory".into(),
+            );
+        }
+    }
+
+    // 2. `pages/main.db` (`<= 3 * PAGE_SIZE`) holds an intact Format 1 header with
+    // an unsupported 8192-byte page size (`PageError::PageSize(8192)`, `0A000`) or
+    // a foreign non-Columnite file (`SQLite format 3\0`). `create` must not
+    // delete and overwrite it when `MANIFEST.new` is present.
+    {
+        let mut unsupported_hdr = FileHeader {
+            cluster_id: [0x55; 16],
+        }
+        .encode();
+        unsupported_hdr[12..16].copy_from_slice(&8192u32.to_le_bytes());
+        let crc = columnite_base::crc32c::crc32c(&unsupported_hdr[..32]);
+        unsupported_hdr[32..36].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            FileHeader::decode(&unsupported_hdr),
+            Err(PageError::PageSize(8192))
+        );
+
+        let mut foreign_sqlite = vec![0u8; PAGE_SIZE];
+        foreign_sqlite[..16].copy_from_slice(b"SQLite format 3\0");
+
+        for (label, payload) in [
+            ("unsupported-8k-page-size", unsupported_hdr),
+            ("foreign-sqlite-main-db", foreign_sqlite),
+        ] {
+            let env = fresh(11);
+            run(&env, |e| async move {
+                put(&e, MARK, 0, &[]).await;
+                e.disk().create_dir(PAGES).await.unwrap();
+                put(&e, PAGE_FILE, 0, &payload).await;
+            });
+            if try_create(&env).is_ok() {
+                bugs.push(format!(
+                    "create deleted and overwrote pages/main.db ({label})"
+                ));
+            }
+        }
+    }
+
+    // 3. `MANIFEST.new` is a symbolic link or mount (`open(MARK)` returns
+    // `SysError::Foreign`). `create` must pass on `SysError::Foreign` and its hint
+    // rather than swallowing it into `CreateError::NotEmpty` ("choose an empty directory").
+    {
+        let env = fresh(12);
+        let err = run(&env, |e| async move {
+            put(&e, MARK, 0, &[]).await;
+            let foreign = ForeignMark(e);
+            let budget = MemoryBudget::root("test", Limit::Bytes(64 << 20));
+            create(foreign, G, &budget).await.unwrap_err()
+        });
+        if err.hint() != SysError::Foreign.hint() {
+            bugs.push(format!(
+                "SysError::Foreign on MANIFEST.new lost its hint: got err={err:?}, hint={:?}",
+                err.hint()
+            ));
+        }
+    }
+
+    assert!(bugs.is_empty(), "{bugs:#?}");
+}

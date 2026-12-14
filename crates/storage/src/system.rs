@@ -9,6 +9,7 @@
 use columnite_base::id::{IndexId, PageId, TableId};
 use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::Change;
+use columnite_buffer::mapping;
 use columnite_buffer::page::{BODY, Owner, PageType};
 
 /// The page.
@@ -25,6 +26,8 @@ pub(crate) const ADD: u8 = 2;
 
 const NEXT_TABLE: usize = 32;
 const NEXT_INDEX: usize = 36;
+/// Zero up to [`TABLES`].
+const RESERVED: usize = 40;
 const TABLES: usize = 64;
 
 /// Where the trees of a table are.
@@ -56,6 +59,15 @@ impl Roots {
         out
     }
 
+    /// The roots of the table's trees.
+    fn roots(&self) -> impl Iterator<Item = PageId> {
+        Self::roots_of(self.rows, &self.indexes)
+    }
+
+    fn roots_of(rows: PageId, indexes: &[(IndexId, PageId)]) -> impl Iterator<Item = PageId> {
+        std::iter::once(rows).chain(indexes.iter().map(|&(_, root)| root))
+    }
+
     fn decode(bytes: &[u8]) -> Option<Self> {
         let number = |at: usize, len: usize| {
             let bytes = bytes.get(at..at + len)?;
@@ -70,8 +82,13 @@ impl Roots {
             let id = u32::try_from(number(16 * n, 8)?).ok()?;
             Some((IndexId::new(id), PageId::new(number(16 * n + 8, 8)?)))
         });
-        let indexes = indexes.collect::<Option<_>>()?;
+        let indexes: Vec<_> = indexes.collect::<Option<_>>()?;
         let rows = PageId::new(number(8, 8)?);
+        // Every root is a page after the system root that can be mapped.
+        let pages = SYSTEM_ROOT.get() + 1..mapping::END;
+        if !Self::roots_of(rows, &indexes).all(|root| pages.contains(&root.get())) {
+            return None;
+        }
         Some(Self {
             table,
             rows,
@@ -99,7 +116,17 @@ impl System {
     #[must_use]
     pub fn read(page: Page<'_>) -> Option<Self> {
         let end = usize::from(page.free());
-        if page.page_type() != Some(PageType::SystemRoot) || !(TABLES..=BODY.end).contains(&end) {
+        let header = page.page_type() == Some(PageType::SystemRoot)
+            && page.page_id() == SYSTEM_ROOT
+            && page.owner() == Owner::SYSTEM.raw()
+            && page.flags() == 0;
+        if !header || !(TABLES..=BODY.end).contains(&end) {
+            return None;
+        }
+        let mut unused = Vec::new();
+        page.copy_to(RESERVED..TABLES, &mut unused);
+        page.copy_to(end..BODY.end, &mut unused);
+        if unused.iter().any(|&b| b != 0) {
             return None;
         }
         let mut this = Self {
@@ -126,9 +153,28 @@ impl System {
         (at == end && next == (this.next_table, this.next_index)).then_some(this)
     }
 
-    /// Adds a table. The IDs rise without gaps.
+    /// Adds a table. The IDs rise without gaps, and no two trees have one
+    /// root.
+    ///
+    /// # Complexity
+    /// O(r) for r roots of all tables; reading a page is O(r²), at most
+    /// about 500² comparisons, and done only when tables are listed or added.
     fn add(&mut self, roots: Roots) -> Option<()> {
         if roots.table.get() != self.next_table {
+            return None;
+        }
+        let new: Vec<_> = roots.roots().collect();
+        let shared = |root: &PageId| {
+            self.tables
+                .iter()
+                .flat_map(Roots::roots)
+                .any(|o| o == *root)
+        };
+        let twice = new
+            .iter()
+            .enumerate()
+            .any(|(n, root)| new[..n].contains(root));
+        if twice || new.iter().any(shared) {
             return None;
         }
         Owner::table(roots.table)?;
@@ -158,11 +204,20 @@ pub(crate) fn has_room(page: Page<'_>, indexes: usize) -> bool {
 pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     match (change.rm, change.kind) {
         (RM_SYSTEM, INIT) => {
+            // Only on the new page 1, which nothing is changed on otherwise.
+            // Its bytes may come from a damaged image: none of them stays.
+            let new = page.as_page().page_type().is_none();
+            if !change.body.is_empty() || !new || page.as_page().page_id() != SYSTEM_ROOT {
+                return false;
+            }
             page.set_kind(PageType::SystemRoot, Owner::SYSTEM);
+            page.set_flags(0);
+            page.set_count(0);
+            page.fill(BODY, 0);
             page.put_u32(NEXT_TABLE, 1);
             page.put_u32(NEXT_INDEX, 1);
             page.set_free(64);
-            change.body.is_empty()
+            true
         }
         (RM_SYSTEM, ADD) => add(change.body, page).is_some(),
         _ => false,
@@ -202,7 +257,7 @@ mod tests {
     fn roots(table: u32, first_index: u32, indexes: u32) -> Roots {
         Roots {
             table: TableId::new(table),
-            rows: PageId::new(u64::from(table) + 100),
+            rows: PageId::new(u64::from(table) + 100_000),
             indexes: (first_index..first_index + indexes)
                 .map(|n| (IndexId::new(n), PageId::new(u64::from(n) + 200)))
                 .collect(),
@@ -215,6 +270,8 @@ mod tests {
         let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
         assert_eq!(System::read(page.as_page()), None);
         assert!(apply(change(INIT, &[]), &mut page));
+        // Only an empty page becomes a system root.
+        assert!(!apply(change(INIT, &[]), &mut page));
         let mut expected = Vec::new();
         // Wrong IDs, a wrong length, too many indexes.
         for wrong in [roots(2, 1, 0), roots(1, 2, 1), roots(1, 1, 17)] {
@@ -249,8 +306,9 @@ mod tests {
         assert!(apply(change(INIT, &[]), &mut page));
         assert!(apply(change(ADD, &roots(1, 1, 2).encode()), &mut page));
         assert_eq!(page.as_page().free(), 64 + 48);
-        // Type, count, end, next IDs, table ID, number of indexes, index ID.
-        for at in [4, 28, 30, 31, 32, 36, 64, 68, 71, 80, 84] {
+        // Type, flags, owner, count, end, next IDs, reserved, table ID,
+        // number of indexes, index ID, a byte after the end.
+        for at in [4, 5, 24, 28, 30, 31, 32, 36, 44, 64, 68, 71, 80, 84, 112] {
             let mut bytes = bytes.clone();
             bytes[at] ^= 0x41;
             assert_eq!(
@@ -259,5 +317,104 @@ mod tests {
                 "{at}"
             );
         }
+    }
+
+    #[test]
+    fn roots_and_init_are_checked() {
+        // A root that is no page after the system root.
+        for root in [0, 1] {
+            let mut bad = roots(1, 1, 1);
+            bad.indexes[0].1 = PageId::new(root);
+            assert_eq!(Roots::decode(&bad.encode()), None);
+            bad = roots(1, 1, 0);
+            bad.rows = PageId::new(root);
+            assert_eq!(Roots::decode(&bad.encode()), None);
+        }
+        // INIT only on page 1, and nothing of the old bytes stays.
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, PageId::new(2)).unwrap();
+        assert!(!apply(change(INIT, &[]), &mut page));
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        page.set_flags(3);
+        page.put_u32(100, 7);
+        assert!(!apply(change(INIT, &[1]), &mut page));
+        assert!(apply(change(INIT, &[]), &mut page));
+        let system = System::read(page.as_page()).unwrap();
+        assert_eq!((system.tables.len(), system.next_table), (0, 1));
+    }
+
+    #[test]
+    fn init_over_dirty_untyped_image_is_refused_or_readable() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        // A crafted `Base::Image` in redo can have `page_type == None` (byte 4
+        // zero) while `count` (bytes 28..30) is non-zero.
+        page.set_count(5);
+        page.put_u32(44, 0xDEAD_BEEF);
+        if apply(change(INIT, &[]), &mut page) {
+            assert!(
+                System::read(page.as_page()).is_some(),
+                "system::apply accepted INIT and left an unreadable SystemRoot"
+            );
+        }
+    }
+
+    #[test]
+    fn no_two_trees_share_a_root_and_every_root_can_be_mapped() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut page));
+        assert!(apply(change(ADD, &roots(1, 1, 2).encode()), &mut page));
+        let mut twice = roots(2, 3, 2);
+        twice.indexes[1].1 = twice.indexes[0].1;
+        let mut old = roots(2, 3, 1);
+        old.rows = PageId::new(201);
+        let mut far = roots(2, 3, 1);
+        far.indexes[0].1 = PageId::new(mapping::END);
+        for wrong in [twice, old, far] {
+            assert!(!apply(change(ADD, &wrong.encode()), &mut page), "{wrong:?}");
+        }
+        let mut last = roots(2, 3, 1);
+        last.rows = PageId::new(mapping::END - 1);
+        assert!(apply(change(ADD, &last.encode()), &mut page));
+        assert_eq!(System::read(page.as_page()).unwrap().tables.len(), 2);
+        // The same on a page that says so already.
+        page.put_u64(TABLES + 16 + 8, 100_001);
+        assert_eq!(System::read(page.as_page()), None);
+    }
+
+    #[test]
+    fn init_over_non_empty_untyped_page_leaves_openable_root_or_refuses() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        // As in redo with Base::Image where byte 4 is 0 (no valid PageType) and count is 1.
+        page.set_count(1);
+        let accepted = apply(change(INIT, &[]), &mut page);
+        assert!(
+            !accepted || System::read(page.as_page()).is_some(),
+            "system::INIT accepted a non-empty page and left one that System::read refuses"
+        );
+    }
+
+    #[test]
+    fn system_read_and_add_refuse_reserved_bytes_and_zero_root() {
+        let mut clean = vec![0; PAGE_SIZE];
+        let mut sys = PageMut::empty(&mut clean, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut sys));
+        let zero_root = Roots {
+            table: TableId::new(1),
+            rows: PageId::ZERO,
+            indexes: vec![(IndexId::new(1), PageId::ZERO)],
+        };
+        assert!(
+            !apply(change(ADD, &zero_root.encode()), &mut sys),
+            "system::ADD accepted root PageId(0)"
+        );
+        sys.put(45, &[0xFF]);
+        assert_eq!(
+            System::read(sys.as_page()),
+            None,
+            "System::read accepted non-zero reserved bytes in 40..64"
+        );
     }
 }

@@ -183,8 +183,10 @@ Also *K*, the redo LSN of the older manifest copy: segments wholly below *K* are
 and may be removed, those between *K* and *R* are kept and not read. A new database has *R* = *M* =
 *K* = the start of segment 1 and *C* = 0, and its first opening writes the first open record. In
 every other manifest *R* < *M*, and both are normal positions, multiples of 8 and in segments that
-can exist (from segment 1 to the last one that ends at or below 2^64 − 1); anything else is a
-corrupt manifest. *R* lies between two groups: a group starts there, or a filler that stands between
+can exist (from segment 1 to the last one that ends at or below 2^64 − 1). *M* may also be the
+end of that last segment, where a log that filled it ends. Such a manifest is not corrupt, but the
+log cannot continue: its next opening needs a segment that cannot exist and fails as a full disk
+(`53100`). Anything else is a corrupt manifest. *R* lies between two groups: a group starts there, or a filler that stands between
 groups. The writer of the manifest guarantees this; a reader cannot check it.
 
 The manifest also says which log this is: the cluster ID, the segment size and the timeline (at

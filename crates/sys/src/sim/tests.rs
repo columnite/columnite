@@ -511,7 +511,7 @@ fn crash_during_latency_reports_crashed() {
 
 #[test]
 fn fsync_failure_has_errseq_semantics() {
-    let mut lost = 0;
+    let (mut lost, mut torn) = (0, 0);
     for seed in 0..100 {
         let e = env_with(
             seed,
@@ -543,11 +543,16 @@ fn fsync_failure_has_errseq_semantics() {
                 read_sector(d, f, 0).await
             })
             .unwrap();
-        // The size may persist while the data does not: lost bytes read as zero.
-        assert!(data.iter().all(|&b| b == 0) || data == vec![5; ALIGN]);
+        // The size may persist while the data does not: lost bytes read as
+        // zero, in whole units of a tear.
+        for unit in data.chunks(512) {
+            assert!(unit.iter().all(|&b| b == 0) || unit.iter().all(|&b| b == 5));
+        }
         lost += usize::from(data != vec![5; ALIGN]);
+        torn += usize::from(data.contains(&0) && data.contains(&5));
     }
     assert!(lost > 0, "a failed fsync can silently lose data");
+    assert!(torn > 0, "a failed fsync can tear a sector");
 }
 
 #[test]
@@ -771,6 +776,30 @@ fn bit_rot_helper() {
         assert!(!d.corrupt("f", 10 * ALIGN as u64, 0), "no such sector");
         assert!(!d.corrupt("missing", 0, 0));
         assert_eq!(read_sector(d, f, 0).await.1[10], 8);
+    })
+    .unwrap();
+}
+
+#[test]
+fn contents_are_what_reads_return() {
+    let e = env(1);
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.sim_disk();
+        let f = d.create("f").await.unwrap();
+        assert_eq!(d.contents("f"), Some(Vec::new()));
+        let _ = d.write_at(f, ALIGN as u64, sector(7)).await;
+        d.set_len(f, ALIGN as u64 + 100).await.unwrap();
+        let all = d.contents("f").unwrap();
+        assert_eq!(all.len(), ALIGN + 100);
+        assert!(
+            all[..ALIGN].iter().all(|&b| b == 0),
+            "a hole reads as zeros"
+        );
+        assert_eq!(&all[ALIGN..], &read_sector(d, f, 1).await.1[..100]);
+        assert_eq!(d.contents("missing"), None);
+        d.create_dir("dir").await.unwrap();
+        assert_eq!(d.contents("dir"), None);
     })
     .unwrap();
 }
@@ -1771,4 +1800,799 @@ fn kill_clears_only_a_reached_crash_point() {
         e2.disk().create("b").await.unwrap();
     })
     .unwrap();
+}
+
+// Tests from the review of step 1 (lens A, 1A).
+
+/// `fsync(a)` after a stray write from `a` into `b` must make the stray
+/// durable, not `b`'s own unsynced write completed after the stray.
+#[test]
+fn a_stray_covers_only_itself() {
+    let mut fates = std::collections::BTreeSet::new();
+    for seed in 0..60 {
+        let e = env_with(seed, DiskFaults::default());
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let a = d.create("a").await.unwrap();
+            let b = d.create("b").await.unwrap();
+            for f in [a, b] {
+                d.write_at(f, 0, sector(1)).await.0.unwrap();
+                d.fsync(f).await.unwrap();
+            }
+            d.sync_dir("").await.unwrap();
+            e2.sim_disk().misdirect_write("a", "b", 0);
+            d.write_at(a, 0, sector(2)).await.0.unwrap();
+            // `b` completes its own unsynced write before `fsync(a)` starts;
+            // `fsync(b)` is never called.
+            d.write_at(b, 0, sector(4)).await.0.unwrap();
+            d.fsync(a).await.unwrap();
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let after = e
+            .block_on(async move {
+                let b = e2.disk().open("b").await.unwrap();
+                read_sector(e2.disk(), b, 0).await.1[0]
+            })
+            .unwrap();
+        fates.insert(after);
+    }
+    assert!(
+        fates.contains(&2),
+        "fsync(a) made b's own unsynced write 4 durable on every seed: {fates:?}"
+    );
+}
+
+/// If `fsync(a)` is cut off in flight by `kill()`, a subsequent completed
+/// `fsync(a)` must still make `a`'s earlier stray write into `b` durable.
+#[test]
+fn a_killed_fsync_keeps_the_strays() {
+    for seed in 0..60 {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                slow_io_ppm: 1_000_000,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let a = d.create("a").await.unwrap();
+            let b = d.create("b").await.unwrap();
+            for f in [a, b] {
+                d.write_at(f, 0, sector(1)).await.0.unwrap();
+                d.fsync(f).await.unwrap();
+            }
+            d.sync_dir("").await.unwrap();
+            e2.sim_disk().misdirect_write("a", "b", 0);
+            d.write_at(a, 0, sector(5)).await.0.unwrap();
+        })
+        .unwrap();
+        cut_off(&e, SimEnv::kill, |e| async move {
+            let a = e.disk().open("a").await.unwrap();
+            let _ = e.disk().fsync(a).await;
+        });
+        let e2 = e.clone();
+        e.block_on(async move {
+            let a = e2.disk().open("a").await.unwrap();
+            e2.disk().fsync(a).await.unwrap();
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let b0 = e
+            .block_on(async move {
+                let b = e2.disk().open("b").await.unwrap();
+                read_sector(e2.disk(), b, 0).await.1[0]
+            })
+            .unwrap();
+        assert_eq!(
+            b0, 5,
+            "seed {seed}: completed fsync(a) after killed fsync(a) did not make stray durable"
+        );
+    }
+}
+
+/// A removed file does not exist on disk and must not suffer or record bit rot.
+#[test]
+fn bit_rot_spares_removed_files() {
+    let e = env_with(
+        1,
+        DiskFaults {
+            bit_rot_ppm: 1_000_000,
+            bit_rot_in: "",
+            ..DiskFaults::default()
+        },
+    );
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let f = d.create("gone").await.unwrap();
+        d.write_at(f, 0, sector(7)).await.0.unwrap();
+        d.fsync(f).await.unwrap();
+        d.close(f).await.unwrap();
+        d.remove("gone").await.unwrap();
+        d.sync_dir("").await.unwrap();
+    })
+    .unwrap();
+    e.crash();
+    assert!(
+        e.sim_disk().injected().is_empty(),
+        "bit rot fired on a deleted file: {:?}",
+        e.sim_disk().injected()
+    );
+}
+
+/// A write misdirected inside its file may overlap its own range, as with a
+/// write that is off by a sector: the sectors it landed on hold its data,
+/// and the other requested sectors keep their old contents.
+#[test]
+fn a_misdirected_write_lands_whole_where_it_lands() {
+    let mut overlapped = false;
+    for seed in 0..40 {
+        let e = env_with(seed, DiskFaults::default());
+        let e2 = e.clone();
+        overlapped |= e
+            .block_on(async move {
+                let d = e2.disk();
+                let f = d.create("f").await.unwrap();
+                let six = AlignedBuf::from_slice(&vec![1; 6 * ALIGN]);
+                d.write_at(f, 0, six).await.0.unwrap();
+                e2.sim_disk().set_faults(DiskFaults {
+                    misdirected_write_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                let four = AlignedBuf::from_slice(&vec![9; 4 * ALIGN]);
+                d.write_at(f, ALIGN as u64, four).await.0.unwrap();
+                let Some(landed) = e2.sim_disk().injected().first().and_then(|f| f.landed) else {
+                    return false;
+                };
+                for s in 0..6 {
+                    let want = if (landed..landed + 4).contains(&s) {
+                        9
+                    } else {
+                        1
+                    };
+                    assert_eq!(
+                        read_sector(d, f, s).await.1,
+                        vec![want; ALIGN],
+                        "seed {seed}"
+                    );
+                }
+                landed.abs_diff(1) < 4
+            })
+            .unwrap();
+    }
+    assert!(overlapped, "no misdirected write overlapped its own range");
+}
+
+/// Zero-length writes inject no faults, and a completed dropped write counts
+/// toward `skip` of an armed `misdirect_write`.
+#[test]
+fn dropped_writes_count_and_empty_writes_are_safe() {
+    let e = env_with(1, DiskFaults::default());
+    let e2 = e.clone();
+    let (zero_faults, target_byte) = e
+        .block_on(async move {
+            let d = e2.disk();
+            let a = d.create("a").await.unwrap();
+            let b = d.create("b").await.unwrap();
+            d.write_at(b, 0, sector(1)).await.0.unwrap();
+            e2.sim_disk().set_faults(DiskFaults {
+                lost_write_ppm: 1_000_000,
+                ..DiskFaults::default()
+            });
+            assert_eq!(d.write_at(a, 0, AlignedBuf::zeroed(0)).await.0, Ok(0));
+            let zero_faults = e2.sim_disk().injected();
+
+            e2.sim_disk().misdirect_write("a", "b", 1);
+            e2.sim_disk().set_faults(DiskFaults {
+                dropped_write_ppm: 1_000_000,
+                ..DiskFaults::default()
+            });
+            // First completed write of `a` (dropped): should satisfy `skip = 1`.
+            d.write_at(a, 0, sector(2)).await.0.unwrap();
+            e2.sim_disk().set_faults(DiskFaults::default());
+            // Second completed write of `a`: should now be misdirected into `b`.
+            d.write_at(a, 0, sector(3)).await.0.unwrap();
+            (zero_faults, read_sector(d, b, 0).await.1[0])
+        })
+        .unwrap();
+    assert!(
+        zero_faults.is_empty() && target_byte == 3,
+        "zero_write_faults={zero_faults:?}, target_byte_after_dropped_skip={target_byte} (expected 3)"
+    );
+}
+
+/// Overwriting existing bytes or shrinking a file does not grow it, so
+/// `capacity` must not refuse either with `NoSpace`.
+#[test]
+fn a_full_device_lets_files_shrink_and_be_overwritten() {
+    let e = env_with(1, DiskFaults::default());
+    let e2 = e.clone();
+    let (overwrite, shrink) = e
+        .block_on(async move {
+            let d = e2.disk();
+            let f = d.create("f").await.unwrap();
+            d.write_at(f, 0, AlignedBuf::from_slice(&[1; 2 * ALIGN]))
+                .await
+                .0
+                .unwrap();
+            e2.sim_disk().set_faults(DiskFaults {
+                capacity: Some(ALIGN as u64),
+                ..DiskFaults::default()
+            });
+            (
+                d.write_at(f, 0, sector(7)).await.0,
+                d.set_len(f, ALIGN as u64).await,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        (overwrite, shrink),
+        (Ok(ALIGN), Ok(())),
+        "non-growing overwrite or shrinking set_len refused when used() > capacity"
+    );
+}
+
+/// Every injected fault must enter the canonical trace hash (decision D4), so a
+/// `DiskFull` refusal cannot share its trace with a succeeding operation.
+#[test]
+fn a_full_disk_is_in_the_trace() {
+    let trace_for = |capacity| {
+        let e = env_with(
+            11,
+            DiskFaults {
+                capacity,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        let res = e
+            .block_on(async move {
+                let f = e2.disk().create("f").await.unwrap();
+                e2.disk().set_len(f, 2 * ALIGN as u64).await
+            })
+            .unwrap();
+        (
+            res,
+            e.sim_disk().injected().len(),
+            e.trace_hash(),
+            e.trace_len(),
+        )
+    };
+    let ok = trace_for(None);
+    let full = trace_for(Some(ALIGN as u64));
+    assert_eq!((ok.0, ok.1), (Ok(()), 0));
+    assert_eq!((full.0, full.1), (Err(SysError::NoSpace), 1));
+    assert_ne!(
+        (ok.2, ok.3),
+        (full.2, full.3),
+        "DiskFull refusal left trace hash and event count unchanged"
+    );
+}
+
+/// Bit rot updates `durable` (not just `current`) so it survives a second
+/// crash; a lost write stays visible across `kill()` and vanishes behind a
+/// later pending write at `crash()`; and an unlinked file keeps its space
+/// until its open handle is closed.
+#[test]
+fn rot_lasts_and_open_removed_files_hold_space() {
+    // 1. Bit rot must persist in `durable` across a second crash without rot.
+    let e = env_with(
+        3,
+        DiskFaults {
+            bit_rot_ppm: 1_000_000,
+            ..DiskFaults::default()
+        },
+    );
+    let after_first = write_sync_crash(&e, 0);
+    assert_eq!(after_first.iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+    e.sim_disk().set_faults(DiskFaults::default());
+    e.crash();
+    let e2 = e.clone();
+    let after_second = e
+        .block_on(async move {
+            let f = e2.disk().open("f").await.unwrap();
+            read_sector(e2.disk(), f, 0).await.1
+        })
+        .unwrap();
+    assert!(
+        after_second == after_first,
+        "bit rot vanished after a second crash: durable map was not flipped"
+    );
+
+    // 2. Lost write stays visible across `kill()`, is not synced by `fsync`,
+    // and never appears (even in a torn sector) when a later write is pending.
+    for seed in 0..80 {
+        let e = env_with(seed, DiskFaults::default());
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.create("f").await.unwrap();
+            d.write_at(f, 0, sector(1)).await.0.unwrap();
+            d.fsync(f).await.unwrap();
+            d.sync_dir("").await.unwrap();
+            e2.sim_disk().set_faults(DiskFaults {
+                lost_write_ppm: 1_000_000,
+                ..DiskFaults::default()
+            });
+            d.write_at(f, 0, sector(2)).await.0.unwrap();
+            d.fsync(f).await.unwrap();
+        })
+        .unwrap();
+        e.kill();
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.open("f").await.unwrap();
+            assert_eq!(read_sector(d, f, 0).await.1, vec![2; ALIGN]);
+            e2.sim_disk().set_faults(DiskFaults {
+                torn_ppm: 500_000,
+                ..DiskFaults::default()
+            });
+            d.write_at(f, 0, sector(3)).await.0.unwrap();
+        })
+        .unwrap();
+        e.crash();
+        let e2 = e.clone();
+        let s0 = e
+            .block_on(async move {
+                let f = e2.disk().open("f").await.unwrap();
+                read_sector(e2.disk(), f, 0).await.1
+            })
+            .unwrap();
+        for unit in s0.chunks(512) {
+            assert!(
+                [1, 3].contains(&unit[0]) && unit.iter().all(|&b| b == unit[0]),
+                "lost write 2 survived crash: {:?}",
+                &unit[..8]
+            );
+        }
+    }
+
+    // 3. An unlinked file that is still open holds its space until closed.
+    let e = env_with(
+        9,
+        DiskFaults {
+            capacity: Some(2 * ALIGN as u64),
+            ..DiskFaults::default()
+        },
+    );
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let a = d.create("a").await.unwrap();
+        d.write_at(a, 0, AlignedBuf::zeroed(2 * ALIGN))
+            .await
+            .0
+            .unwrap();
+        d.remove("a").await.unwrap();
+        let b = d.create("b").await.unwrap();
+        assert_eq!(
+            d.write_at(b, 0, sector(1)).await.0,
+            Err(SysError::NoSpace),
+            "open unlinked file freed space prematurely"
+        );
+        d.close(a).await.unwrap();
+        assert_eq!(d.write_at(b, 0, sector(1)).await.0, Ok(ALIGN));
+    })
+    .unwrap();
+}
+
+fn read_all_sectors(e: &SimEnv, path: &'static str) -> (u64, Vec<Vec<u8>>) {
+    let e2 = e.clone();
+    e.block_on(async move {
+        let d = e2.disk();
+        let f = d.open(path).await.unwrap();
+        let len = d.len(f).await.unwrap();
+        let count = usize::try_from(len / ALIGN as u64).unwrap_or(0);
+        let mut out = Vec::with_capacity(count);
+        for s in 0..count {
+            out.push(read_sector(d, f, s as u64).await.1);
+        }
+        d.close(f).await.unwrap();
+        (len, out)
+    })
+    .unwrap()
+}
+
+struct RefModel<const N: usize> {
+    current: [u8; N],
+    current_len: usize,
+    durable: [std::collections::BTreeSet<u8>; N],
+    pending: [Vec<u8>; N],
+    min_durable_len: usize,
+    max_written_len: usize,
+    stamp: u8,
+}
+
+impl<const N: usize> RefModel<N> {
+    fn new() -> Self {
+        Self {
+            current: [0u8; N],
+            current_len: 0,
+            durable: std::array::from_fn(|_| std::collections::BTreeSet::from([0u8])),
+            pending: std::array::from_fn(|_| Vec::new()),
+            min_durable_len: 0,
+            max_written_len: 0,
+            stamp: 1,
+        }
+    }
+
+    fn next_stamp(&mut self) -> u8 {
+        let v = self.stamp;
+        self.stamp = if self.stamp == 250 { 1 } else { self.stamp + 1 };
+        v
+    }
+
+    fn run_step(&mut self, e: &SimEnv, seed: u64, round: u64, step: u64) {
+        let pick = (seed
+            .wrapping_mul(31)
+            .wrapping_add(round * 7)
+            .wrapping_add(step))
+            % 5;
+        if pick < 3 {
+            let first = usize::try_from((seed + round + step) % N as u64).unwrap_or(0);
+            let rem = (N - first) as u64;
+            let cnt = 1 + usize::try_from(((seed >> 2) + step) % rem).unwrap_or(0);
+            let v = self.next_stamp();
+            let before_inj = e.sim_disk().injected().len();
+            let e2 = e.clone();
+            let n = e
+                .block_on(async move {
+                    let d = e2.disk();
+                    let f = d.open("f").await.unwrap();
+                    let buf = AlignedBuf::from_slice(&vec![v; cnt * ALIGN]);
+                    let n = d.write_at(f, (first * ALIGN) as u64, buf).await.0.unwrap();
+                    d.close(f).await.unwrap();
+                    n
+                })
+                .unwrap();
+            let written = n / ALIGN;
+            let inj = e.sim_disk().injected();
+            let new_faults = &inj[before_inj..];
+            let dropped = new_faults.iter().any(|x| x.kind == FaultKind::DroppedWrite);
+            let lost = new_faults.iter().any(|x| x.kind == FaultKind::LostWrite);
+            self.current_len = self.current_len.max(first + written);
+            self.max_written_len = self.max_written_len.max(self.current_len);
+            if !dropped {
+                for i in 0..written {
+                    self.current[first + i] = v;
+                    if !lost {
+                        self.pending[first + i].push(v);
+                    }
+                }
+            }
+        } else {
+            let e2 = e.clone();
+            let res = e
+                .block_on(async move {
+                    let d = e2.disk();
+                    let f = d.open("f").await.unwrap();
+                    let r = d.fsync(f).await;
+                    d.close(f).await.unwrap();
+                    r
+                })
+                .unwrap();
+            match res {
+                Ok(()) => {
+                    for s in 0..N {
+                        if let Some(&last) = self.pending[s].last() {
+                            self.durable[s] = std::collections::BTreeSet::from([last]);
+                        }
+                        self.pending[s].clear();
+                    }
+                    self.min_durable_len = self.current_len;
+                    self.max_written_len = self.current_len;
+                }
+                Err(SysError::Io) => {
+                    for s in 0..N {
+                        if let Some(&last) = self.pending[s].last() {
+                            self.durable[s].insert(last);
+                        }
+                        self.pending[s].clear();
+                    }
+                }
+                Err(other) => panic!("unexpected fsync error: {other:?}"),
+            }
+        }
+        let (disk_len, sectors_now) = read_all_sectors(e, "f");
+        assert_eq!(disk_len, (self.current_len * ALIGN) as u64);
+        for (s, bytes) in sectors_now.iter().enumerate() {
+            assert_eq!(
+                bytes,
+                &vec![self.current[s]; ALIGN],
+                "seed {seed} sector {s}"
+            );
+        }
+    }
+
+    fn verify_post_crash(&mut self, e: &SimEnv, seed: u64, kill_landed: [Option<u8>; N]) -> bool {
+        let (crash_len, post_crash) = read_all_sectors(e, "f");
+        assert_eq!(crash_len % ALIGN as u64, 0);
+        let actual_sectors = usize::try_from(crash_len / ALIGN as u64).unwrap_or(0);
+        assert!(
+            (self.min_durable_len..=self.max_written_len).contains(&actual_sectors),
+            "seed {seed}: post-crash sectors {actual_sectors} outside [{}, {}]",
+            self.min_durable_len,
+            self.max_written_len
+        );
+        let mut lost_kill = false;
+        for (s, landed_kill) in kill_landed.into_iter().enumerate() {
+            let mut candidates = self.durable[s].clone();
+            candidates.extend(self.pending[s].iter().copied());
+            self.pending[s].clear();
+            if s < actual_sectors {
+                let mut unit_versions = std::collections::BTreeSet::new();
+                for unit in post_crash[s].chunks(512) {
+                    assert!(unit.iter().all(|&b| b == unit[0]));
+                    assert!(
+                        candidates.contains(&unit[0]),
+                        "seed {seed} sector {s}: unit version {} not in {candidates:?}",
+                        unit[0]
+                    );
+                    unit_versions.insert(unit[0]);
+                }
+                if let Some(kv) = landed_kill
+                    && !unit_versions.contains(&kv)
+                {
+                    lost_kill = true;
+                }
+                if unit_versions.len() == 1 {
+                    let only = *unit_versions.iter().next().unwrap();
+                    self.durable[s] = std::collections::BTreeSet::from([only]);
+                    self.current[s] = only;
+                } else {
+                    let heal = self.next_stamp();
+                    let e2 = e.clone();
+                    e.block_on(async move {
+                        let d = e2.disk();
+                        let f = d.open("f").await.unwrap();
+                        d.write_at(f, (s * ALIGN) as u64, sector(heal))
+                            .await
+                            .0
+                            .unwrap();
+                        d.fsync(f).await.unwrap();
+                        d.close(f).await.unwrap();
+                    })
+                    .unwrap();
+                    self.durable[s] = std::collections::BTreeSet::from([heal]);
+                    self.current[s] = heal;
+                }
+            } else {
+                lost_kill |= landed_kill.is_some();
+                self.durable[s] = std::collections::BTreeSet::from([0]);
+                self.current[s] = 0;
+            }
+        }
+        self.current_len = actual_sectors;
+        self.min_durable_len = actual_sectors;
+        self.max_written_len = actual_sectors;
+        lost_kill
+    }
+}
+
+/// Differential check: drives `SimDisk` alongside an independent external
+/// sector-level D5 reference model across random writes, short I/O, lost and
+/// dropped writes, fsync errors, process kills and torn crashes.
+#[test]
+fn the_disk_matches_a_reference_model() {
+    const SECTORS: usize = 5;
+    let mut kill_sector_lost_on_later_crash = false;
+    for seed in 0..60 {
+        let e = env(seed);
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let f = d.create("f").await.unwrap();
+            d.close(f).await.unwrap();
+            d.sync_dir("").await.unwrap();
+        })
+        .unwrap();
+        let mut m = RefModel::<SECTORS>::new();
+        for round in 0..4u64 {
+            e.sim_disk().set_faults(DiskFaults {
+                short_io_ppm: 250_000,
+                lost_write_ppm: 150_000,
+                dropped_write_ppm: 150_000,
+                fsync_error_ppm: if round == 0 { 0 } else { 150_000 },
+                torn_ppm: 400_000,
+                ..DiskFaults::default()
+            });
+            for step in 0..6u64 {
+                m.run_step(&e, seed, round, step);
+            }
+            if round == 0 {
+                e.sim_disk().set_faults(DiskFaults::default());
+                let base = m.next_stamp();
+                let e2 = e.clone();
+                e.block_on(async move {
+                    let d = e2.disk();
+                    let f = d.open("f").await.unwrap();
+                    let buf = AlignedBuf::from_slice(&[base; 2 * ALIGN]);
+                    d.write_at(f, 0, buf).await.0.unwrap();
+                    d.fsync(f).await.unwrap();
+                    d.close(f).await.unwrap();
+                })
+                .unwrap();
+                for s in 0..SECTORS {
+                    if let Some(&last) = m.pending[s].last() {
+                        m.durable[s] = std::collections::BTreeSet::from([last]);
+                    }
+                    m.pending[s].clear();
+                }
+                for s in 0..2 {
+                    m.current[s] = base;
+                    m.durable[s] = std::collections::BTreeSet::from([base]);
+                }
+                m.current_len = m.current_len.max(2);
+                m.min_durable_len = m.current_len;
+                m.max_written_len = m.current_len;
+            }
+            let mut kill_landed = [None; SECTORS];
+            if (seed + round).is_multiple_of(2) {
+                let v = m.next_stamp();
+                let first = if round == 0 {
+                    0
+                } else {
+                    usize::try_from(round % (SECTORS - 1) as u64).unwrap_or(0)
+                };
+                e.sim_disk().set_faults(DiskFaults {
+                    slow_io_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                cut_off(&e, SimEnv::kill, move |e| async move {
+                    let f = e.disk().open("f").await.unwrap();
+                    let buf = AlignedBuf::from_slice(&[v; 2 * ALIGN]);
+                    let _ = e.disk().write_at(f, (first * ALIGN) as u64, buf).await;
+                });
+                let (disk_len, after_kill) = read_all_sectors(&e, "f");
+                for i in 0..2 {
+                    let s = first + i;
+                    if s < after_kill.len() && after_kill[s] == vec![v; ALIGN] {
+                        m.current[s] = v;
+                        m.pending[s].push(v);
+                        if round == 0 {
+                            kill_landed[s] = Some(v);
+                        }
+                        m.current_len = m.current_len.max(s + 1);
+                        m.max_written_len = m.max_written_len.max(m.current_len);
+                    } else if s < after_kill.len() {
+                        assert_eq!(after_kill[s], vec![m.current[s]; ALIGN]);
+                    }
+                }
+                assert_eq!(disk_len, (m.current_len * ALIGN) as u64);
+            }
+            e.sim_disk().set_faults(DiskFaults {
+                torn_ppm: 400_000,
+                ..DiskFaults::default()
+            });
+            e.crash();
+            e.sim_disk().set_faults(DiskFaults::default());
+            kill_sector_lost_on_later_crash |= m.verify_post_crash(&e, seed, kill_landed);
+        }
+    }
+    assert!(
+        kill_sector_lost_on_later_crash,
+        "sectors landed during kill() were never lost by a subsequent crash()"
+    );
+}
+
+#[test]
+fn a_stray_supersedes_earlier_writes_and_not_later_ones() {
+    let mut fates = std::collections::BTreeSet::new();
+    for seed in 0..60 {
+        let e = env_with(seed, DiskFaults::default());
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let a = d.create("a").await.unwrap();
+            let b = d.create("b").await.unwrap();
+            d.write_at(a, 0, sector(9)).await.0.unwrap();
+            d.write_at(b, 0, sector(1)).await.0.unwrap();
+            d.fsync(a).await.unwrap();
+            d.fsync(b).await.unwrap();
+            d.sync_dir("").await.unwrap();
+
+            // Earlier unsynced write on `b`, superseded when `a`'s stray lands.
+            d.write_at(b, 0, sector(2)).await.0.unwrap();
+            e2.sim_disk().misdirect_write("a", "b", 0);
+            // 2-sector write on `a`: sector 1 lies past `b`'s 1-sector end and is dropped.
+            let two = AlignedBuf::from_slice(&[3; 2 * ALIGN]);
+            assert_eq!(d.write_at(a, 0, two).await.0, Ok(2 * ALIGN));
+            assert_eq!(d.len(b).await, Ok(ALIGN as u64));
+
+            // Later unsynced write on `b`, completed before `fsync(a)`: must stay pending.
+            d.write_at(b, 0, sector(4)).await.0.unwrap();
+            d.fsync(a).await.unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            e.sim_disk().injected(),
+            [InjectedFault {
+                kind: FaultKind::MisdirectedWrite,
+                path: Some("a".into()),
+                sector: 0,
+                sectors: 2,
+                landed: Some(0),
+                landed_in: Some("b".into()),
+            }]
+        );
+        e.crash();
+        let e2 = e.clone();
+        let b0 = e
+            .block_on(async move {
+                let b = e2.disk().open("b").await.unwrap();
+                read_sector(e2.disk(), b, 0).await.1[0]
+            })
+            .unwrap();
+        fates.insert(b0);
+    }
+    assert_eq!(fates.into_iter().collect::<Vec<_>>(), [3, 4]);
+}
+
+/// A stray write lands where it was meant to and as a copy inside the file
+/// it strays into, never at its own place there; the copy is durable when
+/// the file written to is synced (broad review A2).
+#[test]
+fn a_stray_write_lands_twice() {
+    use crate::sim::FaultKind;
+    let mut landed = 0;
+    for (seed, into) in (0..40).map(|s| (s, if s % 2 == 0 { "t" } else { "f" })) {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                stray_write_ppm: 1_000_000,
+                stray_into: into,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let t = d.create("t").await.unwrap();
+            let (r, _) = d.write_at(t, 0, AlignedBuf::zeroed(8 * ALIGN)).await;
+            assert_eq!(r.unwrap(), 8 * ALIGN);
+            let f = d.create("f").await.unwrap();
+            let (r, _) = d.write_at(f, 0, AlignedBuf::zeroed(8 * ALIGN)).await;
+            assert_eq!(r.unwrap(), 8 * ALIGN);
+            let (r, _) = d.write_at(f, 0, sector(9)).await;
+            assert_eq!(r.unwrap(), ALIGN);
+            d.fsync(f).await.unwrap();
+            d.fsync(t).await.unwrap();
+            d.sync_dir("").await.unwrap();
+        })
+        .unwrap();
+        let faults = e.sim_disk().injected();
+        // The zeros stray too. Into `f`, the nine may draw its own place:
+        // then it does not stray.
+        let nine = faults
+            .iter()
+            .rfind(|f| f.path.as_deref() == Some("f") && f.sectors == 1);
+        let Some(stray) = nine else {
+            assert_eq!(into, "f", "seed {seed}");
+            continue;
+        };
+        landed += 1;
+        assert_eq!(stray.kind, FaultKind::StrayWrite);
+        assert_eq!(stray.landed_in.as_deref(), Some(into));
+        let at = stray.landed.unwrap();
+        e.crash();
+        let e3 = e.clone();
+        e.block_on(async move {
+            let d = e3.disk();
+            for (path, offset) in [("f", 0), (into, at * ALIGN as u64)] {
+                let file = d.open(path).await.unwrap();
+                let (r, buf) = d.read_at(file, offset, AlignedBuf::zeroed(ALIGN)).await;
+                assert_eq!(r.unwrap(), ALIGN);
+                assert_eq!(buf[0], 9, "seed {seed}: {path} at {offset}");
+            }
+        })
+        .unwrap();
+    }
+    assert!(landed >= 30, "{landed}");
 }

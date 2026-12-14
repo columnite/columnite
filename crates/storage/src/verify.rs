@@ -7,7 +7,7 @@
 //! checkpoint. Nothing here uses the pool, so what it would hide is seen:
 //! every page is read from its slot, and found through the mapping alone.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use columnite_base::error::{SqlError, SqlState};
@@ -17,7 +17,7 @@ use columnite_buffer::access::Page;
 use columnite_buffer::mapping::{
     FANOUT, ROOT_LEVEL, SPACE, counters, entry, node, root_slot, space_slot,
 };
-use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, slot_offset};
+use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageError, slot_offset};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::read_all;
 use columnite_sys::{Disk, Env, FileId, SysError};
@@ -44,6 +44,13 @@ pub enum VerifyError {
         /// What is wrong.
         problem: String,
     },
+    /// A page has a format that is newer than this version knows.
+    Unsupported {
+        /// The page.
+        page: PageId,
+        /// What is newer.
+        problem: String,
+    },
     /// It could not be read.
     Io(SysError),
 }
@@ -56,6 +63,9 @@ impl fmt::Display for VerifyError {
                 problem,
             } => write!(f, "{PAGE_FILE}: page {}: {problem}", page.get()),
             Self::Fault { problem, .. } => write!(f, "{PAGE_FILE}: {problem}"),
+            Self::Unsupported { page, problem } => {
+                write!(f, "{PAGE_FILE}: page {}: {problem}", page.get())
+            }
             Self::Io(e) => write!(f, "read of {PAGE_FILE}: {e}"),
         }
     }
@@ -67,6 +77,8 @@ impl SqlError for VerifyError {
     fn sqlstate(&self) -> SqlState {
         match self {
             Self::Fault { .. } => SqlState::DATA_CORRUPTED,
+            // Not damage: a newer version reads it (broad review B1).
+            Self::Unsupported { .. } => SqlState::FEATURE_NOT_SUPPORTED,
             Self::Io(_) => SqlState::IO_ERROR,
         }
     }
@@ -100,6 +112,8 @@ struct Reader<'a, D: Disk> {
     log_end: Lsn,
     /// Slots that a page was read from or that the mapping names.
     slots: RefCell<Bits>,
+    /// Slots in use, as far as known: where a misplaced page is looked for.
+    in_use: Cell<u64>,
 }
 
 impl<D: Disk> Reader<'_, D> {
@@ -108,10 +122,35 @@ impl<D: Disk> Reader<'_, D> {
         let (mut io, mut page) = (AlignedBuf::zeroed(PAGE_SIZE), Vec::new());
         let at = slot_offset(slot);
         read_all(self.disk, self.file, at, PAGE_SIZE, &mut io, &mut page).await?;
-        let header = self.codec.verify(slot, &page, id);
-        let header = header.map_err(|e| fault(id, format!("slot {}: {e}", slot.get())))?;
+        let header = match self.codec.verify(slot, &page, id) {
+            Ok(header) => header,
+            Err(e @ PageError::Checksum { .. }) => {
+                // Not past the slots in use: the file may claim far more
+                // (broad review B1).
+                let slots = self.disk.len(self.file).await? / PAGE_SIZE as u64;
+                let slots = slots.min(self.in_use.get());
+                let others = (1..slots)
+                    .filter(|&s| s != slot.get())
+                    .filter_map(Slot::new);
+                let problem = match self.codec.sealed_for(&page, others) {
+                    Some(meant) => format!(
+                        "slot {}: it was written for slot {}, a write that landed in the wrong place",
+                        slot.get(),
+                        meant.get()
+                    ),
+                    None => format!("slot {}: {e}", slot.get()),
+                };
+                return Err(fault(id, problem));
+            }
+            Err(e) if e.is_unsupported() => {
+                let problem = format!("slot {}: {e}", slot.get());
+                return Err(VerifyError::Unsupported { page: id, problem });
+            }
+            Err(e) => return Err(fault(id, format!("slot {}: {e}", slot.get()))),
+        };
         if header.page_lsn > self.log_end {
-            return Err(fault(id, "it is newer than the log"));
+            let slot = slot.get();
+            return Err(fault(id, format!("slot {slot}: it is newer than the log")));
         }
         Ok(page)
     }
@@ -157,6 +196,7 @@ pub async fn verify<E: Env>(
         codec: PageCodec::new(cluster_id),
         log_end,
         slots: RefCell::default(),
+        in_use: Cell::new(3),
     };
     let result = walk(&reader).await;
     let closed = disk.close(reader.file).await;
@@ -173,7 +213,8 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
     }
     let (mut io, mut header) = (AlignedBuf::zeroed(PAGE_SIZE), Vec::new());
     read_all(reader.disk, reader.file, 0, PAGE_SIZE, &mut io, &mut header).await?;
-    let header = FileHeader::decode(&header).map_err(|e| file_fault(e.to_string()))?;
+    let header = FileHeader::decode(&header)
+        .map_err(|e| file_fault(format!("the file header (slot 0): {e}")))?;
     if header.cluster_id != reader.codec.cluster_id() {
         return Err(file_fault("it belongs to another database"));
     }
@@ -189,14 +230,18 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
     if next_id > next_slot {
         return Err(fault(SPACE, "there are more pages than slots"));
     }
+    reader.in_use.set(next_slot);
     let slots = mapped(reader, next_id, next_slot).await?;
     let mapping = reader.slots.borrow().len - slots.len() as u64;
 
     let pages = RefCell::new((Bits::default(), None));
-    let read = async |id: PageId| {
+    let slot_of = |id: PageId| {
         let at = id.get().checked_sub(1).map(usize::try_from);
         let slot = at.and_then(Result::ok).and_then(|at| slots.get(at));
-        let slot = slot.and_then(|&slot| Slot::new(slot.into()));
+        slot.and_then(|&slot| Slot::new(slot.into()))
+    };
+    let read = async |id: PageId| {
+        let slot = slot_of(id);
         reader
             .read(id, slot.ok_or_else(|| fault(id, "it does not exist"))?)
             .await
@@ -208,7 +253,10 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
         }
     });
     let tables = tables.await.map_err(|e| match e {
-        Stopped::Fault(e) => fault(e.page, e.problem),
+        Stopped::Fault(e) => match slot_of(e.page) {
+            Some(slot) => fault(e.page, format!("slot {}: {}", slot.get(), e.problem)),
+            None => fault(e.page, e.problem),
+        },
         Stopped::Read(e) => e,
     })?;
     let (seen, twice) = pages.into_inner();

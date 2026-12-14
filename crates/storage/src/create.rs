@@ -13,23 +13,19 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Lsn;
 use columnite_base::memory::MemoryBudget;
 use columnite_buffer::mapping;
-use columnite_buffer::page::{FileHeader, PageCodec};
+use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageError};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::{read_all, write_all};
 use columnite_sys::{Disk, Env, SysError};
 use columnite_wal::error::WalError;
 use columnite_wal::scan::Anchor;
-use columnite_wal::segment::{self, FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER};
+use columnite_wal::segment::{self, FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER, SegmentHeader};
 
-use crate::manifest::{Manifest, TIMELINE};
+use crate::manifest::{MANIFEST_SIZE, Manifest, TIMELINE};
 use crate::manifests::{
     FILES, MARK, ManifestError, Manifests, PAGE_FILE, PAGES, failed, sync_and_close, verify,
     write_file,
 };
-
-/// Bytes after the header of segment 1 that tell whether the log was used:
-/// every opening writes a record there.
-const FIRST_BLOCK: usize = 4096;
 
 /// Why a database was not created.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +99,13 @@ impl SqlError for CreateError {
                 "the device may have lost the manifest; do not delete anything, and restore the \
                  database from a backup",
             ),
-            Self::Files(e) => e.hint(),
+            Self::Files(e)
+            | Self::Incomplete(
+                e @ ManifestError::Io {
+                    cause: SysError::Foreign,
+                    ..
+                },
+            ) => e.hint(),
             Self::Log(e) => e.hint(),
             Self::Incomplete(_) => Some("check the device, then open the database"),
         }
@@ -222,8 +224,21 @@ async fn check_empty<D: Disk>(disk: &D) -> Result<bool, CreateError> {
     }
 }
 
-/// Checks that everything beside the mark is from an unfinished creation.
+/// Checks that everything beside the mark is from an unfinished creation,
+/// before anything is written: what is there may be a database whose
+/// manifest the device lost.
 async fn check_unused<D: Disk>(disk: &D) -> Result<(), CreateError> {
+    // The mark is empty or holds the first copy, which a creation writes.
+    let mark = read_prefix(disk, MARK, MANIFEST_SIZE + 1).await;
+    match mark {
+        Ok(bytes) if bytes.len() <= MANIFEST_SIZE => {}
+        // A directory, or not a mark.
+        // A link or a mount keeps its own error and hint (review 4B).
+        Ok(_) | Err(SysError::InvalidInput(_)) => {
+            return Err(CreateError::NotEmpty(MARK.to_owned()));
+        }
+        Err(e) => return Err(failed("read", MARK)(e).into()),
+    }
     let list = async |dir: &'static str| match disk.list(dir).await {
         Err(SysError::NotFound) => Ok(Vec::new()),
         names => names.map_err(failed("list", dir)),
@@ -233,13 +248,18 @@ async fn check_unused<D: Disk>(disk: &D) -> Result<(), CreateError> {
     let mut used = None;
     for name in list(segment::DIRECTORY).await? {
         let path = format!("{}/{name}", segment::DIRECTORY);
-        if name == first {
-            if !is_unused(disk, &path).await? {
-                used = Some(path);
+        // The first segment, and the file it is made in, are replaced only
+        // if nothing was ever written to them (review 4B).
+        if name == first || name == unfinished {
+            match is_unused(disk, &path).await {
+                Ok(true) => {}
+                Ok(false) => used = used.or(Some(path)),
+                Err(SysError::InvalidInput(_)) => return Err(CreateError::NotEmpty(path)),
+                Err(e) => return Err(failed("read", "WAL segment 1")(e).into()),
             }
         } else if segment::parse_file_name(&name).is_some() {
             return Err(CreateError::Used(path));
-        } else if name != unfinished {
+        } else {
             return Err(CreateError::NotEmpty(path));
         }
     }
@@ -251,27 +271,97 @@ async fn check_unused<D: Disk>(disk: &D) -> Result<(), CreateError> {
         if path != PAGE_FILE {
             return Err(CreateError::NotEmpty(path));
         }
+        match page_file_unused(disk).await {
+            Ok(true) => {}
+            Ok(false) => return Err(CreateError::Used(path)),
+            Err(SysError::InvalidInput(_)) => return Err(CreateError::NotEmpty(path)),
+            Err(e) => return Err(failed("read", PAGE_FILE)(e).into()),
+        }
     }
     Ok(())
 }
 
-/// `true` if no record was ever written to this first segment.
-async fn is_unused<D: Disk>(disk: &D, path: &str) -> Result<bool, ManifestError> {
+/// Reads at most `max` bytes from the start of `path`.
+async fn read_prefix<D: Disk>(disk: &D, path: &str, max: usize) -> Result<Vec<u8>, SysError> {
+    let file = disk.open(path).await?;
+    let read = async {
+        let len = usize::try_from(disk.len(file).await?).map_or(max, |l| l.min(max));
+        let (mut io, mut bytes) = (AlignedBuf::zeroed(len.next_multiple_of(4096)), Vec::new());
+        read_all(disk, file, 0, len, &mut io, &mut bytes).await?;
+        Ok(bytes)
+    };
+    let bytes = read.await;
+    let closed = disk.close(file).await;
+    bytes.and_then(|bytes| closed.map(|()| bytes))
+}
+
+/// `true` if no record can be in this first segment, so that replacing it
+/// loses nothing: every byte after the header is zero, and the header is
+/// zero too (a write the device dropped) or that of a first segment of this
+/// format.
+///
+/// # Complexity
+/// Reads the whole file, in pieces of 1 MiB; only a creation that is
+/// finished after an interruption gets here.
+async fn is_unused<D: Disk>(disk: &D, path: &str) -> Result<bool, SysError> {
+    const PIECE: usize = 1 << 20;
+    let header = read_prefix(disk, path, SEGMENT_HEADER).await?;
+    if header.iter().any(|&b| b != 0) {
+        let Ok(h) = SegmentHeader::decode(&header) else {
+            return Ok(false);
+        };
+        if h.number != FIRST_SEGMENT || h.log.timeline != TIMELINE {
+            return Ok(false);
+        }
+    }
     let read = async {
         let file = disk.open(path).await?;
         let read = async {
-            let end = (SEGMENT_HEADER + FIRST_BLOCK) as u64;
-            let len = usize::try_from(disk.len(file).await?.min(end)).unwrap_or(0);
-            let (mut io, mut bytes) = (AlignedBuf::zeroed(len.next_multiple_of(4096)), Vec::new());
-            read_all(disk, file, 0, len, &mut io, &mut bytes).await?;
-            Ok(bytes)
+            // No segment is larger; a larger file is not one a creation
+            // left (broad review B1).
+            const LARGEST: u64 = 1 << 30;
+            let size = disk.len(file).await?;
+            if size > LARGEST {
+                return Ok(false);
+            }
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            let (mut io, mut bytes) = (AlignedBuf::zeroed(PIECE), Vec::new());
+            let mut at = SEGMENT_HEADER;
+            while at < size {
+                let len = PIECE.min(size - at);
+                read_all(disk, file, at as u64, len, &mut io, &mut bytes).await?;
+                if bytes.iter().any(|&b| b != 0) {
+                    return Ok(false);
+                }
+                at += len;
+            }
+            Ok(true)
         };
-        let bytes = read.await;
+        let unused = read.await;
         let closed = disk.close(file).await;
-        bytes.and_then(|bytes| closed.map(|()| bytes))
+        unused.and_then(|unused| closed.map(|()| unused))
     };
-    let bytes = read.await.map_err(failed("read", "WAL segment 1"))?;
-    Ok(bytes.iter().skip(SEGMENT_HEADER).all(|&b| b == 0))
+    read.await
+}
+
+/// `true` if the page file may be what a creation wrote: no page was ever
+/// allocated in it (that grows it past the three slots of a new file), and
+/// its first slot holds a header of this format or was never written. A
+/// creation cut off can leave nothing else there, so a file of another
+/// format, or of another program, is kept (review 4B).
+async fn page_file_unused<D: Disk>(disk: &D) -> Result<bool, SysError> {
+    let initial = 3 * PAGE_SIZE;
+    let bytes = read_prefix(disk, PAGE_FILE, initial + 1).await?;
+    if bytes.len() > initial {
+        return Ok(false);
+    }
+    // A shorter file is read as if the rest were zeros, as it was written.
+    let mut slot = bytes;
+    slot.resize(PAGE_SIZE, 0);
+    Ok(matches!(
+        FileHeader::decode(&slot),
+        Ok(_) | Err(PageError::NeverWritten)
+    ))
 }
 
 /// Writes the page file with its header and an empty mapping, replacing one that an

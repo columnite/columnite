@@ -93,7 +93,7 @@ heights with a 32 KiB record bound, and the segment-end rule in P1-D4.
   | Offset | Field | Size | Meaning |
   | --- | --- | --- | --- |
   | 0 | `checksum` | 4 | CRC32C of cluster ID, slot number and bytes 4..page_size (P1-A13) |
-  | 4 | `type` | 1 | 1 mapping, 3 B+tree inner, 4 B+tree leaf, 5 hot row, 7 system root; 0 invalid; 2 and 6 reserved (free-space, overflow) |
+  | 4 | `type` | 1 | 1 mapping, 3 B+tree inner, 4 B+tree leaf, 5 hot row, 7 system root, 2 space (P1-A20); 0 invalid; 6 reserved (overflow) |
   | 5 | `flags` | 1 | type-specific |
   | 6 | `format` | 2 | format version of this page type |
   | 8 | `page_lsn` | 8 | **end** LSN of the last WAL record applied to the page |
@@ -335,6 +335,14 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
   text and bytea with 0x00 escaped as 0x00 0xFF and terminated by 0x00 0x00; descending
   columns invert every byte. Text compares bytewise (`C` collation) in Phase 1.
 - Property tests: encoding preserves each type's order; decoding returns the canonical value.
+- **Keys and prefixes (review 9A):** `encode` takes exactly one value per column, since its
+  result is stored with a RowId behind it; a key with fewer values would sort and match as a
+  different key. Searches use `encode_prefix`, which takes the first columns. `KeyError` has
+  no SQLSTATE: only the caller knows the index and page of a damaged key, and it reports the
+  error with them (P1-D1).
+- **Review 9B:** the fuzz target `key` decodes any bytes for one to five columns of any type and
+  direction, and checks that what is accepted encodes to the same bytes and leaves a row ID of
+  exactly eight bytes. It catches a decoder that accepts a descending minus zero within seconds.
 
 ## P1-D10. Hot row page (PAX)
 
@@ -385,8 +393,9 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
   operation is wholly present or absent; and the fault oracle above holds.
 - **Workload per seed** (Z 7): at least 200 operations over 10,000 keys, at least one crash,
   faults drawn from the plan. The ten-million-seed gate runs as
-  `cargo run --release -p columnite-sim -- storage --seeds 10000000` on the ADR 0018 large VM.
-- **Shrinking** of failing seeds (amendment A4).
+  `cargo run --profile sim -p columnite-sim -- storage --seeds 10000000 --record testing/sim/regressions.txt`
+  on the ADR 0018 large VM (the `sim` profile unwinds, so a panicking seed is recorded, D4).
+- **Shrinking** of failing seeds (amendment A4), to the fewest rounds that still fail (P1-A27).
 - **Shuttle** (added to ADR 0013, dev-only) and **loom** for the latch word, the page table
   and descent with splits, 10,000 iterations per scenario in CI; **Miri** for
   `columnite-buffer`. The CRC instructions' substitute is ADR 0019's differential test.
@@ -402,7 +411,9 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
   1 GiB pool; verified by `columnitectl check`, a full scan against the expected count and
   checksum, and one million random lookups; on the ADR 0018 large VM.
 - **Empty engine memory** against the 50 MB target with the rig's process-memory metric. The
-  WAL buffer and the pool grow lazily.
+  WAL buffer and the pool grow lazily. The target is resident memory, not the budget: since broad
+  review B2 the log reserves its buffers and what its credit can grant when it opens, which
+  counts against `memory.limit` but touches no page.
 
 ## P1-D14. Fields reserved for later phases
 
@@ -423,7 +434,7 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
 
 | # | Phase 1 item | Change | Where it goes |
 | --- | --- | --- | --- |
-| P1-A1 | runtime | One worker as in Phase 0; the buffer core is `Sync` and tested with shuttle and loom | Workers: Phase 3 |
+| P1-A1 | runtime; 11 and gate: shuttle | One worker as in Phase 0; the pool is single-threaded, so shuttle has nothing to test yet (P1-A19) | Workers, shuttle and loom: Phase 3 |
 | P1-A2 | 1, 5 optimistic latch and lock coupling | Shared latches and top-down coupling with restarts; optimistic reads measured in Phase 3 | Phase 3 |
 | P1-A3 | 5 keys | Entries at most 2 KiB; longer keys are an error | With their first user |
 | P1-A4 | 13 stream B | Not started: one maintainer | Phase 2 |
@@ -437,6 +448,7 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
 | P1-A12 | 1 read-ahead; Phase 0 `uring` hand-offs (wake queue, `statx` alignment, restriction policy, `MSG_RING`, `TCP_NODELAY`; `openat2`: P1-A24) | Deferred | Phase 3 (workers, scans) |
 | P1-A13 | (new, S4 review of the page format) a sealed page of another database, or of another slot holding the same logical page (copy-on-write branches), passed verification | The page checksum is seeded with the cluster ID and the slot (`docs/format/page.md`, Checksum). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`) chose this over a header tag (no bytes free) and over an opener check alone (misses a single foreign page). Recorded for later steps: the opener requires the cluster IDs of the manifest, the WAL segments and slot 0 to agree, and refuses a never-written slot 0 when a manifest exists (step 4); full page images are resealed at write-back, never copied verbatim (steps 3, 6); WAL record CRCs seeded with cluster ID and timeline is an open question (step 3); "restore as an independent database" mints a new ID and verifies, then reseals, every page (Phase 4); `check` diagnoses a failed checksum by its seed fingerprint (step 11) | Step 2 (done); the rest as listed |
 | P1-A14 | (new, S4 lens B review of the page format) the wrong-slot guarantee of P1-A13 was false above 2^32: slots *s* and *s* XOR `0x105EC76F1` give every page the same checksum, and slots were 48 to 64 bits wide | Page slots are 1 to 2^32 − 1, as the type `columnite_base::id::Slot` (64 TiB per file, four times what the mapping addresses). EGM review (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`) chose this over a guarantee with an exception that every caller must know: no 32-bit checksum can tell more than 2^32 slots apart. Also from that review: only the magic, the format and the header CRC of slot 0 are frozen across formats; a new page type raises the file format; `PageError` is not an `SqlError`, so the reader must add file, slot and page ID. For later steps: the mapping root slot in the checkpoint record decodes through `Slot` (step 6; no longer in the manifest, P1-A18); the reader's error type, with a test of its message (step 5); slot exhaustion as `53100` (step 7) | Step 2 (done); the rest as listed |
+| P1-A29 | gate item 1: ten million seeds | One million seeds of `storage`, the gate scenario, at the gate. Ten million is a rarer-failure bound (no failure in 10<sup>7</sup> clean seeds bounds its rate below about 3 in 10<sup>7</sup>, in 10<sup>6</sup> below about 3 in 10<sup>6</sup>, at 95 %), not a different test, and costs about 5.5 hours on the development machine; every failure found in Phase 1 showed within 10,000 seeds. The maintainer's decision (2026-12-14): the gates of Phases 2 and 3 that ask for ten million seeds take one million as well | Ten million seeds of every gate scenario once all phases are done, before the first release |
 
 ### P1-A15. The write-ahead log, reviewed before implementation
 
@@ -653,7 +665,8 @@ segment at *cut_end* does not exist, *H* is 0.
   *H* already leaves out; cutting does not move it. Ordinary charges are at most *L*, so *H* less
   all charges never falls below what the reserve still owes to checkpoints. A property test
   compares this with a model that really places and cuts.
-- *L* bounds the buffer softly: segment-end fillers are not charged.
+- *L* bounds the buffer softly: segment-end fillers are not charged. A checkpoint may go past *L*,
+  but only by itself: one still being placed counts (review 3B).
 - The queue is first in, first out, so a large request is not overtaken. It is looked at again
   after every publication, return, new segment, removal and failure. Dropping a waiting future,
   also one already granted but not polled, returns everything.
@@ -661,8 +674,22 @@ segment at *cut_end* does not exist, *H* is 0.
   awaits `credit` or `checkpoint` while holding credit; that could deadlock.
 - An open log keeps 2 MiB reserved for its I/O: a piece of a batch, and the zeros of a new segment.
   `close` gives all memory back.
-- The memory for the group and for its place in the log buffer is reserved from the budget at the
-  grant, up to the highest need so far. If that fails, the request fails with `53200`.
+- **Its two record buffers** (the one being filled, and the batch in flight or the spare that the
+  next batch reuses) are allocated and reserved once, from the opening on, at the most one batch
+  can hold: *L*, one checkpoint, a block of prefix, and for each segment end a batch can cross a
+  filler and the 24 bytes skipped there (`batch_capacity`). Placing never grows them, which the
+  writer checks in debug builds. 2 × that capacity is charged for the life of the log; untouched
+  pages are not resident (review 3B, EGM below).
+- The memory for a group is reserved from the budget at the grant, and the group is allocated at
+  that size, so it never grows. If that fails, the request fails with `53200`.
+- **EGM review of the record buffers** (review 3B). `egm-design`, `egm-inventive-catalyst`,
+  `egm-zoom-out` and `egm-codebase-details` read a note with four options: fixed buffers, counting
+  capacities, no spare with exact growth, and a bounded spare. Three chose fixed buffers; the
+  inventive catalyst preferred growing inside the grant, which keeps the cost lower when idle but
+  ties the credit to the buffer's internals. Adopted from all: two buffers live, not three; the
+  bound includes fillers and a checkpoint past *L*, which the credit now limits to one; groups are
+  allocated at their size. Rejected: counting capacities after placing (allocates before reserving,
+  M6) and exact growth (a copy for every grant on the commit path).
 
 #### Segments
 
@@ -981,10 +1008,17 @@ starts with a mark and ends by consuming it:
   three directories and refuses, before it changes anything, if there is something that steps 1 to 3
   do not make. It keeps the mark and the directories, replaces the files, and goes on with step 2.
   The mark is never removed, only renamed.
-- **It also refuses, with `XX001`, if `wal/` has a segment other than 1, or segment 1 has a non-zero
-  byte in the 4 KiB after its header.** Every opening writes a record there, so this is a database
-  that was used. If the device lost the rename of step 3, the mark comes back after a power failure
-  beside a full database.
+- **It also refuses, with `XX001`, if `wal/` has a segment other than 1, or segment 1, or the `.tmp`
+  file it is made in, has a non-zero byte anywhere after its header, or a header that is not zero and
+  not that of a first segment of this format; or if `pages/main.db` is longer than its three slots,
+  or its first slot is neither a header of this format nor never written (review 4B: a creation cut
+  off leaves nothing else, so a file of another program is kept).** A directory in their place is
+  refused as not empty, before anything is written. Every
+  opening writes a record to segment 1 and every allocation grows the page file, so this is a
+  database that was used. If the device lost the rename of step 3, the mark comes back after a
+  power failure beside a full database. A file that can hold nothing (empty, or all zero) is
+  replaced: nothing is lost. A mark that is a directory or longer than a manifest is not a mark,
+  and the creation refuses before it writes anything (review 4A).
 - The data directory itself is made by the operator, mode 0700: who may open it can also lock it. The
   server refuses another mode when it starts (the step that adds the server's start).
 
@@ -1090,7 +1124,8 @@ pub async fn create<E: Env>(env: &E, geometry: Geometry, budget: &MemoryBudget)
 ```
 
 - SQLSTATEs beyond the table above: no valid copy `XX001`, or `58030` if one could not be read; a
-  newer format, or another page or segment size `0A000`; format 0 and all other refusals `XX001`;
+  newer format `0A000`; format 0, a page or segment size format 1 cannot hold (P1-A28) and all
+  other refusals `XX001`;
   disk full `53100`. I/O errors name the operation, the file and the cause.
 - `Anchor::is_possible(geometry)` is taken out of `LogScanner::new` and used by both. The loops for whole
   blocks in `wal::files` move to `columnite-sys`, where the manifest and `main.db` use them too.
@@ -1207,16 +1242,16 @@ synchronous closures, and the log is single-threaded too, so a latch would never
 Phase 1 is single-threaded and `columnite-buffer` forbids `unsafe`.** Closures, pins, two phases with a
 re-check, versions and typed accessors stay as P1-D7 has them.
 
-**This touches the gate of Phase 1** ("concurrent search and insert are clean under shuttle"), so it needs the
-maintainer's consent: the evidence in Phase 1 is a simulator scenario with concurrent searches and inserts as
-tasks, with page misses and restarts; shuttle, loom and Miri for latches and the B+tree, and the benchmark of latch
-contention, become an exit item of Phase 3 and come before a second worker. For Phase 3: deciding about an
+**This changes the gate of Phase 1** ("concurrent search and insert are clean under shuttle"). The
+maintainer agreed on 2026-12-13. The evidence in Phase 1 is a simulator scenario with concurrent searches and
+inserts as tasks, with page misses and restarts. Shuttle, loom and Miri for latches and the B+tree, and the
+benchmark of latch contention, are an exit item of Phase 3 and come before a second worker. For Phase 3: deciding about an
 image, `finish`, setting `page_lsn` and taking *R* are one atomic step now without any effort.
 
 #### Interface
 
 ```rust
-let pool = Pool::start(&env, config, redo, log_end);    // recovery: redo works, with_write does not
+let pool = Pool::start(&env, config, redo, log_end, geometry); // recovery: redo works, with_write does not
 pool.redo(&permit, &record).await?;                     // a page record of the log
 pool.attach(wal);                                       // from now on the other way round
 
@@ -1243,7 +1278,24 @@ pool.close().await?;                                    // before the log is clo
 - `page_lsn` is the version. Every change is logged, so it always rises, and it survives eviction. Changes that
   are not logged (hint bits) are therefore not possible.
 - An `Err` from the closure after the first change panics. `Ok` without a change logs nothing. Calls into the
-  pool from inside a closure panic.
+  pool from inside a closure panic, and so does a pin or permit of another pool (review 5A).
+- Redo sets `page_lsn` to the record's end normalized, as the live change does (review 5A).
+- Redo refuses an image whose header the format does not allow (review 6A): it would be sealed into
+  the file as it is.
+- **Accepted gap (review 6A, EGM).** Redo refuses a page read from the file with `page_lsn <= R`.
+  It does not catch a CRC-valid log that breaks the image rule while the file holds the page with
+  `R < page_lsn <= start`, nor an image or `init` that names another slot for a page that has been
+  evicted. Only a writer bug reaches either. `egm-zoom-out` chose to keep the check and document the
+  gap; `egm-design` agreed for now; `egm-inventive-catalyst` and `egm-design` both proposed that
+  each record without an image carry the `page_lsn` it was applied to, which closes the first case
+  exactly without memory, and catches lost and reordered records too, for 8 bytes per record and a
+  change of the log format. The maintainer left the choice to the author, who kept the format: the
+  chained checksums already catch lost and reordered records, so the field would only catch writer
+  bugs, for an estimated 5-15 % more log (8 bytes on records of about 50-200 bytes; not measured). Writer bugs are caught at the
+  source instead: debug builds keep the pages redo wrote and refuse both cases exactly, so every
+  test and the simulator with debug assertions check the log the writer made. Rejected: that set
+  in release builds (unbudgeted memory or new 53200 failures, M6), a filter (not exact), a mark in
+  the page (a page format change that must be cleared).
 
 #### Page records
 
@@ -1276,6 +1328,15 @@ needs no knowledge of resource managers to find the page. A record changes one p
   grows; a permit that can never be granted fails with `53200`. Order: permit, pins, credit; nothing is awaited while
   credit is held. Writers and checkpoints need neither permit nor credit, and write pinned pages too.
 - The pool grows by 128 frames, each step one reservation. If the budget refuses, it stays as it is.
+- Outside the budget: the writers' 8 buffers (128 KiB, for the pool's life) and 32 KiB for each short read while it
+  lasts. `Pool::start` cannot fail, and the gate measures the memory of the empty engine (review 5B).
+- **Review 5B.** The pool panics on a credit of another log, a second `attach`, and `redo` after `attach` before
+  anything is read; an image for `redo` must be a whole header and body. A task that polls a load often waits once.
+  The reviewer's performance points went through an EGM review (`egm-design`, `egm-inventive-catalyst`,
+  `egm-zoom-out`): kept is the scan of `State::work`, which skips pinned frames under eviction pressure without
+  counting them, since counting them could hide the one writable frame from a task that waits for one; an index of
+  unpinned dirty frames, waking one writer at a time and writers only for the queue of frames, and a faster
+  `Queue::leave` are deferred to Phase 3, to be decided by a profile of the long runs, not by reading.
 
 #### Writing
 
@@ -1287,9 +1348,11 @@ needs no knowledge of resource managers to find the page. A record changes one p
   changes made after the copy. The fsync is needed without dirty frames too.
 - **After any error of a write or an fsync the pool stops, and the log with it.** Nothing is written, and nothing
   can be read: after a failed fsync the file may hold an older page with a right checksum. It stops as well
-  when the log has stopped.
+  when the log has stopped: a writer that sees it starts no I/O, and `flush_before` fails although its fsync
+  may have succeeded. An error during recovery stops the log when it is attached (review 5A).
 - **`close`** ends the tasks after their I/O. Otherwise an old write could land after the next opening.
-  Order: pool, log, file.
+  Order: pool, log, file. The pool counts its writer tasks, so a second `close`, or one after a dropped
+  `close`, waits for them too, and every task that waits is woken (review 5A).
 
 #### EGM review
 
@@ -1322,7 +1385,7 @@ right after the mapping page was released, and finding a page needs one pin in a
 
 - One operation at a time allocates, in order, until `with_new` returns or the allocation is dropped. It does not wait for
   durability, so group commit stays. An operation allocates once, for everything: a second time it would wait
-  for itself. Order: permit before the turn, the turn before credit. Pins may be held while waiting, because a B+tree learns
+  for itself, so a second allocation while the permit's first one lives panics (review 7B). Order: permit before the turn, the turn before credit. Pins may be held while waiting, because a B+tree learns
   only after its descent that it must split; their versions must be checked again.
 - The page IDs are consecutive, and so are the slots. At most 64 pages; the permit needs 6 pins more.
 - `with_new` adds the records of the mapping itself, and panics if a new page was not initialised. Creating or
@@ -1332,7 +1395,34 @@ right after the mapping page was released, and finding a page needs one pin in a
 - **The length that the file system reports is not trusted.** After a kill between `allocate` and fsync the file is
   long, but not after a power loss. So the pool counts only what its own fsync has made durable, starts at 0 at each
   opening, and repeats `allocate` from there. Assumption: after a failed fsync and a new opening, `allocate` over the whole range
-  followed by fsync makes the length durable.
+  followed by fsync makes the length durable. **It is assumed on journaled file systems only** (ext4 with its journal,
+  the default; xfs; btrfs): ext4 without a journal (`^has_journal`) is not supported. Review 7A found, by reading kernel
+  code, that there a failed writeback may leave the inode clean, so that the second `allocate` changes nothing and its
+  fsync writes no length; the same doubt holds for any fsync after a failed one on such a file system, not only for
+  growth. A slot past the end of the file is then refused as damage (XX001), not read as zeros.
+  **EGM review (review 7A).** `egm-design` and `egm-zoom-out` chose to document the requirement and to change code only
+  once the failure is reproduced (ext4 `^has_journal` on dm-flakey, which the review container cannot create);
+  `egm-design` doubted the kernel claim (ext4 may mark the inode dirty on every `fallocate` loop). `egm-inventive-catalyst`
+  proposed that the first growth after an opening always raise the length past the file's, which needs no extra call;
+  not adopted, since every opening would then leave up to one `grow_by` step (64 MiB) unused. Rejected: a truncate after
+  the growth (shrinks a longer file), writing a block past the high-water mark (needs the mark), doing nothing (an
+  unwritten operator requirement). The reproduction is an item of the Phase 1 gate report.
+- **Only an allocation changes the mapping (review 7A).** `mapping::apply` checks a whole record before it changes
+  anything and refuses what an allocation cannot produce: counters that do not advance, that advance the slots less than
+  the IDs, or of another page; an `init` of the root or of a page that is not empty; entries of a page that is not a
+  mapping page, past its end, or for page ID 0. Redo refuses a second start from empty of a page in memory, and any
+  error of redo stops the pool, since a frame may hold half a change. `Permit::try_pin` never returns a mapping page,
+  and `Writer::init` and `Writer::change` refuse its resource manager. A slot past the end of the file is damage
+  (XX001). Running out of IDs or slots is `53100`, as P1-D3 has it. The space page's unused bytes must be zero.
+- **Review 7B.** A file system that refuses a longer file (`EFBIG`: ext4 with 4 KiB blocks stops at 16 TiB, a quarter of
+  the 2^32 slots) is a limit like the format's: `SysError::TooLarge`, then `PoolError::NoMorePages` (`53100`), and the
+  pool goes on; before, it stopped the pool as an I/O error. The space page must carry its own ID and a mapping page an ID
+  of a mapping page, as the checksum does not cover a page changed in memory. Not done: a credit type that only
+  `credit_new` makes (the order is documented, and a credit too small for the mapping's records panics when they are
+  appended), a fuzz target for the
+  mapping's records (they have three fixed lengths and are checked whole by unit tests over every kind and length),
+  and starting the durable length at the file's length to spare the first `allocate` a walk over the file's extents
+  (that length is not durable after a kill; to be measured before it is changed, P4).
 - **One fsync of the page file at a time.** The system may report an error to one of two only, and a checkpoint must not
   end while the growth has received the error for its pages.
 
@@ -1403,6 +1493,62 @@ Otherwise a crash could bring back an entry whose absence was reported.
 the keys, because a misplaced entry would be durable. `check` walks a tree through a function that reads pages, so
 `columnitectl` can use it without a pool.
 
+**Damage that passes the checksum** (review 8A). A software bug or a broken log in redo can leave a page that `Node::open` accepts but
+the rules of the format do not. Such a page must give `XX001`, never a panic (`panic = abort` stops the server) and never a loop
+that does not yield. `Node::open` stays O(1), because every visit pays for it; `Node::problem` checks all of a page.
+
+- *A record is applied only if the page stays whole,* and the tree asks the same questions before it logs one, because a record
+  that does not apply in a live group panics (P1-A19). `Node::fits` is the room for an insert: O(1) if the free bytes in one piece
+  suffice, else it adds up the lengths, as the compaction that follows does anyway, and a sum that does not match the header is
+  damage. `Node::removable` is the condition of a removal. `place`, both split decisions and `apply` use these two.
+- *Each record checks what keeps a page openable:* the gap after compaction, the garbage after a removal, a cut's fence (a key
+  of the node, above the low fence, not longer than a key may be, sibling neither 0 nor the page itself), key and entry lengths.
+  `REBUILD` of a page that exists is allowed only as a root split makes it: no fences before or after, one level more, two
+  different children, neither the page itself.
+- *Debug builds prove it:* `apply` panics if a record that it accepted breaks a page that `problem` found whole. Release builds do
+  not run `problem` per record: it costs O(n log n) with copies, against O(log n) plus a move of the slots for an insert.
+- *A split checks the node and the parent with `problem` first,* since splits are rare and copy the node anyway, and new nodes
+  must be whole.
+- *No circles.* A descent steps right only from a node whose fences rise, and the low fence of the next one must equal the high
+  fence of this one; levels only fall. So no page comes twice. `ceiling` moves on to the high fence of a leaf that held its key,
+  which is greater.
+- *No endless splitting.* The parent found while a split holds the pool's turn to allocate covers the node, because only splits
+  change ranges and every split holds that turn until its group is written. If it does not, the tree is damaged: `XX001`, not
+  a restart. Merging or freeing nodes later must take the turn as well. As a backstop, `leaf_with_room` gives up after 1,024
+  rounds, each of which splits or finds that another task did.
+- `problem` also checks flags, fence and entry lengths, rising fences, that heap ranges do not overlap, that the bytes between the
+  offsets and the heap are zero, and that no child is page 0.
+- *No record writes into the heap in place* (review 8B). A removal leaves the bytes of its entry as garbage; an insert writes below
+  the heap; a cut, a compaction and a rebuild lay the node out from a copy, zeroing the body first. So parts that share bytes on a
+  damaged page cannot hurt each other: a write over such a page neither panics nor damages another entry, and the next layout
+  separates them. Records promise no panic and no added damage, not detection; `problem` (split, `columnitectl check`) finds the
+  overlap. Replay leaves the same bytes, so redo stays deterministic.
+- *Deleted bytes stay* until the leaf is laid out again, also after the log segments that held them are recycled; a leaf that gets
+  no insert and no split keeps them. Phase 1 makes no promise to erase deleted data. A later one can scrub garbage when a page is
+  written out, since no record reads it. Hot pages (`docs/format/hot.md`) keep zeroing unused bytes; the two formats differ on
+  purpose.
+
+**EGM review of the damage rules** (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`). All three accepted the split argument and
+the strictly rising fences. Adopted: one function per condition, shared by `place` and `apply` (zoom-out, design); checked
+subtraction where an insert places its entry; the full check before a split, where it costs nothing extra (inventive); the debug proof
+"whole before, whole after" instead of refusing in debug only, which would hide gaps (design); a tighter root rule (design,
+inventive); a cap on rounds (design, zoom-out). Not adopted for now: running `problem` on every page read from disk or touched by
+redo (design, inventive). The buffer pool would need a check per page type, and safety does not depend on it, since every record
+and every split checks what it needs; it would catch damage that leads to wrong answers sooner, and is an item for Phase 2. Not
+adopted: denying `clippy::arithmetic_side_effects` in `node.rs` (design, inventive), as most of its arithmetic is bounded by the
+16-bit fields and the page size; and progress detection by page LSNs (inventive), which would have to track every page of a
+cascade, where the cap is enough.
+
+**EGM review of the removal** (review 8B; `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`). A put
+over a leaf whose entries shared bytes still panicked: the removal zeroed part of the other entry, so the insert of the same group
+did not apply. Checking overlaps in `removable` costs O(n), measured at 0.4 µs (100 entries) to 2.7 µs (1,161) against 3 to 6 ns,
+and runs up to three times per update. All four adopted the removal that leaves its bytes, which removes the only write into the
+heap in place, at O(1). Adopted from them: say that records do not detect (design), that deleted bytes outlive the log
+(inventive, design), that the hot format differs on purpose (zoom-out), and that `problem` keeps the zero gap and header bytes
+(inventive). Rejected: an exception to the rule until Phase 2 (all); a sorted index of heap offsets or a "laid out" bit for exact
+detection, and a removal that lays the node out again, which cost as much as the check (inventive). The hot format writes in
+place too (an update that fits); P1-A22 says how it keeps the same promise (review 10B).
+
 **For later steps:**
 
 - Step 10, uniqueness: start at the leaf for the bare prefix and pin to the right until a high fence passes the prefix. Empty
@@ -1472,6 +1618,162 @@ in the pool. Checked when the database is opened.
 whose page is full, an update that moves a row into its own page, the capacity from one row, and an index lookup that misses a moved
 row. Cut: locks, lookup, schemas in the system root. Not adopted: alignment to 64 bytes, which would waste 4 to 39 % of a page.
 
+**Damaged pages of rows (review 10A).** The 8A rule holds for pages of rows, and the system root, too: a page that passes its
+checksum but breaks the format gives `XX001` and never a panic. Each record of `columnite-hot` is now a plan, made from the page and
+the body with every check, and the change that executes it; `apply` is the two, so a refused record changes nothing. The table calls
+the same plan, `hot::accepts`, inside its write group on the pages as they are then, before the first record is logged; several
+records on one page (COMPACT before INSERT or UPDATE) are tried in turn on a copy, which only compaction pays for. Every read of a page
+of rows checks that its directory and schema version are the table's: O(columns), and the schema does not change in Phase 1. A page
+opens only if *base* is at least 1 and the last slot's ID exists. INIT applies only to a new page or an empty one of the same owner;
+the system root's INIT only to page 1, and it clears what the image held. COMPACT refuses sizes that do not add up; `problem` finds
+overlapping values, nulls that refer to bytes and pages without slots. Debug builds prove, as for nodes, that an accepted record
+keeps a whole page whole. `Database::tables` waits until the log of the system root is durable, and `create_table` lists a table for
+others only when it is.
+
+**EGM review of the rules for pages of rows** (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`). The draft proposed checks in
+the table parallel to those of `apply`. Design and inventive found what that missed: a reference under a null that DELETE refuses,
+garbage counted twice through overlapping values, an UPDATE that re-opened the page after each column and failed half way, the
+re-layout of an empty last page, and that the table read the page before awaits, so the page could change before the group.
+Adopted from all three: one plan for both sides, checked in the group (inventive, design); checks before any change (all);
+`Database::tables` waits rather than returning an unconfirmed list (all); the directory and version on every read, with the version
+as the hook for Phase 2 (zoom-out, design). Not adopted for now: rolling a write group back in the pool when a record is refused,
+which zoom-out and inventive proposed to remove the class of bug for every resource manager. It would change P1-A19 ("an error after
+a change panics") and copy every page of every group; with the plans, every record that the table logs has been checked. It is an
+item for Phase 2, with the check of pages on load from 8A. Phase 2 also needs stable column IDs in the directory and a map from
+schema versions to schemas before pages of older versions may exist (design).
+
+**Review 10B.** An UPDATE writes a variable value that is not longer than the old one in its place, so on a damaged page whose
+values share bytes it would change another row. That row could then fail to decode or stop matching its index entry, and the
+next compaction separates the values, so nothing finds it afterwards. The table now runs `problem` on a page of rows before its first
+update since the table was opened and keeps the pages that passed in a bitset: O(n log n) once per page, then O(1). A page that
+passed stays whole: every accepted record keeps a page whole (proven in debug builds), and what the process reads back is what it
+wrote, under the checksum, the slot check and the directory lock. Redo needs no check, since every logged update was planned on a
+checked page. Also from 10B: the system root refuses two trees with one root and roots that cannot be mapped; a schema is refused
+if the shortest key of an index does not fit into a tree; `hot::capacity` saturates; the hints name the limits. The simulation now
+requires that a unique key is refused only on a row that was durable after the refusal, and that an index scan waits for the change
+that made each entry it returns: without the waits, 416 and 802 of 1,000 seeds fail.
+
+**EGM review of the update in place** (review 10B; `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`,
+`egm-codebase-details`). Measured on full pages: scanning for an overlap costs 0.85 to 2.5 µs per value, against about 30 ns for
+the plan and 0.6 µs for `apply`. Zoom-out proposed accepting and documenting it, since compaction alone also hides the overlap;
+design rejected that, as the update changes a row that nobody touched. Writing every update below the heap was rejected by all
+but design: on a full page even an update of the same length would compact or move the row with all its index entries. Design's
+variant, a record that lays the page out again without the old value, would copy up to 16 KiB per update on packed pages.
+Adopted: the inventive catalyst's check once per page, with the mark in the table rather than the buffer pool (the pool knows no
+page types and would need resets on eviction and redo, codebase). Not adopted: a scan per update, refusing or writing below the
+heap when it finds an overlap (codebase: the table sized the update for writing in place). Checking pages when they are loaded,
+in the pool, stays the Phase 2 item of 8A; it would replace this mark.
+
+**Broad review A1.** A refusal (`23505`) rests on everything it read: an update refused for a unique key waits
+until the log is durable up to both the entry it conflicts with and the row it read, which may come from a group
+that is not durable yet. A table refused for want of room in the system root waits until the page is durable as
+it was read, since a caller may have given up waiting for the table that filled it. The scenario `table` checks
+the first rule: an update's refusal must conflict in a durable state of the row it read; without the wait, 12 of
+2,000 seeds fail. Not in the simulation yet: several tables at once, 16 indexes and `close` while writers wait,
+which a unit test covers; and a disk that refuses to overwrite allocated blocks when full (copy on write).
+
+**Broad review B2.** Memory within its budget, and measurements that measure. The review approved with findings;
+decided after a review by `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details`.
+
+- *The log cannot be starved.* The log and the pool share one budget. The pool grows until the budget refuses and
+  then evicts; the log could not wait, so after a scan every write and checkpoint failed with `53200`. The log now
+  reserves, when it opens, its buffers plus the most its credit can grant (the log buffer limit and one checkpoint
+  record) and never asks again; the replay of the opening reserves a segment, its read buffer and the largest group
+  the log can write when it starts, before redo lets the pool grow. Only a group larger, from a log that had a larger
+  buffer, makes the replay ask for more. Cost: the log buffer limit is counted at rest (accounting, not resident
+  memory), and opening needs about the segment size more than running: with 64 MiB segments and a 16 MiB buffer about
+  130 MiB, within the smallest `memory.limit` (256 MiB). A log buffer near its largest (1 GiB) does not fit that
+  limit; Phase 2 ties it to the limit. Lending the reserved credit to the pool as clean frames is a Phase 3 item.
+- *Close gives memory back.* Once no permit and so no pin is left, after `close`, the pool drops its pages and its
+  reservations; the frames stay empty, so that nothing indexes past them, and no page can be pinned any more.
+- *Measurements.* `commit` makes at least one commit per client and fails on none; `empty` fails where the process
+  memory cannot be read (the rig measures cgroup memory beside it); keys cannot overflow. `verify` runs its lookups
+  on a cold pool, after reopening, confirms each read and reports the pool's misses (a new counter of pages read
+  from the file); the bench passes a bounded budget.
+- *Documented, not changed.* Criterion benches for B+tree search and insert: the gate measures through
+  `columnite-bench` (Closing Phase 1), Criterion stays for pure functions; Phase 2. `sealed_for` after a checksum
+  failure in `verify` costs one CRC per slot below the next slot (offline, on damage only); CRC32C is linear, so the
+  slot can be solved for directly, a Phase 3 item. The system root's check of shared roots is O(r²), r ≤ about
+  2,000. The look-ahead of the opening decodes at every 8-byte position whose claim is above the end; a crafted
+  segment costs time, at most a CRC of 32 KiB per position. `Kept` copies at most the undurable bytes. Groups are
+  sized for the worst case when they begin (review 3B: appending never reallocates); the CPU costs per operation in
+  the report's table are Phase 3 work. `verify` keeps 4 bytes per page ID the space page claims; `check-config`
+  reads at most 64 KiB; the overlay of `check` does not count zero blocks. Timers that are dropped stay in the
+  simulator's list and in the `uring` heap until their deadline; a `Database` dropped without `close` keeps its
+  tasks: `close` is part of the contract.
+
+**Broad review A2.** Records outside their pages' domain, `columnitectl check` more lenient than the server,
+and an oracle that excused the target of a misdirected write. Decided after a review by `egm-design`,
+`egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details`.
+
+- *Domains in redo.* The space page and the mapping's pages take only the mapping's records, every other page
+  only the others'; slot 1 holds only the space page, slot 2 only the mapping's root, ID 0 and IDs beyond the
+  mapping are never named. A type belongs to its IDs ([page.md](../format/page.md#verification)), checked with
+  the format on every read, every image and every record that gives a page its type. A checkpoint record
+  with a body is refused.
+- *Slots against the mapping at the end of redo.* Each slot that redo used or gave out is then compared with
+  the slot the mapping gives the page: every page of the mapping is by now restored by the log or intact in the
+  file. This only detects: an image can land only at a slot that holds no intact page of another ID, so it
+  overwrites nothing that matters, and a page put at the wrong slot would otherwise be read stale from its own
+  slot later. Cost: one lookup per page changed since the redo LSN. The rule that the first record of a page
+  after the redo LSN is an image or an `init` stays checked in debug builds only; release relies on the
+  comparison of `page_lsn` with the redo LSN, on the map of slots and on this check.
+- *`check` as the server.* It requires the server's segment size (64 MiB), pages of rows have 1 to 256
+  columns, and the pages of a table must agree on schema version and columns.
+- *The oracle.* A misdirected write is two faults; its source is a lost write, out of scope (P1-A7), so wrong
+  answers after one stay excused, and that excuse also covered its target. The simulator gets the *stray
+  write*: a write lands where it was meant to and a copy lands at a random place in `pages/main.db`, from any
+  file. With no lost write the check stays exact, and a refusal is excused only if it names a slot that the copy
+  hit; one round in nine of `storage` draws it. Without that excuse 74 of 2,000 seeds fail, so the copies are
+  read and detected. A refusal of a page that redo could have repaired is accepted: the check is of
+  correctness, not availability. Only targets in the page file are drawn: in the WAL a hit is judged as any
+  prefix, which would excuse a lost committed record.
+- *Not done.* A second table in the workload: a static one is not exact, since lost writes of the space page,
+  the mapping and the system root, which both share, can hurt it; it is coverage, not an oracle, and stays a
+  Phase 2 item with several tables at once (broad review A1). The overlay of `check` keeps opening every file
+  at its start: an unrelated FIFO or link makes it exit 1, which is honest, while opening lazily would need the
+  names and types kept as the server lists them. The lazy comparison of `page_lsn` stays in Phase 3.
+- *The manifest copies in the server's order.* The first refused copy decides: damage in copy a and a newer
+  format in copy b is damage (exit 3), as the server refuses it; the reverse cannot be checked (exit 1).
+
+**Broad review B1.** Pages that pass their checksum but break their format, and records that pass theirs but
+lie, must not panic or overwrite another page. Decided after two rounds of EGM review (design, inventive
+catalyst, zoom-out, codebase details); the second round followed a flaw that the scenario `pages` found in the
+first outcome.
+
+- *Every page is checked once as it comes into memory.* The pool calls a `check` hook, set by the database like
+  `apply`, on every page it reads from the file and on every image that redo restores: B+tree nodes get
+  `Node::problem`, pages of rows `HotPage::problem`, the system root `System::read`. A broken page fails the
+  read as damage (XX001). Records keep a page whole once it is (P1-A21, P1-A22), so no owner meets a broken
+  page; the check of 10B before an update in place, and its bitmap per table, are gone. Cost: 0.4–2.7 µs per
+  page read from the device, nothing on a hit. Redo also refuses an `INSERT` into an inner node whose child is 0.
+- *A new slot is not in use.* Slots are given out in order and new mapping pages get the slots after the new
+  pages, so the highest slot in use is that of the last page, of its leaf or of the page above that.
+  `allocate` refuses counters whose next slot is not above all three (XX001), through pages it reads anyway. A
+  part of that path that is not mapped counts nothing, for databases of tests that begin at a high ID; so a
+  space page whose two counters are both damaged in agreement can still give out a slot in use.
+- *Redo creates a page only at its own slot.* The mapping's records of a group come first
+  ([mapping.md](../format/mapping.md#records)); a group that changes nothing is dropped, and the mapping's
+  pages get their bytes back. Redo then allows a page that starts from empty only at the slot that an entry of
+  its group gave it, inside the window of the group's counters, each slot once; and records for the whole redo
+  which page each slot belongs to, so that no slot goes to two pages. A page restored from an image at a slot
+  that redo has not seen must lie inside the file, and the slot must not hold an intact page sealed for another
+  ID: slots are never given out twice, so an intact page there is this one, and a torn one guards nothing.
+  Redo does not ask the mapping: its pages in the file may be torn until their own records have restored them,
+  which the first outcome missed (seed 78 of `pages`). Cost: one read per image during recovery, that is per
+  page changed since the redo LSN; the map of slots holds one entry per such page and is dropped when the log
+  is attached. Checking images against the mapping after the last record instead, with fewer reads, needs the
+  pages from images kept from being written until then; a Phase 2 item. The threat is the same as damage to the
+  page file itself: these checks contain bugs and misplaced writes, they are no defence against someone who
+  can write the files.
+- *Errors.* A page of a newer format is `0A000` in `columnitectl check` too (exit 1, not 3); a last page of rows
+  that disagrees with the schema while the first agrees is damage, not a wrong schema; `ENOSPC` on a write of the
+  page file is `53100`; hints name `memory.limit`. `verify` looks for a misplaced page only below the next
+  slot, a WAL file larger than a segment is not one that a creation left, and `columnitectl check` opens the
+  directory with `O_NOFOLLOW | O_DIRECTORY`. `verify`'s bitmap of slots can still reach `next slot / 8` bytes
+  when a space page and a sparse file claim that much; it is an offline tool, and the memory is one bit per
+  16 KiB that the file claims.
+
 ### P1-A23. `columnitectl check`, reviewed before implementation
 
 Three EGM reviewers (design, inventive catalyst, zoom-out) read the draft.
@@ -1524,8 +1826,45 @@ is frozen for the long runs and the gate report. A later change of the engine or
 repeats the runs, a change of documents or tools does not.
 
 - The loader fills an ordinary table with one index through `Table::insert` and takes its own
-  checkpoints, because nothing else does.
+  checkpoints, because nothing else does. This replaces the bare tree of P1-D13.
+- `columnite-bench` measures inserts, commits, lookups with page misses and the memory of an empty
+  database on `uring`. Criterion stays for pure functions.
 - Links and mounts below the data directory (the rest of P1-A18) remain in Phase 1 (P1-A24).
+
+**Review 11A.** The review found that `check` was more lenient than the server, and the
+oracle of `storage` more lenient than P1-D12:
+
+- `check` compared `page_lsn` with the end of the log after its own checkpoint, whose record
+  lies a block or more beyond. It now uses the position right after the opening, which is what
+  the server compares a page with when it reads it. That is also what it prints as `log_end`.
+- It read the manifest before the opening and gave up (exit 1) when no copy could be used, or
+  one could not be read. Now such a copy is a note, the opening judges as the server does
+  (both damaged: exit 3), and a copy is read up to its size and one byte.
+- Index entries must have an empty value and a key longer than the row ID. Pages of the
+  mapping need owner, flags, count and free 0; pages of rows flags 0, and zeros in the states,
+  values and null bits of slots not used yet and in all padding. Faults found by
+  `storage::check` and `page_lsn` beyond the log name the slot.
+- The overlay forgets the blocks of a file that is gone, refuses a rename onto a directory, and
+  refuses a file that was replaced between looking at it and opening it.
+- The oracle: a flipped bit explains only an error that names its own slot (`in slot 1 of`,
+  not `slot 10`), and slot 0 only an error of the file header. One hit copy of the manifest
+  excuses a refusal only if the other copy is unusable on the disk: torn writes are not
+  injected faults, so the checker reads it. A manifest fault before the last opening, which
+  repaired it, no longer excuses anything, and a lost write counts from the crash that loses
+  it, since until then it reads back.
+- `check` says in its help and output that index keys are not compared with the rows' values,
+  nor unique indexes for doubles.
+
+**EGM review of the fixes.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` reviewed
+the note. Adopted: the position after the opening rather than the end that recovery found
+(the design review showed pages may legitimately lie above that end after a fault in the last
+batch of the log, which the server serves); decoding the other copy of the manifest instead of
+new bookkeeping of unsynced writes at a crash (zoom-out); counting lost writes in the oracle
+rather than moving their record in `SimDisk`, which the scenarios `wal` and `manifest` rely on.
+Deferred: refusing, in the pool, a page whose `page_lsn` lies between the recovered end and the
+position after the opening, and a bit per slot for pages written since the opening, which
+would catch stale pages that look plausible (Phase 3, with the expected `page_lsn` of P1-D14);
+an error that carries the slot as data instead of text (Phase 2, with the error codes).
 
 ### P1-A24. No links or mounts below the data directory
 
@@ -1566,6 +1905,170 @@ read the change. No blocker. Adopted: the error of its own with a hint that help
 link at creation, `EXDEV` read as a mount only when a path is opened, the payload in the Miri
 test. Rejected: directories that stay open, and a second place for the log now.
 
+### P1-A25. Memory while a database opens
+
+**Why.** The gate item asks that the empty engine's memory be measured and compared with the
+50 MB target (02-architecture-and-rules.md; "under 50 MB when idle" in 01-research.md). Opening
+read every segment of the log whole, 64 MiB, into memory it wrote byte by byte. Creating or
+opening an empty database therefore peaked at about 71 MiB, although the open database holds
+about 6 MiB. 02 also asks that buffers be allocated as needed, not at startup.
+
+**Decision.** `read_segment` reads a whole segment with `columnite_sys::io::read_sparse`: a new
+buffer that starts as zeros, into which only the blocks that are not all zeros are copied. The
+allocator takes such a buffer from the operating system as zeros, so the part of a segment the
+log has not reached stays memory the process never touches. The scanner gets the same bytes as
+before and is unchanged. The budget still reserves the worst case: one segment, what is kept,
+and the copies of a group that goes on (`fn open` in `columnite_wal`).
+
+| Alternative | Why not |
+| --- | --- |
+| Run the scanner's look-ahead over pieces of the file | Lowers the peak too, but changes the reviewed log reader; the sparse read gets the same without that |
+| A default segment of 16 MiB | Sizes are constants in Phase 1 (P1-D1, P1-A15), so a later change helps only new databases; four times the creations, each filled with zeros and fsynced |
+| `mmap` | The look-ahead touches every page, so they become resident; it bypasses the `Disk` trait and the simulator, and a short file raises `SIGBUS` |
+| Keep it and report the peak | The cheap fix above exists |
+
+**Consequences.** The opening peak follows how far the log reaches, not the size of a segment. A
+log full of records still needs one segment of resident memory while it opens. That fits in the
+256 MB a machine must have at least. The saving depends on the allocator, so the gate report
+gives the peak measured on the rig next to the memory of the idle database. Review 3B measured it
+with glibc: a 64 MiB segment is above glibc's largest `mmap` threshold (32 MiB), so its untouched
+pages stay unmapped; a 1 MiB segment may come from the heap, zeroed and resident. Its Linux test
+checks the 64 MiB case.
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst` and `egm-zoom-out` read a first draft that
+only documented the peak. No blocker. Adopted: the sparse read (inventive catalyst); the correct
+reasons against a smaller segment, since its size is fixed in Phase 1; the full bound of the
+budget; the target's own wording. Rejected for now: the streamed look-ahead.
+
+### P1-A26. Checkpoints that nobody has to ask for
+
+**Why.** P1-D6 promises a checkpoint every 1 GiB of log or 5 minutes, and P1-A15 one at a clean
+shutdown and when the database becomes idle. None of it existed: `Store::checkpoint` ran only when
+called. So the log grew without limit, a full disk left writers waiting in `Wal::space_short` for a
+checkpoint that never came, and a closed database still depended on its last WAL block.
+
+**Decision.**
+
+1. **One task takes every checkpoint.** `Store::open` spawns the *checkpointer*. `Store::checkpoint`
+   only asks it for one and waits until a checkpoint that began after the request has ended, with
+   its result. Dropping the call drops only the wait, never a manifest update half done. So two
+   checkpoints never run at once, and nothing panics.
+2. **Triggers.** "The log has grown" means that a group ends past the end of the last checkpoint
+   record (after opening: the end of the opening's records), `Wal::last_group_end`. The padding of
+   a batch does not count, and a group in the same block as the checkpoint record does (review 6A:
+   comparing the insert position with the end of that block missed such a group at closing, and
+   counted a padding into the next block as growth). A checkpoint starts
+   when it is asked for, when the log is short of space (`Wal::space_short`), or, only while the
+   log has grown:
+   - the log has grown by `wal_bytes` (1 GiB) since the last redo LSN;
+   - `interval` (5 min) has passed since the last checkpoint;
+   - the log has not grown for `idle` (5 s).
+   While the log is marked full, only a request and a lack of space start one: the reserve of P1-A17
+   pays for checkpoints that free space, not for the others. The mark stays while the headroom
+   lasts: only a request that does not fit, a hopeless checkpoint or a removal clears it. Then the
+   log wakes the task, which takes what has come due meanwhile (review 6B; 6A had it look again
+   every second, which kept an idle database awake for ever).
+3. **No polling.** The task sleeps on three things at once (a hand-written select): its own waker
+   for requests and stopping; `Wal::watch(at)`, which `State::update` wakes when the log is short of
+   space, reaches `at`, or is no longer full when it was at the start of the watch; and a timer for
+   the earlier of the interval and idle deadlines. The timer is set only while the log has grown
+   and is not full, so an idle database has no timer and the simulator still reports a deadlock
+   instead of running into its step limit. EGM review of 6B (`egm-design`,
+   `egm-inventive-catalyst`, `egm-zoom-out`): waking on the end of the mark, rather than waiting
+   for the next group, because a cleared mark is not always followed by a group (a request that is
+   cancelled, refused for memory, or never written).
+4. **Errors.** After `DiskFull` or `OutOfMemory`, an automatic checkpoint is tried again after a
+   second; a requested one reports the error. `Closed` ends the task quietly. Any other error has
+   already stopped the log (a failed manifest update, an I/O error of the pool); the task keeps it,
+   ends, and every later request and `close` return it.
+5. **Closing.** `close` tells the task to stop and waits for it: a checkpoint under way is finished,
+   not cancelled. Then, if the log has grown and nothing has stopped, it takes the last checkpoint
+   itself. Its error is returned, but the pool, the log and the page file are closed in any case.
+   After `DiskFull` here the database is still consistent; the next opening redoes the log.
+6. **Settings.** `store::Config::checkpoints` holds the three values; zero turns one off, and
+   `Checkpoints::OFF` turns off the checkpointer and the one at closing (`columnitectl check`).
+   The TOML keys `checkpoint.wal_bytes` and `checkpoint.interval` come with the server and its
+   duration parser (P1-D6, C 7); `idle` gets no key.
+7. **Simulator.** The `pages`, `tree` and `table` scenarios use small values, so that automatic
+   checkpoints run between and during their own, and count them in their coverage. The oracle needs
+   no change: a checkpoint changes no logical state.
+
+A `Store` dropped without `close` leaves its task running, as the tasks of the log do.
+
+| Alternative | Why not |
+| --- | --- |
+| Poll once a second | Wakes an idle database for nothing, delays the answer to a full disk, and hides deadlocks in the simulator |
+| Check the triggers after every commit | The idle and interval triggers need a timer anyway |
+| Explicit calls take their own checkpoint and wait for one under way | A dropped call would leave the manifests taken and every later checkpoint waiting |
+| Leave it to the server | The disk-full wait and the unbounded log are defects of the storage engine |
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and
+`egm-implementation-readiness` read a first draft that polled once a second and let explicit calls
+take their own checkpoints. Design and readiness found it not ready. Adopted: all checkpoints in the
+task (a dropped call broke every later one); "grown" measured from the end of the last checkpoint
+record (otherwise the idle trigger fires for ever); only space-freeing checkpoints on a full disk
+(the reserve); a select instead of polling, with `Wal::watch` and a timer only while the log has
+grown; retry of `OutOfMemory` as well; no new stop of the log, since every other error has stopped it
+already; small values and coverage in the simulator. Rejected: a growing back-off after `DiskFull`.
+
+### P1-A27. What a failing seed records, and what is shrunk
+
+**Why.** Review 1B found that a failure recorded `ops=`, which meant a task's workload size for one
+failure and the shrunk number of rounds for another, that the replay ignored it, that the command
+line could not run a shrunk case, and that the commit was not recorded. Phase 0 D4 asks for the
+seed, the workload size, the fault settings, `RNG_VERSION` and the commit; A4 moved shrinking here.
+
+**Decision.**
+
+1. A line of `regressions.txt` is `<scenario> seed=<u64> rounds=<n> rng=<version> commit=<hash>`.
+   `rounds` is what the replay runs, 0 for all. The workload size and the fault settings follow from
+   the seed, `RNG_VERSION` and the commit, so they are not repeated. Older lines with `ops=` replay
+   all rounds.
+2. Shrinking cuts a failing seed to the fewest rounds that still fail. `--rounds R` runs that case,
+   and the reproduction command names it.
+3. Shrinking the operations inside a round and switching faults off one by one is left for the
+   transaction scenarios of Phase 2: it needs a workload that can drop an operation without changing
+   the random draws of the next, which the scenarios of Phase 1 do not have. `shrink::Case` already
+   has the switches. Switching faults off also needs the Phase 0 faults to draw nothing while
+   they are off, as the Phase 1 faults already do; today they draw, which changes no outcome but
+   would make a switched-off fault shift the draws after it. That change comes with the switches,
+   since it changes every trace.
+
+Not an EGM decision: it changes the tooling, not the engine, and gives up nothing D4 records.
+
+### P1-A28. A page or segment size is versioned only through the format
+
+**Why.** `page.md` promised that a format 1 page file with another power-of-two page size from
+4096 to 65536 is intact and newer (`0A000`), so that a later release could change the size without
+a new format. Review 2B found the promise unkeepable: slot 0 is one page long, so in a 4 or 8 KiB
+file the first 16384 bytes hold slot 1 after the header, and decoding reported damaged padding
+(`XX001`, "restore from a backup") before it read the size; a 4 KiB file of three slots is shorter
+than one of our slots. Only 32 and 64 KiB worked, because readers take at most 16384 bytes. The
+manifest made the same promise for any page or segment size, even 0.
+
+**Decision.**
+
+1. Format 1 of the page file has 16384-byte pages; format 1 of the manifest has that page size and
+   the segment sizes of its table. Any other value is damage, `XX001`.
+2. A release that changes a size raises the format. The frozen bytes (magic, format, checksum)
+   then tell any older release "newer" (`0A000`), for a slot 0 of any length, which decoding
+   already handled.
+3. `PageError::is_unsupported` and `CopyError::is_unsupported` accept only a format above 1.
+   `dump-page` treats such a header as damaged slot 0, so a given cluster ID is used.
+
+| Alternative | Why not |
+| --- | --- |
+| Keep the promise: read the size first and check the padding only up to it | A second way to "newer" through a field that is not frozen, with its own read lengths in every reader, so that a release could change the size without a new format; nobody needs that |
+| Freeze the size field and always read the first 4096 bytes | One more frozen field for ever, for the same unneeded freedom |
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and
+`egm-codebase-details` read a note proposing this for the page file only. All four approved it and
+all four found that the manifest made the same promise and had to follow, or the same field would
+mean "newer" in one file and "damage" in the other; adopted. They also corrected the note: 32 and
+64 KiB pages worked as promised, since readers take at most 16384 bytes (the decision turns them
+into damage on purpose), and the rule that new page types and reserved bytes raise the format is
+in `page.md`, not in P1-D1. The full list of places to change came from `egm-codebase-details`.
+
 ## Order of work
 
 Each step is a pull request with its tests and, where it touches a format or `unsafe`, its
@@ -1588,8 +2091,9 @@ format document and S4 reviews. Steps 1 to 6 are a vertical slice that exercises
 8. **B+tree** with splits, checked against a `BTreeMap` model, with concurrent tasks in the simulator (P1-A19).
 9. **`columnite-types` and key encoding** (independent; may run in parallel at any point).
 10. **Hot row page, system root, row ID tree, indexes and the table.**
-11. **`columnitectl check`, micro-benchmarks, the gate report**, then the billion-key and
-    ten-million-seed runs with the first measurement round on Google Cloud. Also: `dump-page`
+11. **`columnitectl check`, micro-benchmarks, the gate report**, then the billion-key run with the
+    first measurement round on Google Cloud; one million seeds at the gate, ten million once all phases are
+    done (P1-A29). Also: `dump-page`
     shows the common header of a page whose type format is newer (S4 review of P1-A16).
 
 The hardware CRC (ADR 0019) was written before this revision.

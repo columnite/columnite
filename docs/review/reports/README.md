@@ -89,7 +89,7 @@ accepted in ADR 0019, decision 3.
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, third follow-up | `a65801a` (diff since `212e921`) | `b573b3b` | no, the session of the first follow-up | yes | 0 | `approve with findings` | [lens B follow-up 3](2026-12-12-claude-opus-5.5-formats-lens-b-followup-3.md) | Same finding, and one sentence on empty slots; both fixed in `abc50ea` |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, reserved bytes | `fc11a90` (diff since `ce45d03`) | `fc11a90` | yes | yes | 0 | `approve with findings` | [lens A follow-up 4](2026-12-12-claude-opus-5.5-formats-lens-a-followup-4.md) | All in `1779c4c`: `dump-page` reports set reserved bytes when the checksum cannot be checked (F1), the reviewer's tests pin every reserved bit in `seal` (F2), wording (F3). The reviewer saw five commit subjects before reading rule 1 |
 | 2026-12-12 | Gemini 4 Carbon, high effort, run by the maintainer | Claude Opus 5.5 | B, reserved bytes | `fc11a90` (diff since `ce45d03`) | `fc11a90` | yes | yes | 0 | `approve with findings` | [Gemini lens B follow-up](2026-12-12-gemini-formats-lens-b-followup.md) | F1 fixed in `91cc9ec` after a review by `egm-design`: what the file format fixes is checked before the page type's format, and format 0 is corruption. Both tests kept, changed to the new order |
-| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, reserved bytes, second follow-up | `91cc9ec` (diff since `fc11a90`) | `fc11a90` | no, the session of the previous row of this lens | yes | 0 | `approve with findings` | [lens A follow-up 5](2026-12-12-claude-opus-5.5-formats-lens-a-followup-5.md) | F4: wording fixed. F5: another page size stays `0A000`, and `page.md` says why. Tests kept, one with fewer cases |
+| 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | A, reserved bytes, second follow-up | `91cc9ec` (diff since `fc11a90`) | `fc11a90` | no, the session of the previous row of this lens | yes | 0 | `approve with findings` | [lens A follow-up 5](2026-12-12-claude-opus-5.5-formats-lens-a-followup-5.md) | F4: wording fixed. F5: another page size stays `0A000`, and `page.md` says why (superseded by P1-A28 after review 2B: another size is damage). Tests kept, one with fewer cases |
 | 2026-12-12 | Claude Opus 5.5, agent | Claude Opus 5.5 | B, reserved bytes, follow-up | `91cc9ec` (diff since `fc11a90`) | `fc11a90` | yes | yes | 0 | `approve with findings` | [lens B follow-up 4](2026-12-12-claude-opus-5.5-formats-lens-b-followup-4.md) | F1, F3, F5: wording fixed; the code keeps format 0 as damage, so the test that expected otherwise is not kept. F2, the common header of a page with a newer type format, existed before: step 11, because no such format exists yet. F4 as lens A's F5. The WAL's format 0: step 3b. Two tests kept, one with fewer cases |
 
 The two reviews cover different commits, so there is no disagreement to cross-examine: lens A saw
@@ -204,3 +204,50 @@ Brief: [`manifest-files-s4.md`](../manifest-files-s4.md).
 
 **S4 status:** review pending (ADR 0021). Lens B by another model family and the follow-up of lens A come with
 the review of Phase 1. Creation (`crates/storage/src/create.rs`, fifth part) has had no review yet.
+
+## Phase 1: two Gemini reviews of every step (ADR 0021)
+
+Each step is reviewed twice by Gemini 4 Carbon, high effort, run by the maintainer, each time in a
+fresh session with the [prompt](../s4-review-prompt.md), the step's brief and one lens. The reviews
+of the parts above that are marked **review pending** are covered by these. No gate of Phase 1
+closes while a row here is pending.
+
+| Step | Part | Brief | Lens | Status | Reviewed commit | Verdict | Report |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | simulator faults and the checker skeleton | [step-01-sim-faults-checker.md](../phase-1/step-01-sim-faults-checker.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-01-lens-a.md) |
+| 1 | simulator faults and the checker skeleton | [step-01-sim-faults-checker.md](../phase-1/step-01-sim-faults-checker.md) | B | done | `3fe8960` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-01-lens-b.md) |
+| 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-02-lens-a.md) |
+| 2 | page format | [step-02-page-format.md](../phase-1/step-02-page-format.md) | B | done | `e581ecb` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-02-lens-b.md) |
+| 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-03-lens-a.md) |
+| 3 | write-ahead log | [step-03-wal.md](../phase-1/step-03-wal.md) | B | done | `86a74b7` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-03-lens-b.md) |
+| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-a.md) |
+| 4 | manifest, creation and the directory lock | [step-04-manifest.md](../phase-1/step-04-manifest.md) | B | done | `9a49b29` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-04-lens-b.md) |
+| 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-05-lens-a.md) |
+| 5 | buffer manager | [step-05-buffer-manager.md](../phase-1/step-05-buffer-manager.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-05-lens-b.md) |
+| 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | A | done | `192deb5` | reject; fixed, one gap documented | [report](2026-12-13-gemini-phase-1-step-06-lens-a.md) |
+| 6 | recovery and checkpoints | [step-06-recovery-and-checkpoints.md](../phase-1/step-06-recovery-and-checkpoints.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-06-lens-b.md) |
+| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | A | done | `192deb5` | reject; fixed, one limit documented | [report](2026-12-13-gemini-phase-1-step-07-lens-a.md) |
+| 7 | page mapping with high-water allocation | [step-07-page-mapping.md](../phase-1/step-07-page-mapping.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-07-lens-b.md) |
+| 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-08-lens-a.md) |
+| 8 | B+tree with splits | [step-08-btree.md](../phase-1/step-08-btree.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-08-lens-b.md) |
+| 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | A | done | `192deb5` | approve with findings; fixed | [report](2026-12-13-gemini-phase-1-step-09-lens-a.md) |
+| 9 | `columnite-types` and the key encoding | [step-09-types-and-keys.md](../phase-1/step-09-types-and-keys.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-09-lens-b.md) |
+| 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-13-gemini-phase-1-step-10-lens-a.md) |
+| 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-10-lens-b.md) |
+| 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-11-lens-a.md) |
+| 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | B | done | `192deb5` | approve with findings; fixed | [report](2026-12-14-gemini-phase-1-step-11-lens-b.md) |
+
+## Phase 1: broad reviews of the whole phase (ADR 0021, item 1)
+
+Two lenses over the storage engine end to end, each in two parts, one fresh session per part, with the
+[prompt](../s4-review-prompt.md) and the [brief](../phase-1/milestone.md). The reviewed commit is the one that
+adds the brief and this table, frozen before the first run; the per-step reviews above are done. Gemini 4
+Carbon, high effort, run by the maintainer, is of another model family than the author (ADR 0015, item 4). No
+gate of Phase 1 closes while a row here is pending.
+
+| Lens | Part | Status | Reviewed commit | Verdict | Report |
+| --- | --- | --- | --- | --- | --- |
+| A | 1, the running engine (questions 1–3, 7) | done | `55edbfc` | reject; fixed | [report](2026-12-14-gemini-phase-1-broad-lens-a-part-1.md) |
+| A | 2, opening and checking (questions 4–7) | done | `55edbfc` | reject; fixed, two items deferred | [report](2026-12-14-gemini-phase-1-broad-lens-a-part-2.md) |
+| B | 1, security and errors (questions 8–10) | done | `55edbfc` | reject; fixed, two limits documented | [report](2026-12-14-gemini-phase-1-broad-lens-b-part-1.md) |
+| B | 2, performance, resources and measurement (questions 11–13) | done | `55edbfc` | approve with findings; three fixed, three documented | [report](2026-12-14-gemini-phase-1-broad-lens-b-part-2.md) |

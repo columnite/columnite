@@ -155,7 +155,10 @@ pub fn capacity(columns: &[Column], average: usize, first: usize) -> Option<u16>
     } else {
         0
     };
-    let fits = |rows: usize| Layout::new(columns, rows).end + first.max(rows * average) <= END;
+    // Saturating, so that any sizes give an answer instead of an overflow.
+    let need =
+        |rows: usize, variable: usize| Layout::new(columns, rows).end.saturating_add(variable);
+    let fits = |rows: usize| need(rows, first.max(rows.saturating_mul(average))) <= END;
     let (mut low, mut high) = (0, END);
     while low < high {
         let middle = (low + high).div_ceil(2);
@@ -166,11 +169,15 @@ pub fn capacity(columns: &[Column], average: usize, first: usize) -> Option<u16>
         }
     }
     // A row that is longer than the average has a page of its own.
-    if low == 0 && Layout::new(columns, 1).end + first <= END {
+    if low == 0 && need(1, first) <= END {
         low = 1;
     }
     u16::try_from(low).ok().filter(|&rows| rows > 0)
 }
+
+/// Where a variable value's reference is, the value's offset and length,
+/// and whether its row is live.
+type Reference = (usize, (usize, usize), bool);
 
 /// A page that can be read. Its methods return `None` if it is damaged.
 #[derive(Clone, Copy)]
@@ -197,8 +204,12 @@ impl<'a> HotPage<'a> {
             heap: page.free().into(),
         };
         let states = DIRECTORY + ENTRY * this.columns + this.capacity;
+        // Row IDs begin at 1, and the last slot's has to exist.
+        let base = page.u64_at(BASE);
+        let ids = base >= 1 && base.checked_add(this.capacity as u64).is_some();
         (page.page_type() == Some(PageType::HotRow)
-            && this.columns <= MAX_COLUMNS
+            && ids
+            && (1..=MAX_COLUMNS).contains(&this.columns)
             && this.count <= this.capacity
             && states <= this.heap
             && this.heap <= END
@@ -334,7 +345,10 @@ impl<'a> HotPage<'a> {
         }
         let (column, nulls, values) = self.arrays(column)?;
         if self.is_null(nulls, slot) {
-            return Some(Datum::Null);
+            // A null refers to no bytes.
+            let none =
+                !is_variable(column.data_type) || self.reference(values, slot) == Some((0, 0));
+            return none.then_some(Datum::Null);
         }
         let at = values + slot * width(column.data_type);
         let (low, high) = match width(column.data_type) {
@@ -385,26 +399,50 @@ impl<'a> HotPage<'a> {
         (0..self.columns).map(|c| self.value(slot, c)).collect()
     }
 
-    /// End of the arrays, in front of the gap.
-    fn arrays_end(&self) -> usize {
-        let arrays = (0..self.columns).filter_map(|column| {
-            let (column, _, values) = self.arrays(column)?;
-            Some((values + self.capacity * width(column.data_type)).next_multiple_of(8))
-        });
+    /// End of the arrays, in front of the gap. `None` if a column is
+    /// damaged.
+    fn arrays_end(&self) -> Option<usize> {
         let states = self.state_at(self.capacity).next_multiple_of(8);
-        arrays.fold(states, usize::max)
+        (0..self.columns).try_fold(states, |end, column| {
+            let (column, _, values) = self.arrays(column)?;
+            let array = (values + self.capacity * width(column.data_type)).next_multiple_of(8);
+            Some(end.max(array))
+        })
     }
 
-    /// Room for variable bytes right now.
+    /// Room for variable bytes right now; none if a column is damaged.
     #[must_use]
     pub fn gap(&self) -> usize {
-        self.heap.saturating_sub(self.arrays_end())
+        self.arrays_end()
+            .map_or(0, |end| self.heap.saturating_sub(end))
     }
 
-    /// Room for variable bytes after [`COMPACT`].
+    /// Room for variable bytes after [`COMPACT`], as the header claims it;
+    /// [`COMPACT`] refuses a page where that is not true.
     #[must_use]
     pub fn room(&self) -> usize {
         self.gap() + self.garbage()
+    }
+
+    /// The references that [`COMPACT`] keeps, and checks for that: each is
+    /// valid and the sizes add up.
+    fn live(&self) -> Option<Vec<Reference>> {
+        let mut references = Vec::new();
+        let mut live = 0;
+        for column in 0..self.columns {
+            let (Column { data_type, .. }, _, values) = self.arrays(column)?;
+            if is_variable(data_type) {
+                for slot in 0..self.count {
+                    let alive = self.state(slot)? == Some(State::Live);
+                    let (at, len) = self.reference(values, slot)?;
+                    live += if alive { len } else { 0 };
+                    references.push((values + 4 * slot, (at, len), alive));
+                }
+            }
+        }
+        let floor = self.arrays_end()?;
+        let fits = live + self.garbage() == END - self.heap && floor + live <= END;
+        fits.then_some(references)
     }
 
     /// Variable bytes of the live rows, and how many rows have ever been
@@ -430,6 +468,12 @@ impl<'a> HotPage<'a> {
     /// What is wrong, if anything.
     #[must_use]
     pub fn problem(&self) -> Option<&'static str> {
+        if self.capacity == 0 {
+            return Some("it has no slots");
+        }
+        if self.page.flags() != 0 {
+            return Some("the flags are not zero");
+        }
         let columns: Option<Vec<Column>> = (0..self.columns).map(|c| self.column(c)).collect();
         let Some(columns) = columns else {
             return Some("a column lies outside of the page");
@@ -456,19 +500,51 @@ impl<'a> HotPage<'a> {
             if self.row(slot).is_none() {
                 return Some("a value is damaged");
             }
+            let Some(bytes) = self.variable(slot) else {
+                return Some("a value is damaged");
+            };
             if state == State::Live {
-                live += self.variable(slot).unwrap_or(0);
+                live += bytes;
             }
         }
         if live + self.garbage() != END - self.heap {
             return Some("the sizes do not add up");
         }
+        // An update in place would change another value too.
+        let Some(mut references) = self.live() else {
+            return Some("the sizes do not add up");
+        };
+        references.retain(|&(_, (_, len), alive)| alive && len > 0);
+        references.sort_unstable_by_key(|&(_, (at, _), _)| at);
+        let overlap = references.windows(2).any(|pair| {
+            let ((_, (at, len), _), (_, (next, _), _)) = (pair[0], pair[1]);
+            at + len > next
+        });
+        if overlap {
+            return Some("two values overlap");
+        }
         let mut rest = Vec::new();
         self.page.copy_to(50..DIRECTORY, &mut rest);
-        self.page.copy_to(
-            self.state_at(self.count)..self.state_at(self.capacity),
-            &mut rest,
-        );
+        // States, values and null bits of slots not used yet, and padding
+        // (review 11A).
+        let states = self.state_at(self.capacity).next_multiple_of(8);
+        self.page
+            .copy_to(self.state_at(self.count)..states, &mut rest);
+        for (column, &(nulls, values)) in columns.iter().zip(&layout.columns) {
+            let width = width(column.data_type);
+            let end = values + (self.capacity * width).next_multiple_of(8);
+            self.page
+                .copy_to(values + self.count * width..end, &mut rest);
+            if nulls != 0 {
+                let (byte, bit) = (self.count / 8, self.count % 8);
+                if bit != 0 && self.page.u8_at(nulls + byte) >> bit != 0 {
+                    return Some("unused bytes are not zero");
+                }
+                let end = nulls + bitmap(self.capacity);
+                self.page
+                    .copy_to(nulls + self.count.div_ceil(8)..end, &mut rest);
+            }
+        }
         self.page.copy_to(layout.end..self.heap, &mut rest);
         for column in 0..self.columns {
             let at = DIRECTORY + ENTRY * column;
@@ -604,32 +680,159 @@ impl<'a> Body<'a> {
 
 /// Applies a record of this resource manager (`columnite_buffer::change::Apply`).
 ///
+/// A record is checked whole before the page is changed: if it is refused,
+/// the page is as it was.
+///
 /// # Returns
 /// `false` if it does not fit to the page.
+///
+/// # Panics
+/// In debug builds, if a record that was accepted leaves a page that was
+/// whole (see [`HotPage::problem`]) damaged: a check is missing then.
 #[must_use]
 pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
-    if change.rm != RM_HOT {
-        return false;
-    }
-    let body = Body(change.body);
-    let done = match change.kind {
-        INIT => init(body, page),
-        INSERT => insert(body, page),
-        DELETE => delete(body, page),
-        UPDATE => update(body, page),
-        COMPACT => compact(&body, page),
-        _ => None,
-    };
+    #[cfg(debug_assertions)]
+    let whole = is_whole(page.as_page());
+    let done = plan(change, page.as_page()).and_then(|plan| plan.execute(page));
+    #[cfg(debug_assertions)]
+    assert!(
+        done.is_none() || !whole || is_whole(page.as_page()),
+        "record {} broke a whole page",
+        change.kind
+    );
     done.is_some()
 }
 
-fn init(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
+/// Whether [`apply`] would accept a record, without changing the page. The
+/// table asks this inside its write group, before anything is logged.
+///
+/// # Complexity
+/// That of the record's checks; no copy of the page.
+#[must_use]
+pub fn accepts(change: Change<'_>, page: Page<'_>) -> bool {
+    plan(change, page).is_some()
+}
+
+/// Whether [`apply`] would accept these records, one after the other. A
+/// single one is checked in place; several are tried on a copy of the page,
+/// since each one changes what the next one finds.
+///
+/// # Arguments
+/// * `records` - kinds and bodies of records of [`RM_HOT`].
+///
+/// # Complexity
+/// That of [`accepts`] for one record; a copy of the page for more.
+#[must_use]
+pub fn accepts_all(records: &[(u8, Vec<u8>)], page: Page<'_>) -> bool {
+    fn change((kind, body): &(u8, Vec<u8>)) -> Change<'_> {
+        Change {
+            rm: RM_HOT,
+            kind: *kind,
+            body,
+        }
+    }
+    if let [record] = records {
+        return accepts(change(record), page);
+    }
+    let mut bytes = vec![0; columnite_buffer::page::PAGE_SIZE];
+    let Some(mut copy) = PageMut::copy(page, &mut bytes) else {
+        return false;
+    };
+    records
+        .iter()
+        .all(|record| apply(change(record), &mut copy))
+}
+
+#[cfg(debug_assertions)]
+fn is_whole(page: Page<'_>) -> bool {
+    HotPage::open(page).is_some_and(|hot| hot.problem().is_none())
+}
+
+/// What a record does, when it was found to fit.
+enum Plan<'b> {
+    Init {
+        owner: Owner,
+        schema: u32,
+        base: u64,
+        capacity: usize,
+        columns: Vec<Column>,
+        layout: Layout,
+    },
+    Insert {
+        slot: usize,
+        state: usize,
+        floor: usize,
+        values: Vec<Value<'b>>,
+    },
+    Delete {
+        state: usize,
+        bytes: usize,
+    },
+    Update {
+        slot: usize,
+        floor: usize,
+        values: Vec<Value<'b>>,
+    },
+    Compact {
+        heap: usize,
+        floor: usize,
+        references: Vec<Reference>,
+    },
+}
+
+/// A column of an [`INSERT`] or [`UPDATE`].
+struct Value<'b> {
+    /// Its null bitmap, 0 if it has none.
+    nulls: usize,
+    /// Its place in the array of values.
+    at: usize,
+    /// `None` for null.
+    bytes: Option<&'b [u8]>,
+    kind: Kind,
+}
+
+enum Kind {
+    /// Of this width.
+    Fixed(usize),
+    /// A variable value at the end of the heap.
+    Heap { old_len: usize },
+    /// A variable value in the place of the old one, which is not shorter.
+    InPlace { old: usize, old_len: usize },
+}
+
+fn plan<'b>(change: Change<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+    if change.rm != RM_HOT {
+        return None;
+    }
+    let body = Body(change.body);
+    match change.kind {
+        INIT => plan_init(body, page),
+        INSERT => plan_insert(body, page),
+        DELETE => plan_delete(body, page),
+        UPDATE => plan_update(body, page),
+        COMPACT => plan_compact(&body, page),
+        _ => None,
+    }
+}
+
+fn plan_init<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
     let owner = Owner::from_raw(u32::try_from(body.number(4)?).ok()?);
     let owner = owner.filter(|&owner| is_table(owner))?;
+    // A new page, or an empty one of the same table (hot.md).
+    let empty = page.count() == 0
+        && match page.page_type() {
+            None => true,
+            Some(PageType::HotRow) => page.owner() == owner.raw(),
+            Some(_) => false,
+        };
+    if !empty {
+        return None;
+    }
     let schema = u32::try_from(body.number(4)?).ok()?;
     let base = body.number(8)?;
     let (capacity, count) = (body.u16()?, body.u16()?);
-    if capacity == 0 || count > MAX_COLUMNS {
+    let ids = base >= 1 && base.checked_add(capacity as u64).is_some();
+    if capacity == 0 || !(1..=MAX_COLUMNS).contains(&count) || !ids {
         return None;
     }
     let mut columns = Vec::with_capacity(count);
@@ -644,23 +847,254 @@ fn init(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     }
     body.end()?;
     let layout = Layout::new(&columns, capacity);
-    if layout.end > END {
+    (layout.end <= END).then_some(Plan::Init {
+        owner,
+        schema,
+        base,
+        capacity,
+        columns,
+        layout,
+    })
+}
+
+fn plan_insert<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+    let slot = body.u16()?;
+    let hot = HotPage::open(page)?;
+    if slot != hot.count || slot >= hot.capacity {
         return None;
     }
-    page.set_kind(PageType::HotRow, owner);
-    page.fill(BODY, 0);
-    page.set_flags(0);
-    page.set_count(0);
-    page.set_free(u16::try_from(END).ok()?);
-    page.put_u64(BASE, base);
-    page.put_u32(SCHEMA, schema);
-    page.put_u16(CAPACITY, u16::try_from(capacity).ok()?);
-    page.put_u16(COLUMNS, u16::try_from(count).ok()?);
-    for (at, (column, (nulls, values))) in columns.iter().zip(&layout.columns).enumerate() {
-        let at = DIRECTORY + ENTRY * at;
-        page.put(at, &[code(column.data_type)]);
-        page.put_u16(at + 4, u16::try_from(*nulls).ok()?);
-        page.put_u16(at + 6, u16::try_from(*values).ok()?);
+    let columns = hot.columns;
+    let null_bits = body.take(columns.div_ceil(8))?;
+    // Bits after the last column are zero.
+    let unused = columns % 8;
+    if unused != 0 && null_bits.last().is_some_and(|&bits| bits >> unused != 0) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(columns);
+    let mut heap = 0;
+    for column in 0..columns {
+        let (Column { data_type, .. }, nulls, array) = hot.arrays(column)?;
+        let at = array + slot * width(data_type);
+        if null_bits[column / 8] >> (column % 8) & 1 == 1 {
+            if nulls == 0 {
+                return None;
+            }
+            let kind = Kind::Fixed(width(data_type));
+            values.push(Value {
+                nulls,
+                at,
+                bytes: None,
+                kind,
+            });
+            continue;
+        }
+        let variable = is_variable(data_type);
+        let len = if variable {
+            body.u16()?
+        } else {
+            width(data_type)
+        };
+        let bytes = body.take(len)?;
+        if !valid(data_type, bytes) || len > MAX_VALUE {
+            return None;
+        }
+        let kind = if variable {
+            heap += len;
+            Kind::Heap { old_len: 0 }
+        } else {
+            Kind::Fixed(width(data_type))
+        };
+        values.push(Value {
+            nulls,
+            at,
+            bytes: Some(bytes),
+            kind,
+        });
+    }
+    body.end()?;
+    let floor = hot.arrays_end()?;
+    (floor + heap <= hot.heap).then_some(Plan::Insert {
+        slot,
+        state: hot.state_at(slot),
+        floor,
+        values,
+    })
+}
+
+fn plan_delete<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+    let slot = usize::try_from(body.number(8)?).ok()?;
+    body.end()?;
+    let hot = HotPage::open(page)?;
+    if hot.state(slot)? != Some(State::Live) {
+        return None;
+    }
+    let bytes = hot.variable(slot)?;
+    // More garbage than heap: values overlap.
+    (hot.garbage() + bytes <= END - hot.heap).then_some(Plan::Delete {
+        state: hot.state_at(slot),
+        bytes,
+    })
+}
+
+fn plan_update<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+    let (slot, changed) = (body.u16()?, body.u16()?);
+    let hot = HotPage::open(page)?;
+    if hot.state(slot)? != Some(State::Live) || changed > hot.columns {
+        return None;
+    }
+    let mut seen = [false; MAX_COLUMNS];
+    let mut values = Vec::with_capacity(changed);
+    let (mut heap, mut wasted) = (0, 0);
+    for _ in 0..changed {
+        let (column, len) = (body.u16()?, body.u16()?);
+        let (Column { data_type, .. }, nulls, array) = hot.arrays(column)?;
+        // Each column at most once.
+        if std::mem::replace(&mut seen[column], true) {
+            return None;
+        }
+        let null = len == NULL;
+        let bytes = body.take(if null { 0 } else { len })?;
+        if (null && nulls == 0) || (!null && !valid(data_type, bytes)) {
+            return None;
+        }
+        let at = array + slot * width(data_type);
+        let kind = if is_variable(data_type) {
+            let (old, old_len) = hot.reference(array, slot)?;
+            if bytes.len() > MAX_VALUE {
+                return None;
+            }
+            if !bytes.is_empty() && bytes.len() <= old_len {
+                wasted += old_len - bytes.len();
+                Kind::InPlace { old, old_len }
+            } else {
+                (heap, wasted) = (heap + bytes.len(), wasted + old_len);
+                Kind::Heap { old_len }
+            }
+        } else {
+            Kind::Fixed(width(data_type))
+        };
+        let bytes = (!null).then_some(bytes);
+        values.push(Value {
+            nulls,
+            at,
+            bytes,
+            kind,
+        });
+    }
+    body.end()?;
+    let floor = hot.arrays_end()?;
+    let fits = floor + heap <= hot.heap && hot.garbage() + wasted <= END - hot.heap + heap;
+    fits.then_some(Plan::Update {
+        slot,
+        floor,
+        values,
+    })
+}
+
+fn plan_compact<'b>(body: &Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+    body.end()?;
+    let hot = HotPage::open(page)?;
+    Some(Plan::Compact {
+        heap: hot.heap,
+        floor: hot.arrays_end()?,
+        references: hot.live()?,
+    })
+}
+
+impl Plan<'_> {
+    /// Changes the page. The checks were made: nothing here fails on the page
+    /// that was planned for.
+    fn execute(self, page: &mut PageMut<'_>) -> Option<()> {
+        match self {
+            Self::Init {
+                owner,
+                schema,
+                base,
+                capacity,
+                columns,
+                layout,
+            } => {
+                page.set_kind(PageType::HotRow, owner);
+                page.fill(BODY, 0);
+                page.set_flags(0);
+                page.set_count(0);
+                page.set_free(u16::try_from(END).ok()?);
+                page.put_u64(BASE, base);
+                page.put_u32(SCHEMA, schema);
+                page.put_u16(CAPACITY, u16::try_from(capacity).ok()?);
+                page.put_u16(COLUMNS, u16::try_from(columns.len()).ok()?);
+                let arrays = columns.iter().zip(&layout.columns).enumerate();
+                for (at, (column, (nulls, values))) in arrays {
+                    let at = DIRECTORY + ENTRY * at;
+                    page.put(at, &[code(column.data_type)]);
+                    page.put_u16(at + 4, u16::try_from(*nulls).ok()?);
+                    page.put_u16(at + 6, u16::try_from(*values).ok()?);
+                }
+            }
+            Self::Insert {
+                slot,
+                state,
+                floor,
+                values,
+            } => {
+                page.put(state, &[LIVE]);
+                page.set_count(u16::try_from(slot + 1).ok()?);
+                write(page, slot, floor, values)?;
+            }
+            Self::Delete { state, bytes } => {
+                page.put(state, &[DELETED]);
+                waste(page, bytes)?;
+            }
+            Self::Update {
+                slot,
+                floor,
+                values,
+            } => write(page, slot, floor, values)?,
+            Self::Compact {
+                heap,
+                floor,
+                references,
+            } => {
+                let mut old = Vec::with_capacity(END - heap);
+                page.as_page().copy_to(heap..END, &mut old);
+                page.fill(heap..END, 0);
+                page.set_free(u16::try_from(END).ok()?);
+                page.put_u16(GARBAGE, 0);
+                for (reference, (at, len), live) in references {
+                    let bytes = if live && len > 0 {
+                        &old[at - heap..at - heap + len]
+                    } else {
+                        &[]
+                    };
+                    store(page, floor, reference, bytes)?;
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Writes the values of an [`INSERT`] or [`UPDATE`].
+fn write(page: &mut PageMut<'_>, slot: usize, floor: usize, values: Vec<Value<'_>>) -> Option<()> {
+    for value in values {
+        set_null(page, value.nulls, slot, value.bytes.is_none())?;
+        let bytes = value.bytes.unwrap_or_default();
+        match value.kind {
+            Kind::Fixed(width) if value.bytes.is_none() => {
+                page.fill(value.at..value.at + width, 0);
+            }
+            Kind::Fixed(_) => page.put(value.at, bytes),
+            Kind::Heap { old_len } => {
+                store(page, floor, value.at, bytes)?;
+                waste(page, old_len)?;
+            }
+            Kind::InPlace { old, old_len } => {
+                page.put(old, bytes);
+                page.fill(old + bytes.len()..old + old_len, 0);
+                page.put_u16(value.at + 2, u16::try_from(bytes.len()).ok()?);
+                waste(page, old_len - bytes.len())?;
+            }
+        }
     }
     Some(())
 }
@@ -708,127 +1142,6 @@ fn valid(data_type: DataType, bytes: &[u8]) -> bool {
         DataType::Bytea => true,
         _ => bytes.len() == width(data_type),
     }
-}
-
-fn insert(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
-    let slot = body.u16()?;
-    let hot = HotPage::open(page.as_page())?;
-    if slot != hot.count || slot >= hot.capacity {
-        return None;
-    }
-    let (columns, state, floor) = (hot.columns, hot.state_at(slot), hot.arrays_end());
-    let null_bits = body.take(columns.div_ceil(8))?;
-    page.put(state, &[LIVE]);
-    page.set_count(u16::try_from(slot + 1).ok()?);
-    for column in 0..columns {
-        let (Column { data_type, .. }, nulls, values) =
-            HotPage::open(page.as_page())?.arrays(column)?;
-        let null = null_bits[column / 8] >> (column % 8) & 1 == 1;
-        set_null(page, nulls, slot, null)?;
-        if null {
-            continue;
-        }
-        let at = values + slot * width(data_type);
-        let len = if is_variable(data_type) {
-            body.u16()?
-        } else {
-            width(data_type)
-        };
-        let bytes = body.take(len)?;
-        if !valid(data_type, bytes) {
-            return None;
-        }
-        if is_variable(data_type) {
-            store(page, floor, at, bytes)?;
-        } else {
-            page.put(at, bytes);
-        }
-    }
-    body.end()
-}
-
-fn delete(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
-    let slot = usize::try_from(body.number(8)?).ok()?;
-    body.end()?;
-    let hot = HotPage::open(page.as_page())?;
-    if hot.state(slot)? != Some(State::Live) {
-        return None;
-    }
-    let (state, bytes) = (hot.state_at(slot), hot.variable(slot)?);
-    page.put(state, &[DELETED]);
-    waste(page, bytes)
-}
-
-fn update(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
-    let (slot, changed) = (body.u16()?, body.u16()?);
-    let hot = HotPage::open(page.as_page())?;
-    if hot.state(slot)? != Some(State::Live) {
-        return None;
-    }
-    let floor = hot.arrays_end();
-    for _ in 0..changed {
-        let (column, len) = (body.u16()?, body.u16()?);
-        let hot = HotPage::open(page.as_page())?;
-        let (Column { data_type, .. }, nulls, values) = hot.arrays(column)?;
-        let at = values + slot * width(data_type);
-        let null = len == NULL;
-        let bytes = body.take(if null { 0 } else { len })?;
-        if !null && !valid(data_type, bytes) {
-            return None;
-        }
-        set_null(page, nulls, slot, null)?;
-        if !is_variable(data_type) {
-            if null {
-                page.fill(at..at + width(data_type), 0);
-            } else {
-                page.put(at, bytes);
-            }
-            continue;
-        }
-        let (old, old_len) = HotPage::open(page.as_page())?.reference(values, slot)?;
-        if !bytes.is_empty() && bytes.len() <= old_len {
-            // It takes the old one's place.
-            page.put(old, bytes);
-            page.fill(old + bytes.len()..old + old_len, 0);
-            page.put_u16(at + 2, u16::try_from(bytes.len()).ok()?);
-            waste(page, old_len - bytes.len())?;
-        } else {
-            store(page, floor, at, bytes)?;
-            waste(page, old_len)?;
-        }
-    }
-    body.end()
-}
-
-fn compact(body: &Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
-    body.end()?;
-    let hot = HotPage::open(page.as_page())?;
-    let (count, columns, heap) = (hot.count, hot.columns, hot.heap);
-    let floor = hot.arrays_end();
-    let mut old = Vec::with_capacity(END - heap);
-    page.as_page().copy_to(heap..END, &mut old);
-    let mut references = Vec::new();
-    for column in 0..columns {
-        let (Column { data_type, .. }, _, values) = hot.arrays(column)?;
-        if is_variable(data_type) {
-            for slot in 0..count {
-                let live = hot.state(slot)? == Some(State::Live);
-                references.push((values + 4 * slot, hot.reference(values, slot)?, live));
-            }
-        }
-    }
-    page.fill(heap..END, 0);
-    page.set_free(u16::try_from(END).ok()?);
-    page.put_u16(GARBAGE, 0);
-    for (reference, (at, len), live) in references {
-        let bytes = if live && len > 0 {
-            &old[at - heap..at - heap + len]
-        } else {
-            &[]
-        };
-        store(page, floor, reference, bytes)?;
-    }
-    Some(())
 }
 
 #[cfg(test)]

@@ -26,7 +26,6 @@ use columnite_sys::{Disk, Env, FileId, JoinHandle, Result, SysError};
 const BLOCK: u64 = ALIGN as u64;
 
 /// A file: what the real one contains, unless a block was written.
-#[derive(Default)]
 struct Inode {
     base: Option<File>,
     /// Bytes of the real file that are still part of this one.
@@ -34,9 +33,29 @@ struct Inode {
     len: u64,
     /// `None` is a block of zeros.
     blocks: BTreeMap<u64, Option<Box<[u8]>>>,
+    /// The overlay's count of blocks in memory, which this one's leave when
+    /// the file is gone: removed, renamed over, closed after that.
+    used: Rc<Cell<u64>>,
+}
+
+impl Drop for Inode {
+    fn drop(&mut self) {
+        let mine = self.blocks.values().filter(|block| block.is_some()).count();
+        self.used.set(self.used.get() - mine as u64);
+    }
 }
 
 impl Inode {
+    fn new(base: Option<File>, len: u64, used: &Rc<Cell<u64>>) -> Self {
+        Self {
+            base,
+            base_len: len,
+            len,
+            blocks: BTreeMap::new(),
+            used: Rc::clone(used),
+        }
+    }
+
     /// Fills `out`, a block, with the contents from `at` on.
     fn read(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
         out.fill(0);
@@ -96,6 +115,7 @@ impl OverlayEnv {
     )]
     pub fn new(root: &Path, limit: u64) -> std::result::Result<Self, String> {
         let mut state = State::default();
+        let used = Rc::<Cell<u64>>::default();
         let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
         let mut directories = vec![String::new()];
         while let Some(directory) = directories.pop() {
@@ -122,12 +142,15 @@ impl OverlayEnv {
                 } else if metadata.is_file() {
                     let len = metadata.len();
                     let base = File::open(&path).map_err(|e| failed(&path, e))?;
-                    let inode = Inode {
-                        base: Some(base),
-                        base_len: len,
-                        len,
-                        blocks: BTreeMap::new(),
-                    };
+                    // What was opened is what was looked at, not a link put in
+                    // its place since.
+                    if !same_file(&metadata, &base.metadata().map_err(|e| failed(&path, e))?) {
+                        return Err(format!(
+                            "{}: it changed while it was opened",
+                            path.display()
+                        ));
+                    }
+                    let inode = Inode::new(Some(base), len, &used);
                     state.names.insert(name, Rc::new(RefCell::new(inode)));
                 } else {
                     return Err(format!("{}: neither file nor directory", path.display()));
@@ -144,7 +167,7 @@ impl OverlayEnv {
         let disk = Overlay {
             sim: sim.clone(),
             state: Rc::new(RefCell::new(state)),
-            used: Rc::default(),
+            used,
             limit: limit / BLOCK,
             failure: Rc::default(),
         };
@@ -247,6 +270,18 @@ impl Overlay {
     }
 }
 
+/// Whether two looks were at the same file.
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (a.dev(), a.ino()) == (b.dev(), b.ino()) && b.is_file()
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    b.is_file()
+}
+
 fn aligned(offset: u64, len: usize) -> Result<()> {
     if offset.is_multiple_of(BLOCK) && len.is_multiple_of(ALIGN) {
         Ok(())
@@ -266,7 +301,7 @@ impl Disk for Overlay {
     }
 
     async fn create(&self, path: &str) -> Result<FileId> {
-        let inode = Rc::<RefCell<Inode>>::default();
+        let inode = Rc::new(RefCell::new(Inode::new(None, 0, &self.used)));
         {
             let mut state = self.state.borrow_mut();
             Self::parent_exists(&state, path)?;
@@ -372,8 +407,14 @@ impl Disk for Overlay {
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
         let mut state = self.state.borrow_mut();
         Self::parent_exists(&state, to)?;
+        if state.directories.contains(to) {
+            return Err(SysError::AlreadyExists);
+        }
         let inode = state.names.remove(from).ok_or(SysError::NotFound)?;
-        state.names.insert(to.to_owned(), inode);
+        // A file that was there goes on only while it is open.
+        let replaced = state.names.insert(to.to_owned(), inode);
+        drop(state);
+        drop(replaced);
         Ok(())
     }
 

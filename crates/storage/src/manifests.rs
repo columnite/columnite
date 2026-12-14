@@ -164,7 +164,8 @@ impl fmt::Display for ManifestError {
                 }
             }
             Self::SegmentSize(n) => write!(f, "WAL segment size {n} is not supported"),
-            Self::PageFile(e) => write!(f, "{PAGE_FILE}: {e}"),
+            // Slot 0: the error of a page alone would not say which one.
+            Self::PageFile(e) => write!(f, "{PAGE_FILE}: the file header (slot 0): {e}"),
             Self::OtherPageFile => write!(f, "{PAGE_FILE} belongs to another database"),
             Self::Io {
                 operation,
@@ -261,9 +262,9 @@ impl SqlError for ManifestError {
                 if FILES.contains(file) =>
             {
                 Some(
-                    "check the device and the system log; if this file keeps failing and \
-                     `columnitectl dump-manifest` shows that the other copy is valid, move this \
-                     one out of the data directory and start again",
+                    "check the device and the system log; if this file keeps failing, the \
+                     other copy is valid in `columnitectl dump-manifest` and the WAL segment it \
+                     names exists, move this one out of the data directory and start again",
                 )
             }
             Self::Io { .. } | Self::NotWritten(_) | Self::Stopped => {
@@ -426,6 +427,10 @@ async fn check_names<D: Disk>(disk: &D) -> Result<(), ManifestError> {
     }
     let parts = [segment::DIRECTORY, PAGES];
     if !manifest {
+        // Somebody may have prepared a link or a mount, which says so.
+        for part in parts.into_iter().filter(|p| there(p)) {
+            disk.list(part).await.map_err(failed("list", part))?;
+        }
         return Err(if parts.iter().any(|p| there(p)) {
             ManifestError::Lost("the manifest")
         } else {
@@ -610,6 +615,10 @@ async fn make_good<D: Disk>(disk: &D, choice: &Choice) -> Result<Lsn, ManifestEr
     let file = open_file(disk, FILES[own]).await?;
     sync_and_close(disk, FILES[own], file).await?;
     let beside = if let Some(old) = choice.fallback {
+        // A precaution as well: every path known makes the older copy
+        // durable before it can be a fallback.
+        let file = open_file(disk, FILES[other]).await?;
+        sync_and_close(disk, FILES[other], file).await?;
         old.encode()
     } else {
         let create = choice.problem == Some(Problem::Missing);

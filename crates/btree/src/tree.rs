@@ -45,7 +45,10 @@ impl fmt::Display for TreeError {
         match self {
             Self::Pool(e) => e.fmt(f),
             Self::Damaged(id) => write!(f, "B+tree page {} is damaged", id.get()),
-            Self::TooLong => write!(f, "an index entry is longer than {MAX_ENTRY} bytes"),
+            Self::TooLong => write!(
+                f,
+                "an index key is longer than {MAX_KEY} bytes, or a key and value longer than {MAX_ENTRY}"
+            ),
         }
     }
 }
@@ -71,7 +74,9 @@ impl SqlError for TreeError {
     fn hint(&self) -> Option<&str> {
         match self {
             Self::Pool(e) => e.hint(),
-            Self::Damaged(_) => Some("restore from a backup"),
+            Self::Damaged(_) => Some(
+                "run columnitectl check on the stopped database; restore from a backup if it finds damage",
+            ),
             Self::TooLong => Some("shorten the indexed values"),
         }
     }
@@ -98,6 +103,7 @@ pub enum Refused {
 pub struct Place {
     index: usize,
     found: bool,
+    page: PageId,
 }
 
 impl Place {
@@ -146,6 +152,11 @@ impl<E: Env> Clone for Tree<E> {
         }
     }
 }
+
+/// Rounds of [`Tree::leaf_with_room`] before it gives up. Each one splits,
+/// or finds that another task did; a correct tree needs one per task that
+/// takes the room first. A backstop for damage that no check foresaw.
+const MAX_ROUNDS: usize = 1024;
 
 /// Bytes of a [`REBUILD`] record besides the entries and fences.
 const REBUILD_HEAD: usize = 24;
@@ -212,19 +223,33 @@ impl<E: Env> Tree<E> {
     ///
     /// # Errors
     /// [`Refused::Restart`] if the page is not the leaf for this key any
-    /// more, or has too little room.
+    /// more, or has too little room; [`Refused::Damaged`] if a record that
+    /// it allows would not apply.
     pub fn place(&self, page: Page<'_>, key: &[u8], space: usize) -> Result<Place, Refused> {
+        let damaged = Refused::Damaged(page.page_id());
         let node = self.node(page).map_err(Refused::Damaged)?;
         // The root may have got a level more.
-        if node.level() != 0 || node.side(key) != Side::Here || node.room() < space {
+        if node.level() != 0 || node.side(key) != Side::Here {
             return Err(Refused::Restart);
         }
-        let found = node.search(key).ok_or(Refused::Damaged(page.page_id()))?;
+        // The questions that the records ask, see `node::apply`.
+        if !node.fits(space).ok_or(damaged)? {
+            return Err(Refused::Restart);
+        }
+        let found = node.search(key).ok_or(damaged)?;
         Ok(match found {
-            Ok(index) => Place { index, found: true },
+            Ok(index) => {
+                node.removable(index).ok_or(damaged)?;
+                Place {
+                    index,
+                    found: true,
+                    page: page.page_id(),
+                }
+            }
             Err(index) => Place {
                 index,
                 found: false,
+                page: page.page_id(),
             },
         })
     }
@@ -236,8 +261,15 @@ impl<E: Env> Tree<E> {
     ///   leaf since.
     ///
     /// # Panics
-    /// If the place is wrong.
+    /// If the key or the entry is longer than [`MAX_KEY`] or [`MAX_ENTRY`]
+    /// bytes, if the place was found in another page or tree, or if the key
+    /// is not where the place says. Nothing is logged then by this call.
     pub fn write(&self, w: &mut Writer<E>, index: usize, place: Place, key: &[u8], value: &[u8]) {
+        assert!(
+            key.len() <= MAX_KEY && key.len() + value.len() <= MAX_ENTRY,
+            "an entry is longer than a tree allows"
+        );
+        self.check_place(w.page(index), place, Some(key));
         if place.found {
             self.erase(w, index, place);
         }
@@ -248,10 +280,40 @@ impl<E: Env> Tree<E> {
     /// Removes the entry at a place that was found.
     ///
     /// # Panics
-    /// If the place is wrong.
+    /// If the key of the place was not found, or the place was found in
+    /// another page or tree; also if the leaf has changed since, unless the
+    /// entry at the place can still be removed.
     pub fn erase(&self, w: &mut Writer<E>, index: usize, place: Place) {
         assert!(place.found, "there is nothing to erase");
+        self.check_place(w.page(index), place, None);
         w.change(index, RM_BTREE, REMOVE, &remove_body(place.index));
+    }
+
+    /// Stops a caller that mixed up places, before it logs anything.
+    ///
+    /// # Arguments
+    /// * `key` - the key of the place.
+    ///
+    /// # Panics
+    /// If `page` is not the one of the place or not of this tree, or `key`
+    /// is not or does not belong where the place says.
+    ///
+    /// # Complexity
+    /// O(log n) with a key.
+    fn check_place(&self, page: Page<'_>, place: Place, key: Option<&[u8]>) {
+        let node = self
+            .node(page)
+            .ok()
+            .filter(|_| page.page_id() == place.page);
+        let node = node.unwrap_or_else(|| panic!("a place of another page or tree"));
+        if let Some(key) = key {
+            let at = if place.found {
+                Ok(place.index)
+            } else {
+                Err(place.index)
+            };
+            assert_eq!(node.search(key), Some(at), "the place is of another key");
+        }
     }
 
     /// Like [`Tree::erase`], for a leaf that has changed since the place was
@@ -305,7 +367,8 @@ impl<E: Env + Clone + 'static> Tree<E> {
     ) -> Result<Pin<E>, TreeError> {
         let mut id = pin.read(|page| page.page_id())?;
         // Known but for the root: the level, and after a step to the right
-        // the low fence. The fences rise, so a circle is impossible.
+        // the low fence. The fences of each node it steps right from rise,
+        // and levels only fall, so no page comes twice.
         let (mut level, mut low) = (None, None);
         loop {
             let step = pin.read(|page| {
@@ -319,8 +382,10 @@ impl<E: Env + Clone + 'static> Tree<E> {
                 }
                 level = Some(here);
                 match node.side(key) {
-                    Side::Left => None,
-                    Side::Right => Some(Step::Right(node.sibling()?, node.high()?)),
+                    Side::Right if node.fences_rise() => {
+                        Some(Step::Right(node.sibling()?, node.high()?))
+                    }
+                    Side::Left | Side::Right => None,
                     Side::Here if here == target => Some(Step::Here),
                     Side::Here => Some(Step::Down(node.child(node.floor(key)??)?)),
                 }
@@ -360,10 +425,14 @@ impl<E: Env + Clone + 'static> Tree<E> {
             return Err(TreeError::TooLong);
         }
         let space = entry_space(key.len(), value);
-        loop {
+        let mut last = self.root;
+        for _ in 0..MAX_ROUNDS {
             let pin = self.leaf(permit, key).await?;
-            if pin.read(|page| self.place(page, key, space).is_ok())? {
-                return Ok(pin);
+            match pin.read(|page| (page.page_id(), self.place(page, key, space)))? {
+                (_, Ok(_)) => return Ok(pin),
+                // A split would find room and leave it as it is, for ever.
+                (_, Err(Refused::Damaged(id))) => return Err(TreeError::Damaged(id)),
+                (id, Err(Refused::Restart)) => last = id,
             }
             drop(pin);
             // From the leaf up to the lowest parent that has room.
@@ -372,6 +441,7 @@ impl<E: Env + Clone + 'static> Tree<E> {
                 (level, space) = (level + 1, more);
             }
         }
+        Err(TreeError::Damaged(last))
     }
 
     /// Splits the node of a level that a key belongs to, if it has too little
@@ -409,10 +479,21 @@ impl<E: Env + Clone + 'static> Tree<E> {
         let done = self.pool.with_new(&pins, new, credit, |w| {
             // Others may have split it meanwhile, so all is decided now.
             let node = self.node(w.page(0)).map_err(Blocked::Damaged)?;
-            if node.level() != level || node.side(key) != Side::Here || node.room() >= space {
+            let damaged = Blocked::Damaged(w.page(0).page_id());
+            if node.level() != level || node.side(key) != Side::Here {
                 return Err(Blocked::Restart);
             }
-            let damaged = Blocked::Damaged(w.page(0).page_id());
+            // The same question as `place`'s, or they would disagree for ever.
+            match node.fits(space) {
+                Some(true) => return Err(Blocked::Restart),
+                Some(false) => {}
+                None => return Err(damaged),
+            }
+            // Its halves are new nodes, which must be whole. Splits are rare
+            // and copy the node anyway.
+            if node.problem().is_some() {
+                return Err(damaged);
+            }
             let Some(half) = Half::new(&node, key) else {
                 return Err(damaged);
             };
@@ -472,17 +553,25 @@ impl<E: Env + Clone + 'static> Tree<E> {
         let separator = &half.separator;
         let left = w.page(0).page_id();
         let parent = self.node(w.page(1)).map_err(Blocked::Damaged)?;
-        // A precaution: only splits change its range, and they take turns.
-        if parent.level() != level + 1 || parent.side(separator) != Side::Here {
-            return Err(Blocked::Restart);
+        let damaged = Blocked::Damaged(w.page(1).page_id());
+        // Only splits change a range, and each holds the pool's turn to
+        // allocate from before it looks for the parent until its group is
+        // written. So the parent found under that turn covers the left node,
+        // unless the tree is damaged. Merging or freeing nodes would have to
+        // take the turn as well.
+        if parent.level() != level + 1
+            || parent.side(separator) != Side::Here
+            || parent.problem().is_some()
+        {
+            return Err(damaged);
         }
         // The new entry comes right after that of the left node.
         let at = match parent.search(separator) {
             Some(Err(at)) if at > 0 && parent.child(at - 1) == Some(left) => at,
-            _ => return Err(Blocked::Damaged(w.page(1).page_id())),
+            _ => return Err(damaged),
         };
         let space = entry_space(separator.len(), 8);
-        if parent.room() < space {
+        if !parent.fits(space).ok_or(damaged)? {
             return Err(Blocked::Parent(space));
         }
         let cut = cut_body(half.count, PageId::new(first), separator);
@@ -522,7 +611,8 @@ impl<E: Env + Clone + 'static> Tree<E> {
     /// step. Needs one pin.
     ///
     /// # Returns
-    /// A batch, which is empty if the leaf is.
+    /// A batch. It can be empty although there is more: the leaf may be, or
+    /// `from` lies behind its last entry. Only [`Batch::next`] tells the end.
     ///
     /// # Errors
     /// [`TreeError`], except [`TreeError::TooLong`].

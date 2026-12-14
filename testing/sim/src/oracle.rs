@@ -206,7 +206,10 @@ pub fn file_class(path: Option<&str>) -> FileClass {
 /// How strictly the recovered state is checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StateCheck {
-    /// [`History::check`] must pass.
+    /// The recovered state is the state after a prefix of the operations
+    /// that holds every acknowledged one. Each scenario checks this against
+    /// its own model; [`History::check`] is the generic form, kept for the
+    /// scenarios of transactions (Phase 2).
     Exact,
     /// Every operation must be wholly present or absent, but acknowledged
     /// ones may be missing: the fault is outside what Phase 1 detects
@@ -230,34 +233,49 @@ pub struct Expectation {
 ///
 /// | File | Fault | Behaviour |
 /// | --- | --- | --- |
-/// | pages | bit rot | detected or repaired: may refuse, state exact if it opens |
-/// | pages | lost or misdirected write | out of scope: may refuse, state not checked |
+/// | pages | bit rot, or another file's write landed in it | detected or repaired: may refuse, state exact if it opens |
+/// | pages | lost, dropped or misdirected write | out of scope: may refuse, state not checked |
 /// | WAL | any | detected unless it hit the last durable batch: may refuse, any prefix |
 /// | manifest | one copy hit | tolerated: must open, state exact |
 /// | manifest | both copies hit | may refuse |
 /// | any | disk full | writes refused, nothing else: state exact |
 ///
-/// A misdirected write is two faults: what it overwrites is detected, but the
-/// page it was meant for keeps its old contents, as after a lost write.
+/// A misdirected write hits up to two places. The one it was meant for keeps
+/// its old contents, as after a lost write. Where it landed was overwritten:
+/// in the page file that is detected (the page was sealed for another slot,
+/// or is not a page), in a manifest copy it is a copy hit, unless the write
+/// was itself a manifest copy: then that file holds a valid copy, and only
+/// the copy it was meant for is stale (P1-A18). A dropped write is noticed
+/// when the manifest is read back, so it destroys no copy.
+///
+/// Faults before `since` (the count of faults at the last successful
+/// opening) no longer hit the manifest, which that opening made good, and
+/// cannot cost acknowledged records: what that opening found was the end of
+/// the log, and later records overwrite what lay beyond it. Pages and
+/// refusals of the log still count them: damage there can be read later.
 ///
 /// Torn writes, fsync and I/O errors need no entry: they are tolerated with
 /// the exact check (fsync errors stop the engine before an acknowledgement).
-pub fn expect(faults: &[InjectedFault]) -> Expectation {
+pub fn expect(faults: &[InjectedFault], since: usize) -> Expectation {
     let mut e = Expectation {
         may_refuse: false,
         state: StateCheck::Exact,
     };
     let mut manifest_copies = std::collections::BTreeSet::new();
-    for f in faults {
-        let class = file_class(f.path.as_deref());
-        match (class, f.kind) {
-            (_, FaultKind::DiskFull) | (FileClass::Other, _) => {}
+    for (i, f) in faults.iter().enumerate() {
+        let recent = i >= since;
+        let source = file_class(f.path.as_deref());
+        let target = f.landed_in.as_deref().map(|p| (p, file_class(Some(p))));
+        match (source, f.kind) {
+            // A stray write lands where it was meant to as well: only its
+            // copy, judged below, can hurt (broad review A2).
+            (_, FaultKind::DiskFull | FaultKind::StrayWrite)
+            | (FileClass::Other, _)
+            | (FileClass::Manifest, FaultKind::DroppedWrite) => {}
             (FileClass::Manifest, _) => {
-                manifest_copies.insert(
-                    f.path
-                        .as_deref()
-                        .map_or(String::new(), |p| p.trim_end_matches(".tmp").to_owned()),
-                );
+                if recent {
+                    manifest_copies.insert(copy_of(f.path.as_deref()));
+                }
             }
             (FileClass::Pages, FaultKind::BitRot) => e.may_refuse = true,
             (FileClass::Pages, _) => {
@@ -266,7 +284,25 @@ pub fn expect(faults: &[InjectedFault]) -> Expectation {
             }
             (FileClass::Wal, _) => {
                 e.may_refuse = true;
-                e.state = e.state.max(StateCheck::AnyPrefix);
+                if recent {
+                    e.state = e.state.max(StateCheck::AnyPrefix);
+                }
+            }
+        }
+        match target {
+            None | Some((_, FileClass::Other)) => {}
+            Some((_, FileClass::Manifest)) if source == FileClass::Manifest => {}
+            Some((to, FileClass::Manifest)) => {
+                if recent {
+                    manifest_copies.insert(copy_of(Some(to)));
+                }
+            }
+            Some((_, FileClass::Pages)) => e.may_refuse = true,
+            Some((_, FileClass::Wal)) => {
+                e.may_refuse = true;
+                if recent {
+                    e.state = e.state.max(StateCheck::AnyPrefix);
+                }
             }
         }
     }
@@ -276,9 +312,21 @@ pub fn expect(faults: &[InjectedFault]) -> Expectation {
     e
 }
 
+/// The copy a manifest file holds: the creation's mark becomes copy a.
+fn copy_of(path: Option<&str>) -> String {
+    match path.map_or("", |p| p.trim_end_matches(".tmp")) {
+        "MANIFEST.new" => "MANIFEST.a".to_owned(),
+        copy => copy.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn expect0(faults: &[InjectedFault]) -> Expectation {
+        expect(faults, 0)
+    }
 
     fn map(pairs: &[(Key, Value)]) -> BTreeMap<Key, Value> {
         pairs.iter().copied().collect()
@@ -379,31 +427,31 @@ mod tests {
             may_refuse: false,
             state: StateCheck::Exact,
         };
-        assert_eq!(expect(&[]), exact);
-        assert_eq!(expect(&[fault(DiskFull, "wal/1.wal")]), exact);
-        assert_eq!(expect(&[fault(BitRot, "other")]), exact);
+        assert_eq!(expect0(&[]), exact);
+        assert_eq!(expect0(&[fault(DiskFull, "wal/1.wal")]), exact);
+        assert_eq!(expect0(&[fault(BitRot, "other")]), exact);
         let detected = Expectation {
             may_refuse: true,
             state: StateCheck::Exact,
         };
-        assert_eq!(expect(&[fault(BitRot, "pages/main.db")]), detected);
+        assert_eq!(expect0(&[fault(BitRot, "pages/main.db")]), detected);
         let refused = |state| Expectation {
             may_refuse: true,
             state,
         };
         assert_eq!(
-            expect(&[fault(MisdirectedWrite, "pages/main.db")]),
+            expect0(&[fault(MisdirectedWrite, "pages/main.db")]),
             refused(StateCheck::Skip)
         );
         for kind in [BitRot, LostWrite, MisdirectedWrite] {
             assert_eq!(
-                expect(&[fault(kind, "wal/0000000000000001.wal")]),
+                expect0(&[fault(kind, "wal/0000000000000001.wal")]),
                 refused(StateCheck::AnyPrefix)
             );
         }
         // The weakest check wins when faults combine.
         assert_eq!(
-            expect(&[
+            expect0(&[
                 fault(LostWrite, "pages/main.db"),
                 fault(LostWrite, "wal/1.wal")
             ])
@@ -411,14 +459,35 @@ mod tests {
             StateCheck::Skip
         );
         // One manifest copy is tolerated, both are not.
-        assert_eq!(expect(&[fault(BitRot, "MANIFEST.a")]), exact);
+        assert_eq!(expect0(&[fault(BitRot, "MANIFEST.a")]), exact);
         assert_eq!(
-            expect(&[fault(BitRot, "MANIFEST.a"), fault(LostWrite, "MANIFEST.a")]),
+            expect0(&[fault(BitRot, "MANIFEST.a"), fault(LostWrite, "MANIFEST.a")]),
             exact
         );
-        assert!(expect(&[fault(BitRot, "MANIFEST.a"), fault(BitRot, "MANIFEST.b")]).may_refuse);
+        assert!(expect0(&[fault(BitRot, "MANIFEST.a"), fault(BitRot, "MANIFEST.b")]).may_refuse);
+        // The creation mark becomes copy a; a write that went into the other
+        // copy hits both.
         assert_eq!(
-            expect(&[InjectedFault {
+            expect0(&[
+                fault(LostWrite, "MANIFEST.new"),
+                fault(BitRot, "MANIFEST.a")
+            ]),
+            exact
+        );
+        // A copy that went into the other file is still a copy there.
+        let mut stray = fault(MisdirectedWrite, "MANIFEST.a");
+        stray.landed_in = Some("MANIFEST.b".into());
+        assert_eq!(expect0(&[stray.clone()]), exact);
+        // Anything else that lands in a copy destroys it.
+        let mut page = fault(MisdirectedWrite, "pages/main.db");
+        page.landed_in = Some("MANIFEST.b".into());
+        let both = expect0(&[page.clone(), fault(BitRot, "MANIFEST.a")]);
+        assert_eq!(both, refused(StateCheck::Skip));
+        // What lands in the page file is detected, not out of scope.
+        stray.landed_in = Some("pages/main.db".into());
+        assert_eq!(expect0(&[stray]), refused(StateCheck::Exact));
+        assert_eq!(
+            expect0(&[InjectedFault {
                 kind: BitRot,
                 path: None,
                 sector: 3,
@@ -430,6 +499,48 @@ mod tests {
         );
     }
 
+    /// Dropped writes are read back; what an opening made good, or found
+    /// as the end of the log, no longer counts (review 1B).
+    #[test]
+    fn dropped_writes_and_faults_before_an_opening() {
+        use FaultKind::{BitRot, DroppedWrite, LostWrite, MisdirectedWrite};
+        let exact = Expectation {
+            may_refuse: false,
+            state: StateCheck::Exact,
+        };
+        let dropped = [
+            fault(DroppedWrite, "MANIFEST.a"),
+            fault(DroppedWrite, "MANIFEST.b"),
+        ];
+        assert_eq!(expect(&dropped, 0), exact);
+        let rounds = [
+            fault(BitRot, "MANIFEST.a"),
+            fault(LostWrite, "wal/0000000000000001.wal"),
+            fault(BitRot, "MANIFEST.b"),
+        ];
+        assert!(expect(&rounds, 0).may_refuse);
+        assert_eq!(expect(&rounds, 0).state, StateCheck::AnyPrefix);
+        // After an opening between the first two and the last: the log may
+        // still refuse, but nothing acknowledged may be missing.
+        let later = expect(&rounds, 2);
+        assert_eq!((later.may_refuse, later.state), (true, StateCheck::Exact));
+        // Pages keep what hit them.
+        let pages = [fault(MisdirectedWrite, "pages/main.db")];
+        assert_eq!(expect(&pages, 1).state, StateCheck::Skip);
+        let mut stray = fault(MisdirectedWrite, "pages/main.db");
+        stray.landed_in = Some("wal/0000000000000002.wal".into());
+        assert_eq!(expect(&[stray.clone()], 0).state, StateCheck::Skip);
+        stray.path = Some("MANIFEST.b".into());
+        assert_eq!(expect(&[stray.clone()], 0).state, StateCheck::AnyPrefix);
+        assert_eq!(
+            expect(&[stray], 1),
+            Expectation {
+                may_refuse: true,
+                ..exact
+            }
+        );
+    }
+
     #[test]
     fn file_classes() {
         assert_eq!(file_class(Some("pages/main.db")), FileClass::Pages);
@@ -437,5 +548,64 @@ mod tests {
         assert_eq!(file_class(Some("MANIFEST.b")), FileClass::Manifest);
         assert_eq!(file_class(Some("tmp/x")), FileClass::Other);
         assert_eq!(file_class(None), FileClass::Other);
+    }
+
+    #[test]
+    fn a_key_written_back_to_its_old_value() {
+        let mut h = History::new();
+        let a = h.commit(Op::Put(1, 10));
+        let b = h.commit(Op::Put(2, 20));
+        h.acknowledge(a);
+        h.acknowledge(b);
+        h.check(&map(&[(1, 10), (2, 20)])).unwrap();
+
+        // Round 2: overwrite key 1, delete key 2 (both acknowledged), then
+        // unacknowledged op writes key 1 back to its original value 10.
+        let c0 = h.commit(Op::Put(1, 99));
+        let c1 = h.commit(Op::Delete(2));
+        let _c2 = h.commit(Op::Put(1, 10));
+        let _c3 = h.commit(Op::Put(3, 30));
+        h.acknowledge(c0);
+        h.acknowledge(c1);
+
+        // Stale base state (before Delete(2)) must be rejected.
+        let err = h.check(&map(&[(1, 10), (2, 20)])).unwrap_err();
+        assert_eq!(
+            (err.first_key, err.observed, err.expected),
+            (1, Some(10), Some(99))
+        );
+        // Prefix 0..=2 restores key 1 to 10 after Delete(2) and must be found.
+        h.check(&map(&[(1, 10)])).unwrap();
+        // Rebasing on {1: 10} must carry into Round 3.
+        let d0 = h.commit(Op::Put(4, 40));
+        h.acknowledge(d0);
+        h.check(&map(&[(1, 10), (4, 40)])).unwrap();
+    }
+
+    #[test]
+    fn where_a_write_landed_and_dropped_copies() {
+        let mut manifest_misdirect = fault(FaultKind::MisdirectedWrite, "MANIFEST.a");
+        manifest_misdirect.landed = Some(0);
+        manifest_misdirect.landed_in = Some("MANIFEST.b".to_owned());
+        let cross_manifest = expect0(&[manifest_misdirect]);
+
+        let mut stray_into_pages = fault(FaultKind::MisdirectedWrite, "MANIFEST.a");
+        stray_into_pages.landed = Some(4);
+        stray_into_pages.landed_in = Some("pages/main.db".to_owned());
+        let foreign_into_pages = expect0(&[stray_into_pages]);
+
+        let dropped_both_manifests = expect0(&[
+            fault(FaultKind::DroppedWrite, "MANIFEST.a"),
+            fault(FaultKind::DroppedWrite, "MANIFEST.b"),
+        ]);
+
+        assert!(
+            !cross_manifest.may_refuse
+                && foreign_into_pages.state == StateCheck::Exact
+                && !dropped_both_manifests.may_refuse,
+            "expect accepted forbidden outcomes: cross_manifest={cross_manifest:?}, \
+             foreign_into_pages={foreign_into_pages:?}, \
+             dropped_both_manifests={dropped_both_manifests:?}"
+        );
     }
 }

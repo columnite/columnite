@@ -35,7 +35,6 @@ use columnite_sys::io::write_all;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_sys::{Disk, Env, SysError};
-use columnite_wal::error::WalError;
 use columnite_wal::segment::Geometry;
 
 use crate::Failure;
@@ -212,12 +211,22 @@ impl World {
                 Err(e) => return Err(e.into()),
             }
         }
-        // Space that the log has given out survives a crash.
+        // IDs are given out without gaps, and every slot that the log has
+        // given out, to pages and to the mapping, survives a crash (review
+        // 7A).
+        let (next_id, next_slot) = store.pool().permit(1).await?.counters().await?;
+        if next_id != self.first + found.len() as u64 {
+            return Err(Trouble::Wrong(format!(
+                "the next page ID is {next_id}, after {} pages from {}",
+                found.len(),
+                self.first
+            )));
+        }
         let disk = self.env.disk();
         let file = disk.open(PAGE_FILE).await?;
         let len = disk.len(file).await;
         disk.close(file).await?;
-        if len? < (3 + found.len() as u64) * PAGE_SIZE as u64 {
+        if len? < next_slot * PAGE_SIZE as u64 {
             return Err(Trouble::Wrong("the page file is too short".into()));
         }
         let matching = states.iter().rposition(|s| *s == found);
@@ -242,6 +251,18 @@ impl World {
     }
 
     /// One operation: changes up to three pages, and may allocate some.
+    /// Takes the pages of an operation into the model; the first `old` were
+    /// there before, and the others must be new (review 7B).
+    fn record(&self, pages: &[(u64, Cells)], old: usize) -> Result<(), Trouble> {
+        let mut now = self.now.borrow_mut();
+        for (i, &(id, cells)) in pages.iter().enumerate() {
+            if now.insert(id, cells).is_some() && i >= old {
+                return Err(Trouble::Wrong(format!("page {id} was given out twice")));
+            }
+        }
+        Ok(())
+    }
+
     async fn operate(&self, store: &Store_) -> Result<(), Trouble> {
         let env = &self.env;
         let pool = store.pool();
@@ -325,7 +346,7 @@ impl World {
                 self.count(|c| c.restarted += 1);
                 continue;
             };
-            self.now.borrow_mut().extend(pages.iter().copied());
+            self.record(&pages, old)?;
             self.since.borrow_mut().push(Operation { end, pages });
             drop(permit);
             store
@@ -354,6 +375,7 @@ impl World {
             fsync_error_ppm: chance(20_000),
             io_error_ppm: chance(5_000),
             capacity: (env.below(5) == 0).then(|| (40 + env.below(120)) << 14),
+            strict_dir_sync: env.below(2) == 0,
             ..DiskFaults::default()
         }
     }
@@ -450,10 +472,11 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let Ok(store) = Rc::try_unwrap(store) else {
         return Err("a task still holds the database".into());
     };
+    // Faults explain an I/O error or a full disk, nothing else (review 6B).
     match store.close().await {
-        Err(e) if !may_fail => Err(format!("close: {e}")),
-        Err(StoreError::Log(WalError::Corrupt(e))) => Err(format!("close: {e}")),
-        _ => Ok(()),
+        Err(e) if may_fail && is_fault(&e) => Ok(()),
+        Err(e) => Err(format!("close: {e}")),
+        Ok(()) => Ok(()),
     }
 }
 
@@ -474,7 +497,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let fail = |message: String| Failure {
         scenario: SCENARIO,
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message,
     };
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
@@ -490,6 +513,9 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             max_frames: OPERATION_PINS + index_of(env.below(30)),
             grow_by: 4 * PAGE_SIZE as u64,
             apply,
+            // Its pages have a format of their own.
+            check: |_| None,
+            checkpoints: crate::checkpoints(&env),
         },
         first,
         now: RefCell::default(),
@@ -517,6 +543,15 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         }
         env.sim_disk().set_faults(DiskFaults::default());
     }
+    // What the last crash left must hold all that was acknowledged.
+    let check = Params {
+        tasks: 0,
+        ..p.clone()
+    };
+    let ended = env.block_on(round(Rc::clone(&world), check, None));
+    ended
+        .map_err(stuck)?
+        .map_err(|e| fail(format!("after the last round: {e}")))?;
     Ok(world.coverage.get())
 }
 
@@ -543,5 +578,501 @@ mod tests {
         assert!(sum.not_opened > 20 && sum.restarted > 100, "{sum:?}");
         assert!(sum.checkpoints > 200 && sum.lost > 50, "{sum:?}");
         assert!(sum.allocated > 1000 && sum.full > 50, "{sum:?}");
+    }
+
+    /// Brief idea #3 (Q1, Q2, Q5, Q9): bit rot and misdirected writes on `pages/main.db`
+    /// must either be repaired by full-page-image redo to an exact prefix of the model
+    /// or be refused with SQLSTATE `XX001`, never returning corrupted data.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one scenario, step by step
+    fn bit_rot_and_misdirected_writes_on_page_file_recover_or_refuse_xx001() {
+        use columnite_sys::sim::FaultKind;
+
+        let mut clean_or_repaired = 0u32;
+        let mut refused_xx001 = 0u32;
+        let mut misdirected_hits = 0u32;
+
+        for seed in 0..60 {
+            let env = SimEnv::new(9_000 + seed, SimConfig::default());
+            let geometry = Geometry::new(SEGMENT).unwrap();
+            let world = Rc::new(World {
+                env: env.clone(),
+                config: Config {
+                    geometry,
+                    log_buffer: 128 << 10,
+                    budget: MemoryBudget::root("pages-faults", Limit::Unlimited),
+                    max_frames: OPERATION_PINS + 8,
+                    grow_by: 4 * PAGE_SIZE as u64,
+                    apply,
+                    check: |_| None,
+                    checkpoints: columnite_storage::store::Checkpoints::OFF,
+                },
+                first: 1,
+                now: RefCell::default(),
+                base: RefCell::default(),
+                since: RefCell::default(),
+                acked: Cell::new(Lsn::ZERO),
+                values: Cell::new(0),
+                coverage: Cell::default(),
+            });
+            let (e, budget) = (env.clone(), world.config.budget.clone());
+            env.block_on(async move { create(e, geometry, &budget).await })
+                .unwrap()
+                .unwrap();
+
+            let mut damaged = false;
+            for r in 0..3 {
+                let w = Rc::clone(&world);
+                let ok = env
+                    .block_on(async move {
+                        let store = match Store::open(w.env.clone(), w.config.clone()).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                assert_eq!(
+                                    e.sqlstate(),
+                                    SqlState::DATA_CORRUPTED,
+                                    "seed {seed}: {e}"
+                                );
+                                return false;
+                            }
+                        };
+
+                        // Compare with model: every readable state must match an allowed prefix,
+                        // and any page error must be `XX001`.
+                        let mut state = w.base.borrow().clone();
+                        let mut states = vec![state.clone()];
+                        let mut first = 0;
+                        for (n, op) in w.since.borrow().iter().enumerate() {
+                            state.extend(op.pages.iter().copied());
+                            states.push(state.clone());
+                            if op.end <= w.acked.get() {
+                                first = n + 1;
+                            }
+                        }
+                        let mut found = BTreeMap::new();
+                        for &id in state.keys() {
+                            let permit = store.pool().permit(1).await.unwrap();
+                            match permit.page(PageId::new(id)).await {
+                                Ok(pin) => {
+                                    let c = match pin.read(cells) {
+                                        Ok(c) => c,
+                                        Err(e) => {
+                                            assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
+                                            let _ = store.close().await;
+                                            return false;
+                                        }
+                                    };
+                                    found.insert(id, c);
+                                }
+                                Err(PoolError::Unmapped(_)) => {}
+                                Err(e) => {
+                                    assert_eq!(
+                                        e.sqlstate(),
+                                        SqlState::DATA_CORRUPTED,
+                                        "seed {seed} round {r}: {e}"
+                                    );
+                                    let _ = store.close().await;
+                                    return false;
+                                }
+                            }
+                        }
+                        let matched = states.iter().rposition(|s| *s == found);
+                        assert!(
+                            matched.is_some_and(|n| n >= first),
+                            "seed {seed} round {r}: silent corruption {found:?}, first={first}"
+                        );
+                        w.since.borrow_mut().clear();
+                        w.base.borrow_mut().clone_from(&found);
+                        *w.now.borrow_mut() = found;
+                        w.acked.set(Lsn::ZERO);
+
+                        for _ in 0..8 {
+                            if let Err(t) = w.operate(&store).await {
+                                let Trouble::Wrong(msg) = t else {
+                                    panic!("unexpected I/O trouble without I/O faults");
+                                };
+                                assert!(
+                                    msg.starts_with("an operation failed:"),
+                                    "seed {seed} round {r}: {msg}"
+                                );
+                                let _ = store.close().await;
+                                return false;
+                            }
+                        }
+                        if r < 2 {
+                            store.checkpoint().await.unwrap();
+                            for _ in 0..3 {
+                                if let Err(t) = w.operate(&store).await {
+                                    let Trouble::Wrong(msg) = t else {
+                                        panic!("unexpected I/O trouble without I/O faults");
+                                    };
+                                    assert!(
+                                        msg.starts_with("an operation failed:"),
+                                        "seed {seed} round {r}: {msg}"
+                                    );
+                                    let _ = store.close().await;
+                                    return false;
+                                }
+                            }
+                        }
+                        // Inject misdirected writes solely on `pages/main.db` flushes before crashing
+                        // (without advancing the manifest, so redo repairs imaged slots and any
+                        // overwritten pre-redo slot is detected as `XX001`).
+                        w.env.sim_disk().set_faults(DiskFaults {
+                            torn_ppm: 600_000,
+                            misdirected_write_ppm: 350_000,
+                            bit_rot_ppm: 400_000,
+                            bit_rot_in: PAGE_FILE,
+                            ..DiskFaults::default()
+                        });
+                        let pos = store.wal().insert_position();
+                        let _ = store.pool().flush_before(pos).await;
+                        true
+                    })
+                    .unwrap();
+
+                if !ok {
+                    refused_xx001 += 1;
+                    damaged = true;
+                    break;
+                }
+                clean_or_repaired += 1;
+                env.crash();
+                if seed % 5 == 0 {
+                    let _ = env
+                        .sim_disk()
+                        .corrupt(PAGE_FILE, (3 * PAGE_SIZE + 32) as u64, 0);
+                }
+                misdirected_hits += u32::try_from(
+                    env.sim_disk()
+                        .injected()
+                        .iter()
+                        .filter(|f| {
+                            f.kind == FaultKind::MisdirectedWrite
+                                && f.path.as_deref() == Some(PAGE_FILE)
+                        })
+                        .count(),
+                )
+                .unwrap();
+                env.sim_disk().set_faults(DiskFaults::default());
+            }
+
+            if !damaged {
+                let w = Rc::clone(&world);
+                let final_ok = env
+                    .block_on(async move {
+                        let store = match Store::open(w.env.clone(), w.config.clone()).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                assert_eq!(
+                                    e.sqlstate(),
+                                    SqlState::DATA_CORRUPTED,
+                                    "seed {seed}: {e}"
+                                );
+                                return false;
+                            }
+                        };
+                        let mut state = w.base.borrow().clone();
+                        let mut states = vec![state.clone()];
+                        let mut first = 0;
+                        for (n, op) in w.since.borrow().iter().enumerate() {
+                            state.extend(op.pages.iter().copied());
+                            states.push(state.clone());
+                            if op.end <= w.acked.get() {
+                                first = n + 1;
+                            }
+                        }
+                        let mut found = BTreeMap::new();
+                        for &id in state.keys() {
+                            let permit = store.pool().permit(1).await.unwrap();
+                            match permit.page(PageId::new(id)).await {
+                                Ok(pin) => {
+                                    found.insert(id, pin.read(cells).unwrap());
+                                }
+                                Err(PoolError::Unmapped(_)) => {}
+                                Err(e) => {
+                                    assert_eq!(
+                                        e.sqlstate(),
+                                        SqlState::DATA_CORRUPTED,
+                                        "seed {seed}: {e}"
+                                    );
+                                    let _ = store.close().await;
+                                    return false;
+                                }
+                            }
+                        }
+                        let matched = states.iter().rposition(|s| *s == found);
+                        assert!(
+                            matched.is_some_and(|n| n >= first),
+                            "seed {seed} final: silent corruption {found:?}"
+                        );
+                        store.close().await.unwrap();
+                        true
+                    })
+                    .unwrap();
+                if final_ok {
+                    clean_or_repaired += 1;
+                } else {
+                    refused_xx001 += 1;
+                }
+            }
+        }
+        assert!(
+            clean_or_repaired > 20 && refused_xx001 > 10 && misdirected_hits > 10,
+            "clean_or_repaired={clean_or_repaired} refused_xx001={refused_xx001} misdirected_hits={misdirected_hits}"
+        );
+    }
+
+    /// Brief idea 3 & Question 9 (`P1-D12`, `P1-A23`): With bit rot on
+    /// `pages/main.db` across crashes and checkpoints, every recovery opening
+    /// and page comparison must either match the model or refuse with `XX001`.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "the reviewer's test, kept whole")]
+    fn bit_rot_on_page_file_either_matches_model_or_refuses_xx001() {
+        let mut matched = 0u32;
+        let mut refused_xx001 = 0u32;
+        for seed in 0..80 {
+            let env = SimEnv::new(seed, SimConfig::default());
+            let geometry = Geometry::new(SEGMENT).unwrap();
+            let world = Rc::new(World {
+                env: env.clone(),
+                config: Config {
+                    geometry,
+                    log_buffer: 128 << 10,
+                    budget: MemoryBudget::root("pages-rot", Limit::Unlimited),
+                    max_frames: OPERATION_PINS + 4,
+                    grow_by: 4 * PAGE_SIZE as u64,
+                    apply,
+                    check: |_| None,
+                    checkpoints: crate::checkpoints(&env),
+                },
+                first: 1,
+                now: RefCell::default(),
+                base: RefCell::default(),
+                since: RefCell::default(),
+                acked: Cell::new(Lsn::ZERO),
+                values: Cell::new(0),
+                coverage: Cell::default(),
+            });
+            let (e, budget) = (env.clone(), world.config.budget.clone());
+            env.block_on(async move { create(e, geometry, &budget).await })
+                .unwrap()
+                .unwrap();
+
+            for _ in 0..3 {
+                let faults = DiskFaults {
+                    crash_after_io: Some(env.sim_disk().io_count() + 1 + env.below(250)),
+                    torn_ppm: 600_000,
+                    bit_rot_ppm: 350_000,
+                    bit_rot_in: PAGE_FILE,
+                    ..DiskFaults::default()
+                };
+                let _ = env.block_on(round(Rc::clone(&world), Params::new(seed), Some(faults)));
+                env.crash();
+                env.sim_disk().set_faults(DiskFaults::default());
+
+                let checked: Result<(), SqlState> = env
+                    .block_on({
+                        let w = Rc::clone(&world);
+                        async move {
+                            let store = Store::open(w.env.clone(), w.config.clone())
+                                .await
+                                .map_err(|e| e.sqlstate())?;
+                            // Check every candidate page directly so `PoolError`
+                            // preserves its `SqlState` (`XX001` on bit rot) while
+                            // silent data mismatches panic immediately.
+                            let mut state = w.base.borrow().clone();
+                            let mut states = vec![state.clone()];
+                            let mut first = 0;
+                            for (n, op) in w.since.borrow().iter().enumerate() {
+                                state.extend(op.pages.iter().copied());
+                                states.push(state.clone());
+                                if op.end <= w.acked.get() {
+                                    first = n + 1;
+                                }
+                            }
+                            let mut found = BTreeMap::new();
+                            let mut read_err = None;
+                            for &id in state.keys() {
+                                let permit =
+                                    store.pool().permit(1).await.map_err(|e| e.sqlstate())?;
+                                match permit.page(PageId::new(id)).await {
+                                    Ok(pin) => {
+                                        found
+                                            .insert(id, pin.read(cells).map_err(|e| e.sqlstate())?);
+                                    }
+                                    Err(PoolError::Unmapped(_)) => {}
+                                    Err(e) => {
+                                        read_err = Some(e.sqlstate());
+                                        break;
+                                    }
+                                }
+                            }
+                            let closed = store.close().await;
+                            if let Some(code) = read_err {
+                                return Err(code);
+                            }
+                            closed.map_err(|e| e.sqlstate())?;
+                            let matching = states.iter().rposition(|s| *s == found);
+                            match matching {
+                                Some(n) if n >= first => {
+                                    w.since.borrow_mut().clear();
+                                    w.base.borrow_mut().clone_from(&found);
+                                    *w.now.borrow_mut() = found;
+                                    w.acked.set(Lsn::ZERO);
+                                    Ok(())
+                                }
+                                other => panic!(
+                                    "seed {seed}: silent corruption after bit rot \
+                                     (matched={other:?}, first={first})"
+                                ),
+                            }
+                        }
+                    })
+                    .unwrap();
+
+                match checked {
+                    Ok(()) => matched += 1,
+                    Err(code) => {
+                        assert_eq!(
+                            code,
+                            SqlState::DATA_CORRUPTED,
+                            "seed {seed}: expected XX001 after bit rot in main.db, got {code}"
+                        );
+                        refused_xx001 += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(matched > 20, "matched={matched}");
+        assert!(refused_xx001 > 10, "refused_xx001={refused_xx001}");
+    }
+
+    /// Question 9: In a fault round (`faults.is_some()`), `round` must NOT
+    /// accept a `DATA_CORRUPTED` (`XX001`) error returned by `Store::close`,
+    /// yet lines 453-457 swallow every close error except `WalError::Corrupt`.
+    #[test]
+    fn round_rejects_data_corrupted_on_close_in_fault_round() {
+        use columnite_storage::manifest::Manifest;
+        use columnite_storage::manifests::FILES;
+
+        // Pick a seed where `round`'s explicit checkpoint loop draws 0
+        // iterations (`env.below(4) == 0`), so `ManifestError::Exhausted`
+        // (`XX001`) reaches `store.close().await` at lines 453-457.
+        let seed = (0..50u64)
+            .find(|&s| {
+                let probe = SimEnv::new(s, SimConfig::default());
+                // `create` draws 2 u64s (cluster ID) and `Store::open` draws 1
+                // u64 (open-record nonce) before `round` draws `ops` and the
+                // explicit checkpoint count.
+                for _ in 0..3 {
+                    let _ = probe.next_u64();
+                }
+                probe.below(5) > 0 && probe.below(4) == 0
+            })
+            .unwrap();
+        let env = SimEnv::new(seed, SimConfig::default());
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: 128 << 10,
+                budget: MemoryBudget::root("pages-close", Limit::Unlimited),
+                max_frames: OPERATION_PINS + 8,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+                check: |_| None,
+                // Enabled so `Store::close` runs its final checkpoint (`Shared::last`).
+                checkpoints: columnite_storage::store::Checkpoints::DEFAULT,
+            },
+            first: 1,
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            values: Cell::new(0),
+            coverage: Cell::default(),
+        });
+        let (e, budget) = (env.clone(), world.config.budget.clone());
+        env.block_on(async move { create(e, geometry, &budget).await })
+            .unwrap()
+            .unwrap();
+
+        // Rewrite both manifests with `sequence = u64::MAX` so `Store::open`
+        // succeeds, an operation modifies pages, and `Store::close`'s final
+        // checkpoint fails with `ManifestError::Exhausted` (`XX001`).
+        let e = env.clone();
+        env.block_on(async move {
+            let disk = e.disk();
+            let file = disk.open(FILES[0]).await.unwrap();
+            let (read, buf) = disk.read_at(file, 0, AlignedBuf::zeroed(4096)).await;
+            read.unwrap();
+            disk.close(file).await.unwrap();
+            let mut manifest = Manifest::decode(&buf).unwrap();
+            manifest.sequence = u64::MAX;
+            let bytes = manifest.encode();
+            for name in FILES {
+                let file = disk.open(name).await.unwrap();
+                let (written, _) = disk.write_at(file, 0, AlignedBuf::from_slice(&bytes)).await;
+                written.unwrap();
+                disk.fsync(file).await.unwrap();
+                disk.close(file).await.unwrap();
+            }
+        })
+        .unwrap();
+
+        let params = Params {
+            seed,
+            rounds: 1,
+            tasks: 1,
+            ops: 4,
+        };
+        // Pass `Some(DiskFaults::default())`: `may_fail` is true (as in rounds
+        // `0..p.rounds`), with ZERO injected I/O or disk-full faults.
+        let res = env
+            .block_on(round(
+                Rc::clone(&world),
+                params,
+                Some(DiskFaults::default()),
+            ))
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "checker accepted a round whose Store::close failed with XX001 (ManifestError::Exhausted)"
+        );
+    }
+
+    /// The model refuses a new page whose ID it already holds; a page that
+    /// was there before may be changed again (review 7B).
+    #[test]
+    fn a_page_given_out_twice_is_wrong() {
+        let env = SimEnv::new(1, SimConfig::default());
+        let world = World {
+            env: env.clone(),
+            config: Config {
+                geometry: Geometry::new(SEGMENT).unwrap(),
+                log_buffer: 128 << 10,
+                budget: MemoryBudget::root("pages-model", Limit::Unlimited),
+                max_frames: OPERATION_PINS,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+                check: |_| None,
+                checkpoints: columnite_storage::store::Checkpoints::OFF,
+            },
+            first: 1,
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            values: Cell::new(0),
+            coverage: Cell::default(),
+        };
+        let cells = [0; CELLS];
+        assert!(world.record(&[(1, cells), (2, cells)], 0).is_ok());
+        assert!(world.record(&[(1, cells)], 1).is_ok());
+        let again = world.record(&[(1, cells), (2, cells)], 1);
+        assert!(matches!(again, Err(Trouble::Wrong(text)) if text.contains("page 2")));
     }
 }

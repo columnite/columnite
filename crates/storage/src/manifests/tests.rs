@@ -707,10 +707,12 @@ fn texts_hints_and_sources() {
         ),
         (ManifestError::Stopped, "58030", "earlier update", false),
         (ManifestError::Exhausted, "XX001", "largest sequence", false),
+        // The slot is named: a page's error alone does not tell it (the
+        // 1-million-seed gate run of Phase 1).
         (
             ManifestError::PageFile(PageError::NeverWritten),
             "XX001",
-            "main.db",
+            "pages/main.db: the file header (slot 0): page was never written",
             true,
         ),
         (
@@ -778,4 +780,187 @@ fn a_newer_copy_with_a_lower_checkpoint_end() {
     let env = database(1, Some(older.encode()), Some(newer.encode()));
     let error = run(&env, |e| async move { open(&e).await.map(|m| m.anchor()) });
     assert!(error.is_err(), "opened with {error:?}");
+}
+
+#[derive(Clone)]
+struct ForeignSubdir(SimEnv);
+
+impl columnite_sys::rng::Rng for ForeignSubdir {
+    fn next_u64(&self) -> u64 {
+        self.0.next_u64()
+    }
+}
+
+impl Env for ForeignSubdir {
+    type Disk = Self;
+    type Net = <SimEnv as Env>::Net;
+    fn disk(&self) -> &Self {
+        self
+    }
+    fn net(&self) -> &Self::Net {
+        self.0.net()
+    }
+    fn now(&self) -> columnite_sys::time::Instant {
+        self.0.now()
+    }
+    fn sleep(&self, d: std::time::Duration) -> impl Future<Output = ()> + 'static {
+        self.0.sleep(d)
+    }
+    fn spawn<F>(&self, f: F) -> columnite_sys::JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        self.0.spawn(f)
+    }
+}
+
+#[allow(clippy::unused_async_trait_impl)]
+impl Disk for ForeignSubdir {
+    async fn create_dir(&self, p: &str) -> columnite_sys::Result<()> {
+        self.0.disk().create_dir(p).await
+    }
+    async fn create(&self, p: &str) -> columnite_sys::Result<FileId> {
+        self.0.disk().create(p).await
+    }
+    async fn open(&self, p: &str) -> columnite_sys::Result<FileId> {
+        self.0.disk().open(p).await
+    }
+    async fn close(&self, f: FileId) -> columnite_sys::Result<()> {
+        self.0.disk().close(f).await
+    }
+    async fn read_at(
+        &self,
+        f: FileId,
+        off: u64,
+        buf: AlignedBuf,
+    ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+        self.0.disk().read_at(f, off, buf).await
+    }
+    async fn write_at(
+        &self,
+        f: FileId,
+        off: u64,
+        buf: AlignedBuf,
+    ) -> (columnite_sys::Result<usize>, AlignedBuf) {
+        self.0.disk().write_at(f, off, buf).await
+    }
+    async fn fsync(&self, f: FileId) -> columnite_sys::Result<()> {
+        self.0.disk().fsync(f).await
+    }
+    async fn set_len(&self, f: FileId, len: u64) -> columnite_sys::Result<()> {
+        self.0.disk().set_len(f, len).await
+    }
+    async fn allocate(&self, f: FileId, off: u64, len: u64) -> columnite_sys::Result<()> {
+        self.0.disk().allocate(f, off, len).await
+    }
+    async fn len(&self, f: FileId) -> columnite_sys::Result<u64> {
+        self.0.disk().len(f).await
+    }
+    async fn remove(&self, p: &str) -> columnite_sys::Result<()> {
+        self.0.disk().remove(p).await
+    }
+    async fn rename(&self, from: &str, to: &str) -> columnite_sys::Result<()> {
+        self.0.disk().rename(from, to).await
+    }
+    async fn list(&self, dir: &str) -> columnite_sys::Result<Vec<String>> {
+        if dir == segment::DIRECTORY {
+            return Err(SysError::Foreign);
+        }
+        self.0.disk().list(dir).await
+    }
+    async fn sync_dir(&self, dir: &str) -> columnite_sys::Result<()> {
+        if dir == segment::DIRECTORY {
+            return Err(SysError::Foreign);
+        }
+        self.0.disk().sync_dir(dir).await
+    }
+}
+
+/// An empty directory where an operator prepared `wal` (or `pages`) as a
+/// symbolic link or separate mount has `wal` in `list("")` while opening or
+/// listing `wal` fails with `SysError::Foreign` (P1-A24). `Manifests::open`
+/// must report `SysError::Foreign` with its hint, not "the manifest is missing".
+#[test]
+fn a_prepared_link_is_named_at_opening() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let err = run(&env, |e| async move {
+        e.disk().create_dir(segment::DIRECTORY).await.unwrap();
+        let foreign = ForeignSubdir(e);
+        let budget = columnite_base::memory::MemoryBudget::root(
+            "t",
+            columnite_base::memory::Limit::Unlimited,
+        );
+        let c_err = crate::create::create(foreign.clone(), G, &budget)
+            .await
+            .unwrap_err();
+        assert_eq!(c_err.hint(), SysError::Foreign.hint(), "{c_err}");
+        Manifests::open(foreign, G).await.err().unwrap()
+    });
+    assert_eq!(
+        err.hint(),
+        SysError::Foreign.hint(),
+        "open reported {err:?} instead of SysError::Foreign"
+    );
+}
+
+#[test]
+fn the_fallback_is_made_durable_and_a_lost_write_survived() {
+    // Part 1 (Q2): fallback copy 4 sits unsynced in the page cache of a killed
+    // process over torn durable bytes while copy 5 is durable in `.b`. After
+    // `Manifests::open` returns `Ok`, BOTH files must be durable on disk so
+    // a power failure followed by bit rot in `.b` still opens from `.a`.
+    for seed in 0..20 {
+        let env = database(seed, Some(vec![0; MANIFEST_SIZE]), Some(copy(5).encode()));
+        run(&env, |e| async move {
+            let f = e.disk().open(FILES[0]).await.unwrap();
+            let buf = AlignedBuf::from_slice(&copy(4).encode());
+            e.disk().write_at(f, 0, buf).await.0.unwrap();
+            e.disk().close(f).await.unwrap();
+        });
+        env.kill();
+        run(&env, |e| async move {
+            let m = open(&e).await.unwrap();
+            assert_eq!((m.anchor(), m.keep()), (anchor(5), anchor(4).redo));
+        });
+        env.crash();
+        assert!(env.sim_disk().corrupt(FILES[1], 100, 0));
+        run(&env, |e| async move {
+            let m = open(&e)
+                .await
+                .expect("fallback in MANIFEST.a was not fsynced");
+            assert_eq!(m.anchor(), anchor(4));
+        });
+    }
+
+    // Part 2 (Q3): a silent `LostWrite` on update 4 (visible to reads until
+    // power failure), followed by durable update 5, segment removal below
+    // `keep`, a clean reopen that sees copy 4 as fallback, and a power failure
+    // that reverts `.a` to copy 2 (whose segment 2 is gone): `.b` holds durable
+    // copy 5 and the database opens cleanly.
+    let env = pair(7, 2, 3);
+    run(&env, |e| async move {
+        let mut m = open(&e).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults {
+            lost_write_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        m.update(anchor(4)).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults::default());
+        remove_below(&e, m.keep()).await;
+        m.update(anchor(5)).await.unwrap();
+        remove_below(&e, m.keep()).await;
+    });
+    env.kill();
+    run(&env, |e| async move {
+        let m = open(&e).await.unwrap();
+        assert_eq!((m.anchor(), m.keep()), (anchor(5), anchor(4).redo));
+        remove_below(&e, m.keep()).await;
+    });
+    env.crash();
+    run(&env, |e| async move {
+        let m = open(&e).await.unwrap();
+        assert_eq!((m.anchor(), m.keep()), (anchor(5), anchor(5).redo));
+        assert_eq!(m.repaired(), Some((FILES[0], &Problem::LogGone(2))));
+    });
 }

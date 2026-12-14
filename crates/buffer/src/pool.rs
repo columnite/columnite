@@ -25,14 +25,17 @@ use columnite_base::id::{Lsn, PageId, Slot};
 use columnite_base::memory::{MemoryBudget, MemoryReservation, OutOfBudget};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::{read_all, write_all};
-use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
+use columnite_sys::{Disk, Env, FileId, SysError};
 use columnite_wal::record::Record;
+use columnite_wal::segment::Geometry;
 use columnite_wal::writer::{Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
-use crate::change::{Apply, Base, Change, IMAGE, decode, encode, header};
-use crate::mapping::{COUNTERS, INIT, RM_MAPPING, SET};
-use crate::page::{PAGE_SIZE, PageCodec, slot_offset};
+use crate::change::{Apply, Base, Change, Check, IMAGE, decode, encode, header};
+use crate::mapping::{
+    COUNTERS, END, FANOUT, INIT, RM_MAPPING, ROOT_LEVEL, SET, SPACE, counters, node, parse_node,
+};
+use crate::page::{PAGE_SIZE, PageCodec, PageError, PageHeader, PageType, slot_offset};
 
 mod error;
 mod mapping;
@@ -62,6 +65,8 @@ pub struct Config {
     /// Applies the records of all resource managers but the log and the
     /// mapping.
     pub apply: Apply,
+    /// Checks a page that comes into memory from the file or from an image.
+    pub check: Check,
 }
 
 /// What is in a frame.
@@ -99,6 +104,14 @@ impl Frame {
     fn evictable(&self) -> bool {
         self.contents == Contents::Ready && self.pins == 0 && self.dirty.is_none()
     }
+}
+
+/// The slots that the allocation of a group gives out, in redo: from the old
+/// first free slot to the new one (broad review B1).
+struct Window {
+    slots: std::ops::Range<u64>,
+    /// The pages that a record of the mapping has given a slot already.
+    given: Vec<(PageId, u64)>,
 }
 
 /// Those who wait for something that is given out in order.
@@ -152,8 +165,11 @@ struct Growth {
     /// may be lost in a crash.
     durable: u64,
     wanted: Option<u64>,
-    /// The disk was full.
-    failed: bool,
+    /// The disk was full for a growth to this length. A smaller one may
+    /// still fit (review 7A).
+    failed: Option<u64>,
+    /// The file system refused a file of that length (review 7B).
+    too_large: bool,
     waiting: Option<Waker>,
 }
 
@@ -177,8 +193,9 @@ impl Hasher for PageHasher {
 }
 
 enum Log<E: Env> {
-    /// Recovery: everything that is applied is durable. The log ends here.
-    Recovering(Lsn),
+    /// Recovery: everything that is applied is durable. The log ends here,
+    /// and its segments have this geometry.
+    Recovering(Lsn, Geometry),
     Open(Wal<E>),
 }
 
@@ -212,25 +229,53 @@ struct State<E: Env> {
     growth: Growth,
     /// Reads under way.
     reads: usize,
+    /// Pages read from the file so far: misses of the pool.
+    misses: u64,
+    /// The pages redo has written, and their slots: in debug builds only,
+    /// to check the image rule of the log exactly (P1-A19, review 6A).
+    #[cfg(debug_assertions)]
+    redone: HashMap<PageId, Slot, BuildHasherDefault<PageHasher>>,
+    /// In redo, the slots that the current group's allocation gives out.
+    window: Option<Window>,
+    /// In redo, the page that each slot belongs to, as far as redo has seen:
+    /// no slot is given to two pages (broad review B1). Bounded by the pages
+    /// changed since the redo LSN; dropped when the log is attached. With
+    /// the record that first gave or used it.
+    claims: Claims,
     error: Option<PoolError>,
     closing: bool,
-    closer: Option<Waker>,
+    /// Writer tasks that have not ended.
+    writing: usize,
+    /// Tasks waiting in [`Pool::close`]; there may be several, or one that
+    /// was dropped (review 5A).
+    closers: Vec<Waker>,
     /// To be woken when the borrow of the state has ended.
     wake: Vec<Waker>,
 }
 
 impl<E: Env> State<E> {
-    fn check(&self) -> Result<(), PoolError> {
+    fn check(&mut self) -> Result<(), PoolError> {
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
         if self.closing {
             return Err(PoolError::Closed);
         }
-        match &self.log {
-            Log::Recovering(_) => Ok(()),
-            Log::Open(wal) => wal.check().map_err(PoolError::Log),
+        self.failed().map_or(Ok(()), Err)
+    }
+
+    /// Why no I/O may be started any more: the pool's error, or the log's,
+    /// which stops the pool too. A failure on either side stops both
+    /// (review 5A).
+    fn failed(&mut self) -> Option<PoolError> {
+        if self.error.is_none()
+            && let Log::Open(wal) = &self.log
+            && let Err(e) = wal.check()
+        {
+            self.error = Some(PoolError::Log(e));
+            self.wake_all();
         }
+        self.error.clone()
     }
 
     /// Changes a frame and everything that is derived from it.
@@ -303,6 +348,24 @@ impl<E: Env> State<E> {
             });
         }
         Ok(true)
+    }
+
+    /// After [`Pool::close`], once no permit and so no pin is left, gives
+    /// the pages' memory back to the budget (broad review B2). The frames
+    /// stay, empty, so that nothing indexes past them.
+    fn release_all(&mut self) {
+        if !self.closing || self.permitted > 0 || self.reads > 0 || self.writing > 0 {
+            return;
+        }
+        for frame in &mut self.frames {
+            frame.buf = None;
+            frame.contents = Contents::Free;
+            frame.dirty = None;
+        }
+        self.table.clear();
+        self.dirty.clear();
+        self.evictable = 0;
+        self.memory.clear();
     }
 
     /// Finds a frame for another page.
@@ -378,7 +441,7 @@ impl<E: Env> State<E> {
         self.wake
             .extend(self.flush.as_mut().and_then(|f| f.waiting.take()));
         self.wake.extend(self.growth.waiting.take());
-        self.wake.extend(self.closer.take());
+        self.wake.append(&mut self.closers);
     }
 
     fn begin_fsync(&mut self) {
@@ -410,7 +473,7 @@ impl<E: Env> State<E> {
         let wanted =
             !self.frames_wanted.waiting.is_empty() && self.evictable == 0 && self.free.is_empty();
         let durable = match &self.log {
-            Log::Recovering(end) => *end,
+            Log::Recovering(end, _) => *end,
             Log::Open(wal) => wal.durable(),
         };
         let mut found = None;
@@ -449,7 +512,18 @@ struct Inner<E: Env> {
     env: E,
     config: Config,
     state: RefCell<State<E>>,
-    writers: RefCell<Vec<JoinHandle<()>>>,
+}
+
+/// Counts the end of a writer task, however it ends.
+struct WriterEnded<'a, E: Env>(&'a Pool<E>);
+
+impl<E: Env> Drop for WriterEnded<'_, E> {
+    fn drop(&mut self) {
+        self.0.with(|state| {
+            state.writing -= 1;
+            state.wake.append(&mut state.closers);
+        });
+    }
 }
 
 /// The pool. Clones are handles of the same one.
@@ -483,7 +557,7 @@ impl<E: Env> Pool<E> {
             state.error.get_or_insert_with(|| error.clone());
             state.wake_all();
             match &state.log {
-                Log::Recovering(_) => None,
+                Log::Recovering(..) => None,
                 Log::Open(wal) => Some(wal.clone()),
             }
         });
@@ -526,6 +600,7 @@ impl<E: Env> Pool<E> {
             pool: self.clone(),
             pins,
             used: Cell::new(0),
+            allocating: Cell::new(false),
         })))
     }
 
@@ -542,7 +617,7 @@ impl<E: Env> Pool<E> {
     /// # Panics
     /// Before [`Pool::attach`].
     pub async fn credit(&self, bytes: usize, pages: usize) -> Result<WalCredit<E>, PoolError> {
-        self.with(|state| state.check())?;
+        self.with(State::check)?;
         let credit = self.wal().credit(bytes + pages * IMAGE).await;
         credit.map_err(PoolError::Log)
     }
@@ -550,7 +625,7 @@ impl<E: Env> Pool<E> {
     fn wal(&self) -> Wal<E> {
         match &self.0.state.borrow().log {
             Log::Open(wal) => wal.clone(),
-            Log::Recovering(_) => panic!("the pool has no log yet"),
+            Log::Recovering(..) => panic!("the pool has no log yet"),
         }
     }
 
@@ -621,6 +696,12 @@ impl<E: Env> Pool<E> {
             pins.push(&new.space);
             pins.extend(new.nodes.iter().map(|node| &node.pin));
         }
+        for pin in &pins {
+            assert!(
+                Rc::ptr_eq(&pin.share.0.pool.0, &self.0),
+                "a pin of another pool"
+            );
+        }
         self.with(|state| {
             state.check()?;
             let group = wal.begin(credit).map_err(PoolError::Log)?;
@@ -638,24 +719,41 @@ impl<E: Env> Pool<E> {
                     last: None,
                 });
             }
-            let hidden = pages.split_off(visible);
+            // The mapping's records come first, so that redo finds every
+            // page it creates mapped already (broad review B1). If nothing
+            // else changes, the group is dropped and the mapping's pages get
+            // their bytes back.
+            let saved: Vec<AlignedBuf> = match new {
+                Some(_) => pages[visible..]
+                    .iter()
+                    .map(|page| AlignedBuf::from_slice(&page.buf))
+                    .collect(),
+                None => Vec::new(),
+            };
             let mut writer = Writer {
                 pages,
+                visible,
                 group,
                 apply: self.0.config.apply,
             };
-            let result = f(&mut writer);
-            let changed = writer.pages.iter().any(|p| p.last.is_some());
-            assert!(result.is_ok() || !changed, "an error after a change");
-            writer.pages.extend(hidden);
-            if let Some(new) = new
-                && changed
-            {
+            if let Some(new) = new {
                 writer.map(new, visible);
+            }
+            let result = f(&mut writer);
+            let changed = writer.pages[..visible].iter().any(|p| p.last.is_some());
+            assert!(result.is_ok() || !changed, "an error after a change");
+            if new.is_some() && changed {
+                let fresh = writer.pages[..visible].iter().any(|page| page.fresh);
+                assert!(!fresh, "a new page was not initialised");
             }
             let Writer {
                 mut pages, group, ..
             } = writer;
+            if !changed {
+                for (page, saved) in pages[visible..].iter_mut().zip(saved) {
+                    page.buf = saved;
+                }
+            }
             let mut end = None;
             if changed {
                 // Before `finish`: at or above the redo LSN of every
@@ -724,10 +822,10 @@ impl<E: Env> Pool<E> {
                     }
                     _ => false,
                 };
-                if done {
-                    Poll::Ready(Ok(()))
-                } else if let Err(e) = state.check() {
+                if let Err(e) = state.check() {
                     Poll::Ready(Err(e))
+                } else if done {
+                    Poll::Ready(Ok(()))
                 } else {
                     Poll::Pending
                 }
@@ -746,29 +844,39 @@ impl<E: Env> Pool<E> {
             state.closing = true;
             state.wake_all();
         });
-        let writers = std::mem::take(&mut *self.0.writers.borrow_mut());
-        for writer in writers {
-            writer.await;
-        }
+        // The state counts the tasks, so that a second call, or one after a
+        // dropped call, also waits for them.
         poll_fn(|cx| {
             self.with(|state| {
-                if state.reads == 0 {
+                if state.reads == 0 && state.writing == 0 {
                     return Poll::Ready(());
                 }
-                state.closer = Some(cx.waker().clone());
+                if !state.closers.iter().any(|w| w.will_wake(cx.waker())) {
+                    state.closers.push(cx.waker().clone());
+                }
                 Poll::Pending
             })
         })
         .await;
-        self.with(|state| state.error.clone().map_or(Ok(()), Err))
+        self.with(|state| {
+            state.release_all();
+            state.error.clone().map_or(Ok(()), Err)
+        })
+    }
+
+    /// How many pages the pool has read from the file since it started:
+    /// its misses, for measurements (broad review B2).
+    ///
+    /// # Complexity
+    /// O(1).
+    #[must_use]
+    pub fn misses(&self) -> u64 {
+        self.with(|state| state.misses)
     }
 
     /// The page file, if I/O may still be started.
     fn file(&self) -> Result<FileId, PoolError> {
-        self.with(|state| match &state.error {
-            Some(error) => Err(error.clone()),
-            None => Ok(self.0.config.file),
-        })
+        self.with(|state| state.failed().map_or(Ok(self.0.config.file), Err))
     }
 
     async fn write(&self, at: usize, mut buf: AlignedBuf) -> (Result<(), PoolError>, AlignedBuf) {
@@ -779,7 +887,7 @@ impl<E: Env> Pool<E> {
                 buf.copy_from_slice(page);
             }
             let wal = match &state.log {
-                Log::Recovering(_) => None,
+                Log::Recovering(..) => None,
                 Log::Open(wal) => Some(wal.clone()),
             };
             (frame.slot, Page::new(&buf).page_lsn(), wal)
@@ -817,11 +925,12 @@ impl<E: Env> Pool<E> {
     }
 
     async fn run_writer(self) {
+        let _ended = WriterEnded(&self);
         let mut buf = AlignedBuf::zeroed(PAGE_SIZE);
         loop {
             let work = poll_fn(|cx| {
                 self.with(|state| {
-                    if state.closing || state.error.is_some() {
+                    if state.closing || state.failed().is_some() {
                         return Poll::Ready(None);
                     }
                     let work = state.work();
@@ -870,11 +979,14 @@ impl<E: Env> Pool<E> {
                     match grown {
                         Ok(()) if !self.fsync().await => return,
                         Ok(()) => self.with(|state| state.growth.durable = to),
-                        Err(SysError::NoSpace) => self.with(|state| {
-                            state.syncing = false;
-                            state.growth.failed = true;
-                            state.wake.append(&mut state.writers);
-                        }),
+                        Err(cause @ (SysError::NoSpace | SysError::TooLarge)) => {
+                            self.with(|state| {
+                                state.syncing = false;
+                                state.growth.failed = Some(to);
+                                state.growth.too_large = cause == SysError::TooLarge;
+                                state.wake.append(&mut state.writers);
+                            });
+                        }
                         Err(cause) => {
                             let operation = "allocate";
                             return self.stop(PoolError::Io { operation, cause });
@@ -904,24 +1016,48 @@ impl<E: Env> Pool<E> {
                 PAGE_SIZE
             });
         }
+        // A slot past the end of the file is damage, not an I/O error: the
+        // file was made at least as long as every slot in use (review 7A).
+        let size = match &result {
+            Err(_) => disk.len(config.file).await.ok(),
+            Ok(_) => None,
+        };
+        let end = slot_offset(slot) + PAGE_SIZE as u64;
         let result = match result {
+            Err(_) if size.is_some_and(|size| size < end) => Err(PoolError::Page {
+                id,
+                slot,
+                error: PageError::WrongSize(
+                    usize::try_from(size.unwrap_or(0).saturating_sub(slot_offset(slot)))
+                        .unwrap_or(0),
+                ),
+            }),
             Err(cause) => Err(PoolError::Io {
                 operation: "read",
                 cause,
             }),
-            Ok(_) => config
-                .codec
-                .verify(slot, &buf, id)
-                .map_err(|error| PoolError::Page { id, slot, error }),
+            Ok(_) => {
+                let verified = config.codec.verify(slot, &buf, id);
+                // Once per read, and records keep a page whole (broad
+                // review B1).
+                let checked = Page::from_bytes(&buf).and_then(|page| config.checked(page));
+                let whole = |header| match checked {
+                    Some(problem) => Err(PageError::Malformed(problem)),
+                    None => Ok(header),
+                };
+                verified
+                    .and_then(whole)
+                    .map_err(|error| PoolError::Page { id, slot, error })
+            }
         };
         self.with(|state| {
             let end = match &state.log {
-                Log::Recovering(end) => *end,
+                Log::Recovering(end, _) => *end,
                 Log::Open(wal) => wal.insert_position(),
             };
             let result = result.and_then(|header| {
-                if let Some(error) = &state.error {
-                    return Err(error.clone());
+                if let Some(error) = state.failed() {
+                    return Err(error);
                 }
                 if header.page_lsn > end {
                     return Err(PoolError::AheadOfLog {
@@ -950,7 +1086,7 @@ impl<E: Env> Pool<E> {
             let mut waiting = std::mem::take(&mut state.frames[at].waiting);
             state.wake.append(&mut waiting);
             state.reads -= 1;
-            state.wake.extend(state.closer.take());
+            state.wake.append(&mut state.closers);
         });
     }
 }
@@ -964,10 +1100,11 @@ impl<E: Env + Clone + 'static> Pool<E> {
     ///   changed since then need an image at their first change, because the
     ///   log has none.
     /// * `log_end` - where the log ended. All of it is durable.
+    /// * `geometry` - that of the log's segments, to normalize positions.
     ///
     /// # Panics
     /// If the configuration allows no frame or no growth.
-    pub fn start(env: &E, config: Config, redo: Lsn, log_end: Lsn) -> Self {
+    pub fn start(env: &E, config: Config, redo: Lsn, log_end: Lsn, geometry: Geometry) -> Self {
         assert!(config.max_frames > 0, "a pool without frames");
         assert!(config.grow_by > 0, "a file that cannot grow");
         let pool = Self(Rc::new(Inner {
@@ -981,7 +1118,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 evictable: 0,
                 hand: 0,
                 memory: Vec::new(),
-                log: Log::Recovering(log_end),
+                log: Log::Recovering(log_end, geometry),
                 image_from: redo,
                 permitted: 0,
                 permits: Queue::default(),
@@ -994,21 +1131,44 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 turns: Queue::default(),
                 growth: Growth::default(),
                 reads: 0,
+                misses: 0,
+                #[cfg(debug_assertions)]
+                redone: HashMap::default(),
+                window: None,
+                claims: HashMap::default(),
                 error: None,
                 closing: false,
-                closer: None,
+                writing: WRITERS,
+                closers: Vec::new(),
                 wake: Vec::new(),
             }),
-            writers: RefCell::default(),
         }));
-        let writers = (0..WRITERS).map(|_| env.spawn(pool.clone().run_writer()));
-        *pool.0.writers.borrow_mut() = writers.collect();
+        for _ in 0..WRITERS {
+            // Detached: `State::writing` tells when they have ended.
+            drop(env.spawn(pool.clone().run_writer()));
+        }
         pool
     }
 
     /// Ends recovery: pages can be changed from now on, and not be redone.
+    ///
+    /// If a write of the file failed during recovery, `wal` is stopped too
+    /// (review 5A).
+    ///
+    /// # Panics
+    /// If it was attached before (review 5B).
     pub fn attach(&self, wal: Wal<E>) {
-        self.with(|state| state.log = Log::Open(wal));
+        assert!(
+            self.with(|state| matches!(state.log, Log::Recovering(..))),
+            "attached twice"
+        );
+        if let Some(PoolError::Io { operation, cause }) = self.with(|state| state.error.clone()) {
+            wal.stop(operation, "pages/main.db", cause);
+        }
+        self.with(|state| {
+            state.log = Log::Open(wal);
+            state.claims = HashMap::default();
+        });
     }
 
     /// Applies a page record of the log, in the log's order.
@@ -1021,22 +1181,201 @@ impl<E: Env + Clone + 'static> Pool<E> {
     /// # Panics
     /// After [`Pool::attach`].
     pub async fn redo(&self, permit: &Permit<E>, record: &Record<'_>) -> Result<(), PoolError> {
-        let corrupt = || PoolError::Redo(record.start());
+        // Before anything is read or pinned (review 5B).
+        assert!(
+            self.with(|state| matches!(state.log, Log::Recovering(..))),
+            "redo after recovery"
+        );
         let h = record.header();
         let decoded = decode(h.page_images, record.body());
-        let (id, slot, base, body) = decoded.ok_or_else(corrupt)?;
-        let pin = match permit.try_pin(id) {
-            Some(pin) => pin,
-            // What is in the file may be torn. It is not needed.
-            None if base != Base::Page => permit.create(id, slot).await?,
-            None => permit.load(id, slot).await?,
+        let (id, slot, base, _) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
+        let corrupt = || PoolError::Redo(record.start(), Some(id));
+        if !in_domain(id, slot, h.rm) {
+            return Err(corrupt());
+        }
+        assert!(
+            Rc::ptr_eq(&permit.0.pool.0, &self.0),
+            "a permit of another pool"
+        );
+        let (pin, loaded) = match permit.pin_cached(id) {
+            // A page starts from empty once only, when it is created
+            // (review 7A).
+            Some(_) if base == Base::Empty => return Err(corrupt()),
+            Some(pin) => (pin, false),
+            // What is in the file may be torn. It is not needed. But the
+            // slot must be the page's: the mapping's records of a group come
+            // first, and a new page has a slot that its allocation gave out
+            // (broad review B1).
+            None if base != Base::Page => {
+                let (given, claimed) = self.with(|state| {
+                    let window = state.window.as_ref();
+                    let given = window.is_some_and(|w| w.given.contains(&(id, slot.get())));
+                    (given, state.claims.get(&slot.get()).map(|c| c.0))
+                });
+                // A slot of another page is refused by the claim below.
+                let fits = match (base, claimed) {
+                    (Base::Empty, _) => given,
+                    // Seen in this redo: maybe not in the file yet.
+                    (_, Some(_)) => true,
+                    (_, None) => self.free_for(id, slot).await?,
+                };
+                if !fits || !self.claim(id, slot, record.start()) {
+                    return Err(corrupt());
+                }
+                (permit.create(id, slot).await?, false)
+            }
+            // A page sealed for another slot or ID is refused as it is read.
+            None => {
+                if !self.claim(id, slot, record.start()) {
+                    return Err(corrupt());
+                }
+                (permit.load(id, slot).await?, true)
+            }
         };
         self.with(|state| {
-            assert!(
-                matches!(state.log, Log::Recovering(_)),
-                "redo after recovery"
-            );
+            let redone = Self::redo_in(state, &self.0.config, &pin, record, loaded);
+            if let Err(e) = &redone {
+                // The frame may hold half a change; no writer may write it
+                // (review 7A).
+                state.error.get_or_insert_with(|| e.clone());
+                state.wake_all();
+            }
+            redone
+        })
+    }
+
+    /// Records in redo that a slot belongs to a page; `false` if it belongs
+    /// to another.
+    fn claim(&self, id: PageId, slot: Slot, lsn: Lsn) -> bool {
+        self.with(|state| state.claims.entry(slot.get()).or_insert((id, lsn)).0 == id)
+    }
+
+    /// Ends redo: every page that redo put in a slot or read from one is
+    /// where the mapping says. Redo itself does not ask the mapping, whose
+    /// pages may be torn until their records are replayed; now each is
+    /// restored or intact (broad review A2).
+    ///
+    /// # Errors
+    /// [`PoolError::Redo`] for the first record that put a page elsewhere;
+    /// those of [`Permit::mapped`].
+    ///
+    /// # Complexity
+    /// One lookup per page changed since the redo LSN, which reads each
+    /// page of the mapping on the way at most once into the pool.
+    pub async fn check_slots(&self, permit: &Permit<E>) -> Result<(), PoolError> {
+        let mut claims: Vec<_> =
+            self.with(|state| state.claims.iter().map(|(&s, &c)| (s, c)).collect());
+        claims.sort_unstable_by_key(|&(slot, _)| slot);
+        for (slot, (id, lsn)) in claims {
+            if permit.mapped(id).await? != Slot::new(slot) {
+                return Err(PoolError::Redo(lsn, Some(id)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a record of the mapping in redo gives out slots of its group's
+    /// allocation only, and each once (broad review B1).
+    fn allocated(
+        window: Option<&mut Window>,
+        claims: &mut Claims,
+        page: PageId,
+        change: Change<'_>,
+        lsn: Lsn,
+    ) -> bool {
+        if change.kind != SET {
+            return true;
+        }
+        let Some(window) = window else {
+            return false;
+        };
+        let Some(body) = change.body.get(..8) else {
+            return false;
+        };
+        let body = body.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b));
+        let (index, count, slot) = (body & 0xFFFF, body >> 16 & 0xFFFF, body >> 32);
+        let slots = slot..slot.saturating_add(count);
+        let inside = window.slots.contains(&slots.start) && slots.end <= window.slots.end;
+        let used = |s: u64| window.given.iter().any(|&(_, given)| given == s);
+        let Some((level, number)) = parse_node(page) else {
+            return false;
+        };
+        if !inside || slots.clone().any(used) {
+            return false;
+        }
+        for (i, s) in (index..index + count).zip(slots) {
+            let child = number * FANOUT + i;
+            let id = match level {
+                1 => PageId::new(child),
+                _ => node(level - 1, child),
+            };
+            if claims.entry(s).or_insert((id, lsn)).0 != id {
+                return false;
+            }
+            window.given.push((id, s));
+        }
+        true
+    }
+
+    /// Whether a page may be created from an image at a slot in redo: the
+    /// slot is in the file, and holds no page of another ID (broad review
+    /// B1). Slots are never given out twice, so a page that the slot holds
+    /// intact is this one; one that is torn or was never written guards
+    /// nothing. The mapping is not asked: its pages in the file may be torn
+    /// until redo has restored them.
+    ///
+    /// # Errors
+    /// [`PoolError::Io`] if the file cannot be read.
+    ///
+    /// # Complexity
+    /// One read of a page.
+    async fn free_for(&self, id: PageId, slot: Slot) -> Result<bool, PoolError> {
+        let (disk, config) = (self.0.env.disk(), &self.0.config);
+        let io = |cause| PoolError::Io {
+            operation: "read",
+            cause,
+        };
+        let size = disk.len(config.file).await.map_err(io)?;
+        if slot_offset(slot) + PAGE_SIZE as u64 > size {
+            return Ok(false);
+        }
+        let (mut buf, mut page) = (AlignedBuf::zeroed(PAGE_SIZE), Vec::new());
+        let at = slot_offset(slot);
+        read_all(disk, config.file, at, PAGE_SIZE, &mut buf, &mut page)
+            .await
+            .map_err(io)?;
+        Ok(!matches!(
+            config.codec.verify(slot, &page, id),
+            Err(PageError::WrongPage { .. })
+        ))
+    }
+
+    /// The synchronous part of [`Pool::redo`].
+    fn redo_in(
+        state: &mut State<E>,
+        config: &Config,
+        pin: &Pin<E>,
+        record: &Record<'_>,
+        loaded: bool,
+    ) -> Result<(), PoolError> {
+        let h = record.header();
+        let decoded = decode(h.page_images, record.body());
+        let (id, slot, base, body) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
+        let corrupt = || PoolError::Redo(record.start(), Some(id));
+        {
+            let Log::Recovering(_, geometry) = state.log else {
+                panic!("redo after recovery");
+            };
             state.check()?;
+            #[cfg(debug_assertions)]
+            {
+                // The first record of a page after the redo LSN has an
+                // image or an `init`, and a page keeps its slot.
+                let first = base == Base::Page && !state.redone.contains_key(&id);
+                if first || *state.redone.entry(id).or_insert(slot) != slot {
+                    return Err(corrupt());
+                }
+            }
             let frame = &mut state.frames[pin.frame];
             let (Some(buf), true) = (&mut frame.buf, frame.slot == slot) else {
                 return Err(corrupt());
@@ -1048,7 +1387,19 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 Base::Image(image) => page.restore(image),
             }
             let found = page.as_page();
-            if found.page_id() != id || found.page_lsn() > record.start() {
+            // The first record of a page after the redo LSN has an image or
+            // starts from an empty page (wal.md), so a page read from the
+            // file was written by this redo, or by an earlier one from the
+            // same log. This catches a page from before the redo LSN; a log
+            // that breaks the rule is not caught when the file holds a later
+            // page (P1-A19, review 6A).
+            let old = loaded && found.page_lsn() <= state.image_from;
+            // An image must have a header that the format allows; it is
+            // sealed into the file as it is (review 6A).
+            let bad_image = matches!(base, Base::Image(_))
+                && (PageHeader::read_from(found.bytes()).is_err()
+                    || config.checked(found).is_some());
+            if found.page_id() != id || found.page_lsn() > record.start() || old || bad_image {
                 return Err(corrupt());
             }
             let change = Change {
@@ -1056,13 +1407,81 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 kind: h.kind,
                 body,
             };
-            if !apply(self.0.config.apply, change, &mut page) {
+            let before = counters(page.as_page());
+            if h.rm == RM_MAPPING
+                && !Self::allocated(
+                    state.window.as_mut(),
+                    &mut state.claims,
+                    id,
+                    change,
+                    record.start(),
+                )
+            {
                 return Err(corrupt());
             }
-            page.set_lsn(record.end());
+            let typed = page.as_page().page_type();
+            if !apply(config.apply, change, &mut page) {
+                return Err(corrupt());
+            }
+            if let (Some((_, from)), Some((_, to))) = (before, counters(page.as_page())) {
+                let given = Vec::new();
+                state.window = (from < to).then_some(Window {
+                    slots: from..to,
+                    given,
+                });
+            }
+            // A record that gives a page its type, from empty or from an
+            // image without one, is checked as a read is: once per page
+            // (broad review A2).
+            let retyped = page.as_page().page_type() != typed;
+            if retyped && config.checked(page.as_page()).is_some() {
+                return Err(corrupt());
+            }
+            // Normal, as the live change gave it (review 5A).
+            page.set_lsn(geometry.normalize(record.end()));
             state.changed(pin.frame, record.start());
+            if h.group_end {
+                state.window = None;
+            }
             Ok(())
-        })
+        }
+    }
+}
+
+/// The slots that redo has seen, and the page and record of each.
+type Claims = HashMap<u64, (PageId, Lsn), BuildHasherDefault<PageHasher>>;
+
+/// Whether a page record may name `id` at `slot`: the space page and the
+/// mapping's pages belong to the mapping's records, each at its own slots,
+/// and every other page to the other resource managers (broad review A2).
+fn in_domain(id: PageId, slot: Slot, rm: u8) -> bool {
+    let reserved = id == SPACE || parse_node(id).is_some();
+    let place = match slot.get() {
+        1 => id == SPACE,
+        2 => id == node(ROOT_LEVEL, 0),
+        _ => id != SPACE && id != node(ROOT_LEVEL, 0),
+    };
+    place && reserved == (rm == RM_MAPPING) && (reserved || (1..END).contains(&id.get()))
+}
+
+/// Whether a page's type belongs to its ID: the space page's and the
+/// mapping's types to their IDs, the others to the rest.
+fn typed_for_id(page: Page<'_>) -> Option<&'static str> {
+    let id = page.page_id();
+    let fits = match page.page_type() {
+        None => true,
+        Some(PageType::Space) => id == SPACE,
+        Some(PageType::Mapping) => parse_node(id).is_some(),
+        Some(_) => id != SPACE && parse_node(id).is_none(),
+    };
+    (!fits).then_some("its type does not belong to its page ID")
+}
+
+impl Config {
+    /// The checks of a page as it comes into memory: its type against its
+    /// ID, then the database's format check.
+    fn checked(&self, page: Page<'_>) -> Option<&'static str> {
+        typed_for_id(page).or_else(|| (self.check)(page))
     }
 }
 
@@ -1143,6 +1562,8 @@ struct Permitted<E: Env> {
     pool: Pool<E>,
     pins: usize,
     used: Cell<usize>,
+    /// Whether an allocation of this permit holds the turn (review 7B).
+    allocating: Cell<bool>,
 }
 
 impl<E: Env> Drop for Permitted<E> {
@@ -1150,6 +1571,7 @@ impl<E: Env> Drop for Permitted<E> {
         self.pool.with(|state| {
             state.permitted -= self.pins;
             state.wake.extend(state.permits.first());
+            state.release_all();
         });
     }
 }
@@ -1174,13 +1596,26 @@ impl<E: Env> Permit<E> {
         Share(Rc::clone(&self.0))
     }
 
-    /// Pins a page if it is in memory.
+    /// Pins a page if it is in memory. Pages of the mapping are never
+    /// returned: only an allocation changes them (review 7A).
     ///
     /// # Panics
     /// If the permit has no pin left.
     #[must_use]
     pub fn try_pin(&self, id: PageId) -> Option<Pin<E>> {
+        if !(1..crate::mapping::END).contains(&id.get()) {
+            return None;
+        }
+        self.pin_cached(id)
+    }
+
+    /// [`Permit::try_pin`] for any page, also those of the mapping.
+    pub(crate) fn pin_cached(&self, id: PageId) -> Option<Pin<E>> {
         let frame = self.0.pool.with(|state| {
+            // None after close, whose frames may go (broad review B2).
+            if state.closing {
+                return None;
+            }
             let at = *state.table.get(&id)?;
             (state.frames[at].contents == Contents::Ready).then(|| {
                 state.pin(at);
@@ -1214,7 +1649,7 @@ impl<E: Env> Permit<E> {
             state.pin(at);
             Some(Ok((at, false)))
         };
-        pool.with(|state| state.check())?;
+        pool.with(State::check)?;
         if let Some(found) = pool.with(found) {
             return found;
         }
@@ -1274,7 +1709,10 @@ impl<E: Env + Clone + 'static> Permit<E> {
         let (frame, new) = self.occupy(id, slot, Contents::Loading).await?;
         let pin = Pin { frame, share };
         if new {
-            pool.with(|state| state.reads += 1);
+            pool.with(|state| {
+                state.reads += 1;
+                state.misses += 1;
+            });
             drop(pool.0.env.spawn(pool.clone().read(frame)));
         }
         poll_fn(|cx| {
@@ -1282,7 +1720,10 @@ impl<E: Env + Clone + 'static> Permit<E> {
                 let frame = &mut state.frames[pin.frame];
                 match &frame.contents {
                     Contents::Loading => {
-                        frame.waiting.push(cx.waker().clone());
+                        // Once per task, however often it is polled (review 5B).
+                        if !frame.waiting.iter().any(|w| w.will_wake(cx.waker())) {
+                            frame.waiting.push(cx.waker().clone());
+                        }
                         Poll::Pending
                     }
                     Contents::Failed(e) => Poll::Ready(Err(e.clone())),
@@ -1310,8 +1751,8 @@ impl<E: Env> Pin<E> {
     /// # Errors
     /// [`PoolError`] if the pool or the log has stopped.
     pub fn read<R>(&self, f: impl FnOnce(Page<'_>) -> R) -> Result<R, PoolError> {
+        self.share.0.pool.with(State::check)?;
         let state = self.share.0.pool.0.state.borrow();
-        state.check()?;
         Ok(f(state.page(self.frame)))
     }
 }
@@ -1339,6 +1780,8 @@ struct Changing {
 /// in its list of pins.
 pub struct Writer<E: Env> {
     pages: Vec<Changing>,
+    /// The pages that the caller sees; the mapping's follow.
+    visible: usize,
     group: WalGroup<E>,
     apply: Apply,
 }
@@ -1348,7 +1791,7 @@ impl<E: Env> Writer<E> {
     /// position yet, so its `page_lsn` is still the old one.
     #[must_use]
     pub fn page(&self, index: usize) -> Page<'_> {
-        Page::new(&self.pages[index].buf)
+        Page::new(&self.pages[..self.visible][index].buf)
     }
 
     /// Makes a new page a real one.
@@ -1356,10 +1799,17 @@ impl<E: Env> Writer<E> {
     /// # Panics
     /// If it is one already, or as [`Writer::change`] does.
     pub fn init(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
+        assert_ne!(rm, RM_MAPPING, "only an allocation changes the mapping");
+        assert!(index < self.visible, "page {index} of {}", self.visible);
+        self.init_any(index, rm, kind, body);
+    }
+
+    /// [`Writer::init`], also of the mapping.
+    fn init_any(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert!(self.pages[index].fresh, "a page is initialised twice");
         self.record(index, Change { rm, kind, body });
         self.pages[index].fresh = false;
-        let page_type = self.page(index).page_type();
+        let page_type = Page::new(&self.pages[index].buf).page_type();
         assert!(page_type.is_some(), "a page was initialised without a type");
     }
 
@@ -1375,6 +1825,13 @@ impl<E: Env> Writer<E> {
     /// If the page is not initialised, or the change cannot be applied, does
     /// not fit into a record or exceeds the credit.
     pub fn change(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
+        assert_ne!(rm, RM_MAPPING, "only an allocation changes the mapping");
+        assert!(index < self.visible, "page {index} of {}", self.visible);
+        self.change_any(index, rm, kind, body);
+    }
+
+    /// [`Writer::change`], also of the mapping.
+    fn change_any(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert!(!self.pages[index].fresh, "a page is not initialised");
         self.record(index, Change { rm, kind, body });
     }
@@ -1382,15 +1839,13 @@ impl<E: Env> Writer<E> {
     /// Logs what an allocation changes in the mapping, whose pages are those
     /// from `at` on.
     fn map(&mut self, new: &Allocation<E>, at: usize) {
-        let fresh = self.pages[..at].iter().any(|page| page.fresh);
-        assert!(!fresh, "a new page was not initialised");
-        self.change(at, RM_MAPPING, COUNTERS, &new.counters);
+        self.change_any(at, RM_MAPPING, COUNTERS, &new.counters);
         for (index, node) in (at + 1..).zip(&new.nodes) {
             if node.fresh {
-                self.init(index, RM_MAPPING, INIT, &[]);
+                self.init_any(index, RM_MAPPING, INIT, &[]);
             }
             for run in &node.runs {
-                self.change(index, RM_MAPPING, SET, run);
+                self.change_any(index, RM_MAPPING, SET, run);
             }
         }
     }

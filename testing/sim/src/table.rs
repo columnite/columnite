@@ -38,7 +38,8 @@ use columnite_hot::page::Column;
 use columnite_storage::check::check;
 use columnite_storage::create::create;
 use columnite_storage::database::{Database, MIN_LOG_BUFFER};
-use columnite_storage::manifests::PAGE_FILE;
+use columnite_storage::manifest::Manifest;
+use columnite_storage::manifests::{FILES, PAGE_FILE};
 use columnite_storage::store::Config;
 use columnite_storage::table::{
     FIRST_ROW, IndexSchema, MAX_PINS, Row, Schema, Table, TableError, Unconfirmed,
@@ -47,9 +48,10 @@ use columnite_storage::verify::verify;
 use columnite_sys::Env;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimConfig, SimEnv};
-use columnite_types::key::{KeyColumn, encode, encode_row_id};
+use columnite_types::key::{KeyColumn, decode_row_id, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
+use columnite_wal::writer::Wal;
 
 use crate::Failure;
 use crate::oracle::{FileClass, StateCheck, expect, file_class};
@@ -110,6 +112,8 @@ pub struct Coverage {
     pub moved: u32,
     /// Checkpoints completed.
     pub checkpoints: u32,
+    /// Checkpoints that the database took by itself, counted when it closed.
+    pub automatic: u32,
     /// Pages of all databases at their openings.
     pub pages: u32,
     /// Databases whose files were checked after the last round.
@@ -138,8 +142,15 @@ struct World {
     base: RefCell<Rows>,
     since: RefCell<Vec<Change>>,
     acked: Cell<Lsn>,
+    /// How many faults had been injected at the last successful opening.
+    opened: Cell<usize>,
+    /// How many faults had been injected at the last crash.
+    crashed: Cell<usize>,
     /// Highest ID of a row since the opening, also if it was deleted.
     highest: Cell<RowId>,
+    /// Highest ID of a row that the database has had for certain, also if
+    /// the row was deleted: it is never given out again, also after a crash.
+    kept: Cell<RowId>,
     silent: bool,
     /// The database is damaged, and rightly refused.
     corrupt: Cell<bool>,
@@ -182,10 +193,63 @@ fn change(rows: &mut Rows, change: &Change) {
     }
 }
 
-/// Whether an opening failed because of the manifest, and a fault has hit it.
-fn manifest(faults: &[InjectedFault], error: &str) -> bool {
-    let hit = |f: &InjectedFault| file_class(f.path.as_deref()) == FileClass::Manifest;
-    error.starts_with("no valid manifest") && faults.iter().any(hit)
+/// Whether an opening failed because of the manifest within what P1-D12
+/// leaves out of scope: a copy lost or rotten while a crash tore the other.
+/// Torn writes are no injected faults, so the other copy is looked at: it
+/// must be unusable on the disk (review 11A). After a lost write the older
+/// copy it hides may name a removed segment.
+fn manifest(env: &SimEnv, faults: &[InjectedFault], error: &str) -> bool {
+    let hit = |f: &InjectedFault| {
+        file_class(f.path.as_deref()) == FileClass::Manifest
+            && matches!(f.kind, FaultKind::LostWrite | FaultKind::BitRot)
+    };
+    let lost = |f: &InjectedFault| hit(f) && f.kind == FaultKind::LostWrite;
+    let missing = error.starts_with("WAL segment") && error.contains("is missing");
+    let copies: BTreeSet<_> = faults
+        .iter()
+        .filter(|f| hit(f))
+        .map(|f| f.path.as_deref())
+        .collect();
+    let torn = match copies.into_iter().collect::<Vec<_>>()[..] {
+        [Some(copy)] => FILES.iter().filter(|&&other| other != copy).all(|other| {
+            let bytes = env.sim_disk().contents(other);
+            bytes.is_none_or(|bytes| Manifest::decode(&bytes).is_err())
+        }),
+        _ => false,
+    };
+    (error.starts_with("no valid manifest") && torn) || (missing && faults.iter().any(lost))
+}
+
+/// Whether a refusal names the slot that a flipped bit hit: slot 0 is the
+/// header of the page file, which is told without a page.
+fn names_slot(error: &str, slot: u64) -> bool {
+    mentions_slot(error, slot) && (slot == 0 || error.contains("checksum"))
+}
+
+/// Whether an error is about the slot `slot` of the page file, or about its
+/// header for slot 0.
+fn mentions_slot(error: &str, slot: u64) -> bool {
+    if slot == 0 {
+        let header = error
+            .strip_prefix(PAGE_FILE)
+            .and_then(|e| e.strip_prefix(": "));
+        return header.is_some_and(|e| !e.starts_with("page ") && !e.starts_with("slot "));
+    }
+    let named = |e: &str| {
+        e.contains(&format!("in slot {slot} of {PAGE_FILE}:"))
+            || e.contains(&format!(": slot {slot}:"))
+    };
+    named(error)
+}
+
+/// Whether a stray copy in the page file hit the slot that an error names.
+fn names_stray(error: &str, f: &InjectedFault) -> bool {
+    let per_slot = (PAGE_SIZE / SECTOR) as u64;
+    let (Some(at), Some(PAGE_FILE)) = (f.landed, f.landed_in.as_deref()) else {
+        return false;
+    };
+    f.kind == FaultKind::StrayWrite
+        && (at / per_slot..=(at + f.sectors - 1) / per_slot).any(|slot| mentions_slot(error, slot))
 }
 
 fn pick(env: &SimEnv, n: usize) -> usize {
@@ -218,6 +282,12 @@ fn schema(env: &SimEnv) -> Schema {
 }
 
 impl World {
+    /// Counts what a database did by itself before it is closed.
+    fn closing(&self, db: &Database<SimEnv>) {
+        let automatic = db.store().automatic_checkpoints();
+        self.count(|c| c.automatic += u32::try_from(automatic).unwrap_or(u32::MAX));
+    }
+
     fn count(&self, f: impl FnOnce(&mut Coverage)) {
         let mut c = self.coverage.get();
         f(&mut c);
@@ -292,9 +362,31 @@ impl World {
     ///
     /// # Errors
     /// The violation.
+    /// The faults injected so far, and how many of them came before the last
+    /// successful opening. A lost write counts only from the crash that
+    /// loses it: until then it reads back.
+    fn injected(&self) -> (Vec<InjectedFault>, usize) {
+        let (all, crashed) = (self.env.sim_disk().injected(), self.crashed.get());
+        let counts =
+            |(i, f): &(usize, &InjectedFault)| f.kind != FaultKind::LostWrite || *i < crashed;
+        let opened = all
+            .iter()
+            .enumerate()
+            .take(self.opened.get())
+            .filter(counts)
+            .count();
+        let faults = all
+            .iter()
+            .enumerate()
+            .filter(counts)
+            .map(|(_, f)| f.clone())
+            .collect();
+        (faults, opened)
+    }
+
     fn explain(&self, trouble: Trouble, may_fail: bool) -> Result<(), String> {
-        let faults = self.env.sim_disk().injected();
-        let expected = expect(&faults);
+        let (faults, opened) = self.injected();
+        let expected = expect(&faults, opened);
         match trouble {
             Trouble::Fault | Trouble::Full if may_fail => Ok(()),
             Trouble::Fault => Err("an I/O error without faults".into()),
@@ -304,29 +396,34 @@ impl World {
                 Ok(())
             }
             Trouble::Wrong(e) => Err(e),
-            Trouble::Corrupt(e) if !expected.may_refuse && !manifest(&faults, &e) => {
+            Trouble::Corrupt(e)
+                if !expected.may_refuse
+                    && !manifest(&self.env, faults.get(opened..).unwrap_or_default(), &e) =>
+            {
                 Err(format!("refused without a reason: {e}"))
             }
             Trouble::Corrupt(e) => {
-                // Both copies of the manifest, or the log.
-                let others = faults.iter().any(|f| {
+                // Both copies of the manifest, or the log. A copy hit before
+                // the last opening was repaired by it.
+                let recent = faults.get(opened..).unwrap_or_default();
+                let others = faults.iter().enumerate().any(|(i, f)| {
+                    let class = file_class(f.path.as_deref());
                     f.kind != FaultKind::DiskFull
-                        && (f.kind, file_class(f.path.as_deref()))
-                            != (FaultKind::BitRot, FileClass::Pages)
+                        && (f.kind, class) != (FaultKind::BitRot, FileClass::Pages)
+                        && !(f.kind == FaultKind::StrayWrite
+                            && f.landed_in.as_deref() == Some(PAGE_FILE))
+                        && (class != FileClass::Manifest || i >= opened)
                 });
                 // A flipped bit in one copy, and a crash while the other was
                 // written: the scenario `manifest` knows when this is right.
-                let others = others || manifest(&faults, &e);
+                let others = others || manifest(&self.env, recent, &e);
                 let per_slot = (PAGE_SIZE / SECTOR) as u64;
                 let named = faults.iter().any(|f| {
-                    f.kind == FaultKind::BitRot
-                        && match f.sector / per_slot {
-                            0 => e.starts_with(PAGE_FILE),
-                            slot => e.contains(&format!("slot {slot}")) && e.contains("checksum"),
-                        }
+                    (f.kind == FaultKind::BitRot && names_slot(&e, f.sector / per_slot))
+                        || names_stray(&e, f)
                 });
                 if !others && !named {
-                    return Err(format!("no flipped bit explains this: {e}"));
+                    return Err(format!("no flipped bit or stray write explains this: {e}"));
                 }
                 self.count(|c| {
                     c.corrupt += 1;
@@ -392,8 +489,52 @@ impl World {
         }
     }
 
+    /// Checks that a refusal rests on a state that was durable when it was
+    /// made.
+    ///
+    /// The refusal saw a row with the key, written by some change `i` and
+    /// still there when the operation began, after change `before`; and it
+    /// waited until change `i` was durable. An update also waited for the
+    /// last change `t` of the row it read (broad review A1). So if `durable`
+    /// covers the first `d` changes, then `i, t <= d`, and in the state
+    /// after `j` changes, for some `j` between `before.min(d)` and `d`, the
+    /// row that was refused conflicts.
+    ///
+    /// # Arguments
+    /// * `id` - the row that was updated, if it was an update.
+    /// * `candidate` - the row that was refused, in a state; `None` if it
+    ///   could not have been refused there.
+    /// * `durable` - the durable end of the log after the refusal.
+    fn check_durable_refusal(
+        &self,
+        index: usize,
+        id: Option<RowId>,
+        candidate: impl Fn(&Rows) -> Option<Row>,
+        before: usize,
+        durable: Lsn,
+    ) -> Result<(), Trouble> {
+        let since = self.since.borrow();
+        let d = since.iter().take_while(|c| c.end <= durable).count();
+        let mut rows = self.base.borrow().clone();
+        let conflicts = |rows: &Rows| {
+            candidate(rows).is_some_and(|row| self.conflicts(index, id, &row, rows.iter()))
+        };
+        for (j, done) in since[..d].iter().enumerate() {
+            if j >= before.min(d) && conflicts(&rows) {
+                return Ok(());
+            }
+            change(&mut rows, done);
+        }
+        if conflicts(&rows) {
+            return Ok(());
+        }
+        wrong(format!(
+            "a key of index {index} was refused before it was durable"
+        ))
+    }
+
     /// One operation: most change the table.
-    async fn operate(&self, table: &Table<SimEnv>) -> Result<(), Trouble> {
+    async fn operate(&self, table: &Table<SimEnv>, wal: &Wal<SimEnv>) -> Result<(), Trouble> {
         let env = &self.env;
         let columns = self.schema.columns.len();
         // Mostly a row that is there.
@@ -417,12 +558,14 @@ impl World {
                         self.changed(table, &answer, vec![(id, Some(row))]).await
                     }
                     Err(TableError::Unique { index }) => {
+                        let same = |_: &Rows| Some(row.clone());
+                        self.check_durable_refusal(index, None, same, before, wal.durable())?;
                         self.check_unique(None, &row, Some(index), before, &conflicted)
                     }
                     Err(e) => Err(e.into()),
                 }
             }
-            5..=7 => self.update(table, id, old, before).await,
+            5..=7 => self.update(table, wal, id, old, before).await,
             8 => {
                 let answer = table.delete(id).await?;
                 let found = self.now.borrow().contains_key(&id);
@@ -432,6 +575,7 @@ impl World {
                 if found {
                     return self.changed(table, &answer, vec![(id, None)]).await;
                 }
+                self.check_lsn(id, answer.lsn())?;
                 Ok(table.confirm(answer).await.map(|_| ())?)
             }
             9 => {
@@ -440,7 +584,8 @@ impl World {
                 if found.as_ref() != self.now.borrow().get(&id) && *found != old {
                     return wrong(format!("get of {id}: {found:?}"));
                 }
-                if found.is_some() {
+                // Also "none" waits for the change that deleted the row.
+                if found.as_ref() == self.now.borrow().get(&id) {
                     self.check_lsn(id, answer.lsn())?;
                 }
                 Ok(table.confirm(answer).await.map(|_| ())?)
@@ -470,6 +615,7 @@ impl World {
     async fn update(
         &self,
         table: &Table<SimEnv>,
+        wal: &Wal<SimEnv>,
         id: RowId,
         old: Option<Row>,
         before: usize,
@@ -493,7 +639,10 @@ impl World {
         let found = self.now.borrow().get(&id).cloned();
         match answer {
             Ok(answer) => match (*answer.peek(), found) {
-                (None, None) => Ok(table.confirm(answer).await.map(|_| ())?),
+                (None, None) => {
+                    self.check_lsn(id, answer.lsn())?;
+                    Ok(table.confirm(answer).await.map(|_| ())?)
+                }
                 (Some(new_id), Some(found)) => {
                     let new = updated(&found);
                     self.check_unique(Some(id), &new, None, before, &[])?;
@@ -508,8 +657,15 @@ impl World {
                 (answer, _) => wrong(format!("update of {id}: {answer:?}")),
             },
             Err(TableError::Unique { index }) => {
+                // The row as it was read, if that changes the key.
+                let candidate = |rows: &Rows| {
+                    let old = rows.get(&id)?;
+                    let new = updated(old);
+                    (self.key(index, old).0 != self.key(index, &new).0).then_some(new)
+                };
+                self.check_durable_refusal(index, Some(id), candidate, before, wal.durable())?;
                 // If the row was changed as well, nobody knows any more
-                // what it was compared with.
+                // what it was compared with now.
                 match (was, found == old, found) {
                     (Some(was), true, Some(found)) => {
                         let new = updated(&found);
@@ -543,6 +699,46 @@ impl World {
         let start = last.checked_sub(1).map_or(Lsn::ZERO, |n| since[n].end);
         if lsn <= start {
             return wrong(format!("an answer about row {id} may be lost"));
+        }
+        Ok(())
+    }
+
+    /// Checks that an answer with an index entry waits for the change that
+    /// made the entry.
+    ///
+    /// Later changes of the row that keep its key leave the entry as it is,
+    /// so its leaf may rightly be older than the row's last change.
+    fn check_entry_lsn(
+        &self,
+        index: usize,
+        id: RowId,
+        key: &[u8],
+        lsn: Lsn,
+    ) -> Result<(), Trouble> {
+        let since = self.since.borrow();
+        let keeps = |row: &Option<Row>| row.as_ref().is_some_and(|r| self.key(index, r).0 == key);
+        // The earliest of the last changes of the row that all have the key.
+        let mut made = None;
+        let mut earlier = None;
+        for (n, done) in since.iter().enumerate().rev() {
+            match done.rows.iter().find(|(other, _)| *other == id) {
+                None => {}
+                Some((_, row)) if keeps(row) => made = Some(n),
+                Some(_) => {
+                    earlier = Some(n);
+                    break;
+                }
+            }
+        }
+        // If no change before it touched the row, the entry may be older.
+        let base = self.base.borrow();
+        let older = earlier.is_none() && base.get(&id).is_some_and(|r| self.key(index, r).0 == key);
+        let Some(made) = made.filter(|_| !older) else {
+            return Ok(());
+        };
+        let start = made.checked_sub(1).map_or(Lsn::ZERO, |n| since[n].end);
+        if lsn <= start {
+            return wrong(format!("an answer with an entry of row {id} may be lost"));
         }
         Ok(())
     }
@@ -595,6 +791,15 @@ impl World {
             if !expected.eq(found.entries.iter().map(|(key, _)| key)) {
                 return wrong(format!("the entries of index {index} differ"));
             }
+            for (entry, value) in &found.entries {
+                if !value.is_empty() {
+                    return wrong(format!("an entry of index {index} has a value"));
+                }
+                // Equal to an expected entry, so it ends with a row ID.
+                let (key, id) = entry.split_at(entry.len() - 8);
+                let id = decode_row_id(id).unwrap_or(RowId::ZERO);
+                self.check_entry_lsn(index, id, key, answer.lsn())?;
+            }
             from.clone_from(&found.next);
         }
         Ok(())
@@ -644,11 +849,12 @@ impl World {
         // The state after each prefix that has all that was acknowledged.
         let mut state = self.base.borrow().clone();
         let since = std::mem::take(&mut *self.since.borrow_mut());
-        let faults = self.env.sim_disk().injected();
-        if expect(&faults).state != StateCheck::Exact {
+        let (faults, opened) = self.injected();
+        if expect(&faults, opened).state != StateCheck::Exact {
             // The end of the log can be gone.
             self.acked.set(Lsn::ZERO);
         }
+        self.opened.set(self.env.sim_disk().injected().len());
         let acked = since.iter().take_while(|c| c.end <= self.acked.get());
         let acked = acked.count();
         for done in &since[..acked] {
@@ -662,6 +868,10 @@ impl World {
             change(&mut state, done);
             lost -= 1;
         }
+        // The shortest prefix that matches: of the others nobody can tell.
+        let kept = since[..since.len() - lost].iter().flat_map(|c| &c.rows);
+        let kept = kept.map(|(id, _)| *id).chain(found.keys().copied());
+        self.kept.set(kept.fold(self.kept.get(), RowId::max));
         if state != found {
             return wrong(format!(
                 "{} rows are as after no prefix with the {acked} acknowledged changes",
@@ -676,8 +886,7 @@ impl World {
             c.lost += u32::try_from(lost).unwrap_or(0);
             c.pages += u32::try_from(pages.len()).unwrap_or(0);
         });
-        let highest = found.keys().next_back().copied();
-        self.highest.set(highest.unwrap_or(RowId::ZERO));
+        self.highest.set(self.kept.get());
         self.base.borrow_mut().clone_from(&found);
         *self.now.borrow_mut() = found;
         self.acked.set(Lsn::ZERO);
@@ -704,7 +913,7 @@ impl World {
             ..DiskFaults::default()
         };
         if self.silent {
-            match env.below(8) {
+            match env.below(9) {
                 0..=2 => {
                     faults.bit_rot_ppm = 500_000;
                     faults.bit_rot_in = PAGE_FILE;
@@ -713,6 +922,12 @@ impl World {
                 4 => faults.lost_write_ppm = 10_000,
                 5 => faults.dropped_write_ppm = 10_000,
                 6 => faults.misdirected_write_ppm = 10_000,
+                // The target half of a misdirected write, from any file,
+                // without the lost source: judged exactly (broad review A2).
+                7 => {
+                    faults.stray_write_ppm = 10_000;
+                    faults.stray_into = PAGE_FILE;
+                }
                 _ => {}
             }
         }
@@ -733,6 +948,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let table = match world.compare(&db).await {
         Ok(table) => table,
         Err(e) => {
+            world.closing(&db);
             let _ = db.close().await;
             return explain(e);
         }
@@ -740,10 +956,11 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let mut tasks = Vec::new();
     for _ in 0..p.tasks {
         let (world, table) = (Rc::clone(&world), table.clone());
+        let wal = db.store().wal().clone();
         let ops = world.env.below(u64::from(p.ops) + 1);
         tasks.push(env.spawn(async move {
             for _ in 0..ops {
-                let done = match world.operate(&table).await {
+                let done = match world.operate(&table, &wal).await {
                     Err(Trouble::Full) if may_fail => world.read_when_full(&table).await,
                     done => done,
                 };
@@ -767,6 +984,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     for task in tasks {
         task.await?;
     }
+    world.closing(&db);
     if may_fail || world.corrupt.get() {
         return match db.close().await {
             Err(e) => explain(e.into()).map_err(|e| format!("close: {e}")),
@@ -811,7 +1029,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let fail = |message: String| Failure {
         scenario: p.scenario(),
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message,
     };
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
@@ -825,13 +1043,18 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             max_frames: MAX_PINS + pick(&env, 40),
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |_, _| false,
+            check: |_| None,
+            checkpoints: crate::checkpoints(&env),
         },
         schema: schema(&env),
         now: RefCell::default(),
         base: RefCell::default(),
         since: RefCell::default(),
         acked: Cell::new(Lsn::ZERO),
+        opened: Cell::new(0),
+        crashed: Cell::new(0),
         highest: Cell::new(RowId::ZERO),
+        kept: Cell::new(RowId::ZERO),
         silent: p.silent,
         corrupt: Cell::new(false),
         coverage: Cell::default(),
@@ -852,9 +1075,22 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             env.kill();
         } else {
             env.crash();
+            world.crashed.set(env.sim_disk().injected().len());
         }
         env.sim_disk().set_faults(DiskFaults::default());
     }
+    if world.corrupt.get() {
+        return Ok(world.coverage.get());
+    }
+    // What the last crash left must hold all that was acknowledged.
+    let check = Params {
+        tasks: 0,
+        ..p.clone()
+    };
+    let ended = env.block_on(round(Rc::clone(&world), check, None));
+    ended
+        .map_err(stuck)?
+        .map_err(|e| fail(format!("after the last round: {e}")))?;
     Ok(world.coverage.get())
 }
 
@@ -872,6 +1108,7 @@ mod tests {
             sum.refused += c.refused;
             sum.moved += c.moved;
             sum.checkpoints += c.checkpoints;
+            sum.automatic += c.automatic;
             sum.pages += c.pages;
             sum.verified += c.verified;
             sum.full += c.full;
@@ -896,7 +1133,541 @@ mod tests {
         assert!(sum.full > 20 && sum.corrupt == 0, "{sum:?}");
         assert!(sum.opened > 400 && sum.acked > 10_000, "{sum:?}");
         assert!(sum.lost > 30 && sum.checkpoints > 100, "{sum:?}");
+        assert!(sum.automatic > 300, "{sum:?}");
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");
-        assert!(sum.pages > 3000 && sum.verified == 150, "{sum:?}");
+        // Two rounds of each seed have no faults: the last and the check after it.
+        assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
+    }
+
+    #[test]
+    fn deleted_row_id_reused_after_crash_is_rejected() {
+        let env = SimEnv::new(7, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget: MemoryBudget::root("table-test", Limit::Unlimited),
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                check: |_| None,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: schema(&env),
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            crashed: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: false,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        });
+        let (e, budget) = (env.clone(), world.config.budget.clone());
+        env.block_on(async move { create(e, geometry, &budget).await.unwrap() })
+            .unwrap();
+        let id2 = {
+            let (e, w) = (env.clone(), Rc::clone(&world));
+            env.block_on(async move {
+                let db = Database::open(e, w.config.clone()).await.unwrap();
+                let table = w.compare(&db).await.ok().unwrap();
+                let cols = w.schema.columns.len();
+                let r1: Row = (0..cols).map(|c| w.value(c)).collect();
+                let u1 = table.insert(&r1).await.unwrap();
+                let id1 = *u1.peek();
+                w.new_id(id1).ok().unwrap();
+                w.changed(&table, &u1, vec![(id1, Some(r1))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                // Second row with distinct values if needed; keep trying until
+                // unique indexes accept it.
+                let (u2, r2) = loop {
+                    let candidate: Row = (0..cols).map(|c| w.value(c)).collect();
+                    if let Ok(u2) = table.insert(&candidate).await {
+                        break (u2, candidate);
+                    }
+                };
+                let id2 = *u2.peek();
+                w.new_id(id2).ok().unwrap();
+                w.changed(&table, &u2, vec![(id2, Some(r2))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                // Delete `id2` and confirm durability before the crash.
+                let del = table.delete(id2).await.unwrap();
+                assert!(*del.peek());
+                w.changed(&table, &del, vec![(id2, None)])
+                    .await
+                    .ok()
+                    .unwrap();
+                db.close().await.unwrap();
+                id2
+            })
+            .unwrap()
+        };
+        env.crash();
+        let (e, w) = (env.clone(), Rc::clone(&world));
+        let reused = env
+            .block_on(async move {
+                let db = Database::open(e, w.config.clone()).await.unwrap();
+                let _table = w.compare(&db).await.ok().unwrap();
+                // Simulate a buggy engine giving out `id2` again after recovery.
+                let res = w.new_id(id2).is_err();
+                db.close().await.unwrap();
+                res
+            })
+            .unwrap();
+        assert!(
+            reused,
+            "checker failed to reject acknowledged RowId({id2}) re-issued after crash"
+        );
+    }
+
+    #[test]
+    fn a_flipped_bit_explains_only_its_own_slot() {
+        let pool = "page 3 in slot 1 of pages/main.db: checksum mismatch: stored 0x1, computed 0x2";
+        let verify = "pages/main.db: page 3: slot 12: checksum mismatch: stored 0x1, computed 0x2";
+        assert!(names_slot(pool, 1) && !names_slot(pool, 10) && !names_slot(pool, 0));
+        assert!(names_slot(verify, 12) && !names_slot(verify, 1) && !names_slot(verify, 0));
+        assert!(!names_slot(
+            "pages/main.db: page 3: slot 12: it is newer than the log",
+            12
+        ));
+        assert!(names_slot("pages/main.db: checksum mismatch", 0));
+        assert!(!names_slot("pages/main.db: slot 5 belongs to no page", 0));
+        assert!(!names_slot("MANIFEST.a: checksum mismatch", 0));
+    }
+
+    fn test_world(seed: u64) -> World {
+        let env = SimEnv::new(seed, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let budget = MemoryBudget::root("test", Limit::Unlimited);
+        let e = env.clone();
+        let b = budget.clone();
+        env.block_on(async move { create(e, geometry, &b).await.unwrap() })
+            .unwrap();
+        World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget,
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                check: |_| None,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: schema(&env),
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            crashed: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: true,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        }
+    }
+
+    #[test]
+    fn explain_rejects_wrong_slot_substring_on_bit_rot() {
+        // Seed until `BitRot` hits slot 1 or slot 2 of `pages/main.db`.
+        for seed in 0..50 {
+            let world = test_world(seed);
+            world.env.sim_disk().set_faults(DiskFaults {
+                bit_rot_ppm: 1_000_000,
+                bit_rot_in: PAGE_FILE,
+                ..DiskFaults::default()
+            });
+            world.env.crash();
+            let faults = world.env.sim_disk().injected();
+            let per_slot = (PAGE_SIZE / SECTOR) as u64;
+            if let Some(f) = faults.first()
+                && f.sector / per_slot >= 1
+            {
+                let flipped_slot = f.sector / per_slot;
+                let untouched_slot = flipped_slot * 10;
+                let unrelated = format!(
+                    "page 99 in slot {untouched_slot} of pages/main.db: \
+                     checksum mismatch: stored 0x1, computed 0x2"
+                );
+                let res = world.explain(Trouble::Corrupt(unrelated), true);
+                assert!(
+                    res.is_err(),
+                    "bit rot in slot {flipped_slot} falsely excused checksum failure in untouched slot {untouched_slot}"
+                );
+                return;
+            }
+        }
+        panic!("expected a seed hitting slot >= 1");
+    }
+
+    #[test]
+    fn explain_rejects_single_manifest_bit_rot_refusal() {
+        let world = test_world(1);
+        // Both `MANIFEST.a` and `MANIFEST.b` are durable and untouched; inject bit rot in `.a` only.
+        world.env.sim_disk().set_faults(DiskFaults {
+            bit_rot_ppm: 1_000_000,
+            bit_rot_in: "MANIFEST.a",
+            ..DiskFaults::default()
+        });
+        world.env.crash();
+        let faults = world.env.sim_disk().injected();
+        assert_eq!(faults.len(), 1);
+        assert!(
+            !expect(&faults, 0).may_refuse,
+            "P1-D12 requires tolerating one damaged manifest copy"
+        );
+
+        let res = world.explain(
+            Trouble::Corrupt("no valid manifest: MANIFEST.a: bad; MANIFEST.b: bad".into()),
+            true,
+        );
+        assert!(
+            res.is_err(),
+            "explain accepted refusal of the database when only one manifest copy had bit rot"
+        );
+    }
+
+    #[test]
+    fn checker_rejects_reused_deleted_row_id_after_crash() {
+        let env = SimEnv::new(7, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget: MemoryBudget::root("test", Limit::Unlimited),
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                check: |_| None,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: schema(&env),
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            crashed: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: false,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        });
+        env.block_on({
+            let (env, world) = (env.clone(), Rc::clone(&world));
+            async move {
+                create(env.clone(), geometry, &world.config.budget)
+                    .await
+                    .unwrap();
+                let db = Database::open(env.clone(), world.config.clone())
+                    .await
+                    .unwrap();
+                let table = world.compare(&db).await.ok().unwrap();
+                let r1: Row = (0..world.schema.columns.len())
+                    .map(|c| world.value(c))
+                    .collect();
+                let a1 = table.insert(&r1).await.unwrap();
+                let id1 = *a1.peek();
+                world.new_id(id1).ok().unwrap();
+                world
+                    .changed(&table, &a1, vec![(id1, Some(r1))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                let r2: Row = (0..world.schema.columns.len())
+                    .map(|c| world.value(c))
+                    .collect();
+                // Clear unique conflicts by deleting only after inserting if needed, or retry until distinct.
+                let mut r2 = r2;
+                let a2 = loop {
+                    match table.insert(&r2).await {
+                        Ok(a) => break a,
+                        Err(TableError::Unique { .. }) => {
+                            r2 = (0..world.schema.columns.len())
+                                .map(|c| world.value(c))
+                                .collect();
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                let id2 = *a2.peek();
+                assert_eq!(id2, RowId::new(2));
+                world.new_id(id2).ok().unwrap();
+                world
+                    .changed(&table, &a2, vec![(id2, Some(r2))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                // Durably delete RowId(2), then crash and reopen.
+                let del = table.delete(id2).await.unwrap();
+                assert!(*del.peek());
+                world
+                    .changed(&table, &del, vec![(id2, None)])
+                    .await
+                    .ok()
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+        env.crash();
+
+        env.block_on({
+            let (env, world) = (env.clone(), Rc::clone(&world));
+            async move {
+                let db = Database::open(env.clone(), world.config.clone())
+                    .await
+                    .unwrap();
+                let _table = world.compare(&db).await.ok().unwrap();
+                // RowId(2) was durably acknowledged to a client before the crash;
+                // handing it out again after recovery must be rejected by new_id!
+                assert!(
+                    world.new_id(RowId::new(2)).is_err(),
+                    "checker accepted RowId(2) being handed out twice across a crash"
+                );
+                db.close().await.unwrap();
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn checker_rejects_undurable_update_unique_refusal() {
+        use columnite_hot::page::Column;
+
+        let env = SimEnv::new(29, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let composite_schema = Schema {
+            version: 1,
+            columns: vec![
+                Column {
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                Column {
+                    data_type: DataType::Int4,
+                    nullable: false,
+                },
+            ],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false), (1, false)],
+                unique: true,
+            }],
+        };
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget: MemoryBudget::root("table-oracle-test", Limit::Unlimited),
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                check: |_| None,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: composite_schema,
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            crashed: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: false,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        });
+
+        let key_of = |i: usize| format!("k{i:02}-{}", "x".repeat(1600));
+        let checker_verdict = env
+            .block_on({
+                let (env, world) = (env.clone(), Rc::clone(&world));
+                async move {
+                    create(env.clone(), geometry, &world.config.budget)
+                        .await
+                        .unwrap();
+                    let db = Database::open(env.clone(), world.config.clone())
+                        .await
+                        .unwrap();
+                    let wal = db.store().wal().clone();
+                    let table = world.compare(&db).await.ok().unwrap();
+                    let mut r_low = FIRST_ROW;
+                    for i in 0..12 {
+                        let col1 = if i == 11 { 2 } else { 1 };
+                        let r = vec![Datum::Text(key_of(i).into()), Datum::Int4(col1)];
+                        let ans = table.insert(&r).await.unwrap();
+                        let id = *ans.peek();
+                        if i == 0 {
+                            r_low = id;
+                        }
+                        world.new_id(id).ok().unwrap();
+                        world
+                            .changed(&table, &ans, vec![(id, Some(r))])
+                            .await
+                            .ok()
+                            .unwrap();
+                    }
+
+                    // Task A updates r_low's col1 to 2 and places it in World (before confirm finishes).
+                    let u1 = table.update(r_low, &[(1, Datum::Int4(2))]).await.unwrap();
+                    assert!(wal.durable() < u1.lsn());
+                    let undurable_row = vec![Datum::Text(key_of(0).into()), Datum::Int4(2)];
+                    let done = Change {
+                        end: u1.lsn(),
+                        rows: vec![(r_low, Some(undurable_row.clone()))],
+                    };
+                    change(&mut world.now.borrow_mut(), &done);
+                    world.since.borrow_mut().push(done);
+
+                    // Task B begins while u1 is still undurable, updates r_low's col0 to key_of(11),
+                    // and gets an immediate Err(TableError::Unique { index: 0 }) while wal.durable() < u1.lsn().
+                    let before = world.since.borrow().len();
+                    let undurable = wal.durable();
+                    let res = table
+                        .update(r_low, &[(0, Datum::Text(key_of(11).into()))])
+                        .await;
+                    assert_eq!(res, Err(TableError::Unique { index: 0 }));
+                    // Since the review the refusal waits for u1.
+                    let durable = wal.durable();
+                    assert!(durable >= u1.lsn());
+
+                    // The check that `World::update` makes since the review: it
+                    // accepts the refusal now, and would refuse it at the
+                    // durable end from before the wait.
+                    let updated = |rows: &Rows| {
+                        let mut new = rows.get(&r_low)?.clone();
+                        new[0] = Datum::Text(key_of(11).into());
+                        Some(new)
+                    };
+                    let now = world.check_durable_refusal(0, Some(r_low), updated, before, durable);
+                    assert!(now.is_ok());
+                    world.check_durable_refusal(0, Some(r_low), updated, before, undurable)
+                }
+            })
+            .unwrap();
+
+        assert!(
+            checker_verdict.is_err(),
+            "World::check_unique / durably_conflicts accepted a Unique refusal on Table::update \
+             whose target row change was still undurable"
+        );
+    }
+
+    #[test]
+    fn explain_rejects_invariant_violations_after_misdirected_page_write() {
+        let world = test_world(11);
+        // Inject one misdirected write on `pages/main.db` in an earlier round, followed
+        // by a crash and a successful opening (`opened = 1`).
+        // Adapted: a stray write, the target half of a misdirected write; its
+        // source half is a lost write, out of scope (P1-A7), and excused.
+        world.env.sim_disk().set_faults(DiskFaults {
+            stray_write_ppm: 1_000_000,
+            stray_into: PAGE_FILE,
+            ..DiskFaults::default()
+        });
+        let e = world.env.clone();
+        world
+            .env
+            .block_on(async move {
+                use columnite_sys::Disk;
+                use columnite_sys::buf::AlignedBuf;
+                let f = e.disk().open(PAGE_FILE).await.unwrap();
+                while e.sim_disk().injected().is_empty() {
+                    let (res, _) = e
+                        .disk()
+                        .write_at(f, (2 * PAGE_SIZE) as u64, AlignedBuf::zeroed(SECTOR))
+                        .await;
+                    res.unwrap();
+                }
+                e.disk().close(f).await.unwrap();
+            })
+            .unwrap();
+        world.env.crash();
+        world.env.sim_disk().set_faults(DiskFaults::default());
+        let faults_len = world.env.sim_disk().injected().len();
+        assert_eq!(faults_len, 1);
+        world.crashed.set(faults_len);
+        world.opened.set(faults_len);
+
+        // Even in a subsequent fault-free round (`may_fail = false`), `StateCheck::Skip`
+        // persists across `opened` and excuses non-corruption violations (`Trouble::Wrong`),
+        // including duplicate unique keys, reused RowIds, and fabricated data returned as `Ok`
+        // (contrary to P1-D12: misdirected writes are "detected (XX001) or repaired by redo;
+        // never returned as data").
+        let res = world.explain(Trouble::Wrong("index 0 has a key twice".into()), false);
+        assert!(
+            res.is_err(),
+            "World::explain excused duplicate unique key / corrupted data returned as Ok in a fault-free round: {res:?}"
+        );
+    }
+
+    /// A stray write in the page file excuses a refusal only if it names a
+    /// slot that the copy hit, and no wrong answer (broad review A2).
+    #[test]
+    fn a_stray_write_excuses_only_its_own_slots() {
+        let world = test_world(12);
+        world.env.sim_disk().set_faults(DiskFaults {
+            stray_write_ppm: 1_000_000,
+            stray_into: PAGE_FILE,
+            ..DiskFaults::default()
+        });
+        let e = world.env.clone();
+        world
+            .env
+            .block_on(async move {
+                use columnite_sys::Disk;
+                use columnite_sys::buf::AlignedBuf;
+                let f = e.disk().open(PAGE_FILE).await.unwrap();
+                while e.sim_disk().injected().is_empty() {
+                    let (res, _) = e
+                        .disk()
+                        .write_at(f, (2 * PAGE_SIZE) as u64, AlignedBuf::zeroed(SECTOR))
+                        .await;
+                    res.unwrap();
+                }
+                e.disk().close(f).await.unwrap();
+            })
+            .unwrap();
+        world.env.sim_disk().set_faults(DiskFaults::default());
+        let faults = world.env.sim_disk().injected();
+        let stray = &faults[0];
+        assert_eq!(stray.kind, FaultKind::StrayWrite);
+        let per_slot = (PAGE_SIZE / SECTOR) as u64;
+        let hit = stray.landed.unwrap() / per_slot;
+        let error = |slot: u64| match slot {
+            0 => format!("{PAGE_FILE}: the file header is damaged"),
+            _ => format!("page 9 in slot {slot} of {PAGE_FILE}: checksum mismatch"),
+        };
+        // Not hit: no excuse; slot 1000 is far beyond the test file.
+        let refused = world.explain(Trouble::Corrupt(error(1000)), false);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!world.corrupt.get());
+        let wrong = world.explain(Trouble::Wrong("a row changed".into()), false);
+        assert!(wrong.is_err(), "{wrong:?}");
+        let excused = world.explain(Trouble::Corrupt(error(hit)), false);
+        assert_eq!(excused, Ok(()));
+        assert!(world.corrupt.get());
     }
 }

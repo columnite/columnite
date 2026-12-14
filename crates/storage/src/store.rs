@@ -3,23 +3,27 @@
 //! An open database below its tables: manifest, log and page pool, with
 //! recovery when it is opened and checkpoints while it runs (P1-D6).
 
-use std::cell::RefCell;
 use std::fmt;
+use std::rc::Rc;
 
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::memory::MemoryBudget;
-use columnite_buffer::change::Apply;
+use columnite_buffer::change::{Apply, Check};
 use columnite_buffer::page::PageCodec;
 use columnite_buffer::pool::{self, Pool, PoolError};
-use columnite_sys::{Disk, Env, FileId, SysError};
+use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
 use columnite_wal::error::WalError;
 use columnite_wal::open::{self, Opening};
 use columnite_wal::record::RM_LOG;
-use columnite_wal::scan::Anchor;
 use columnite_wal::segment::{Geometry, LogId};
 use columnite_wal::writer::Wal;
 
 use crate::manifests::{ManifestError, Manifests, PAGE_FILE};
+
+mod checkpointer;
+
+pub use checkpointer::Checkpoints;
+use checkpointer::Shared;
 
 /// How a database is opened.
 #[derive(Clone)]
@@ -37,6 +41,10 @@ pub struct Config {
     /// Applies the records of all resource managers but the log
     /// and the mapping.
     pub apply: Apply,
+    /// Checks a page that comes into memory from the file or from an image.
+    pub check: Check,
+    /// When checkpoints are taken without being asked for.
+    pub checkpoints: Checkpoints,
 }
 
 /// Why a database cannot be opened or go on.
@@ -48,8 +56,13 @@ pub enum StoreError {
     Log(WalError),
     /// The pages.
     Pages(PoolError),
-    /// The page file could not be opened.
-    Open(SysError),
+    /// An operation on the page file itself failed: `open` or `close`.
+    PageFile {
+        /// What was done.
+        operation: &'static str,
+        /// Why it failed.
+        cause: SysError,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -58,7 +71,7 @@ impl fmt::Display for StoreError {
             Self::Manifest(e) => e.fmt(f),
             Self::Log(e) => e.fmt(f),
             Self::Pages(e) => e.fmt(f),
-            Self::Open(e) => write!(f, "open of {PAGE_FILE}: {e}"),
+            Self::PageFile { operation, cause } => write!(f, "{operation} of {PAGE_FILE}: {cause}"),
         }
     }
 }
@@ -69,7 +82,7 @@ impl std::error::Error for StoreError {
             Self::Manifest(e) => e,
             Self::Log(e) => e,
             Self::Pages(e) => e,
-            Self::Open(e) => e,
+            Self::PageFile { cause, .. } => cause,
         })
     }
 }
@@ -80,7 +93,7 @@ impl SqlError for StoreError {
             Self::Manifest(e) => e.sqlstate(),
             Self::Log(e) => e.sqlstate(),
             Self::Pages(e) => e.sqlstate(),
-            Self::Open(_) => SqlState::IO_ERROR,
+            Self::PageFile { .. } => SqlState::IO_ERROR,
         }
     }
 
@@ -89,7 +102,9 @@ impl SqlError for StoreError {
             Self::Manifest(e) => e.hint(),
             Self::Log(e) => e.hint(),
             Self::Pages(e) => e.hint(),
-            Self::Open(_) => Some("check the device and the system log, then try again"),
+            Self::PageFile { cause, .. } => cause
+                .hint()
+                .or(Some("check the device and the system log, then try again")),
         }
     }
 }
@@ -115,13 +130,12 @@ impl From<PoolError> for StoreError {
 /// An open database below its tables.
 ///
 /// It must be closed with [`Store::close`] before it is opened again in the
-/// same process, also after an error.
+/// same process, also after an error. Dropped without it, its tasks go on,
+/// as those of the log do.
 pub struct Store<E: Env> {
     env: E,
-    /// Taken while a checkpoint runs.
-    manifests: RefCell<Option<Manifests<E>>>,
-    wal: Wal<E>,
-    pool: Pool<E>,
+    shared: Rc<Shared<E>>,
+    task: JoinHandle<()>,
     file: FileId,
     log: LogId,
     repaired: Option<String>,
@@ -136,6 +150,10 @@ impl<E: Env + Clone + 'static> Store<E> {
     /// # Errors
     /// [`StoreError`]. Everything is closed then, and after an I/O error it
     /// can be tried again.
+    ///
+    /// # Panics
+    /// If the configuration allows no frame or no growth, as
+    /// [`Pool::start`].
     pub async fn open(env: E, config: Config) -> Result<Self, StoreError> {
         let manifests = Manifests::open(env.clone(), config.geometry).await?;
         let log = open::Config {
@@ -149,7 +167,10 @@ impl<E: Env + Clone + 'static> Store<E> {
             Ok(file) => file,
             Err(e) => {
                 opening.close().await;
-                return Err(StoreError::Open(e));
+                return Err(StoreError::PageFile {
+                    operation: "open",
+                    cause: e,
+                });
             }
         };
         let pages = pool::Config {
@@ -159,8 +180,15 @@ impl<E: Env + Clone + 'static> Store<E> {
             max_frames: config.max_frames,
             grow_by: config.grow_by,
             apply: config.apply,
+            check: config.check,
         };
-        let pool = Pool::start(&env, pages, anchor.redo, opening.end());
+        let pool = Pool::start(
+            &env,
+            pages,
+            anchor.redo,
+            opening.end(),
+            manifests.log().geometry,
+        );
         if let Err(e) = redo(&pool, &opening).await {
             // The first error counts.
             let _ = pool.close().await;
@@ -170,21 +198,32 @@ impl<E: Env + Clone + 'static> Store<E> {
         }
         let wal = opening.into_wal();
         pool.attach(wal.clone());
-        let repaired = manifests.repaired();
-        Ok(Self {
-            env,
-            log: manifests.log(),
-            repaired: repaired.map(|(file, problem)| format!("{file}: {problem}")),
-            manifests: RefCell::new(Some(manifests)),
+        let repaired = manifests
+            .repaired()
+            .map(|(file, problem)| format!("{file}: {problem}"));
+        let log = manifests.log();
+        let shared = Rc::new(Shared::new(
+            env.clone(),
             wal,
             pool,
+            manifests,
+            config.checkpoints,
+            anchor.redo,
+        ));
+        let task = env.spawn(checkpointer::run(shared.clone()));
+        Ok(Self {
+            env,
+            shared,
+            task,
             file,
+            log,
+            repaired,
         })
     }
 
     /// The pages.
-    pub const fn pool(&self) -> &Pool<E> {
-        &self.pool
+    pub fn pool(&self) -> &Pool<E> {
+        &self.shared.pool
     }
 
     /// Identity of the log, and with it of the database.
@@ -199,59 +238,52 @@ impl<E: Env + Clone + 'static> Store<E> {
     }
 
     /// The log.
-    pub const fn wal(&self) -> &Wal<E> {
-        &self.wal
+    pub fn wal(&self) -> &Wal<E> {
+        &self.shared.wal
     }
 
-    /// Takes a checkpoint: recovery starts from here the next time, and log
-    /// that nobody needs is removed. Others can go on.
+    /// How many checkpoints were taken without being asked for.
+    pub fn automatic_checkpoints(&self) -> u64 {
+        self.shared.automatic()
+    }
+
+    /// Asks for a checkpoint and waits until one that began after this call
+    /// has ended: recovery starts from there the next time, and log that
+    /// nobody needs is removed. Others can go on. Dropping the call drops
+    /// only the wait (P1-A26).
     ///
     /// # Errors
-    /// [`StoreError`]. After [`WalError::DiskFull`] it can be tried again;
-    /// after any other the database has to be closed.
-    ///
-    /// # Panics
-    /// If another call is under way or was not awaited to the end.
+    /// [`StoreError`]. After a full disk or a lack of memory
+    /// ([`WalError::DiskFull`], [`WalError::OutOfMemory`],
+    /// [`PoolError::OutOfMemory`]) it can be tried again; after any other the
+    /// database has to be closed (review 6B).
     pub async fn checkpoint(&self) -> Result<(), StoreError> {
-        let manifests = self.manifests.borrow_mut().take();
-        let Some(mut manifests) = manifests else {
-            panic!("two checkpoints at a time");
-        };
-        let result = self.advance(&mut manifests).await;
-        *self.manifests.borrow_mut() = Some(manifests);
-        result
+        self.shared.request().await
     }
 
-    async fn advance(&self, manifests: &mut Manifests<E>) -> Result<(), StoreError> {
-        let redo = self.pool.begin_checkpoint();
-        self.pool.flush_before(redo).await?;
-        let end = self.wal.checkpoint(Vec::new).await?;
-        let anchor = Anchor {
-            redo,
-            end: end.end,
-            crc: end.crc,
-        };
-        if let Err(e) = manifests.update(anchor).await {
-            // Nobody knows which copy the next opening finds.
-            self.wal.stop("update", "MANIFEST", SysError::Io);
-            return Err(e.into());
-        }
-        Ok(self.wal.remove_below(manifests.keep()).await?)
-    }
-
-    /// Ends all tasks and closes all files. Changes whose records are durable
-    /// are found by the next opening. Must be awaited to the end.
+    /// Ends all tasks and closes all files. A checkpoint under way is
+    /// finished, and if the log has grown since the last one, another is
+    /// taken first (P1-A15). Changes whose records are durable are found by
+    /// the next opening. Must be awaited to the end.
     ///
     /// # Errors
-    /// Why the database had stopped, or that of closing the page file.
+    /// Why the database had stopped, that of the last checkpoint, or that of
+    /// closing the page file. Everything is closed in any case.
     pub async fn close(self) -> Result<(), StoreError> {
+        self.shared.stop();
+        self.task.await;
+        let last = self.shared.last().await;
         // The pool may wait for the log, which must outlive it.
-        let pages = self.pool.close().await;
-        let log = self.wal.close().await;
+        let pages = self.shared.pool.close().await;
+        let log = self.shared.wal.close().await;
         let file = self.env.disk().close(self.file).await;
+        last?;
         pages?;
         log?;
-        file.map_err(StoreError::Open)
+        file.map_err(|cause| StoreError::PageFile {
+            operation: "close",
+            cause,
+        })
     }
 }
 
@@ -266,9 +298,14 @@ async fn redo<E: Env + Clone + 'static>(
         for record in groups.records() {
             if record.header().rm != RM_LOG {
                 pool.redo(&permit, &record).await?;
+            } else if record.is_checkpoint() && !record.body().is_empty() {
+                // Format 1 gives the checkpoint record no body; the log
+                // leaves its body to recovery (wal.md, broad review A2).
+                return Err(PoolError::Redo(record.start(), None).into());
             }
         }
     }
+    pool.check_slots(&permit).await?;
     Ok(())
 }
 

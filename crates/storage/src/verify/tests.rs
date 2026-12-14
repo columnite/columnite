@@ -35,6 +35,8 @@ async fn closed(e: &SimEnv) -> ([u8; 16], Lsn) {
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
         apply: |_, _| false,
+        check: |_| None,
+        checkpoints: crate::store::Checkpoints::DEFAULT,
     };
     let created = create(e.clone(), config.geometry, &config.budget).await;
     created.unwrap();
@@ -88,7 +90,12 @@ fn an_intact_file() {
         // The space page and one page on each level.
         assert_eq!(report.mapping, 4);
         let newer = verify(&e, id, Lsn::ZERO).await.unwrap_err();
-        assert!(newer.to_string().contains("newer than the log"), "{newer}");
+        assert!(
+            newer
+                .to_string()
+                .contains(": slot 1: it is newer than the log"),
+            "{newer}"
+        );
         let other = verify(&e, [9; 16], end).await.unwrap_err();
         assert!(other.to_string().contains("another database"), "{other}");
         assert_eq!(other.sqlstate(), SqlState::DATA_CORRUPTED);
@@ -171,6 +178,15 @@ fn every_contradiction_is_named() {
         write(&e, 1, &space).await;
         write(&e, leaf, &mapping).await;
 
+        // The page of another slot, written here: it names the slot it was
+        // meant for.
+        let intact = read(&e, leaf + 1).await;
+        write(&e, leaf + 1, &read(&e, middle).await).await;
+        let error = verify(&e, id, end).await.unwrap_err();
+        let meant = format!("it was written for slot {middle}");
+        assert!(error.to_string().contains(&meant), "{error}");
+        write(&e, leaf + 1, &intact).await;
+
         // A flipped bit, a damaged header, a file that was cut off.
         let mut page = read(&e, leaf + 1).await;
         page[999] ^= 1;
@@ -189,5 +205,412 @@ fn every_contradiction_is_named() {
         assert_eq!(error, VerifyError::Io(SysError::NotFound));
         assert_eq!(error.sqlstate(), SqlState::IO_ERROR);
         assert!(error.to_string().starts_with("read of pages/main.db"));
+    });
+}
+
+#[test]
+fn empty_index_on_nonempty_table_is_rejected() {
+    use columnite_btree::tree::Tree;
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            check: |_| None,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        let ins = table.insert(&[Datum::Int8(42)]).await.unwrap();
+        table.confirm(ins).await.unwrap();
+
+        // Remove the sole entry from the index tree so `found.entries == 0` while `live.len == 1`.
+        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+            .0
+            .clone();
+        let roots = db.tables().await.unwrap().remove(0);
+        let (idx_id, idx_root) = roots.indexes[0];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
+        let permit = pool.permit(1).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        drop(permit);
+
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let err = verify(&e, id, end).await.unwrap_err();
+        assert!(
+            err.to_string().contains(": slot ")
+                && err
+                    .to_string()
+                    .contains("the index lacks the entry of a row"),
+            "{err}"
+        );
+    });
+}
+
+#[test]
+fn index_entry_with_nonempty_value_is_rejected() {
+    use columnite_btree::tree::{SPLIT_PINS, Tree};
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            check: |_| None,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        let ins = table.insert(&[Datum::Int8(7)]).await.unwrap();
+        table.confirm(ins).await.unwrap();
+
+        // Replace the index entry's empty value with non-empty bytes (violating `docs/format/hot.md`).
+        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+            .0
+            .clone();
+        let roots = db.tables().await.unwrap().remove(0);
+        let (idx_id, idx_root) = roots.indexes[0];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        tree.put(&permit, &key, b"nonempty").await.unwrap();
+        drop(permit);
+
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let res = verify(&e, id, end).await;
+        assert!(
+            res.is_err(),
+            "verify accepted an index entry with a non-empty value: {res:?}"
+        );
+    });
+}
+
+#[test]
+fn overlapping_hot_row_variable_values_are_rejected() {
+    use std::borrow::Cow;
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            check: |_| None,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Text,
+                nullable: false,
+            }],
+            indexes: vec![],
+        };
+        let table = db.create_table(schema.clone()).await.unwrap();
+        let r0 = table
+            .insert(&[Datum::Text(Cow::Borrowed("alpha"))])
+            .await
+            .unwrap();
+        let r1 = table
+            .insert(&[Datum::Text(Cow::Borrowed("bravo"))])
+            .await
+            .unwrap();
+        let r2 = table
+            .insert(&[Datum::Text(Cow::Borrowed("charl"))])
+            .await
+            .unwrap();
+        table.confirm(r0.clone()).await.unwrap();
+        table.confirm(r1.clone()).await.unwrap();
+        let id2 = table.confirm(r2).await.unwrap();
+        // Delete row 3 so `END - heap == 15` and `garbage == 5`.
+        let del = table.delete(id2).await.unwrap();
+        table.confirm(del).await.unwrap();
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let codec = PageCodec::new(id);
+        let space = read(&e, 1).await;
+        let (_, next_slot) = counters(Page::from_bytes(&space).unwrap()).unwrap();
+        let mut aliased = false;
+        for slot in 3..next_slot {
+            let mut page = read(&e, slot).await;
+            if page[4] == PageType::HotRow as u8 {
+                // Column 0's values array offset is stored at `64 + 6..64 + 8`.
+                let values_at = usize::from(u16::from_le_bytes([page[70], page[71]]));
+                let ref0 = page[values_at..values_at + 4].to_vec();
+                // Alias live row 1 onto live row 0's slice; `live (10) + garbage (5) == 15` still holds!
+                page[values_at + 4..values_at + 8].copy_from_slice(&ref0);
+                codec.seal(Slot::new(slot).unwrap(), &mut page);
+                write(&e, slot, &page).await;
+                aliased = true;
+                break;
+            }
+        }
+        assert!(aliased, "expected hot-row page");
+
+        let res = verify(&e, id, end).await;
+        assert!(
+            res.is_err(),
+            "verify accepted a hot-row page where two live rows share variable-value bytes: {res:?}"
+        );
+    });
+}
+
+/// Review 11A: an index key has at least one byte before the row ID.
+#[test]
+fn index_keys_hold_more_than_the_row_id() {
+    use columnite_btree::tree::{SPLIT_PINS, Tree};
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            check: |_| None,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        let ins = table.insert(&[Datum::Int8(7)]).await.unwrap();
+        table.confirm(ins).await.unwrap();
+
+        // Only the row ID is left of the key.
+        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+            .0
+            .clone();
+        let roots = db.tables().await.unwrap().remove(0);
+        let (idx_id, idx_root) = roots.indexes[0];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        assert!(tree.delete(&permit, &key).await.unwrap().0);
+        tree.put(&permit, &key[key.len() - 8..], b"").await.unwrap();
+        drop(permit);
+
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let error = verify(&e, id, end).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("an entry of the index is damaged"),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn an_empty_index_with_live_rows_is_rejected() {
+    use crate::system::{SYSTEM_ROOT, System};
+    use columnite_buffer::page::BODY;
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            check: |_| None,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        for n in 0..10 {
+            let _ = table.insert(&[Datum::Int8(n)]).await.unwrap();
+        }
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let codec = PageCodec::new(id);
+        let slot_in = |page: &[u8], idx: u64| entry(Page::from_bytes(page).unwrap(), idx).unwrap();
+        let middle = slot_in(&read(&e, 2).await, 0).unwrap().get();
+        let leaf = slot_in(&read(&e, middle).await, 0).unwrap().get();
+        let mapping = read(&e, leaf).await;
+
+        let sys_slot = slot_in(&mapping, SYSTEM_ROOT.get()).unwrap().get();
+        let sys_bytes = read(&e, sys_slot).await;
+        let sys = System::read(Page::from_bytes(&sys_bytes).unwrap()).unwrap();
+        let (index_id, index_root) = sys.tables[0].indexes[0];
+        let index_slot = slot_in(&mapping, index_root.get()).unwrap();
+
+        let mut empty_leaf = vec![0; PAGE_SIZE];
+        let mut header = PageHeader::new(
+            PageType::BtreeLeaf,
+            index_root,
+            Owner::index(index_id).unwrap(),
+        );
+        header.free = u16::try_from(BODY.end).unwrap();
+        header.write_to(&mut empty_leaf);
+        codec.seal(index_slot, &mut empty_leaf);
+        write(&e, index_slot.get(), &empty_leaf).await;
+
+        let error = verify(&e, id, end).await.unwrap_err();
+        // Since review 11A the message names the slot.
+        let problem = format!("slot {index_slot}: the index lacks the entry of a row");
+        assert_eq!(error, fault(index_root, problem));
+    });
+}
+
+/// A page of a newer format is not damage: `0A000`, so that the check says
+/// it could not check (broad review B1).
+#[test]
+fn a_newer_page_format_is_unsupported() {
+    run(|e| async move {
+        let (id, end) = closed(&e).await;
+        let codec = PageCodec::new(id);
+        let mut page = read(&e, 3).await;
+        page[6..8].copy_from_slice(&2_u16.to_le_bytes());
+        codec.seal(columnite_base::id::Slot::new(3).unwrap(), &mut page);
+        write(&e, 3, &page).await;
+        let error = verify(&e, id, end).await.unwrap_err();
+        assert!(matches!(error, VerifyError::Unsupported { .. }), "{error}");
+        assert_eq!(error.sqlstate(), SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(error.to_string().contains("format 2"), "{error}");
+    });
+}
+
+#[test]
+fn single_checksum_error_scans_all_file_slots_and_detects_tail_misdirect() {
+    run(|e| async move {
+        let (id, end) = closed(&e).await;
+        let codec = PageCodec::new(id);
+        // Adapted: since broad review B1 the search ends at the next slot,
+        // the highest a page can have been written for; the tail slot is
+        // the last one below it.
+        let space = read(&e, 1).await;
+        let (_, next_slot) = counters(Page::from_bytes(&space).unwrap()).unwrap();
+        let tail_slot = next_slot - 1;
+
+        // Grow `pages/main.db` sparsely to 2,048 slots (32 MiB logical length).
+        let file = e.disk().open(PAGE_FILE).await.unwrap();
+        e.disk()
+            .set_len(file, 2048 * PAGE_SIZE as u64)
+            .await
+            .unwrap();
+        e.disk().close(file).await.unwrap();
+
+        // 1. A page sealed for the very last slot (`tail_slot`) but misplaced into slot 2
+        //    must be identified by `sealed_for` as written for `tail_slot`.
+        // Adapted: slot 2, the mapping's root, which is read after the space
+        // page has told the next slot; a damaged space page leaves it unknown.
+        let intact_root = read(&e, 2).await;
+        let mut misdirected = intact_root.clone();
+        codec.seal(Slot::new(tail_slot).unwrap(), &mut misdirected);
+        write(&e, 2, &misdirected).await;
+        let err = verify(&e, id, end).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("it was written for slot {tail_slot}")),
+            "expected misdirected tail slot {tail_slot}, got: {err}"
+        );
+
+        // 2. Flipping 1 bit in slot 2 forces `Reader::read` -> `sealed_for` to run `tail_slot`
+        //    full-page (16 KiB) CRC32C passes before reporting a checksum mismatch.
+        let mut rotten = intact_root.clone();
+        rotten[512] ^= 0x01;
+        write(&e, 2, &rotten).await;
+        let err = verify(&e, id, end).await.unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+
+        // Restore slot 2 and shrink back to `next_slot` so intact verification succeeds.
+        write(&e, 2, &intact_root).await;
+        let file = e.disk().open(PAGE_FILE).await.unwrap();
+        e.disk()
+            .set_len(file, next_slot * PAGE_SIZE as u64)
+            .await
+            .unwrap();
+        e.disk().close(file).await.unwrap();
+        assert_eq!(verify(&e, id, end).await.unwrap().tables.rows, 3000);
     });
 }

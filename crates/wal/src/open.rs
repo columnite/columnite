@@ -17,7 +17,7 @@ use columnite_sys::io::write_all;
 use columnite_sys::{Disk, Env, FileId, SysError};
 
 use crate::buffer::{BLOCK, Batch, Group, LogBuffer, PIECE};
-use crate::credit::check_limit;
+use crate::credit::{batch_capacity, check_limit, most_outstanding};
 use crate::error::WalError;
 use crate::files::{
     clean, create_segment, creation_memory, failed, open_segment, path, read_segment,
@@ -162,8 +162,11 @@ impl Kept {
         if from > self.from {
             let gone = span(self.from, from).min(self.bytes.len());
             self.bytes.drain(..gone);
-            self.bytes.shrink_to_fit();
             self.from = from;
+        }
+        // The caller reserves memory for what is kept, not for what was.
+        if self.bytes.capacity() > self.bytes.len() {
+            self.bytes.shrink_to_fit();
         }
         self.end()..until
     }
@@ -270,14 +273,19 @@ impl<E: Env> Opening<E> {
             crc,
         };
         let fixed = log.geometry.segment_size() + PIECE;
-        let memory = self.config.budget.try_reserve(fixed);
+        // The records of a group are held until its end, and no group is
+        // larger than the credit grants: reserved now, so that the pool,
+        // which grows during redo, cannot take it (broad review B2).
+        let held =
+            usize::try_from(most_outstanding(self.config.buffer_limit)).unwrap_or(usize::MAX);
+        let memory = self.config.budget.try_reserve(fixed + held);
         Ok(Replay {
             scanner: Some(LogScanner::new(log, anchor).map_err(WalError::Corrupt)?),
             failed: None,
             memory: memory.map_err(WalError::OutOfMemory)?,
             fixed,
             io: AlignedBuf::zeroed(PIECE),
-            segment: Vec::with_capacity(log.geometry.segment_size()),
+            segment: Vec::new(),
             opening: self,
         })
     }
@@ -330,7 +338,7 @@ async fn open<E: Env>(
     let mut io = AlignedBuf::zeroed(PIECE);
 
     // Steps 1 to 5: find the end.
-    let mut bytes = Vec::with_capacity(geometry.segment_size());
+    let mut bytes = Vec::new();
     let mut kept = Kept {
         geometry,
         from: Lsn::ZERO,
@@ -383,8 +391,15 @@ async fn open<E: Env>(
     if let Entry::Vacant(missing) = segments.entry(current) {
         missing.insert(Some(create_segment(disk, log, current).await?));
     }
-    let buffer = write_open_record(env, log, end, &kept, segments, &mut io).await?;
-    memory.shrink(memory.size() - io_memory(geometry));
+    // The log keeps the I/O buffer and its two record buffers (review 3B),
+    // and the most its credit can grant (broad review B2).
+    let capacity = batch_capacity(geometry, config.buffer_limit);
+    let granted = usize::try_from(most_outstanding(config.buffer_limit)).unwrap_or(usize::MAX);
+    let needed = io_memory(geometry) + 2 * capacity + granted;
+    let more = memory.size().max(needed);
+    memory.try_resize(more).map_err(WalError::OutOfMemory)?;
+    let buffer = write_open_record(env, log, end, &kept, segments, &mut io, capacity).await?;
+    memory.try_resize(needed).map_err(WalError::OutOfMemory)?;
     Ok((end.end, buffer, memory))
 }
 
@@ -430,6 +445,7 @@ async fn write_open_record<E: Env>(
     kept: &Kept,
     segments: &Segments,
     io: &mut AlignedBuf,
+    capacity: usize,
 ) -> Result<LogBuffer, WalError> {
     let block = block_start(log.geometry, end.end);
     let prefix = if block == end.end {
@@ -438,6 +454,7 @@ async fn write_open_record<E: Env>(
         kept.slice(block, end.end)
     };
     let mut buffer = LogBuffer::new(log, end.end, end.prev_crc, prefix);
+    buffer.fix_capacity(capacity);
     buffer.place(Group::open(env.next_u64()));
     if let Some(mut batch) = buffer.cut() {
         let file = |number| open_file(segments, number);
@@ -528,7 +545,9 @@ impl<E: Env> Replay<'_, E> {
         let verdict = scanner.read(number, segment, &mut |_| {});
         verdict.map_err(WalError::Corrupt)?;
         let copies = scanner.held() + scanner.pending();
-        let resized = self.memory.try_resize(self.fixed + copies);
+        let resized = self
+            .memory
+            .try_resize((self.fixed + copies).max(self.memory.size()));
         resized.map_err(WalError::OutOfMemory)?;
         scanner.carry(segment);
         Ok(Some(start))
@@ -1267,7 +1286,13 @@ mod tests {
             let (opening, _) = start(&e, new_log(), new_log().redo).await;
             // `Opening` holds `io_memory`; `Replay` needs `fixed` (`segment_size + PIECE`)
             // plus at most one copy of the 250 KB group (`265 KB` headroom).
-            let allow = io_memory(SMALL) + (SMALL.segment_size() + PIECE) + 265_000;
+            // The two record buffers are reserved from the opening on.
+            let buffers = 2 * batch_capacity(SMALL, opening.config.buffer_limit);
+            // The opening and the replay each reserve what the credit can
+            // grant (broad review B2).
+            let granted = usize::try_from(most_outstanding(opening.config.buffer_limit)).unwrap();
+            let allow =
+                io_memory(SMALL) + buffers + 2 * granted + (SMALL.segment_size() + PIECE) + 265_000;
             opening.config.budget.set_limit(Limit::Bytes(allow));
 
             let mut replay = opening.replay().unwrap();
@@ -1367,7 +1392,10 @@ mod tests {
     }
 
     /// The second read fails for lack of memory, and its caller goes on once
-    /// there is some. It fails again; a new one reports every group.
+    /// there is some. It fails again; a new one reports every group. It
+    /// reserves the groups that its log can write when it starts (broad
+    /// review B2): only a group larger, from a log that had a larger buffer,
+    /// needs more.
     #[test]
     fn s4_replay_goes_on_after_out_of_memory() {
         run(&new_env(60), |e| async move {
@@ -1380,7 +1408,13 @@ mod tests {
             let opening = opening.unwrap();
             let mut replay = opening.replay().unwrap();
             budget.set_limit(Limit::Bytes(budget.used()));
-            let refused = replay.next().await.err();
+            let refused = loop {
+                match replay.next().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("nothing refused"),
+                    Err(e) => break Some(e),
+                }
+            };
             assert!(matches!(refused, Some(WalError::OutOfMemory(_))));
             budget.set_limit(Limit::Bytes(1 << 30));
             for _ in 0..3 {
@@ -1388,6 +1422,43 @@ mod tests {
             }
             drop(replay);
             assert_eq!(second_read(&opening).await.0, groups);
+            opening.close().await;
+        });
+    }
+
+    /// The replay reserves, when it starts, the groups that its log can
+    /// write: a budget that the pool fills afterwards stops none of them
+    /// (broad review B2).
+    #[test]
+    fn the_replay_reserves_its_groups_when_it_starts() {
+        run(&new_env(61), |e| async move {
+            let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+            let groups: Vec<Vec<Vec<u8>>> = (0..40_u8).map(|i| vec![vec![i; 30_000]]).collect();
+            for g in &groups {
+                write(&e, &mut opening, std::slice::from_ref(g))
+                    .await
+                    .unwrap();
+            }
+            assert!(opening.segments.keys().max().copied().unwrap() >= 3);
+            opening.close().await;
+            let cfg = config(1 << 30);
+            let budget = cfg.budget.clone();
+            let keep = new_log().redo;
+            let opening = Opening::start(e, cfg, new_log(), keep, &mut |_| {}).await;
+            let opening = opening.unwrap();
+            let before = budget.used();
+            let mut replay = opening.replay().unwrap();
+            let held = usize::try_from(most_outstanding(64 << 10)).unwrap();
+            assert_eq!(budget.used(), before + SMALL.segment_size() + PIECE + held);
+            budget.set_limit(Limit::Bytes(budget.used()));
+            let mut records = 0;
+            while let Some(found) = replay.next().await.unwrap() {
+                // Not the opening's own record.
+                records += found.records().filter(|r| r.body().len() == 30_000).count();
+            }
+            assert_eq!(records, groups.len());
+            drop(replay);
+            assert_eq!(budget.used(), before);
             opening.close().await;
         });
     }
@@ -1541,5 +1612,441 @@ mod tests {
             }
         }
         assert!(errors >= 36 && dropped == 3, "{errors} {dropped}");
+    }
+
+    /// Adversarial test (Q4, Q6): a healthy log ending in the last 4 KiB block
+    /// of the last addressable segment `k_max` opens cleanly via `Opening::start`,
+    /// which writes the open record and pads the batch to `(k_max + 1) * data_len`.
+    /// `Opening::replay()` must then return the first read's groups rather than
+    /// falsely rejecting its own open-record anchor with `WalError::Corrupt`.
+    #[test]
+    fn a_log_that_fills_the_last_segment_replays() {
+        let env = SimEnv::new(8080, SimConfig::default());
+        run(&env, |e| async move {
+            e.disk().create_dir(DIR).await.unwrap();
+            e.disk().sync_dir("").await.unwrap();
+
+            let d = SMALL.data_len();
+            let k_max = (u64::MAX / d) - 1;
+            let last_normal = (k_max + 1) * d - 32;
+            let ckpt_at = last_normal - 32; // 64 bytes before segment `k_max` ends
+
+            let mut seg_bytes = crate::segment::SegmentHeader::new(LOG, k_max)
+                .unwrap()
+                .encode();
+            seg_bytes.resize(SMALL.segment_size(), 0);
+            let mut ckpt_rec = Vec::new();
+            RecordHeader::CHECKPOINT
+                .append_to(&[0xCC; 8], &mut ckpt_rec)
+                .unwrap();
+            let ckpt_crc = crate::record::stamp(
+                crate::record::Seed::new(&LOG),
+                &mut ckpt_rec,
+                Lsn::new(ckpt_at),
+                0,
+                Lsn::new(ckpt_at),
+            );
+            let off = SMALL.locate(Lsn::new(ckpt_at)).1;
+            seg_bytes[off..off + 32].copy_from_slice(&ckpt_rec);
+
+            let seg_path = path(k_max);
+            let file = e.disk().create(&seg_path).await.unwrap();
+            let (w, _) = write_all(
+                e.disk(),
+                &|| Ok(file),
+                &failed("write", &seg_path),
+                0,
+                AlignedBuf::from_slice(&seg_bytes),
+            )
+            .await;
+            w.unwrap();
+            e.disk().fsync(file).await.unwrap();
+            e.disk().close(file).await.unwrap();
+            e.disk().sync_dir(DIR).await.unwrap();
+
+            let anchor = Anchor {
+                redo: Lsn::new(ckpt_at),
+                end: Lsn::new(last_normal),
+                crc: ckpt_crc,
+            };
+            assert!(anchor.is_possible(SMALL));
+
+            let mut first_records = Vec::new();
+            let opening =
+                Opening::start(e.clone(), config(1 << 30), anchor, anchor.redo, &mut |r| {
+                    first_records.push((r.start(), r.header().kind, r.body().to_vec()));
+                })
+                .await
+                .expect("Opening::start must accept a valid log in segment k_max");
+            assert_eq!(opening.end(), Lsn::new(last_normal));
+            assert_eq!(opening.durable(), Lsn::new((k_max + 1) * d));
+
+            let mut replay = opening
+                .replay()
+                .expect("Opening::replay falsely called a healthy opened log corrupt");
+            let mut second_records = Vec::new();
+            while let Some(groups) = replay.next().await.unwrap() {
+                for r in groups.records() {
+                    second_records.push((r.start(), r.header().kind, r.body().to_vec()));
+                }
+            }
+            drop(replay);
+            opening.close().await;
+            assert_eq!(second_records, first_records);
+
+            // The open record filled the segment: the log cannot continue.
+            let again =
+                Opening::start(e.clone(), config(1 << 30), anchor, anchor.redo, &mut |_| {}).await;
+            assert_eq!(again.err(), Some(WalError::DiskFull));
+        });
+    }
+
+    /// Adversarial test (Q6, Q10): when an incomplete group fills almost all of
+    /// segment 1 (`~1 MiB`) and turns out to be a torn tail in segment 2 while
+    /// spare segment 3 follows, `open` shrinks its `MemoryReservation` for `kept`
+    /// back down to `kept.bytes.len()` (`4 KiB`). `Kept::narrow` must release the
+    /// ~1 MiB excess heap capacity even when `from == self.from`.
+    #[test]
+    fn narrowing_releases_what_is_not_kept() {
+        let geom = Geometry::new(1 << 20).unwrap();
+        let start1 = geom.segment_start(1).unwrap();
+        let start2 = geom.segment_start(2).unwrap();
+        let mut kept = Kept {
+            geometry: geom,
+            from: Lsn::ZERO,
+            bytes: Vec::new(),
+        };
+        // Segment 1: chain continues to `start2`, so `kept` reserves & stores ~1 MiB.
+        let r1 = kept.narrow(start1, start2);
+        let more1 = span(r1.start, r1.end);
+        kept.bytes.reserve_exact(more1);
+        kept.bytes.resize(more1, 0xAB);
+        assert_eq!(kept.bytes.len() as u64, geom.data_len());
+
+        // Segment 2: incomplete group ended, so `keep_until()` drops to `start1 + 4096`
+        // while `from` stays `start1`. `open.rs:358` now reserves only `kept.bytes.len()` (4096).
+        let _ = kept.narrow(start1, Lsn::new(start1.get() + 4096));
+        assert_eq!(kept.bytes.len(), 4096);
+        assert!(
+            kept.bytes.capacity() <= 64 << 10,
+            "Kept::narrow left {} bytes of unreserved heap capacity after shrinking to 4096 bytes",
+            kept.bytes.capacity()
+        );
+    }
+
+    /// Adversarial test (Q2, Q5, Q6): deterministic kill of a writer leaving an
+    /// unsynced multi-segment batch only in the OS page cache, followed by
+    /// `Opening::start` cut off at every single I/O (`1..=max_io`) and an
+    /// immediate power loss (`env.crash()`). Every group reported by any
+    /// completed opening must survive the immediate power loss, and `replay`
+    /// must match `analysis`.
+    #[test]
+    fn a_power_failure_after_any_io_of_an_opening() {
+        let mut completed_openings = 0usize;
+        let mut unacked_promoted = 0usize;
+        for cut in 1u64.. {
+            let env = new_env(909);
+            // Write 2 durable groups, then place a 2-segment batch into the OS page cache
+            // WITHOUT fsyncing it, and kill the process (`env.kill()`).
+            let acked = run(&env, |e| async move {
+                let (mut opening, _) = start(&e, new_log(), new_log().redo).await;
+                write(&e, &mut opening, &[vec![vec![0x11; 20_000]]])
+                    .await
+                    .unwrap();
+                write(&e, &mut opening, &[vec![vec![0x22; 25_000]]])
+                    .await
+                    .unwrap();
+                // Unsynced batch across segment boundary in page cache only:
+                for g in [vec![vec![0x33; 30_000]; 2], vec![vec![0x44; 28_000]; 2]] {
+                    opening.buffer.place(group(&g));
+                }
+                let last_seg = SMALL.locate(opening.buffer.cut_end()).0;
+                for number in opening.segments.keys().max().copied().unwrap() + 1..=last_seg {
+                    let file = create_segment(e.disk(), &LOG, number).await.unwrap();
+                    opening.segments.insert(number, Some(file));
+                }
+                let mut batch = opening.buffer.cut().unwrap();
+                while let Some(piece) = batch.next_piece() {
+                    let f = open_file(&opening.segments, piece.segment).unwrap();
+                    let (w, _) = write_all(
+                        e.disk(),
+                        &|| Ok(f),
+                        &failed("write", "seg"),
+                        piece.offset,
+                        AlignedBuf::from_slice(piece.bytes),
+                    )
+                    .await;
+                    w.unwrap();
+                }
+                // Deliberately no `fsync` before process death!
+                2usize
+            });
+            env.kill();
+
+            env.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(env.sim_disk().io_count() + cut),
+                torn_ppm: 500_000,
+                ..DiskFaults::default()
+            });
+            let (finished, must_survive) = run(&env, move |e| async move {
+                let mut seen = Seen::default();
+                let mut visit = |r: &Record<'_>| seen.record(r);
+                match Opening::start(e, config(1 << 30), new_log(), new_log().redo, &mut visit)
+                    .await
+                {
+                    Ok(o) => {
+                        assert!(seen.0.len() >= acked);
+                        let n = seen.0.len();
+                        o.close().await;
+                        (true, n)
+                    }
+                    Err(WalError::Stopped { .. }) => (false, acked),
+                    Err(other) => panic!("cut {cut}: unexpected error {other}"),
+                }
+            });
+
+            // Immediate power failure right after `Opening::start` returned (or was cut off):
+            // anything still only in the OS page cache is wiped now.
+            env.sim_disk().set_faults(DiskFaults::default());
+            env.crash();
+
+            run(&env, move |e| async move {
+                let (o, after_power_loss) = start(&e, new_log(), new_log().redo).await;
+                assert!(
+                    after_power_loss.0.len() >= must_survive,
+                    "cut {cut}: opening reported {must_survive} groups, but only {} survived power loss",
+                    after_power_loss.0.len()
+                );
+                assert_eq!(second_read(&o).await, after_power_loss, "cut {cut}");
+                o.close().await;
+            });
+
+            if finished {
+                completed_openings += 1;
+                unacked_promoted += usize::from(must_survive > acked);
+                break;
+            }
+        }
+        assert_eq!(completed_openings, 1);
+        assert_eq!(unacked_promoted, 1);
+    }
+
+    /// Review Lens B adversarial & measurement test (Q10, P1-A25):
+    /// On Linux over `UringRuntime` (`O_DIRECT`), opens a 64 MiB segment holding
+    /// only one 64-byte group and checks `/proc/self/status` (`VmRSS`, `VmHWM`,
+    /// `RssAnon`) so that losing P1-A25's sparse-read saving (e.g. falling back
+    /// to `read_all` or writing the untouched zero pages) fails the test; also
+    /// measures 1 MiB segments after freeing a 4 MiB buffer (which raises glibc's
+    /// dynamic `mmap` threshold past 1 MiB).
+    #[test]
+    #[allow(clippy::disallowed_methods, clippy::too_many_lines)] // measures on Linux
+    fn an_empty_segment_stays_out_of_resident_memory() {
+        #[cfg(target_os = "linux")]
+        {
+            use columnite_sys::uring::UringRuntime;
+            use std::path::PathBuf;
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            fn proc_kib(field: &str) -> usize {
+                let status = std::fs::read_to_string("/proc/self/status").unwrap();
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(field))
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(0)
+            }
+
+            static SEQ: AtomicU32 = AtomicU32::new(0);
+            let base = std::env::var_os("COLUMNITE_TEST_DIR")
+                .map_or_else(std::env::temp_dir, PathBuf::from);
+            let dir_64 = base.join(format!(
+                "columnite-p1a25-64m-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let dir_1 = base.join(format!(
+                "columnite-p1a25-1m-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir_64).unwrap();
+            std::fs::create_dir_all(&dir_1).unwrap();
+
+            // 1. 64 MiB segment (`Geometry::DEFAULT`) with one short 64-byte group.
+            let log_64 = LogId {
+                geometry: Geometry::DEFAULT,
+                ..LOG
+            };
+            let start_64 = Geometry::DEFAULT.segment_start(1).unwrap();
+            let anchor_64 = Anchor::new_log(start_64);
+            let rt = UringRuntime::new(&dir_64).unwrap();
+            let env = rt.env();
+            rt.block_on({
+                let env = env.clone();
+                async move {
+                    env.disk().create_dir(DIR).await.unwrap();
+                    env.disk().sync_dir("").await.unwrap();
+                    create(&env, &log_64, &MemoryBudget::root("wal", Limit::Unlimited))
+                        .await
+                        .unwrap();
+                    let cfg = Config {
+                        log: log_64,
+                        buffer_limit: 16 << 20,
+                        budget: MemoryBudget::root("wal", Limit::Unlimited),
+                    };
+                    let mut opening =
+                        Opening::start(env.clone(), cfg, anchor_64, start_64, &mut |_| {})
+                            .await
+                            .unwrap();
+                    opening.buffer.place(group(&[vec![0x5A; 64]]));
+                    let mut batch = opening.buffer.cut().unwrap();
+                    let mut io = AlignedBuf::zeroed(PIECE);
+                    let segs = &opening.segments;
+                    write_batch(env.disk(), &mut batch, &|n| open_file(segs, n), &mut io)
+                        .await
+                        .unwrap();
+                    opening.buffer.complete(batch);
+                    opening.close().await;
+                }
+            })
+            .unwrap();
+
+            let rss_before_64 = proc_kib("VmRSS:");
+            let hwm_before_64 = proc_kib("VmHWM:");
+            let anon_before_64 = proc_kib("RssAnon:");
+
+            let (rss_during_64, hwm_during_64, anon_during_64, rss_replay_64, hwm_replay_64) = rt
+                .block_on(async move {
+                    // The opening's peak: the log's buffers and credit, and
+                    // the replay of a segment and a group (broad review B2).
+                    let budget = MemoryBudget::root("wal", Limit::Bytes(192 << 20));
+                    let cfg = Config {
+                        log: log_64,
+                        buffer_limit: 16 << 20,
+                        budget: budget.clone(),
+                    };
+                    let mut seen = Seen::default();
+                    let opening =
+                        Opening::start(env, cfg, anchor_64, start_64, &mut |r| seen.record(r))
+                            .await
+                            .unwrap();
+                    assert_eq!(seen.0.len(), 1);
+                    let rss_open = proc_kib("VmRSS:");
+                    let hwm_open = proc_kib("VmHWM:");
+                    let anon_open = proc_kib("RssAnon:");
+
+                    let mut replay = opening.replay().unwrap();
+                    let mut replayed = Seen::default();
+                    while let Some(groups) = replay.next().await.unwrap() {
+                        groups.records().for_each(|r| replayed.record(&r));
+                    }
+                    assert_eq!(replayed, seen);
+                    let rss_rep = proc_kib("VmRSS:");
+                    let hwm_rep = proc_kib("VmHWM:");
+                    drop(replay);
+                    opening.close().await;
+                    assert_eq!(budget.used(), 0);
+                    (rss_open, hwm_open, anon_open, rss_rep, hwm_rep)
+                })
+                .unwrap();
+            drop(rt);
+            let _ = std::fs::remove_dir_all(&dir_64);
+
+            let rss_delta_64 = rss_replay_64.saturating_sub(rss_before_64);
+            let hwm_delta_64 = hwm_replay_64.saturating_sub(hwm_before_64);
+            let anon_delta_64 = anon_during_64.saturating_sub(anon_before_64);
+            eprintln!(
+                "P1-A25 64MiB: before=(VmRSS={rss_before_64} KiB, VmHWM={hwm_before_64} KiB, RssAnon={anon_before_64} KiB) \
+                 after_open=(VmRSS={rss_during_64} KiB, VmHWM={hwm_during_64} KiB, RssAnon={anon_during_64} KiB) \
+                 during_replay=(VmRSS={rss_replay_64} KiB, VmHWM={hwm_replay_64} KiB) \
+                 deltas=(VmRSS_replay=+{rss_delta_64} KiB, VmHWM=+{hwm_delta_64} KiB, RssAnon_open=+{anon_delta_64} KiB)"
+            );
+
+            // 2. 1 MiB segment after freeing a 4 MiB mmap chunk (raises glibc's
+            // dynamic mmap threshold above 1 MiB so `vec![0; 1 << 20]` is served
+            // from the heap and memset-zeroed).
+            let warm = vec![0x11u8; 4 << 20];
+            std::hint::black_box(&warm);
+            drop(warm);
+            // Drain the 4 MiB brk heap chunk with an untouched dummy or measure a fresh 1 MiB `vec![0; 1 << 20]`
+            // inside `Opening::start` + `Replay` on a 1 MiB segment:
+            let geom_1 = Geometry::new(1 << 20).unwrap();
+            let log_1 = LogId {
+                geometry: geom_1,
+                ..LOG
+            };
+            let start_1 = geom_1.segment_start(1).unwrap();
+            let anchor_1 = Anchor::new_log(start_1);
+            let rt1 = UringRuntime::new(&dir_1).unwrap();
+            let env1 = rt1.env();
+            rt1.block_on({
+                let env1 = env1.clone();
+                async move {
+                    env1.disk().create_dir(DIR).await.unwrap();
+                    env1.disk().sync_dir("").await.unwrap();
+                    create(&env1, &log_1, &MemoryBudget::root("wal", Limit::Unlimited))
+                        .await
+                        .unwrap();
+                }
+            })
+            .unwrap();
+            let anon_before_1 = proc_kib("RssAnon:");
+            let hwm_before_1 = proc_kib("VmHWM:");
+            let (anon_replay_1, hwm_replay_1) = rt1
+                .block_on(async move {
+                    let cfg = Config {
+                        log: log_1,
+                        buffer_limit: 64 << 10,
+                        budget: MemoryBudget::root("wal", Limit::Unlimited),
+                    };
+                    let opening = Opening::start(env1, cfg, anchor_1, start_1, &mut |_| {})
+                        .await
+                        .unwrap();
+                    let mut replay = opening.replay().unwrap();
+                    while replay.next().await.unwrap().is_some() {}
+                    let a = proc_kib("RssAnon:");
+                    let h = proc_kib("VmHWM:");
+                    drop(replay);
+                    opening.close().await;
+                    (a, h)
+                })
+                .unwrap();
+            drop(rt1);
+            let _ = std::fs::remove_dir_all(&dir_1);
+            eprintln!(
+                "P1-A25 1MiB: before=(RssAnon={anon_before_1} KiB, VmHWM={hwm_before_1} KiB) \
+                 during_replay=(RssAnon={anon_replay_1} KiB, VmHWM={hwm_replay_1} KiB)"
+            );
+
+            // While `Replay` still holds the live 64 MiB `segment` Vec in memory,
+            // losing P1-A25's sparse-read saving makes `VmRSS` jump by >= 64 MiB
+            // (~66,576 KiB); with `read_sparse`, live `VmRSS` grows by ~3 MiB.
+            assert!(
+                rss_delta_64 < 16 * 1024,
+                "64 MiB sparse opening faulted in untouched zero pages: live VmRSS grew by {rss_delta_64} KiB (VmHWM={hwm_replay_64} KiB)"
+            );
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let env = new_env(9304);
+            run(&env, |e| async move {
+                let budget = MemoryBudget::root("wal", Limit::Bytes(4 << 20));
+                let cfg = Config {
+                    log: LOG,
+                    buffer_limit: 64 << 10,
+                    budget: budget.clone(),
+                };
+                let opening = Opening::start(e, cfg, new_log(), new_log().redo, &mut |_| {})
+                    .await
+                    .unwrap();
+                let buffers = 2 * batch_capacity(SMALL, 64 << 10);
+                let granted = usize::try_from(most_outstanding(64 << 10)).unwrap();
+                assert_eq!(budget.used(), io_memory(SMALL) + buffers + granted);
+                opening.close().await;
+                assert_eq!(budget.used(), 0);
+            });
+        }
     }
 }

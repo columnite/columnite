@@ -13,7 +13,6 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::RowId;
 
 use crate::datum::{DataType, Datum};
@@ -36,9 +35,13 @@ pub struct KeyColumn {
 }
 
 /// Why a key cannot be encoded or decoded.
+///
+/// It has no SQLSTATE of its own: the index and page of a damaged key are
+/// known only to the caller, which reports the error with them (P1-D1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyError {
-    /// The number of values is not the number of columns.
+    /// [`encode`] was not given one value for each column, or
+    /// [`encode_prefix`] was given more values than columns.
     Columns {
         /// Number of columns.
         expected: usize,
@@ -79,25 +82,15 @@ impl fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-impl SqlError for KeyError {
-    fn sqlstate(&self) -> SqlState {
-        match self {
-            Self::Corrupt { .. } => SqlState::DATA_CORRUPTED,
-            _ => SqlState::INTERNAL_ERROR,
-        }
-    }
-}
-
-/// Appends the encoding of a key.
+/// Appends the encoding of a key: what an index entry starts with.
 ///
 /// # Arguments
 /// * `columns` - the columns, in the order in which they count.
-/// * `values` - one value for each, or for the first ones, which gives a
-///   prefix to search for.
+/// * `values` - one value for each.
 /// * `out` - unchanged if there is an error.
 ///
 /// # Errors
-/// [`KeyError::Columns`] if there are more values than columns,
+/// [`KeyError::Columns`] unless there are as many values as columns,
 /// [`KeyError::Type`].
 ///
 /// # Complexity
@@ -116,6 +109,50 @@ impl SqlError for KeyError {
 /// # Ok::<(), columnite_types::key::KeyError>(())
 /// ```
 pub fn encode(
+    columns: &[KeyColumn],
+    values: &[Datum<'_>],
+    out: &mut Vec<u8>,
+) -> Result<(), KeyError> {
+    if values.len() != columns.len() {
+        return Err(KeyError::Columns {
+            expected: columns.len(),
+            found: values.len(),
+        });
+    }
+    encode_prefix(columns, values, out)
+}
+
+/// Appends the encoding of the first columns of a key: what the entries
+/// with these values start with, to search for. It is not a key to store.
+///
+/// # Arguments
+/// * `columns` - the columns, in the order in which they count.
+/// * `values` - a value for each of the first columns, maybe none.
+/// * `out` - unchanged if there is an error.
+///
+/// # Errors
+/// [`KeyError::Columns`] if there are more values than columns,
+/// [`KeyError::Type`].
+///
+/// # Complexity
+/// O(bytes of the values).
+///
+/// # Examples
+/// ```
+/// use columnite_types::key::{KeyColumn, encode, encode_prefix};
+/// use columnite_types::{DataType, Datum};
+///
+/// let columns = [
+///     KeyColumn { data_type: DataType::Text, descending: false },
+///     KeyColumn { data_type: DataType::Int4, descending: true },
+/// ];
+/// let (mut prefix, mut key) = (Vec::new(), Vec::new());
+/// encode_prefix(&columns, &[Datum::Text("a".into())], &mut prefix)?;
+/// encode(&columns, &[Datum::Text("a".into()), Datum::Int4(1)], &mut key)?;
+/// assert!(key.starts_with(&prefix));
+/// # Ok::<(), columnite_types::key::KeyError>(())
+/// ```
+pub fn encode_prefix(
     columns: &[KeyColumn],
     values: &[Datum<'_>],
     out: &mut Vec<u8>,
@@ -174,7 +211,7 @@ fn encode_value(value: &Datum<'_>, out: &mut Vec<u8>) {
 /// otherwise the sign bit. One zero and one NaN.
 fn order_f64(v: f64) -> u64 {
     let v = if v.is_nan() {
-        f64::NAN.abs()
+        f64::from_bits(0x7FF8_0000_0000_0000)
     } else if v == 0.0 {
         0.0
     } else {
@@ -191,7 +228,7 @@ fn order_f64(v: f64) -> u64 {
 /// [`order_f64`] for `real`.
 fn order_f32(v: f32) -> u32 {
     let v = if v.is_nan() {
-        f32::NAN.abs()
+        f32::from_bits(0x7FC0_0000)
     } else if v == 0.0 {
         0.0
     } else {

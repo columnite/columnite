@@ -229,13 +229,15 @@ impl<'a> Record<'a> {
     /// * `bytes` - the rest of the segment from `start` on.
     ///
     /// # Returns
-    /// `None` if there is no record.
+    /// `None` if there is no record, also if it would end past [`Lsn::MAX`],
+    /// where no segment can be (review 3A).
     ///
     /// # Complexity
     /// O(record length).
     #[must_use]
     pub fn decode(seed: Seed, bytes: &'a [u8], start: Lsn) -> Option<Self> {
         let record = framed(bytes)?;
+        start.get().checked_add(record.len() as u64)?;
         (u32_at(record, 4) == seed.checksum(start, record)).then_some(Self {
             bytes: record,
             start,
@@ -476,6 +478,22 @@ mod tests {
             Lsn::new(start - 16),
         );
         out
+    }
+
+    /// A record that would end past the last LSN is none, sealed or not.
+    #[test]
+    fn no_record_ends_past_the_last_position() {
+        let seed = Seed::new(&LOG);
+        let fits = u64::MAX - 32;
+        let r = sealed(&PLAIN, b"x", fits);
+        assert_eq!(r.len(), 32);
+        assert_eq!(
+            Record::decode(seed, &r, Lsn::new(fits)).unwrap().end(),
+            Lsn::MAX
+        );
+        let past = u64::MAX - 24;
+        let r = sealed(&PLAIN, b"x", past);
+        assert!(Record::decode(seed, &r, Lsn::new(past)).is_none());
     }
 
     /// Pins the layout: these bytes may change only with the WAL format.

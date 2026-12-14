@@ -111,6 +111,9 @@ pub async fn check<X>(
             return Err(fault(id, "an entry of the row ID tree is damaged"));
         }
         let (mut next, mut live) = (FIRST_ROW, Bits::default());
+        // A table has one schema in Phase 1: the server refuses a table
+        // whose pages disagree on it (broad review A2).
+        let mut schema: Option<(u32, Vec<_>)> = None;
         for (base, id) in targets {
             let bytes = read(id).await.map_err(Stopped::Read)?;
             let page = Page::from_bytes(&bytes).ok_or_else(|| fault(id, "not a page"))?;
@@ -124,6 +127,11 @@ pub async fn check<X>(
             if hot.base() != base || base != next {
                 return Err(fault(id, "it has the wrong row IDs"));
             }
+            let columns = (0..hot.columns()).map(|c| hot.column(c)).collect();
+            let this = (hot.schema_version(), columns);
+            if schema.get_or_insert_with(|| this.clone()) != &this {
+                return Err(fault(id, "its schema differs from the table's first page"));
+            }
             for slot in 0..hot.count() {
                 if hot.state(slot) == Some(Some(State::Live)) {
                     live.insert(next.get() + slot as u64);
@@ -134,19 +142,29 @@ pub async fn check<X>(
         }
         for &(index, root) in &table.indexes {
             let owner = Owner::index(index).unwrap_or(Owner::SYSTEM);
-            let (mut rows, mut wrong) = (Bits::default(), None);
+            let (mut rows, mut wrong, mut damaged) = (Bits::default(), None, None);
             let found = check_tree(root, owner, &mut read, |id, node| {
                 seen(id);
                 for index in (0..node.count()).filter(|_| node.level() == 0) {
-                    let entry = node.entry(index).map(|entry| node.bytes(entry.key));
-                    let row = entry.as_deref().and_then(<[u8]>::last_chunk::<8>);
-                    let row = row.map(|id| u64::from_be_bytes(*id));
+                    let Some(entry) = node.entry(index) else {
+                        damaged = Some(id);
+                        continue;
+                    };
+                    // A key of at least one byte and the row ID; no value.
+                    if entry.key.len() <= 8 || !entry.value.is_empty() {
+                        damaged = Some(id);
+                    }
+                    let key = node.bytes(entry.key);
+                    let row = key.last_chunk::<8>().map(|id| u64::from_be_bytes(*id));
                     if !row.is_some_and(|row| live.contains(row) && rows.insert(row)) {
                         wrong = Some(id);
                     }
                 }
             })
             .await?;
+            if let Some(id) = damaged {
+                return Err(fault(id, "an entry of the index is damaged"));
+            }
             if let Some(id) = wrong {
                 return Err(fault(id, "an entry of the index belongs to no row"));
             }

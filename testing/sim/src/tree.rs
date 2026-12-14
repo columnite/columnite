@@ -21,9 +21,10 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{Lsn, PageId, TableId};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::{Stopped, check};
-use columnite_btree::node::{MAX_ENTRY, MAX_KEY, RM_BTREE, apply};
+use columnite_btree::node::{MAX_ENTRY, MAX_KEY, Node, RM_BTREE, apply};
 use columnite_btree::tree::{INIT_LOG, SPLIT_PINS, Tree, TreeError, init_root};
-use columnite_buffer::page::{Owner, PAGE_SIZE};
+use columnite_buffer::access::Page;
+use columnite_buffer::page::{Owner, PAGE_SIZE, PageType};
 use columnite_buffer::pool::{ALLOCATION_PINS, PoolError};
 use columnite_storage::create::create;
 use columnite_storage::store::{Config, Store, StoreError};
@@ -41,6 +42,16 @@ const KEYS: u64 = 120;
 const ROOT: PageId = PageId::new(1);
 
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The engine's check of the pages of a B+tree; others pass.
+fn whole(page: Page<'_>) -> Option<&'static str> {
+    match page.page_type()? {
+        PageType::BtreeInner | PageType::BtreeLeaf => {
+            Node::open(page).map_or(Some("not a node"), |node| node.problem())
+        }
+        _ => None,
+    }
+}
 
 fn owner() -> Owner {
     Owner::table(TableId::new(1)).unwrap_or(Owner::SYSTEM)
@@ -185,16 +196,17 @@ impl World {
                 if found {
                     return self.changed(store, end, key, None).await;
                 }
+                self.certain(|k| k == key.as_slice(), end)?;
                 let durable = store.wal().wait_durable(end).await;
                 Ok(durable.map_err(PoolError::Log)?)
             }
             8 => {
                 let permit = pool.permit(1).await?;
-                let (value, _) = tree.get(&permit, &key).await?;
+                let (value, lsn) = tree.get(&permit, &key).await?;
                 if value.as_ref() != self.now.borrow().get(&key) {
                     return Err(Trouble::Wrong(format!("get of {key:?}")));
                 }
-                Ok(())
+                self.certain(|k| k == key.as_slice(), lsn)
             }
             _ => {
                 let permit = pool.permit(1).await?;
@@ -203,15 +215,34 @@ impl World {
                     let batch = tree.scan(&permit, &key).await?;
                     let now = self.now.borrow();
                     let expected = now
-                        .range(key..)
+                        .range(key.clone()..)
                         .take_while(|(k, _)| batch.next.as_ref().is_none_or(|next| *k < next));
                     if !expected.eq(batch.entries.iter().map(|(k, v)| (k, v))) {
                         return Err(Trouble::Wrong("a scan differs".into()));
                     }
+                    drop(now);
+                    let next = batch.next.as_deref();
+                    let within = |k: &[u8]| k >= key.as_slice() && next.is_none_or(|next| k < next);
+                    self.certain(within, batch.lsn)?;
                     from = batch.next;
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Checks the position that a read returned: the answer is certain once
+    /// the log is durable up to there, so every change that it may have seen
+    /// lies before. Called right after the read, before any other task runs.
+    fn certain(&self, within: impl Fn(&[u8]) -> bool, lsn: Lsn) -> Result<(), Trouble> {
+        let since = self.since.borrow();
+        match since.iter().find(|c| within(&c.key) && c.end > lsn) {
+            Some(c) => Err(Trouble::Wrong(format!(
+                "a read is certain at {} before a change it saw, which ends at {}",
+                lsn.get(),
+                c.end.get()
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -397,7 +428,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let fail = |message: String| Failure {
         scenario: SCENARIO,
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message,
     };
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
@@ -412,6 +443,8 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             max_frames: SPLIT_PINS + spare,
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |change, page| change.rm == RM_BTREE && apply(change, page),
+            check: whole,
+            checkpoints: crate::checkpoints(&env),
         },
         now: RefCell::default(),
         base: RefCell::default(),
@@ -436,6 +469,15 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         }
         env.sim_disk().set_faults(DiskFaults::default());
     }
+    // What the last crash left must hold all that was acknowledged.
+    let check = Params {
+        tasks: 0,
+        ..p.clone()
+    };
+    let ended = env.block_on(round(Rc::clone(&world), check, None));
+    ended
+        .map_err(stuck)?
+        .map_err(|e| fail(format!("after the last round: {e}")))?;
     Ok(world.coverage.get())
 }
 
@@ -459,5 +501,168 @@ mod tests {
         assert!(sum.opened > 400 && sum.acked > 10_000, "{sum:?}");
         assert!(sum.lost > 30 && sum.checkpoints > 100, "{sum:?}");
         assert!(sum.levels >= 3 && sum.nodes > 4000, "{sum:?}");
+    }
+
+    #[test]
+    fn a_read_tells_how_far_to_wait_for_what_it_saw() {
+        let cfg = SimConfig {
+            max_io_latency_ns: 5_000_000,
+            ..SimConfig::default()
+        };
+        let env = SimEnv::new(7, cfg);
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: 256 << 10,
+                budget: MemoryBudget::root("tree-test", Limit::Unlimited),
+                max_frames: 2 * SPLIT_PINS,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |change, page| change.rm == RM_BTREE && apply(change, page),
+                check: whole,
+                checkpoints: crate::checkpoints(&env),
+            },
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            ascending: Cell::new(0),
+            coverage: Cell::default(),
+        });
+
+        let (e, budget) = (env.clone(), world.config.budget.clone());
+        env.block_on(async move { create(e, geometry, &budget).await })
+            .unwrap()
+            .unwrap();
+
+        // Open store, create empty tree via `compare`, then put a key without waiting for WAL flush,
+        // read and accept it via the same logic `World::operate` arm 8 uses, and crash immediately.
+        let (w1, e1) = (Rc::clone(&world), env.clone());
+        let read_before_crash = env
+            .block_on(async move {
+                let store = Store::open(e1, w1.config.clone()).await.unwrap();
+                assert!(w1.compare(&store).await.is_ok());
+
+                let tree = Tree::new(store.pool().clone(), ROOT, owner());
+                let permit = store.pool().permit(SPLIT_PINS).await.unwrap();
+                let key = b"uncommitted-key".to_vec();
+                let val = b"uncommitted-val".to_vec();
+                let end = tree.put(&permit, &key, &val).await.unwrap();
+
+                // As `World::changed` does before `wait_durable(end).await`:
+                let done = Change {
+                    end,
+                    key: key.clone(),
+                    value: Some(val.clone()),
+                };
+                change(&mut w1.now.borrow_mut(), &done);
+                w1.since.borrow_mut().push(done);
+                assert!(store.wal().durable() < end, "WAL must not be durable yet");
+
+                // What `World::operate` checks after a get:
+                let r_permit = store.pool().permit(1).await.unwrap();
+                let (got, lsn) = tree.get(&r_permit, &key).await.unwrap();
+                assert_eq!(got.as_ref(), w1.now.borrow().get(&key));
+                assert_eq!(got, Some(val));
+                // The read is certain only once the log is durable up to the
+                // put, and the scenario checks that it says so.
+                assert!(lsn >= end);
+                assert!(w1.certain(|k| k == key.as_slice(), lsn).is_ok());
+                got
+            })
+            .unwrap();
+        assert!(read_before_crash.is_some());
+
+        // Power loss before the WAL flush finishes.
+        env.crash();
+
+        // After recovery the put is gone. Neither it nor the read was confirmed, as nobody waited
+        // for the position that the read returned, so the scenario accepts the loss.
+        let (w2, e2) = (Rc::clone(&world), env.clone());
+        let (post_crash_val, compare_ok) = env
+            .block_on(async move {
+                let store = Store::open(e2, w2.config.clone()).await.unwrap();
+                let compare_ok = w2.compare(&store).await.is_ok();
+                let tree = Tree::new(store.pool().clone(), ROOT, owner());
+                let permit = store.pool().permit(1).await.unwrap();
+                let (val, _) = tree.get(&permit, b"uncommitted-key").await.unwrap();
+                store.close().await.unwrap();
+                (val, compare_ok)
+            })
+            .unwrap();
+        assert_eq!(post_crash_val, None);
+        assert!(compare_ok);
+    }
+
+    #[test]
+    fn get_lsn_protects_confirmed_read_across_crash() {
+        let cfg = SimConfig {
+            max_io_latency_ns: 5_000_000,
+            ..SimConfig::default()
+        };
+        let env = SimEnv::new(11, cfg);
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let config = Config {
+            geometry,
+            log_buffer: 256 << 10,
+            budget: MemoryBudget::root("tree-lsn", Limit::Unlimited),
+            max_frames: 2 * SPLIT_PINS,
+            grow_by: 16 * PAGE_SIZE as u64,
+            apply: |change, page| change.rm == RM_BTREE && apply(change, page),
+            check: whole,
+            checkpoints: crate::checkpoints(&env),
+        };
+        let (e, budget) = (env.clone(), config.budget.clone());
+        env.block_on(async move { create(e, geometry, &budget).await })
+            .unwrap()
+            .unwrap();
+
+        let (e1, c1) = (env.clone(), config.clone());
+        env.block_on(async move {
+            let store = Store::open(e1, c1).await.unwrap();
+            let pool = store.pool();
+            let permit = pool.permit(SPLIT_PINS).await.unwrap();
+            let new = permit.allocate(1).await.unwrap();
+            let credit = pool.credit_new(INIT_LOG, 0, &new).await.unwrap();
+            let made = pool
+                .with_new(&[], new, credit, |w| {
+                    init_root(w, 0, owner());
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+                .unwrap();
+            store.wal().wait_durable(made.1.unwrap()).await.unwrap();
+
+            let tree = Tree::new(pool.clone(), ROOT, owner());
+            // Durable baseline value v1 (so Lsn::new(1) is already <= durable).
+            let end1 = tree.put(&permit, b"k", b"v1").await.unwrap();
+            store.wal().wait_durable(end1).await.unwrap();
+
+            // Write v2 without waiting on `end2`; instead, confirm via `Tree::get`'s returned LSN!
+            let end2 = tree.put(&permit, b"k", b"v2").await.unwrap();
+            assert!(store.wal().durable() < end2);
+            let r_permit = pool.permit(1).await.unwrap();
+            let (seen, read_lsn) = tree.get(&r_permit, b"k").await.unwrap();
+            assert_eq!(seen.as_deref(), Some(&b"v2"[..]));
+            store.wal().wait_durable(read_lsn).await.unwrap();
+        })
+        .unwrap();
+
+        // Crash right after `wait_durable(read_lsn)` returned!
+        env.crash();
+
+        let (e2, c2) = (env.clone(), config);
+        let recovered = env
+            .block_on(async move {
+                let store = Store::open(e2, c2).await.unwrap();
+                let tree = Tree::new(store.pool().clone(), ROOT, owner());
+                let permit = store.pool().permit(1).await.unwrap();
+                let (val, _) = tree.get(&permit, b"k").await.unwrap();
+                store.close().await.unwrap();
+                val
+            })
+            .unwrap();
+        assert_eq!(recovered.as_deref(), Some(&b"v2"[..]));
     }
 }

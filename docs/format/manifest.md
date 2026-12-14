@@ -92,10 +92,10 @@ would destroy a newer one's manifest.
 A reader of the format accepts every segment size of the table. The database itself refuses any
 other than its own, 64 MiB.
 
-A format above 1 and another page or segment size are reported as not supported, SQLSTATE `0A000`.
-Every other failure is corruption, `XX001`, also format 0, which no version writes. A size that
-makes no sense at all is reported as not supported too, as in the page file: its checksum is right,
-so some program wrote it on purpose.
+A format above 1 is reported as not supported, SQLSTATE `0A000`. Every other failure is
+corruption, `XX001`: format 0, which no version writes, and a page or segment size that format 1
+cannot hold. As in the page file, sizes are versioned only through the format: a release that
+changes them raises it.
 
 Of two valid copies that agree in cluster ID, segment size and timeline, the one with the higher
 sequence is used; if it is equal, so must be all bytes. Copies that contradict each other are refused. The exact rules, when each copy may
@@ -119,4 +119,4 @@ the name: an intact `MANIFEST.new` is reported as `ok`, although it is no copy.
 
 | Version | Change |
 | --- | --- |
-| 1 | Initial version (Phase 1), EGM-reviewed. No data in an earlier form exists |
+| 1 | Initial version (Phase 1), EGM-reviewed. No data in an earlier form exists. Another page or segment size in format 1 is damage, not a newer file (P1-A28) |

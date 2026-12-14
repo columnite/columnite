@@ -28,7 +28,7 @@ use serde_json::Value;
 pub const COVERAGE_MIN_LINES: u32 = 95;
 
 /// Workspace packages that are tooling, not part of the layered engine.
-pub const TOOLING: &[&str] = &["xtask", "columnitectl", "columnite-sim"];
+pub const TOOLING: &[&str] = &["xtask", "columnitectl", "columnite-sim", "columnite-bench"];
 
 /// A rule violation found by a check.
 #[derive(Debug, Clone, PartialEq, Eq)]

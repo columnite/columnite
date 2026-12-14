@@ -62,13 +62,20 @@ impl Anchor {
 
     /// `true` if a checkpoint, or the creation of the log, can have left this
     /// anchor: both positions are normal, multiples of 8 and in segments that
-    /// can exist, and the end is above `redo`, except in a new log.
+    /// can exist, and the end is above `redo`, except in a new log. The end
+    /// may also be the end of the last segment that can exist, where a log
+    /// that filled it continues (review 3A).
     #[must_use]
     pub fn is_possible(&self, geometry: Geometry) -> bool {
+        let exists = |n: u64| geometry.segment_start(n).is_some();
         let valid = |at: Lsn| {
             at == geometry.normalize(at)
                 && at.get().is_multiple_of(RECORD_ALIGN as u64)
-                && geometry.segment_start(geometry.locate(at).0).is_some()
+                && exists(geometry.locate(at).0)
+        };
+        let past_last = |at: Lsn| {
+            let (n, offset) = geometry.locate(at);
+            offset == SEGMENT_HEADER && !exists(n) && n.checked_sub(1).is_some_and(exists)
         };
         // In a new log nothing lies between: the first record links to 0.
         let ordered = if self.redo == self.end {
@@ -76,7 +83,7 @@ impl Anchor {
         } else {
             self.redo < self.end
         };
-        ordered && valid(self.redo) && valid(self.end)
+        ordered && valid(self.redo) && (valid(self.end) || past_last(self.end))
     }
 }
 
@@ -548,7 +555,7 @@ impl SqlError for LogError {
         Some(if self.sqlstate() == SqlState::FEATURE_NOT_SUPPORTED {
             "open the database with the Columnite version that wrote it, or a newer one"
         } else {
-            "restore the database from a backup; do not delete WAL files"
+            "restore the database from a backup; do not delete WAL or manifest files"
         })
     }
 }
@@ -1095,6 +1102,9 @@ mod tests {
             }
             for at in (beyond..=u64::MAX).step_by(8).take(40_000) {
                 for (redo, end) in [(start, at), (at, at), (at, u64::MAX), (at, start)] {
+                    if (redo, end) == (start, beyond) {
+                        continue; // the end of a log that filled the last segment
+                    }
                     let anchor = Anchor {
                         redo: Lsn::new(redo),
                         end: Lsn::new(end),
@@ -1110,8 +1120,8 @@ mod tests {
     /// Anchors at a segment's end and at the largest LSN, for both standard
     /// non-power-of-two `data_len` (`SMALL`, 128 KiB) and `S = 33 * 4096` where
     /// `data_len = 2^17` divides `2^64` evenly: the last normal position of
-    /// `k_max` scans without panic or overflow, while the start of `k_max + 1`
-    /// (even though `<= u64::MAX`, normal, and 8-byte aligned) is rejected.
+    /// `k_max` scans without panic or overflow, and the start of `k_max + 1`
+    /// is accepted only as the end, where a log that filled `k_max` ends.
     #[test]
     fn anchors_at_last_possible_segment_end_and_largest_lsn() {
         let pow2_data = Geometry::new(33 * 4096).unwrap(); // data_len = 131_072 = 2^17
@@ -1147,6 +1157,13 @@ mod tests {
                     end: Lsn::new(last_normal),
                     crc: u32::MAX,
                 },
+                // A log that filled k_max ends where k_max + 1 would start
+                // (review 3A); only the end may lie there.
+                Anchor {
+                    redo: Lsn::new(last_normal - 32),
+                    end: Lsn::new(unaddressable_start),
+                    crc: 1,
+                },
             ] {
                 assert!(good.is_possible(g), "{g:?} {good:?}");
                 let log = LogId { geometry: g, ..LOG };
@@ -1164,8 +1181,6 @@ mod tests {
                 (last_normal - 32, unaddressable_start - 24, 1),
                 (last_normal - 32, unaddressable_start - 16, 1),
                 (last_normal - 32, unaddressable_start - 8, 1),
-                // Normal and 8-byte aligned, yet in segment k_max + 1, which cannot exist.
-                (last_normal - 32, unaddressable_start, 1),
                 (unaddressable_start, unaddressable_start + 32, 1),
                 (start1.get(), !7, 1),
                 (start1.get(), u64::MAX, 1),
@@ -1841,6 +1856,326 @@ mod tests {
             prop_assert_eq!(read, first.len());
             prop_assert_eq!(first, want.concat());
             prop_assert_eq!(s.finish().unwrap().end, log.position());
+        }
+    }
+
+    /// Independent bit-by-bit polynomial CRC32C (Castagnoli, reflected), sharing
+    /// no implementation with `columnite_base::crc32c`.
+    fn spec_crc32c(chunks: &[&[u8]]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for chunk in chunks {
+            for &b in *chunk {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = u32::wrapping_neg(crc & 1);
+                    crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+                }
+            }
+        }
+        !crc
+    }
+
+    /// Adversarial test (Q1, Q2, Q3, Q4):
+    /// 1. Builds a multi-segment log with a clean-room writer written solely from
+    ///    the tables in `docs/format/wal.md` and `spec_crc32c`, and compares every
+    ///    byte of every segment file with `LogBuffer` + `Batch` across batches
+    ///    ending 0, 8, 16, 24, 32 and 40 bytes before block and segment ends.
+    /// 2. Tests all 2^8 = 256 subsets of zeroed 512-byte sectors of a 4 KiB
+    ///    multi-group last batch (followed by an interrupted open record torn across
+    ///    512-byte sectors), and verifies every 512-byte damage in an earlier batch
+    ///    is reported as `LogError::Lost` when any later-batch record is intact.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)] // a writer of its own
+    fn a_writer_built_from_the_specification_and_torn_sectors() {
+        let seg_size = SMALL.segment_size();
+        let data_len = seg_size as u64 - 4096;
+        let norm = |pos: u64| {
+            let left = data_len - (pos % data_len);
+            if left < 32 { pos + left } else { pos }
+        };
+        let make_hdr = |num: u64| {
+            let mut h = vec![0u8; seg_size];
+            h[0..8].copy_from_slice(b"CLMNWLOG");
+            h[8..12].copy_from_slice(&1u32.to_le_bytes());
+            h[12..16].copy_from_slice(&(seg_size as u32).to_le_bytes());
+            h[16..32].copy_from_slice(&LOG.cluster_id);
+            h[32..40].copy_from_slice(&num.to_le_bytes());
+            h[40..48].copy_from_slice(&(num * data_len).to_le_bytes());
+            h[48..56].copy_from_slice(&LOG.timeline.to_le_bytes());
+            let crc = spec_crc32c(&[&h[0..56]]);
+            h[56..60].copy_from_slice(&crc.to_le_bytes());
+            h
+        };
+
+        // Part 1: clean-room spec writer vs `LogBuffer` + `Batch` byte-for-byte.
+        for target_left in [0usize, 8, 16, 24, 32, 40] {
+            let mut spec_files = vec![make_hdr(1), make_hdr(2)];
+            let mut spec_at = data_len;
+            let mut spec_durable = data_len;
+            let mut spec_prev = 0u32;
+
+            let put_rec = |files: &mut Vec<Vec<u8>>,
+                           at: &mut u64,
+                           prev: &mut u32,
+                           dur: u64,
+                           rm: u8,
+                           kind: u8,
+                           fl: u16,
+                           body: &[u8]| {
+                *at = norm(*at);
+                let len = (24 + body.len()).next_multiple_of(8);
+                let mut seg = (*at / data_len) as usize;
+                let mut off = (*at % data_len) as usize + 4096;
+                if off + len > seg_size {
+                    let flen = seg_size - off;
+                    let mut filler = vec![0u8; flen];
+                    filler[0..4].copy_from_slice(&(flen as u32).to_le_bytes());
+                    filler[8..12].copy_from_slice(&prev.to_le_bytes());
+                    let back = ((*at - dur) / 8) as u32;
+                    filler[12..16].copy_from_slice(&back.to_le_bytes());
+                    let fcrc = spec_crc32c(&[
+                        &LOG.cluster_id,
+                        &LOG.timeline.to_le_bytes(),
+                        &at.to_le_bytes(),
+                        &filler[0..4],
+                        &filler[8..],
+                    ]);
+                    filler[4..8].copy_from_slice(&fcrc.to_le_bytes());
+                    files[seg - 1][off..off + flen].copy_from_slice(&filler);
+                    *prev = fcrc;
+                    *at = norm(*at + flen as u64);
+                    seg = (*at / data_len) as usize;
+                    off = (*at % data_len) as usize + 4096;
+                }
+                while files.len() < seg {
+                    files.push(make_hdr(files.len() as u64 + 1));
+                }
+                let mut rec = vec![0u8; len];
+                rec[0..4].copy_from_slice(&(len as u32).to_le_bytes());
+                rec[8..12].copy_from_slice(&prev.to_le_bytes());
+                let back = ((*at - dur) / 8) as u32;
+                rec[12..16].copy_from_slice(&back.to_le_bytes());
+                rec[16] = rm;
+                rec[17] = kind;
+                rec[18..20].copy_from_slice(&fl.to_le_bytes());
+                rec[24..24 + body.len()].copy_from_slice(body);
+                let rcrc = spec_crc32c(&[
+                    &LOG.cluster_id,
+                    &LOG.timeline.to_le_bytes(),
+                    &at.to_le_bytes(),
+                    &rec[0..4],
+                    &rec[8..],
+                ]);
+                rec[4..8].copy_from_slice(&rcrc.to_le_bytes());
+                files[seg - 1][off..off + len].copy_from_slice(&rec);
+                *prev = rcrc;
+                *at = norm(*at + len as u64);
+            };
+
+            let flush_spec =
+                |files: &mut Vec<Vec<u8>>, at: &mut u64, prev: &mut u32, dur: &mut u64| {
+                    *at = norm(*at);
+                    let off = (*at % data_len) as usize + 4096;
+                    let rem = (4096 - off % 4096) % 4096;
+                    if rem > 0 {
+                        let pad = if rem < 24 { rem + 4096 } else { rem };
+                        let seg = (*at / data_len) as usize;
+                        let mut filler = vec![0u8; pad];
+                        filler[0..4].copy_from_slice(&(pad as u32).to_le_bytes());
+                        filler[8..12].copy_from_slice(&prev.to_le_bytes());
+                        let back = ((*at - *dur) / 8) as u32;
+                        filler[12..16].copy_from_slice(&back.to_le_bytes());
+                        let fcrc = spec_crc32c(&[
+                            &LOG.cluster_id,
+                            &LOG.timeline.to_le_bytes(),
+                            &at.to_le_bytes(),
+                            &filler[0..4],
+                            &filler[8..],
+                        ]);
+                        filler[4..8].copy_from_slice(&fcrc.to_le_bytes());
+                        files[seg - 1][off..off + pad].copy_from_slice(&filler);
+                        *prev = fcrc;
+                        *at = norm(*at + pad as u64);
+                    }
+                    *dur = *at;
+                };
+
+            let mut buf = crate::buffer::LogBuffer::new(&LOG, Lsn::new(data_len), 0, &[]);
+            let mut real_files = vec![make_hdr(1), make_hdr(2)];
+            let hdr = RecordHeader {
+                rm: 9,
+                kind: 3,
+                group_end: false,
+                page_images: false,
+                space: 0,
+                txn: None,
+            };
+
+            // Batch 1 ends `target_left` bytes before the first 4 KiB block boundary.
+            let b1_body = vec![0x3C; 4096 - 24 - target_left];
+            put_rec(
+                &mut spec_files,
+                &mut spec_at,
+                &mut spec_prev,
+                spec_durable,
+                9,
+                3,
+                1,
+                &b1_body,
+            );
+            flush_spec(
+                &mut spec_files,
+                &mut spec_at,
+                &mut spec_prev,
+                &mut spec_durable,
+            );
+
+            let mut g1 = crate::buffer::Group::new(8192);
+            g1.append(&hdr, &b1_body).unwrap();
+            buf.place(g1);
+            let mut batch1 = buf.cut().unwrap();
+            s4_write(&mut real_files, LOG, &mut batch1);
+            buf.complete(batch1);
+
+            // Batch 2 fills up to `target_left` bytes before segment 1's end, then Batch 3 enters segment 2.
+            let seg1_target = 2 * data_len - target_left as u64;
+            let mut steps = 0usize;
+            while spec_at < seg1_target {
+                steps += 1;
+                assert!(steps <= 16, "unexpected loop in test setup");
+                let room = (seg1_target - spec_at) as usize;
+                let mut rlen = room.min(MAX_RECORD);
+                if room - rlen > 0 && room - rlen < 24 {
+                    rlen -= 24;
+                }
+                let body = vec![0x71; rlen - 24];
+                put_rec(
+                    &mut spec_files,
+                    &mut spec_at,
+                    &mut spec_prev,
+                    spec_durable,
+                    9,
+                    3,
+                    1,
+                    &body,
+                );
+                let mut g = crate::buffer::Group::new(MAX_RECORD);
+                g.append(&hdr, &body).unwrap();
+                buf.place(g);
+            }
+            flush_spec(
+                &mut spec_files,
+                &mut spec_at,
+                &mut spec_prev,
+                &mut spec_durable,
+            );
+            let mut batch2 = buf.cut().unwrap();
+            s4_write(&mut real_files, LOG, &mut batch2);
+            buf.complete(batch2);
+
+            put_rec(
+                &mut spec_files,
+                &mut spec_at,
+                &mut spec_prev,
+                spec_durable,
+                9,
+                3,
+                0,
+                b"part1",
+            );
+            put_rec(
+                &mut spec_files,
+                &mut spec_at,
+                &mut spec_prev,
+                spec_durable,
+                9,
+                3,
+                1,
+                b"part2..",
+            );
+            flush_spec(
+                &mut spec_files,
+                &mut spec_at,
+                &mut spec_prev,
+                &mut spec_durable,
+            );
+            let mut g3 = crate::buffer::Group::new(1024);
+            g3.append(&hdr, b"part1").unwrap();
+            g3.append(&hdr, b"part2..").unwrap();
+            buf.place(g3);
+            let mut batch3 = buf.cut().unwrap();
+            s4_write(&mut real_files, LOG, &mut batch3);
+            buf.complete(batch3);
+
+            assert_eq!(
+                real_files, spec_files,
+                "mismatch for target_left={target_left}"
+            );
+        }
+
+        // Part 2: all 256 subsets of lost 512-byte sectors of a 4 KiB batch + look-ahead alignment.
+        let mut base = TestLog::new();
+        base.open(1);
+        let ack_lsn = base.flush();
+        // Three groups inside one 4 KiB batch: 1-record, 2-record (crossing 512 B boundaries), 1-record.
+        base.group(&[&[0x11; 480]]);
+        base.group(&[&[0x22; 600], &[0x33; 700]]);
+        base.group(&[&[0x44; 500]]);
+        let tail_end = base.flush();
+        assert_eq!(tail_end.get() - ack_lsn.get(), 4096);
+
+        for mask in 1u16..256 {
+            let mut torn = base.clone();
+            for sec in 0..8u64 {
+                if mask & (1 << sec) != 0 {
+                    torn.zero(ack_lsn.get() + sec * 512, 512);
+                }
+            }
+            let (end, bodies) = scan(&torn, TestLog::start(), ack_lsn).unwrap();
+            assert!(
+                end.end >= ack_lsn,
+                "mask={mask:#010b}: lost acknowledged data"
+            );
+            // Never half of the 2-record group `[0x22; 600], [0x33; 700]`.
+            let has_22 = bodies.iter().any(|b| b.first() == Some(&0x22));
+            let has_33 = bodies.iter().any(|b| b.first() == Some(&0x33));
+            assert_eq!(
+                has_22, has_33,
+                "mask={mask:#010b}: partial atomic group reported"
+            );
+
+            // Resume with an open record at `end`, then tear any subset of the open record's sectors.
+            torn.resume(&end);
+            torn.open(99);
+            let after_open = torn.flush();
+            let mut open_torn = torn.clone();
+            open_torn.zero(end.end.get(), 512);
+            let (end2, _) = scan(&open_torn, TestLog::start(), ack_lsn).unwrap();
+            assert_eq!(
+                end2.end, end.end,
+                "mask={mask:#010b}, after_open={after_open:?}"
+            );
+        }
+
+        // Part 3: damage in `base`'s batch followed by ONLY one intact record at odd 8-byte alignment (`+8`).
+        let mut followed = base;
+        followed.group(&[b""]); // 24 bytes at `tail_end`, so next record starts at `tail_end + 24` (not 16-aligned!)
+        followed.group(&[b"proves_earlier_batch_was_durable"]); // 56 bytes at `[tail_end + 24 .. tail_end + 80)`
+        let later_end = followed.flush();
+        // Leave only the single odd-8-byte record `[tail_end + 24 .. tail_end + 80)` intact in the later batch.
+        for sec in 0..8u64 {
+            let mut damaged = followed.clone();
+            damaged.zero(tail_end.get(), 24);
+            damaged.zero(
+                tail_end.get() + 80,
+                (later_end.get() - (tail_end.get() + 80)) as usize,
+            );
+            damaged.flip(ack_lsn.get() + sec * 512 + 4, 1);
+            let res = scan(&damaged, TestLog::start(), ack_lsn);
+            assert!(
+                matches!(res, Err(LogError::Lost { .. })),
+                "sector {sec}: expected LogError::Lost from odd-8-byte look-ahead record, got {res:?}"
+            );
         }
     }
 }

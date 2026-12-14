@@ -54,8 +54,8 @@ pub const fn slot_offset(slot: Slot) -> u64 {
     slot.get() * PAGE_SIZE as u64
 }
 
-/// Page types (header byte 4). Values 2 (free-space) and 6 (overflow) are
-/// reserved for later phases; 0 is never valid. Adding a type raises
+/// Page types (header byte 4). Value 6 (overflow) is reserved for a later
+/// phase; 0 is never valid. Adding a type raises
 /// [`FILE_FORMAT`], so that older releases refuse the file instead of
 /// reporting its new pages as corrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -353,6 +353,27 @@ impl PageCodec {
         )
     }
 
+    /// The slot among `slots` that `page` was sealed for, if its checksum
+    /// matches one: for a page that fails in its own slot, a write that
+    /// landed in the wrong place (P1-A13).
+    ///
+    /// # Complexity
+    /// One CRC32C pass per slot tried.
+    #[must_use]
+    pub fn sealed_for(&self, page: &[u8], slots: impl IntoIterator<Item = Slot>) -> Option<Slot> {
+        if page.len() != PAGE_SIZE {
+            return None;
+        }
+        let stored = u32_at(page, 0);
+        // A slot never written matches no seal (see `verify_checksum`).
+        if stored == 0 && page[4..].iter().all(|&b| b == 0) {
+            return None;
+        }
+        slots
+            .into_iter()
+            .find(|&slot| self.checksum(slot, page) == stored)
+    }
+
     /// Writes the checksum of a page whose other bytes are final.
     ///
     /// # Arguments
@@ -481,6 +502,15 @@ impl FileHeader {
     /// [`PageError::FileHeaderPadding`].
     pub fn decode(slot: &[u8]) -> Result<Self, PageError> {
         if slot.len() != PAGE_SIZE {
+            // Only the frozen bytes are read: a newer format may have
+            // another page size, and a file shorter than one slot of ours.
+            let frozen = slot.len() >= FILE_HEADER_LEN
+                && slot[..8] == FILE_MAGIC
+                && u32_at(slot, 32) == crc32c(&slot[..32]);
+            let format = if frozen { u32_at(slot, 8) } else { FILE_FORMAT };
+            if format != FILE_FORMAT {
+                return Err(PageError::UnknownFileFormat(format));
+            }
             return Err(PageError::WrongSize(slot.len()));
         }
         if slot.iter().all(|&b| b == 0) {
@@ -498,12 +528,12 @@ impl FileHeader {
         if format != FILE_FORMAT {
             return Err(PageError::UnknownFileFormat(format));
         }
+        if slot[FILE_HEADER_LEN..].iter().any(|&b| b != 0) {
+            return Err(PageError::FileHeaderPadding);
+        }
         let size = u32_at(slot, 12);
         if size as usize != PAGE_SIZE {
             return Err(PageError::PageSize(size));
-        }
-        if slot[FILE_HEADER_LEN..].iter().any(|&b| b != 0) {
-            return Err(PageError::FileHeaderPadding);
         }
         let mut cluster_id = [0u8; 16];
         cluster_id.copy_from_slice(&slot[16..32]);
@@ -538,6 +568,8 @@ pub enum PageError {
     ReservedBytes,
     /// Bytes 36.. of slot 0 are not zero.
     FileHeaderPadding,
+    /// The page passes its checksum, but its type's format is broken.
+    Malformed(&'static str),
     /// The page type's format version is not one this release reads.
     UnknownFormat {
         /// The page's type.
@@ -558,7 +590,8 @@ pub enum PageError {
     BadMagic,
     /// The file header's format is not one this release reads.
     UnknownFileFormat(u32),
-    /// The file was created with another page size.
+    /// The header names another page size, which format 1 cannot have: a
+    /// new page size comes with a new file format.
     PageSize(u32),
 }
 
@@ -577,6 +610,7 @@ impl fmt::Display for PageError {
                 f.write_str("reserved bytes at the end of the page are not zero")
             }
             Self::FileHeaderPadding => f.write_str("file header padding is not zero"),
+            Self::Malformed(problem) => write!(f, "the page is damaged: {problem}"),
             Self::UnknownFormat { page_type, format } => {
                 write!(f, "unknown {} page format {format}", page_type.name())
             }
@@ -585,7 +619,7 @@ impl fmt::Display for PageError {
             }
             Self::BadMagic => f.write_str("not a Columnite page file (bad magic)"),
             Self::UnknownFileFormat(v) => write!(f, "unknown page file format {v}"),
-            Self::PageSize(n) => write!(f, "page file uses {n}-byte pages, expected {PAGE_SIZE}"),
+            Self::PageSize(n) => write!(f, "impossible page size {n} in page file format 1"),
         }
     }
 }
@@ -595,15 +629,14 @@ impl std::error::Error for PageError {}
 impl PageError {
     /// Whether the data is intact but written in a form this release does not
     /// read, as opposed to damaged. [`PageCodec::verify`] and
-    /// [`FileHeader::decode`] report this only after the checksum held. Format
-    /// 0 was never issued, so it is damage.
+    /// [`FileHeader::decode`] report this only after the checksum held. Only
+    /// a format above 1 is: format 0 was never issued, and a page size other
+    /// than 16384 is damage, since a new page size raises the file format.
     #[must_use]
     pub const fn is_unsupported(&self) -> bool {
         matches!(
             self,
-            Self::UnknownFormat { format: 1.., .. }
-                | Self::UnknownFileFormat(1..)
-                | Self::PageSize(_)
+            Self::UnknownFormat { format: 2.., .. } | Self::UnknownFileFormat(2..)
         )
     }
 
@@ -624,7 +657,7 @@ impl PageError {
         if self.is_unsupported() {
             "open the database with a Columnite release that supports this format"
         } else {
-            "restore from a backup; `columnitectl check` lists every damaged page"
+            "restore from a backup; do not delete WAL or manifest files"
         }
     }
 }
@@ -899,14 +932,17 @@ mod tests {
             PageError::ReservedBytes,
             PageError::FileHeaderPadding,
             PageError::UnknownFileFormat(2),
+            PageError::PageSize(8192),
             PageError::PageSize(1),
+            PageError::PageSize(0),
+            PageError::PageSize(1 << 17),
         ];
         for e in all {
             // Damage sends the user to a backup, a newer format does not.
             let (state, hint) = match e {
-                PageError::UnknownFormat { .. }
-                | PageError::UnknownFileFormat(_)
-                | PageError::PageSize(_) => (SqlState::FEATURE_NOT_SUPPORTED, "release"),
+                PageError::UnknownFormat { .. } | PageError::UnknownFileFormat(_) => {
+                    (SqlState::FEATURE_NOT_SUPPORTED, "release")
+                }
                 _ => (SqlState::DATA_CORRUPTED, "backup"),
             };
             assert_eq!(e.sqlstate(), state);
@@ -1099,7 +1135,7 @@ mod tests {
         #[test]
         fn arbitrary_sealed_pages(
             mut bytes in prop::collection::vec(any::<u8>(), PAGE_SIZE),
-            t in prop_oneof![3 => prop::sample::select(vec![1u8, 3, 4, 5, 7]), 1 => any::<u8>()],
+            t in prop_oneof![3 => prop::sample::select(vec![1u8, 2, 3, 4, 5, 7]), 1 => any::<u8>()],
             fmt in prop_oneof![3 => Just(1u16), 1 => any::<u16>()],
             id: u64, same_id: bool, zero_reserve: bool,
         ) {
@@ -1123,7 +1159,7 @@ mod tests {
 
         #[test]
         fn headers_roundtrip(
-            t in prop::sample::select(vec![1u8, 3, 4, 5, 7]),
+            t in prop::sample::select(vec![1u8, 2, 3, 4, 5, 7]),
             flags: u8, lsn: u64, id: u64, owner: u32, count: u16, free: u16,
         ) {
             prop_assume!(owner != INDEX_BIT);
@@ -1176,6 +1212,21 @@ mod tests {
         assert_eq!(crc, 0x2C4C_B751);
         tv[0..4].copy_from_slice(&crc.to_le_bytes());
         assert_eq!(&tv[0..4], &[0x51, 0xB7, 0x4C, 0x2C]);
+        // The second vector of `page.md`: a cluster ID whose byte order
+        // matters, type 2, `page_id` 9, slot 5 (review 2B).
+        let id: [u8; 16] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        let mut tv2 = vec![0u8; 16_384];
+        tv2[4] = 2;
+        tv2[6..8].copy_from_slice(&1u16.to_le_bytes());
+        tv2[16..24].copy_from_slice(&9u64.to_le_bytes());
+        let mut msg2 = id.to_vec();
+        msg2.extend_from_slice(&5u64.to_le_bytes());
+        msg2.extend_from_slice(&tv2[4..]);
+        let crc2 = spec_crc32c(&msg2);
+        assert_eq!(crc2, 0xC9B2_04FE);
+        let mut tv2_sealed = tv2.clone();
+        PageCodec::new(id).seal(slot(5), &mut tv2_sealed);
+        assert_eq!(&tv2_sealed[..4], &crc2.to_le_bytes());
         let tv_hdr = PageCodec::new([0x5A; 16])
             .verify(slot(3), &tv, PageId::new(7))
             .unwrap();
@@ -1559,7 +1610,7 @@ mod tests {
             cluster_id: CLUSTER,
         }
         .encode();
-        for t in [1u8, 3, 4, 5, 7] {
+        for t in [1u8, 2, 3, 4, 5, 7] {
             let mut h = sample();
             h.page_type = PageType::from_u8(t).unwrap();
             let p = sealed(&h);
@@ -2017,7 +2068,8 @@ mod tests {
                     s[16_383] = pad;
                     let want = match (format, size, pad) {
                         (1, 16_384, 0) => None,
-                        (0, ..) | (1, 16_384, _) => Some("XX001"),
+                        // Format 1 has one page size; padding counts first.
+                        (0 | 1, ..) => Some("XX001"),
                         _ => Some("0A000"),
                     };
                     let got = FileHeader::decode(&s).err().map(|e| e.sqlstate());
@@ -2026,6 +2078,410 @@ mod tests {
                         want,
                         "{format} {size} {pad}"
                     );
+                }
+            }
+        }
+    }
+
+    // Tests from the review of step 2 (lens A, 2A).
+
+    /// Finding 1 (Q5): `page.md` freezes only bytes `0..8` (magic), `8..12`
+    /// (format) and `32..36` (CRC32C of `0..32`) across all file formats. A
+    /// valid Format 2 file whose total length is below 16 KiB (e.g. a newly
+    /// created 3-slot 4 KiB database = 12,288 bytes, as `Manifests::open` reads
+    /// via `len.min(PAGE_SIZE)`) or a full 64 KiB Format 2 slot-0 slice must be
+    /// reported as `UnknownFileFormat(2)` (`0A000`), not `WrongSize` (`XX001`).
+    #[test]
+    fn a_newer_file_format_of_another_length() {
+        for (len, page_size) in [(12_288usize, 4_096u32), (8_192, 8_192), (65_536, 65_536)] {
+            let mut s = vec![0u8; len];
+            s[..8].copy_from_slice(b"CLMNPAGE");
+            s[8..12].copy_from_slice(&2u32.to_le_bytes());
+            s[12..16].copy_from_slice(&page_size.to_le_bytes());
+            s[16..32].copy_from_slice(&CLUSTER);
+            let crc = spec_crc32c(&s[..32]);
+            s[32..36].copy_from_slice(&crc.to_le_bytes());
+            let err = FileHeader::decode(&s).unwrap_err();
+            assert_eq!(err, PageError::UnknownFileFormat(2), "len {len}");
+            assert_eq!(err.sqlstate(), SqlState::FEATURE_NOT_SUPPORTED, "len {len}");
+        }
+    }
+
+    /// Finding 2 (Q5, Q8): `page_size == 0` (or `< HEADER_SIZE + 64` / non-power
+    /// of two) in a Format 1 file header can never be issued by any release
+    /// (analogous to `format == 0`), and a Format 1 header with `size == 32_768`
+    /// whose unchecksummed Format 1 zero padding `36..16384` has a 1-bit flip
+    /// (`s[100] = 1`) is damaged, not intact. Both must map to `XX001`
+    /// (`DATA_CORRUPTED`), never `0A000` (`FEATURE_NOT_SUPPORTED`).
+    #[test]
+    fn impossible_sizes_and_damaged_padding_are_damage() {
+        let mut damaged_32k = FileHeader {
+            cluster_id: CLUSTER,
+        }
+        .encode();
+        damaged_32k[12..16].copy_from_slice(&32_768u32.to_le_bytes());
+        let crc = spec_crc32c(&damaged_32k[..32]);
+        damaged_32k[32..36].copy_from_slice(&crc.to_le_bytes());
+        damaged_32k[100] ^= 1; // 1-bit rot in unchecksummed Format 1 slot-0 padding
+        assert_eq!(
+            FileHeader::decode(&damaged_32k).unwrap_err().sqlstate(),
+            SqlState::DATA_CORRUPTED,
+            "1-bit rot in Format 1 slot-0 padding reported as 0A000"
+        );
+
+        let mut zero_sz = FileHeader {
+            cluster_id: CLUSTER,
+        }
+        .encode();
+        zero_sz[12..16].copy_from_slice(&0u32.to_le_bytes());
+        let crc = spec_crc32c(&zero_sz[..32]);
+        zero_sz[32..36].copy_from_slice(&crc.to_le_bytes());
+        let err = FileHeader::decode(&zero_sz).unwrap_err();
+        assert_eq!(err, PageError::PageSize(0));
+        assert!(!err.is_unsupported(), "0-byte page size treated as newer");
+        assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED);
+    }
+
+    /// Finding 3 (Q4): for the unique 32-bit slot per cluster ID where an
+    /// all-zero page has `CRC32C == 0`, `verify_checksum` rejects the buffer as
+    /// `NeverWritten`, so `sealed_for` must not claim it was sealed for that slot.
+    #[test]
+    fn a_zero_slot_was_sealed_for_no_slot() {
+        let zero = vec![0u8; PAGE_SIZE];
+        for (cluster_id, raw) in [
+            (*b"columnite-db\x36\x41\x01\x9b", 1u64),
+            (CLUSTER, 0xAA7E_96D5u64),
+        ] {
+            let c = PageCodec::new(cluster_id);
+            let s = slot(raw);
+            let mut real = vec![0u8; PAGE_SIZE];
+            sample().write_to(&mut real);
+            c.seal(s, &mut real);
+            assert_eq!(c.sealed_for(&real, [Slot::MIN, s, Slot::MAX]), Some(s));
+            assert_eq!(c.verify_checksum(s, &zero), Err(PageError::NeverWritten));
+            assert_eq!(
+                c.sealed_for(&zero, [s]),
+                None,
+                "unwritten all-zero buffer matched slot {s}"
+            );
+        }
+    }
+
+    /// Adversarial check of Q2, Q3, Q4 and Q6:
+    /// 1. A zero checksum (`stored == 0`) over a page that is zero except for a
+    ///    single bit anywhere in `0..16384` (including on the zero-CRC slot!)
+    ///    is never hidden as `NeverWritten` and never accepted; likewise for
+    ///    slot 0 (`FileHeader::decode`).
+    /// 2. All five decoders (`verify`, `verify_checksum`, `read_from`,
+    ///    `check_reserved`, `FileHeader::decode`) and `sealed_for` never panic
+    ///    on arbitrary lengths around header, reserve and page boundaries.
+    /// 3. All six valid `PageType`s (`1..=5` and `7`, including `Space = 2`) at
+    ///    `Slot::MIN` and `Slot::MAX` reject every single-bit wrong-slot move
+    ///    and every slot-0/page cross-overwrite.
+    #[test]
+    fn one_byte_lengths_and_every_type() {
+        // 1. Zero except for one bit/byte at every offset 0..16384, tested on
+        //    both `CLUSTER` and the zero-CRC `(cluster_id, slot(1))` pair.
+        let zero_crc_codec = PageCodec::new(*b"columnite-db\x36\x41\x01\x9b");
+        assert_eq!(zero_crc_codec.checksum(Slot::MIN, &[0u8; PAGE_SIZE]), 0);
+        for (c, s) in [(codec(), SLOT), (zero_crc_codec, Slot::MIN)] {
+            let mut page = vec![0u8; PAGE_SIZE];
+            for at in 0..PAGE_SIZE {
+                for mask in [0x01u8, 0x80] {
+                    page[at] = mask;
+                    let cs_err = c.verify_checksum(s, &page).unwrap_err();
+                    assert_ne!(
+                        cs_err,
+                        PageError::NeverWritten,
+                        "damage at byte {at} ({mask:#x}) hidden as NeverWritten"
+                    );
+                    assert!(matches!(cs_err, PageError::Checksum { .. }));
+                    let v_err = c.verify(s, &page, PageId::new(1)).unwrap_err();
+                    assert_ne!(v_err, PageError::NeverWritten);
+                    let fh_err = FileHeader::decode(&page).unwrap_err();
+                    assert_ne!(
+                        fh_err,
+                        PageError::NeverWritten,
+                        "slot 0 damage at byte {at} hidden as NeverWritten"
+                    );
+                    assert_eq!(fh_err, PageError::BadMagic);
+                    page[at] = 0;
+                }
+            }
+        }
+
+        // 2. Arbitrary buffer lengths: never panic, always `WrongSize` / `None`.
+        for len in (0..=96).chain(16_310..=16_400).filter(|&n| n != PAGE_SIZE) {
+            for fill in [0x00u8, 0xFF] {
+                let mut buf = vec![fill; len];
+                if len >= 8 && fill == 0xFF {
+                    buf[..8].copy_from_slice(&FILE_MAGIC);
+                }
+                assert_eq!(
+                    codec().verify(SLOT, &buf, PageId::new(1)),
+                    Err(PageError::WrongSize(len))
+                );
+                assert_eq!(
+                    codec().verify_checksum(SLOT, &buf),
+                    Err(PageError::WrongSize(len))
+                );
+                assert_eq!(PageHeader::read_from(&buf), Err(PageError::WrongSize(len)));
+                assert_eq!(check_reserved(&buf), Err(PageError::WrongSize(len)));
+                assert_eq!(FileHeader::decode(&buf), Err(PageError::WrongSize(len)));
+                assert_eq!(codec().sealed_for(&buf, [SLOT]), None);
+            }
+        }
+
+        // 3. Every valid `PageType` (1, 2 = Space, 3, 4, 5, 7) at `Slot::MIN`
+        //    and `Slot::MAX`: wrong-slot bit flips and slot-0 cross-overwrites.
+        let fh = FileHeader {
+            cluster_id: CLUSTER,
+        }
+        .encode();
+        for raw_type in [1u8, 2, 3, 4, 5, 7] {
+            let pt = PageType::from_u8(raw_type).unwrap();
+            for s in [Slot::MIN, Slot::MAX] {
+                let mut h = sample();
+                h.page_type = pt;
+                let mut p = vec![0u8; PAGE_SIZE];
+                h.write_to(&mut p);
+                p[BODY.end - 1] = raw_type;
+                codec().seal(s, &mut p);
+                assert_eq!(codec().verify(s, &p, h.page_id), Ok(h));
+
+                for bit in 0..32u32 {
+                    if let Some(other) = Slot::new(s.get() ^ (1u64 << bit)) {
+                        assert!(
+                            matches!(
+                                codec().verify(other, &p, h.page_id),
+                                Err(PageError::Checksum { .. })
+                            ),
+                            "type {raw_type} from {s} accepted in {other}"
+                        );
+                    }
+                }
+
+                // Page written over slot 0 (full or torn at sector 1).
+                assert_eq!(FileHeader::decode(&p), Err(PageError::BadMagic));
+                let mut torn_fh = fh.clone();
+                torn_fh[512..].copy_from_slice(&p[512..]);
+                assert_eq!(
+                    FileHeader::decode(&torn_fh),
+                    Err(PageError::FileHeaderPadding)
+                );
+            }
+        }
+    }
+
+    // ---- Tests from the review of step 2 (lens B, 2B) ----
+
+    /// Clean-room slot-0 decoder derived strictly from `docs/format/page.md`,
+    /// "File header" and "Verification".
+    fn spec_decode_slot0(buf: &[u8]) -> Result<[u8; 16], SqlState> {
+        if buf.len() != 16_384 {
+            if buf.len() >= 36 && &buf[..8] == b"CLMNPAGE" {
+                let stored = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+                let fmt = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                if stored == spec_crc32c(&buf[..32]) && fmt >= 2 {
+                    return Err(SqlState::FEATURE_NOT_SUPPORTED);
+                }
+            }
+            return Err(SqlState::DATA_CORRUPTED);
+        }
+        if buf.iter().all(|&b| b == 0) || &buf[..8] != b"CLMNPAGE" {
+            return Err(SqlState::DATA_CORRUPTED);
+        }
+        let stored = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+        if stored != spec_crc32c(&buf[..32]) {
+            return Err(SqlState::DATA_CORRUPTED);
+        }
+        match u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) {
+            0 => return Err(SqlState::DATA_CORRUPTED),
+            1 => {}
+            _ => return Err(SqlState::FEATURE_NOT_SUPPORTED),
+        }
+        if buf[36..16_384].iter().any(|&b| b != 0) {
+            return Err(SqlState::DATA_CORRUPTED);
+        }
+        let sz = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        if sz == 16_384 {
+            let mut cid = [0u8; 16];
+            cid.copy_from_slice(&buf[16..32]);
+            Ok(cid)
+        } else {
+            // P1-A28: a new page size raises the file format.
+            Err(SqlState::DATA_CORRUPTED)
+        }
+    }
+
+    /// Clean-room page builder derived strictly from `docs/format/page.md`,
+    /// "Page header" and "Checksum".
+    fn spec_build_raw_page(cluster: [u8; 16], raw_slot: u64, raw_type: u8) -> Vec<u8> {
+        let mut raw_page = vec![0u8; 16_384];
+        raw_page[4] = raw_type;
+        raw_page[5] = 0x5C;
+        raw_page[6..8].copy_from_slice(&1u16.to_le_bytes());
+        raw_page[8..16].copy_from_slice(&0xFEDC_BA98_7654_3210u64.to_le_bytes());
+        raw_page[16..24].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
+        raw_page[24..28].copy_from_slice(&0x8000_0007u32.to_le_bytes());
+        raw_page[28..30].copy_from_slice(&0x1357u16.to_le_bytes());
+        raw_page[30..32].copy_from_slice(&0x2468u16.to_le_bytes());
+        raw_page[32] = 0xDE;
+        raw_page[16_319] = 0xAD;
+        spec_seal_page(cluster, raw_slot, &mut raw_page);
+        raw_page
+    }
+
+    /// Independent clean-room slot-0 and page reader built solely from
+    /// `docs/format/page.md` and `docs/format/README.md`, checked against
+    /// `FileHeader::decode`, `PageCodec::verify` and `PoolError::Page`:
+    /// non-palindromic cluster IDs, slot boundaries `1` and `2^32 - 1`, 512-byte
+    /// torn writes, 4-byte bursts across slot 0's CRC boundary, verification
+    /// order, and `PoolError::Page` naming file, slot and page ID.
+    #[test]
+    fn a_reader_built_from_the_specification() {
+        use crate::pool::PoolError;
+        use columnite_base::error::SqlError;
+
+        let asym_id: [u8; 16] = std::array::from_fn(|i| u8::try_from(i + 1).unwrap());
+        let flipped_id: [u8; 16] = std::array::from_fn(|i| u8::try_from(16 - i).unwrap());
+        let slot0 = FileHeader {
+            cluster_id: asym_id,
+        }
+        .encode();
+        assert_eq!(&slot0[16..32], &asym_id);
+        assert_eq!(spec_decode_slot0(&slot0), Ok(asym_id));
+        assert_eq!(FileHeader::decode(&slot0).unwrap().cluster_id, asym_id);
+
+        for start in 0..=32usize {
+            let mut damaged = slot0.clone();
+            damaged[start..start + 4]
+                .iter_mut()
+                .for_each(|b| *b ^= 0xA5);
+            let err = FileHeader::decode(&damaged).unwrap_err();
+            assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED, "offset {start}");
+            assert_eq!(spec_decode_slot0(&damaged), Err(SqlState::DATA_CORRUPTED));
+        }
+
+        let asym_codec = PageCodec::new(asym_id);
+        let flipped_codec = PageCodec::new(flipped_id);
+        for raw_slot in [1u64, u64::from(u32::MAX)] {
+            let s = slot(raw_slot);
+            for raw_type in [1u8, 2, 3, 4, 5, 7] {
+                let raw_page = spec_build_raw_page(asym_id, raw_slot, raw_type);
+                assert_eq!(
+                    spec_verify_page(asym_id, raw_slot, &raw_page, 0x0123_4567_89AB_CDEF),
+                    Ok(())
+                );
+                let decoded = asym_codec
+                    .verify(s, &raw_page, PageId::new(0x0123_4567_89AB_CDEF))
+                    .unwrap();
+                assert_eq!(
+                    (decoded.page_type as u8, decoded.flags, decoded.format),
+                    (raw_type, 0x5C, 1)
+                );
+                assert_eq!(decoded.page_lsn.get(), 0xFEDC_BA98_7654_3210);
+                assert_eq!(decoded.owner.kind(), OwnerKind::Index(IndexId::new(7)));
+                assert_eq!((decoded.count, decoded.free), (0x1357, 0x2468));
+                assert!(matches!(
+                    flipped_codec.verify(s, &raw_page, decoded.page_id),
+                    Err(PageError::Checksum { .. })
+                ));
+
+                let mut newer = raw_page.clone();
+                newer[8..16].copy_from_slice(&0xFFFF_FFFF_FFFF_FFF0u64.to_le_bytes());
+                newer[16_319] ^= 0x55;
+                asym_codec.seal(s, &mut newer);
+                for cut in (512..16_384).step_by(512) {
+                    let mut torn = raw_page.clone();
+                    torn[cut..].copy_from_slice(&newer[cut..]);
+                    let code_res = asym_codec.verify(s, &torn, decoded.page_id);
+                    let spec_res =
+                        spec_verify_page(asym_id, raw_slot, &torn, decoded.page_id.get());
+                    assert!(code_res.is_err() && spec_res.is_err(), "cut {cut}");
+                }
+            }
+        }
+
+        let (target_page, target_slot, page_type) =
+            (PageId::new(4242), Slot::MAX, PageType::HotRow);
+        for (error, want_state, want_backup_hint) in [
+            (PageError::NeverWritten, SqlState::DATA_CORRUPTED, true),
+            (PageError::ReservedBytes, SqlState::DATA_CORRUPTED, true),
+            (
+                PageError::UnknownFormat {
+                    page_type,
+                    format: 0,
+                },
+                SqlState::DATA_CORRUPTED,
+                true,
+            ),
+            (
+                PageError::UnknownFormat {
+                    page_type,
+                    format: 2,
+                },
+                SqlState::FEATURE_NOT_SUPPORTED,
+                false,
+            ),
+        ] {
+            let pe = PoolError::Page {
+                id: target_page,
+                slot: target_slot,
+                error,
+            };
+            let msg = pe.to_string();
+            assert!(
+                msg.contains("pages/main.db")
+                    && msg.contains("4242")
+                    && msg.contains(&target_slot.to_string())
+            );
+            assert_eq!(pe.sqlstate(), want_state, "{pe}");
+            assert_eq!(pe.hint().unwrap().contains("backup"), want_backup_hint);
+        }
+    }
+
+    /// Format 1 has one page size (P1-A28): a format 1 header naming another
+    /// is damage, however much of the file is read, and the same files with
+    /// format 2 are newer (review 2B, which found the old promise of `0A000`
+    /// for format 1 unkeepable).
+    #[test]
+    fn another_page_size_is_a_new_format() {
+        let build_db = |format: u32, page_size: usize, slots: usize| -> Vec<u8> {
+            let mut db = vec![0u8; page_size * slots];
+            // Slot 0 (`0..page_size`): intact Format 1 header, zeros in `36..page_size`.
+            db[..8].copy_from_slice(b"CLMNPAGE");
+            db[8..12].copy_from_slice(&format.to_le_bytes());
+            #[allow(clippy::cast_possible_truncation)]
+            db[12..16].copy_from_slice(&(page_size as u32).to_le_bytes());
+            db[16..32].copy_from_slice(&CLUSTER);
+            let crc = spec_crc32c(&db[..32]);
+            db[32..36].copy_from_slice(&crc.to_le_bytes());
+            // Slot 1 (`page_size..2*page_size`): non-zero space page (`page.md`, File).
+            if slots >= 2 {
+                db[page_size + 4] = PageType::Space as u8;
+                db[page_size + 6..page_size + 8].copy_from_slice(&1u16.to_le_bytes());
+                db[page_size + 32..page_size + 40].copy_from_slice(&1u64.to_le_bytes());
+                db[page_size + 40..page_size + 48].copy_from_slice(&3u64.to_le_bytes());
+            }
+            // Slot 2 (`2*page_size..3*page_size`): non-zero mapping root.
+            if slots >= 3 {
+                db[2 * page_size + 4] = PageType::Mapping as u8;
+                db[2 * page_size + 6..2 * page_size + 8].copy_from_slice(&1u16.to_le_bytes());
+            }
+            db
+        };
+
+        for (page_size, slots) in [(8_192, 3), (4_096, 3), (32_768, 1)] {
+            for (format, want) in [
+                (1, SqlState::DATA_CORRUPTED),
+                (2, SqlState::FEATURE_NOT_SUPPORTED),
+            ] {
+                let db = build_db(format, page_size, slots);
+                // As `Manifests::open` reads it, and whole.
+                for read in [&db[..db.len().min(PAGE_SIZE)], &db[..]] {
+                    let err = FileHeader::decode(read).unwrap_err();
+                    assert_eq!(err.sqlstate(), want, "{page_size} {format}: {err}");
                 }
             }
         }

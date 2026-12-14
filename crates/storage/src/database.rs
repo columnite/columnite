@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use columnite_base::id::{IndexId, Lsn, PageId, TableId};
 use columnite_btree::node;
 use columnite_btree::tree::{INIT_LOG, init_root};
-use columnite_buffer::access::PageMut;
+use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::{Change, change_len};
-use columnite_buffer::page::Owner;
+use columnite_buffer::page::{Owner, PageType};
 use columnite_buffer::pool::{ALLOCATION_PINS, PoolError};
 use columnite_hot::page as hot;
 use columnite_sys::Env;
@@ -48,12 +48,40 @@ fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     }
 }
 
+/// Checks a page of any type above the pool as it comes into memory, so
+/// that its owner never meets one that is broken (broad review B1).
+///
+/// # Complexity
+/// O(n log n) for n entries or values of the page.
+fn check(page: Page<'_>) -> Option<&'static str> {
+    let kind = page.page_type()?;
+    // The system root is one page (broad review A2).
+    if (kind == PageType::SystemRoot) != (page.page_id() == SYSTEM_ROOT) {
+        return Some("only the system root has its type");
+    }
+    match kind {
+        PageType::BtreeInner | PageType::BtreeLeaf => match node::Node::open(page) {
+            Some(node) => node.problem(),
+            None => Some("not a node of a B+tree"),
+        },
+        PageType::HotRow => match hot::HotPage::open(page) {
+            Some(hot) => hot.problem(),
+            None => Some("not a page of rows"),
+        },
+        PageType::SystemRoot => System::read(page)
+            .is_none()
+            .then_some("the system root is damaged"),
+        // The mapping checks its pages at every use.
+        PageType::Mapping | PageType::Space => None,
+    }
+}
+
 impl<E: Env + Clone + 'static> Database<E> {
     /// Opens a database that [`crate::create::create`] has made, see
     /// [`Store::open`].
     ///
     /// # Arguments
-    /// * `config` - its `apply` is replaced.
+    /// * `config` - its `apply` and `check` are replaced.
     ///
     /// # Errors
     /// [`TableError::Limits`] if the log buffer or the pool is too small;
@@ -64,6 +92,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             return Err(TableError::Limits);
         }
         config.apply = apply;
+        config.check = check;
         let store = Store::open(env, config).await?;
         match Self::prepare(&store).await {
             Ok(()) => Ok(Self {
@@ -112,15 +141,21 @@ impl<E: Env + Clone + 'static> Database<E> {
         &self.store
     }
 
-    /// The tables that there are.
+    /// The tables that there are, when the log of the page that lists them is
+    /// durable: a table that [`Database::create_table`] has not yet returned
+    /// is not listed before it survives a crash.
     ///
     /// # Errors
     /// [`TableError::Store`], [`TableError::Damaged`].
     pub async fn tables(&self) -> Result<Vec<Roots>, TableError> {
         let permit = self.store.pool().permit(1).await?;
         let root = permit.page(SYSTEM_ROOT).await?;
-        let system = root.read(System::read)?;
-        Ok(system.ok_or(TableError::Damaged(SYSTEM_ROOT))?.tables)
+        let (system, lsn) = root.read(|page| (System::read(page), page.page_lsn()))?;
+        drop((root, permit));
+        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let durable = self.store.wal().wait_durable(lsn).await;
+        durable.map_err(PoolError::Log)?;
+        Ok(system.tables)
     }
 
     /// Creates an empty table.
@@ -138,9 +173,9 @@ impl<E: Env + Clone + 'static> Database<E> {
         let trees = 1 + schema.indexes.len();
         let permit = pool.permit(1 + trees + ALLOCATION_PINS).await?;
         let pin = permit.page(SYSTEM_ROOT).await?;
-        let (system, fits) = pin.read(|page| {
+        let (system, fits, seen) = pin.read(|page| {
             let fits = system::has_room(page, trees - 1);
-            (System::read(page), fits)
+            (System::read(page), fits, page.page_lsn())
         })?;
         let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
         let table = TableId::new(system.next_table);
@@ -149,6 +184,11 @@ impl<E: Env + Clone + 'static> Database<E> {
         let owners = std::iter::once(Owner::table(table)).chain(ids.clone().map(Owner::index));
         let owners: Option<Vec<Owner>> = owners.collect();
         let Some(owners) = owners.filter(|_| fits) else {
+            // The tables that fill the page may not be durable yet, if a
+            // caller gave up waiting for its own (broad review A1).
+            drop((pin, permit));
+            let durable = self.store.wal().wait_durable(seen).await;
+            durable.map_err(PoolError::Log)?;
             return Err(TableError::TooManyTables);
         };
         let new = permit.allocate(trees).await?;
@@ -171,10 +211,11 @@ impl<E: Env + Clone + 'static> Database<E> {
         let ((), end) = done?;
         drop((pin, permit));
         let wal = self.store.wal();
-        let opened = Table::new(pool, wal.clone(), &roots, schema);
-        self.tables.borrow_mut().insert(table, opened.clone());
         let durable = wal.wait_durable(end.unwrap_or(Lsn::ZERO)).await;
         durable.map_err(PoolError::Log)?;
+        // Only a table that survives a crash is found by others.
+        let opened = Table::new(pool, wal.clone(), &roots, schema);
+        self.tables.borrow_mut().insert(table, opened.clone());
         Ok(opened)
     }
 

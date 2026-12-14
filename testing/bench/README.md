@@ -43,5 +43,17 @@ Each VM deletes itself and its driver when its round ends, and Google Cloud dele
 12 hours at the latest. Results are kept in a versioned bucket the VMs can add to but not
 change, and the committed copy in `results/` is the record.
 
+## The storage engine alone
+
+`engine/` is `columnite-bench`, which works on a data directory without a server, on Linux: it
+loads rows in key order, verifies them, and measures commits and the memory of an empty
+database (P1-D13).
+
+```sh
+cargo run --release -p columnite-bench -- load <dir> --rows 10000000
+cargo run --release -p columnite-bench -- verify <dir> --rows 10000000
+cargo run --release -p columnitectl -- check <dir>
+```
+
 Micro-benchmarks of individual crates are separate: they live in each crate's `benches/`
 directory and run with `cargo bench`.

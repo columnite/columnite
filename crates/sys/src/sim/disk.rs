@@ -17,7 +17,8 @@
 //!   journal; `sync_dir` commits it and a crash keeps a random prefix, as
 //!   with an ordered metadata journal (ext4, xfs). With
 //!   [`DiskFaults::strict_dir_sync`], `sync_dir(d)` commits only the changes
-//!   to entries of `d`, so a missing per-directory sync is caught.
+//!   to entries of `d`, and a crash keeps each change or not by itself (as
+//!   far as what it depends on is kept), so a missing sync is caught.
 //! * Phase 1 faults (decision P1-D12): a write that completes but never
 //!   becomes durable (lost after `fsync`), a write that lands at another
 //!   sector (misdirected), a bit flipped in durable data at a crash (bit
@@ -33,8 +34,13 @@
 //!   write is an engine bug and panics.
 //!
 //! # Complexity
-//! Reads and writes cost O(sectors touched); `fsync` costs O(dirty sectors);
-//! a crash costs O(dirty sectors + metadata log).
+//! Reads and writes cost O(sectors touched); with a capacity, a write that
+//! grows a file adds O(F log F + H) for F named files and H handles ever
+//! opened. `fsync` costs O(dirty sectors + the file's durable sectors). A
+//! crash costs O(sectors held + metadata log): it rebuilds every file the
+//! disk has seen, also removed ones, whose sectors stay allocated for the
+//! life of the disk. That is bounded by one seed's workload, so the
+//! simulator does not keep counts or free lists for it (review 1B).
 
 #![allow(clippy::unused_async_trait_impl)] // trait methods that complete synchronously
 
@@ -44,7 +50,7 @@ use std::rc::Rc;
 
 use columnite_base::hash::FxHashMap;
 
-use super::runtime::{Core, Sleep, Tag};
+use super::runtime::{Core, Sleep, Tag, Trace};
 use crate::buf::{ALIGN, AlignedBuf};
 use crate::env::{Disk, FileId};
 use crate::error::{Result, SysError};
@@ -86,7 +92,16 @@ pub struct DiskFaults {
     pub dropped_write_ppm: u32,
     /// Probability that a completed write lands at a different, randomly
     /// chosen sector range of the same file instead of the requested one.
+    /// The two ranges may overlap, as with a write that is off by a sector:
+    /// requested sectors inside the other range then hold shifted data.
     pub misdirected_write_ppm: u32,
+    /// Probability that a completed write also lands, as a copy, at a
+    /// randomly chosen sector range inside the file [`Self::stray_into`]:
+    /// the target half of a misdirected write without its lost source.
+    /// Durable when the file written to is synced.
+    pub stray_write_ppm: u32,
+    /// The file that stray copies land in. Empty: none.
+    pub stray_into: &'static str,
     /// Probability, per file and crash, that one bit of one durable sector
     /// flips.
     pub bit_rot_ppm: u32,
@@ -95,10 +110,14 @@ pub struct DiskFaults {
     /// Total bytes the device can hold, summed over file lengths. Growing a
     /// file beyond it fails with [`SysError::NoSpace`].
     pub capacity: Option<u64>,
+    /// The largest length of a file. Growing a file beyond it fails with
+    /// [`SysError::TooLarge`], as `EFBIG` does on Linux.
+    pub max_file_len: Option<u64>,
     /// Probability that an operation takes 100 times the normal latency.
     pub slow_io_ppm: u32,
     /// `sync_dir(d)` commits only metadata changes to entries of `d`
-    /// (rename: of either parent) instead of the whole journal.
+    /// (rename: of either parent) instead of the whole journal, and a crash
+    /// keeps any set of pending changes that is closed under dependencies.
     pub strict_dir_sync: bool,
 }
 
@@ -118,6 +137,8 @@ pub enum FaultKind {
     DroppedWrite,
     /// A write that landed at another sector, or in another file.
     MisdirectedWrite,
+    /// A write that landed where it was meant to, and as a copy elsewhere.
+    StrayWrite,
     /// A bit flipped in durable data at a crash.
     BitRot,
     /// A write, `allocate` or `set_len` refused for lack of space.
@@ -135,7 +156,9 @@ pub struct InjectedFault {
     /// First sector affected.
     pub sector: u64,
     /// Number of sectors affected: those of the write, 1 for bit rot, 0 for
-    /// a full disk.
+    /// a full disk. A write misdirected into a shorter file lands only on
+    /// the sectors that file has, possibly none; this still counts the
+    /// write's.
     pub sectors: u64,
     /// Where a misdirected write landed instead: the first of `sectors`
     /// sectors. `None` for every other fault.
@@ -201,8 +224,9 @@ struct Inode {
     pending: BTreeMap<u64, Vec<Sector>>,
     inflight: Vec<Inflight>,
     /// Sectors of other files that writes of this one landed on since the
-    /// last sync. The device writes them out with this file's `fsync`.
-    strays: Vec<(usize, u64)>,
+    /// last sync, with the version that landed. The device writes them out
+    /// with this file's `fsync`; they stay here until one completes.
+    strays: Vec<(usize, u64, Sector)>,
 }
 
 impl Inode {
@@ -305,13 +329,18 @@ impl State {
         });
     }
 
-    /// Puts the sectors of a write of `ino` into the file `to`.
+    /// Puts the sectors of a write of `ino` into the file `to`, from the
+    /// sector `first` on.
     fn land_elsewhere(&mut self, ino: usize, to: usize, first: u64, data: Vec<Sector>) {
         let end = self.inodes[to].current_len.div_ceil(SECTOR_U64);
         for (s, sec) in (first..end).zip(data) {
             self.inodes[to].current.insert(s, Rc::clone(&sec));
-            self.inodes[to].pending.entry(s).or_default().push(sec);
-            self.inodes[ino].strays.push((to, s));
+            self.inodes[to]
+                .pending
+                .entry(s)
+                .or_default()
+                .push(Rc::clone(&sec));
+            self.inodes[ino].strays.push((to, s, sec));
         }
     }
 
@@ -414,13 +443,23 @@ impl State {
         }
     }
 
-    /// Fails with `NoSpace` if growing `ino` to `new_len` exceeds capacity.
-    fn check_space(&mut self, ino: usize, new_len: u64) -> Result<()> {
+    /// Fails with `NoSpace` if growing `ino` to `new_len` exceeds capacity;
+    /// the refusal is a fault in the trace too.
+    fn check_space(&mut self, trace: &Trace, ino: usize, new_len: u64) -> Result<()> {
+        if self.faults.max_file_len.is_some_and(|max| new_len > max) {
+            return Err(SysError::TooLarge);
+        }
         let Some(cap) = self.faults.capacity else {
             return Ok(());
         };
+        // Overwriting or shrinking takes no space, even on a device that is
+        // over capacity (after the capacity was lowered).
+        if new_len <= self.space_of(ino) {
+            return Ok(());
+        }
         if self.space(Some((ino, new_len))) > cap {
             self.record(FaultKind::DiskFull, ino, new_len / SECTOR_U64, 0, None);
+            trace.record(Tag::Fault, 12, new_len);
             return Err(SysError::NoSpace);
         }
         Ok(())
@@ -442,21 +481,26 @@ impl State {
         live.extend(grown.map(|(ino, _)| ino));
         live.into_iter()
             .map(|i| {
-                let n = &self.inodes[i];
-                let inflight = n
-                    .inflight
-                    .iter()
-                    .filter(|f| f.data.is_some())
-                    .map(|f| f.end * SECTOR_U64)
-                    .max()
-                    .unwrap_or(0);
-                let len = n.current_len.max(inflight);
+                let len = self.space_of(i);
                 match grown {
                     Some((ino, new_len)) if i == ino => len.max(new_len),
                     _ => len,
                 }
             })
-            .sum()
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Bytes that `ino` holds, writes in flight included.
+    fn space_of(&self, ino: usize) -> u64 {
+        let n = &self.inodes[ino];
+        let inflight = n
+            .inflight
+            .iter()
+            .filter(|f| f.data.is_some())
+            .map(|f| f.end * SECTOR_U64)
+            .max()
+            .unwrap_or(0);
+        n.current_len.max(inflight)
     }
 }
 
@@ -768,9 +812,8 @@ impl SimDisk {
             inode.current = inode.durable.clone();
             inode.current_len = len;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let keep = rng.below(st.meta_log.len() as u64 + 1) as usize;
-        for op in &st.meta_log[..keep] {
+        let keep = crash_keeps(&st.meta_log, st.faults.strict_dir_sync, rng);
+        for (op, _) in st.meta_log.iter().zip(&keep).filter(|(_, k)| **k) {
             apply_meta(&mut st.durable_names, op);
         }
         st.meta_retired += st.meta_log.len() as u64;
@@ -781,8 +824,11 @@ impl SimDisk {
         // the name the file has after the restart; only bytes inside the
         // file can rot.
         let (rot_ppm, rot_in) = (st.faults.bit_rot_ppm, st.faults.bit_rot_in);
-        for ino in 0..st.inodes.len() {
-            if !rot_in.is_empty() && !st.path_of(ino).is_some_and(|p| p.starts_with(rot_in)) {
+        // Without rot nothing below draws, so skipping it changes no trace.
+        let rotting = if rot_ppm == 0 { 0 } else { st.inodes.len() };
+        for ino in 0..rotting {
+            // A removed file is gone from the device.
+            if !st.path_of(ino).is_some_and(|p| p.starts_with(rot_in)) {
                 continue;
             }
             let len = st.inodes[ino].durable_len;
@@ -811,7 +857,70 @@ impl SimDisk {
             st.record(FaultKind::BitRot, ino, s, 1, None);
         }
         st.restart();
-        self.core.trace.record(Tag::Crash, st.io_count, keep as u64);
+        let kept = keep.iter().filter(|k| **k).count() as u64;
+        self.core.trace.record(Tag::Crash, st.io_count, kept);
+    }
+
+    /// Draws whether a completed write of `ino` also lands, as a copy, in
+    /// the file [`DiskFaults::stray_into`], and puts it there.
+    fn stray(&self, st: &mut State, ino: usize, first: u64, data: &[Sector]) {
+        let sectors = data.len() as u64;
+        let path = st.faults.stray_into;
+        if sectors == 0 || path.is_empty() || !roll(&self.core.faults, st.faults.stray_write_ppm) {
+            return;
+        }
+        let Some(&Entry::File(to)) = st.names.get(path) else {
+            return;
+        };
+        // Inside the file as it is, never where the write itself went.
+        let span = st.inodes[to].current_len / SECTOR_U64;
+        if span < sectors {
+            return;
+        }
+        let at = self.core.faults.below(span - sectors + 1);
+        if to == ino && at == first {
+            return;
+        }
+        st.record(FaultKind::StrayWrite, ino, first, sectors, Some(at));
+        if let Some(fault) = st.injected.last_mut() {
+            fault.landed_in = Some(path.to_owned());
+        }
+        self.core.trace.record(Tag::Fault, 12, at);
+        if to == ino {
+            let inode = &mut st.inodes[ino];
+            for (s, sec) in (at..).zip(data) {
+                inode.current.insert(s, Rc::clone(sec));
+                inode.pending.entry(s).or_default().push(Rc::clone(sec));
+            }
+        } else {
+            st.land_elsewhere(ino, to, at, data.to_vec());
+        }
+    }
+
+    /// Draws whether a completed write of `ino` lands elsewhere in the file.
+    ///
+    /// # Returns
+    /// The first sector it lands on.
+    fn misdirect_within(&self, st: &mut State, ino: usize, first: u64, sectors: u64) -> u64 {
+        let mut target = first;
+        if sectors > 0 && roll(&self.core.faults, st.faults.misdirected_write_ppm) {
+            // Anywhere inside the file (as it is, or as this write extends
+            // it) other than the intended place.
+            let span = (st.inodes[ino].current_len / SECTOR_U64).max(first + sectors);
+            let other = self.core.faults.below(span - sectors + 1);
+            if other != first {
+                target = other;
+                st.record(
+                    FaultKind::MisdirectedWrite,
+                    ino,
+                    first,
+                    sectors,
+                    Some(target),
+                );
+                self.core.trace.record(Tag::Fault, 9, first);
+            }
+        }
+        target
     }
 
     /// Applies the death of the process to the device (called by the
@@ -861,6 +970,28 @@ impl SimDisk {
             }
         }
         hit
+    }
+
+    /// What reads of `path` return now, from its start to its length.
+    /// `None` if there is no such file. Test helper for checkers that judge
+    /// what is on the disk.
+    ///
+    /// # Complexity
+    /// O(length).
+    pub fn contents(&self, path: &str) -> Option<Vec<u8>> {
+        let Some(Entry::File(ino)) = self.lookup(path) else {
+            return None;
+        };
+        let st = self.st.borrow();
+        let inode = &st.inodes[ino];
+        let len = usize::try_from(inode.current_len).ok()?;
+        let mut out = vec![0; len];
+        for (i, chunk) in out.chunks_mut(SECTOR).enumerate() {
+            if let Some(sector) = inode.current.get(&(i as u64)) {
+                chunk.copy_from_slice(&sector[..chunk.len()]);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -951,10 +1082,28 @@ fn strict_commit_set(log: &[MetaOp], seqs: &[u64], dir: &str, cutoff: u64) -> Ve
             }
         }
     }
-    // Committed: wanted changes whose ancestors' creations and same-path
-    // predecessors are durable already or committed in this pass.
-    let mut commit = vec![false; n];
-    for i in 0..n {
+    committable(log, &want)
+}
+
+/// Which pending name changes a crash keeps. An ordered journal keeps a
+/// prefix; under strict directory syncs each change is kept or not by
+/// itself (D5), as far as what it depends on was kept too.
+fn crash_keeps(log: &[MetaOp], strict: bool, rng: &impl Rng) -> Vec<bool> {
+    if strict {
+        let want: Vec<bool> = log.iter().map(|_| rng.below(2) == 1).collect();
+        committable(log, &want)
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        let n = rng.below(log.len() as u64 + 1) as usize;
+        (0..log.len()).map(|i| i < n).collect()
+    }
+}
+
+/// Of the `wanted` journal entries, those whose ancestors' creations and
+/// same-path predecessors are durable already or committed with them.
+fn committable(log: &[MetaOp], want: &[bool]) -> Vec<bool> {
+    let mut commit = vec![false; log.len()];
+    for i in 0..log.len() {
         commit[i] = want[i]
             && (0..i).all(|k| {
                 commit[k] || !(creates_ancestor(&log[k], &log[i]) || shares_path(&log[k], &log[i]))
@@ -1056,10 +1205,10 @@ impl Disk for SimDisk {
         }
         let first = offset / SECTOR_U64;
         let sectors = self.short(buf.len() as u64 / SECTOR_U64);
-        if let Err(e) = self
-            .st
-            .borrow_mut()
-            .check_space(ino, (first + sectors) * SECTOR_U64)
+        if let Err(e) =
+            self.st
+                .borrow_mut()
+                .check_space(&self.core.trace, ino, (first + sectors) * SECTOR_U64)
         {
             return (Err(e), buf);
         }
@@ -1084,15 +1233,20 @@ impl Disk for SimDisk {
         };
         let mut guard = self.st.borrow_mut();
         let st = &mut *guard;
-        let lost = roll(&self.core.faults, st.faults.lost_write_ppm);
-        if roll(&self.core.faults, st.faults.dropped_write_ppm) {
+        // An armed misdirection counts every completed write; empty ones lose nothing.
+        let misdirect = st.take_misdirect(ino);
+        let lost = sectors > 0 && roll(&self.core.faults, st.faults.lost_write_ppm);
+        if misdirect.is_none()
+            && sectors > 0
+            && roll(&self.core.faults, st.faults.dropped_write_ppm)
+        {
             st.record(FaultKind::DroppedWrite, ino, first, sectors, None);
             self.core.trace.record(Tag::Fault, 10, first);
             let inode = &mut st.inodes[ino];
             inode.current_len = inode.current_len.max((first + sectors) * SECTOR_U64);
             return (Ok(n * SECTOR), buf);
         }
-        if let Some((to, path)) = st.take_misdirect(ino) {
+        if let Some((to, path)) = misdirect {
             st.record(
                 FaultKind::MisdirectedWrite,
                 ino,
@@ -1109,24 +1263,13 @@ impl Disk for SimDisk {
             inode.current_len = inode.current_len.max((first + sectors) * SECTOR_U64);
             return (Ok(n * SECTOR), buf);
         }
-        let mut target = first;
-        if sectors > 0 && roll(&self.core.faults, st.faults.misdirected_write_ppm) {
-            // Anywhere inside the file (as it is, or as this write extends
-            // it) other than the intended place.
-            let span = (st.inodes[ino].current_len / SECTOR_U64).max(first + sectors);
-            let other = self.core.faults.below(span - sectors + 1);
-            if other != first {
-                target = other;
-                st.record(
-                    FaultKind::MisdirectedWrite,
-                    ino,
-                    first,
-                    sectors,
-                    Some(target),
-                );
-                self.core.trace.record(Tag::Fault, 9, first);
-            }
-        }
+        let target = self.misdirect_within(st, ino, first, sectors);
+        let lost = lost && target == first; // one fault per write
+        // Copied only when strays are on: most runs never draw one.
+        let copies = match (&done.data, st.faults.stray_write_ppm) {
+            (Some(data), 1..) => data.clone(),
+            _ => Vec::new(),
+        };
         if lost {
             st.record(FaultKind::LostWrite, ino, first, sectors, None);
             self.core.trace.record(Tag::Fault, 6, first);
@@ -1141,6 +1284,9 @@ impl Disk for SimDisk {
         }
         // The file system records the intended length wherever the data went.
         inode.current_len = inode.current_len.max((first + sectors) * SECTOR_U64);
+        if !lost && target == first {
+            self.stray(st, ino, first, &copies);
+        }
         self.core.trace.record(Tag::DiskDone, op::WRITE, sectors);
         (Ok(n * SECTOR), buf)
     }
@@ -1149,22 +1295,11 @@ impl Disk for SimDisk {
         let ino = self.inode_of(file)?;
         self.begin(op::FSYNC, ino as u64, false)?;
         // Only writes completed before submission are covered.
-        let (cut, len) = {
-            let mut st = self.st.borrow_mut();
-            let mut strays = std::mem::take(&mut st.inodes[ino].strays);
-            strays.sort_unstable();
-            strays.dedup();
+        let (cut, strays, len) = {
+            let st = self.st.borrow();
             let inode = &st.inodes[ino];
-            let mut cut: Vec<(usize, u64, usize)> = inode
-                .pending
-                .iter()
-                .map(|(&s, v)| (ino, s, v.len()))
-                .collect();
-            cut.extend(strays.into_iter().map(|(to, s)| {
-                let versions = st.inodes[to].pending.get(&s);
-                (to, s, versions.map_or(0, Vec::len))
-            }));
-            (cut, inode.current_len)
+            let cut: Vec<(u64, usize)> = inode.pending.iter().map(|(&s, v)| (s, v.len())).collect();
+            (cut, inode.strays.clone(), inode.current_len)
         };
         let guard = MustComplete {
             core: &self.core,
@@ -1176,8 +1311,8 @@ impl Disk for SimDisk {
         self.after_crash_check()?;
         let mut st = self.st.borrow_mut();
         let fail = self.core.faults.chance_ppm(st.faults.fsync_error_ppm);
-        for (at, s, n) in cut {
-            let inode = &mut st.inodes[at];
+        for (s, n) in cut {
+            let inode = &mut st.inodes[ino];
             let Some(versions) = inode.pending.get_mut(&s) else {
                 continue;
             };
@@ -1187,9 +1322,43 @@ impl Disk for SimDisk {
                 inode.pending.remove(&s);
             }
             let Some(last) = synced.last() else { continue };
-            // On failure each sector is independently lost or persisted.
-            if !fail || self.core.faults.below(2) == 1 {
+            // On failure each sector is independently lost, persisted or
+            // torn between its durable content and the new version.
+            let fate = if fail { self.core.faults.below(3) } else { 1 };
+            if fate == 1 {
                 inode.durable.insert(s, Rc::clone(last));
+            } else if fate == 2 {
+                let old = inode.durable.get(&s).map_or([0; SECTOR], |d| **d);
+                let mut mixed = old;
+                for (i, chunk) in mixed.as_chunks_mut::<TEAR>().0.iter_mut().enumerate() {
+                    if self.core.faults.below(2) == 1 {
+                        chunk.copy_from_slice(&last[i * TEAR..(i + 1) * TEAR]);
+                    }
+                }
+                inode.durable.insert(s, Rc::new(mixed));
+            }
+        }
+        // A stray covers only itself: later writes of the other file to the
+        // sector stay pending, and earlier ones are behind it.
+        st.inodes[ino]
+            .strays
+            .retain(|(_, _, sec)| !strays.iter().any(|(_, _, taken)| Rc::ptr_eq(sec, taken)));
+        for (to, s, sec) in strays {
+            let inode = &mut st.inodes[to];
+            let Some(versions) = inode.pending.get_mut(&s) else {
+                continue;
+            };
+            let Some(at) = versions.iter().position(|v| Rc::ptr_eq(v, &sec)) else {
+                continue;
+            };
+            if !fail || self.core.faults.below(2) == 1 {
+                versions.drain(..=at);
+                inode.durable.insert(s, sec);
+            } else {
+                versions.remove(at);
+            }
+            if versions.is_empty() {
+                inode.pending.remove(&s);
             }
         }
         let inode = &mut st.inodes[ino];
@@ -1212,7 +1381,7 @@ impl Disk for SimDisk {
         self.latency().await;
         self.after_crash_check()?;
         let mut st = self.st.borrow_mut();
-        st.check_space(ino, len)?;
+        st.check_space(&self.core.trace, ino, len)?;
         let inode = &mut st.inodes[ino];
         inode.current_len = len;
         truncate_map(&mut inode.current, len);
@@ -1226,7 +1395,7 @@ impl Disk for SimDisk {
         self.latency().await;
         self.after_crash_check()?;
         let mut st = self.st.borrow_mut();
-        st.check_space(ino, end)?;
+        st.check_space(&self.core.trace, ino, end)?;
         let inode = &mut st.inodes[ino];
         inode.current_len = inode.current_len.max(end);
         Ok(())

@@ -1,6 +1,10 @@
 # Failing simulation seeds (rule T2). One per line:
-#   <scenario> seed=<u64> ops=<n> rng=<RNG_VERSION>
+#   <scenario> seed=<u64> rounds=<n> rng=<RNG_VERSION> commit=<hash>
+# rounds=0 replays all rounds; lines with ops= predate P1-A27 and do too.
 # Every entry is replayed by `cargo test -p columnite-sim`; entries are never
 # removed, only fixed.
 wal seed=5070644 ops=12 rng=1
 wal seed=5537396 ops=12 rng=1
+storage seed=336969 rounds=3 rng=1
+storage seed=561628 rounds=2 rng=1
+storage seed=659261 rounds=1 rng=1

@@ -366,6 +366,11 @@ struct World {
     gave_up: Cell<bool>,
     /// The database is lost to the exception that is out of scope.
     excused: Cell<bool>,
+    /// An opening found a torn copy after the lost write; an opening that
+    /// failed may have repaired it since. Cleared by an opening.
+    torn: Cell<bool>,
+    /// The end of each acknowledged anchor, with the faults injected by then.
+    acks: RefCell<Vec<(Lsn, usize)>>,
     coverage: Cell<Coverage>,
 }
 
@@ -449,6 +454,13 @@ impl World {
     /// `None` if it did not open, for a reason that is allowed.
     async fn open(&self, faults: DiskFaults) -> Result<Option<Manifests<TestEnv>>, String> {
         let truth = self.truth().await.map_err(|e| e.to_string())?;
+        let torn = self.lost_then_torn(&truth);
+        self.torn.set(torn);
+        let may_fail = faults.crash_after_io.is_some()
+            || faults.io_error_ppm > 0
+            || faults.fsync_error_ppm > 0;
+        // Only failing reads make a file unreadable (review 4B).
+        let reads_fail = faults.io_error_ppm > 0;
         self.env.sim_disk().set_faults(faults);
         let silent = self.env.sim_disk().injected().len();
         let opened = Manifests::open(self.env.clone(), self.geometry).await;
@@ -457,12 +469,16 @@ impl World {
             Ok(m) => m,
             Err(e) => {
                 self.count(|c| c.not_opened += 1);
-                self.gave_up.set(self.trouble == Trouble::Io);
-                return self.explain(&e, &truth, silent).map(|()| None);
+                self.gave_up.set(reads_fail);
+                let explained = self.explain(&e, &truth, silent, may_fail, reads_fail);
+                return explained.map(|()| None);
             }
         };
         let problem = m.repaired().map(|(_, p)| p.clone());
         let unreadable = problem == Some(Problem::Unreadable);
+        if unreadable && !reads_fail {
+            return Err("a copy was unreadable without failing reads".into());
+        }
         let newest = truth.copies.iter().flatten().max_by_key(|c| c.sequence);
         let newest = newest.ok_or("opened without a valid copy")?;
         let used = m.anchor();
@@ -480,23 +496,71 @@ impl World {
         }
         let acked = self.acked.get();
         let gave_up = self.gave_up.replace(false);
-        if used.end < acked.end && !unreadable && !gave_up && !self.was_hit() {
+        let excused = unreadable || gave_up || self.hit_since(used);
+        // An unreadable file, a repair that gave the newer copy up, or a
+        // single fault falls back to the other copy, which is at most one
+        // update older than the last acknowledged one (review 4B); only the
+        // exception that is out of scope goes further.
+        let floor = self.previous_ack(acked);
+        let one_back = floor.is_none_or(|f| used.end >= f) || torn;
+        if used.end < acked.end && !(excused && one_back) {
             return Err(format!("{acked:?} was acknowledged, {used:?} is found"));
         }
-        self.acked.set(used);
+        self.check_kept(&m).await?;
+        self.torn.set(false);
+        self.ack(used);
         Ok(Some(m))
     }
 
+    /// After an opening, both files hold valid copies whose log is there and
+    /// kept (review 4B): either may be needed after the next fault.
+    async fn check_kept(&self, m: &Manifests<TestEnv>) -> Result<(), String> {
+        let disk = self.env.sim_disk();
+        let faults = disk.faults();
+        disk.set_faults(DiskFaults::default());
+        let after = self.truth().await;
+        disk.set_faults(faults);
+        let after = after.map_err(|e| e.to_string())?;
+        for (copy, name) in after.copies.iter().zip(FILES) {
+            match copy {
+                Some(c) if self.has_log(&after, c) && m.keep() <= c.anchor.redo => {}
+                _ => {
+                    let keep = m.keep();
+                    return Err(format!("after opening, {name} is {copy:?}; keep {keep:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checks that an opening was allowed to fail.
-    fn explain(&self, e: &ManifestError, truth: &Truth, silent: bool) -> Result<(), String> {
-        if self.out_of_scope(truth) {
+    ///
+    /// # Arguments
+    /// * `may_fail` - the faults of the opening could make an I/O fail.
+    /// * `reads_fail` - they could make a read fail.
+    fn explain(
+        &self,
+        e: &ManifestError,
+        truth: &Truth,
+        silent: bool,
+        may_fail: bool,
+        reads_fail: bool,
+    ) -> Result<(), String> {
+        let lost = matches!(
+            e,
+            ManifestError::NoCopy(_) | ManifestError::SegmentMissing { .. }
+        );
+        if lost && self.out_of_scope(truth) {
             self.excused.set(true);
             return Ok(());
         }
         let allowed = match e {
-            ManifestError::Io { .. } => true,
-            ManifestError::NoCopy(problems) => problems.contains(&Problem::Unreadable),
-            ManifestError::SegmentMissing { other, .. } => other == &Some(Problem::Unreadable),
+            ManifestError::Io { .. } => may_fail,
+            ManifestError::NoCopy(problems) => {
+                reads_fail && problems.contains(&Problem::Unreadable)
+            }
+            // Every copy keeps its log (`keep`), also while the other one
+            // cannot be read: a missing segment is a bug.
             ManifestError::NotWritten(_) => silent,
             _ => false,
         };
@@ -510,13 +574,52 @@ impl World {
     /// A lost write that reads hid, followed by a torn one, left no copy that
     /// can be used.
     fn out_of_scope(&self, truth: &Truth) -> bool {
-        self.trouble == Trouble::Lost
-            && self.was_hit()
+        self.lost_then_torn(truth)
             && !truth
                 .copies
                 .iter()
                 .flatten()
                 .any(|m| self.has_log(truth, m))
+    }
+
+    /// The write was lost and a copy is torn, now or when an opening that
+    /// failed since the last good one began: the exception that is out of
+    /// scope may have happened (P1-D12). Two good copies all along rule it
+    /// out.
+    fn lost_then_torn(&self, truth: &Truth) -> bool {
+        let torn = truth.copies.iter().any(Option::is_none) || self.torn.get();
+        self.trouble == Trouble::Lost && self.was_hit() && torn
+    }
+
+    /// The end of the last anchor acknowledged before `acked`: the copy that
+    /// the other file holds at worst.
+    fn previous_ack(&self, acked: Anchor) -> Option<Lsn> {
+        let acks = self.acks.borrow();
+        acks.iter()
+            .map(|&(end, _)| end)
+            .filter(|&end| end < acked.end)
+            .max()
+    }
+
+    /// Notes an acknowledged anchor.
+    fn ack(&self, anchor: Anchor) {
+        self.acked.set(anchor);
+        self.acks
+            .borrow_mut()
+            .push((anchor.end, self.faults_so_far()));
+    }
+
+    /// Faults so far, a damaged copy included.
+    fn faults_so_far(&self) -> usize {
+        self.env.sim_disk().injected().len() + usize::from(self.damaged.get())
+    }
+
+    /// A fault came after `used` was acknowledged: only such a fault can
+    /// lose what was acknowledged after it (P1-D12).
+    fn hit_since(&self, used: Anchor) -> bool {
+        let acks = self.acks.borrow();
+        let then = acks.iter().rev().find(|(end, _)| *end <= used.end);
+        self.faults_so_far() > then.map_or(0, |&(_, faults)| faults)
     }
 
     /// The silent fault has happened.
@@ -572,7 +675,7 @@ impl World {
         let updated = m.update(next).await;
         env.start(Phase::Other);
         updated.ok()?;
-        self.acked.set(next);
+        self.ack(next);
         self.count(|c| c.updated += 1);
         let keep = if env.0.bug == Bug::KeepTooLittle {
             next.redo
@@ -648,6 +751,7 @@ impl World {
             torn_ppm: 700_000,
             fsync_error_ppm: ppm(Trouble::Fsync, 80_000),
             io_error_ppm: ppm(Trouble::Io, 150_000),
+            strict_dir_sync: true,
             ..DiskFaults::default()
         }
     }
@@ -725,7 +829,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     let fail = |message: String| Failure {
         scenario: SCENARIO,
         seed: p.seed,
-        ops: p.ops,
+        rounds: 0,
         message,
     };
     let geometry = Geometry::new(SEGMENT).ok_or_else(|| fail("bad segment size".into()))?;
@@ -761,6 +865,8 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         damaged: Cell::new(false),
         gave_up: Cell::new(false),
         excused: Cell::new(false),
+        torn: Cell::new(false),
+        acks: RefCell::default(),
         coverage: Cell::default(),
     });
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
@@ -853,5 +959,365 @@ mod tests {
                 .count();
             assert!(noticed >= least, "{bug:?} was noticed {noticed} times");
         }
+    }
+
+    #[test]
+    fn a_later_rollback_is_not_excused_by_an_earlier_fault() {
+        let sim = SimEnv::new(11, SimConfig::default());
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let env = TestEnv(Rc::new(Shared {
+            sim: sim.clone(),
+            bug: Bug::None,
+            phase: Cell::new(Phase::Other),
+            open: RefCell::default(),
+            written: RefCell::default(),
+            fault_in: Cell::new(None),
+            in_updates: Cell::new(false),
+        }));
+        let world = Rc::new(World {
+            env,
+            geometry,
+            acked: Cell::new(Anchor::new_log(start)),
+            segments: Cell::new(1),
+            trouble: Trouble::Rot,
+            crashes: Cell::new(false),
+            armed: Cell::new(true),
+            damaged: Cell::new(false),
+            gave_up: Cell::new(false),
+            excused: Cell::new(false),
+            torn: Cell::new(false),
+            acks: RefCell::default(),
+            coverage: Cell::default(),
+        });
+        let w = Rc::clone(&world);
+        let res = sim
+            .block_on(async move {
+                assert!(w.create(DiskFaults::default()).await.unwrap());
+                // Survive one single bit-rot fault in round 1.
+                assert!(w.env.sim_disk().corrupt(FILES[0], 0, 0));
+                w.damaged.set(true);
+                let mut m = w.open(DiskFaults::default()).await.unwrap().unwrap();
+                assert!(w.checkpoint(&mut m).await);
+                let older_bytes = {
+                    let f = w.env.sim_disk().open(FILES[0]).await.unwrap();
+                    let (_, b) = w
+                        .env
+                        .sim_disk()
+                        .read_at(f, 0, AlignedBuf::zeroed(4096))
+                        .await;
+                    w.env.sim_disk().close(f).await.unwrap();
+                    b
+                };
+                // Acknowledge a new checkpoint in a fault-free round.
+                assert!(w.checkpoint(&mut m).await);
+                let acked_after_fault = w.acked.get();
+                assert!(acked_after_fault.end > start);
+                // Simulate an engine bug that rolls both files back to the older copy
+                // with zero new faults.
+                for name in FILES {
+                    let f = w.env.sim_disk().open(name).await.unwrap();
+                    let buf = AlignedBuf::from_slice(&older_bytes);
+                    w.env.sim_disk().write_at(f, 0, buf).await.0.unwrap();
+                    w.env.sim_disk().fsync(f).await.unwrap();
+                    w.env.sim_disk().close(f).await.unwrap();
+                }
+                w.open(DiskFaults::default()).await
+            })
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "World::open accepted a lost acknowledged checkpoint after an earlier fault"
+        );
+    }
+
+    #[test]
+    fn a_missing_segment_is_never_excused() {
+        let sim = SimEnv::new(12, SimConfig::default());
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let env = TestEnv(Rc::new(Shared {
+            sim: sim.clone(),
+            bug: Bug::KeepTooLittle,
+            phase: Cell::new(Phase::Other),
+            open: RefCell::default(),
+            written: RefCell::default(),
+            fault_in: Cell::new(None),
+            in_updates: Cell::new(false),
+        }));
+        let world = Rc::new(World {
+            env,
+            geometry,
+            acked: Cell::new(Anchor::new_log(start)),
+            segments: Cell::new(1),
+            trouble: Trouble::Io,
+            crashes: Cell::new(false),
+            armed: Cell::new(false),
+            damaged: Cell::new(false),
+            gave_up: Cell::new(false),
+            excused: Cell::new(false),
+            torn: Cell::new(false),
+            acks: RefCell::default(),
+            coverage: Cell::default(),
+        });
+        let w = Rc::clone(&world);
+        let truth = sim
+            .block_on(async move {
+                assert!(w.create(DiskFaults::default()).await.unwrap());
+                let mut m = w.open(DiskFaults::default()).await.unwrap().unwrap();
+                let next_seg = geometry.segment_start(2).unwrap();
+                let f = w.env.create("wal/0000000000000002.wal").await.unwrap();
+                w.env.close(f).await.unwrap();
+                m.update(Anchor {
+                    redo: next_seg,
+                    end: Lsn::new(next_seg.get() + 64),
+                    crc: 9,
+                })
+                .await
+                .unwrap();
+                // Bug::KeepTooLittle deletes segment 1 while fallback copy 1 still needs it.
+                w.remove_log(next_seg).await.unwrap();
+                w.truth().await.unwrap()
+            })
+            .unwrap();
+        // Now the newer copy hits transient read errors (`Unreadable`), so
+        // `Manifests::open` returns `SegmentMissing` on copy 1 with `other: Some(Unreadable)`.
+        let err = ManifestError::SegmentMissing {
+            file: FILES[0],
+            sequence: 1,
+            segment: 1,
+            other: Some(Problem::Unreadable),
+        };
+        assert!(
+            world.explain(&err, &truth, false, true, true).is_err(),
+            "World::explain excused a keep() violation (SegmentMissing) under Trouble::Io"
+        );
+    }
+
+    fn test_world(
+        seed: u64,
+        trouble: Trouble,
+        bug: Bug,
+        fault_in: Option<(u32, Trouble)>,
+    ) -> (SimEnv, Geometry, Rc<World>) {
+        let sim = SimEnv::new(seed, SimConfig::default());
+        let geometry = Geometry::new(SEGMENT).unwrap();
+        let start = geometry.segment_start(1).unwrap();
+        let env = TestEnv(Rc::new(Shared {
+            sim: sim.clone(),
+            bug,
+            phase: Cell::new(Phase::Other),
+            open: RefCell::default(),
+            written: RefCell::default(),
+            fault_in: Cell::new(fault_in),
+            in_updates: Cell::new(fault_in.is_some()),
+        }));
+        let world = Rc::new(World {
+            env,
+            geometry,
+            acked: Cell::new(Anchor::new_log(start)),
+            segments: Cell::new(1),
+            trouble,
+            crashes: Cell::new(false),
+            armed: Cell::new(true),
+            damaged: Cell::new(false),
+            gave_up: Cell::new(false),
+            excused: Cell::new(false),
+            torn: Cell::new(false),
+            acks: RefCell::default(),
+            coverage: Cell::default(),
+        });
+        (sim, geometry, world)
+    }
+
+    #[test]
+    fn unreadable_copies_need_failing_reads_and_two_good_copies_no_excuse() {
+        let mut bugs = Vec::new();
+
+        // 1. In a round with zero faults (`Trouble::None`, `may_fail == false`),
+        // `ManifestError::NoCopy([Problem::Unreadable, Problem::Missing])` cannot
+        // happen honestly and must be rejected by `World::explain`.
+        let (sim, _, calm_world) = test_world(21, Trouble::None, Bug::None, None);
+        let w1 = Rc::clone(&calm_world);
+        let calm_truth = sim
+            .block_on(async move {
+                assert!(w1.create(DiskFaults::default()).await.unwrap());
+                w1.truth().await.unwrap()
+            })
+            .unwrap();
+        let fake_unreadable = ManifestError::NoCopy([Problem::Unreadable, Problem::Missing]);
+        if calm_world
+            .explain(&fake_unreadable, &calm_truth, false, false, false)
+            .is_ok()
+        {
+            bugs.push("explain accepted Problem::Unreadable with may_fail == false");
+        }
+
+        // 2. Under `Trouble::Lost`, after one earlier `LostWrite` that was already
+        // survived, `Bug::KeepTooLittle` deletes the segments of two intact,
+        // untorn copies on disk (`[Some(c2), Some(c3)]`, zero torn writes).
+        // `World::explain` must not excuse `SegmentMissing` as out of scope.
+        let (sim2, geometry, lost_world) = test_world(
+            22,
+            Trouble::Lost,
+            Bug::KeepTooLittle,
+            Some((0, Trouble::Lost)),
+        );
+        let w2 = Rc::clone(&lost_world);
+        let (untorn_truth, seg_err) = sim2
+            .block_on(async move {
+                assert!(w2.create(DiskFaults::default()).await.unwrap());
+                let mut m = w2.open(DiskFaults::default()).await.unwrap().unwrap();
+                assert!(w2.checkpoint(&mut m).await);
+                for seg in [6u64, 7] {
+                    let path = segment_path(seg);
+                    if let Ok(f) = w2.env.create(&path).await {
+                        w2.env.close(f).await.unwrap();
+                    }
+                    let redo = geometry.segment_start(seg).unwrap();
+                    m.update(Anchor {
+                        redo,
+                        end: Lsn::new(redo.get() + 64),
+                        crc: u32::try_from(seg).unwrap(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                w2.remove_log(geometry.segment_start(8).unwrap())
+                    .await
+                    .unwrap();
+                let truth = w2.truth().await.unwrap();
+                assert!(truth.copies.iter().all(Option::is_some));
+                let err = Manifests::open(w2.env.clone(), geometry)
+                    .await
+                    .err()
+                    .unwrap();
+                (truth, err)
+            })
+            .unwrap();
+        assert!(matches!(seg_err, ManifestError::SegmentMissing { .. }));
+        if lost_world
+            .explain(&seg_err, &untorn_truth, false, false, false)
+            .is_ok()
+        {
+            bugs.push("explain excused SegmentMissing with two untorn copies under Trouble::Lost");
+        }
+
+        assert!(
+            bugs.is_empty(),
+            "World::explain accepted violations: {bugs:#?}"
+        );
+    }
+
+    #[test]
+    fn a_fault_loses_at_most_one_update() {
+        let mut bugs = Vec::new();
+
+        // 1. Under `Trouble::Io`, an opening cut off at I/O #1 by `crash_after_io`
+        // (with `io_error_ppm == 0`, so zero read errors occurred and no repair ran)
+        // must not arm `gave_up` to excuse rolling back across 3 durable checkpoints.
+        {
+            let (sim, _, world) = test_world(31, Trouble::Io, Bug::None, None);
+            let w = Rc::clone(&world);
+            let initial_copy = sim
+                .block_on(async move {
+                    assert!(w.create(DiskFaults::default()).await.unwrap());
+                    let f = w.env.sim_disk().open(FILES[0]).await.unwrap();
+                    let (_, initial_copy) = w
+                        .env
+                        .sim_disk()
+                        .read_at(f, 0, AlignedBuf::zeroed(4096))
+                        .await;
+                    w.env.sim_disk().close(f).await.unwrap();
+                    let mut m = w.open(DiskFaults::default()).await.unwrap().unwrap();
+                    for i in 1..=3u32 {
+                        let prev = m.anchor();
+                        let next = Anchor {
+                            redo: prev.end,
+                            end: Lsn::new(prev.end.get() + 64),
+                            crc: i,
+                        };
+                        m.update(next).await.unwrap();
+                        w.ack(next);
+                    }
+                    let cut = DiskFaults {
+                        crash_after_io: Some(w.env.sim_disk().io_count() + 3),
+                        ..DiskFaults::default()
+                    };
+                    assert!(w.open(cut).await.unwrap().is_none());
+                    initial_copy
+                })
+                .unwrap();
+            world.end_round(true);
+            let w = Rc::clone(&world);
+            let res = sim
+                .block_on(async move {
+                    for name in FILES {
+                        let f = w.env.sim_disk().open(name).await.unwrap();
+                        let buf = AlignedBuf::from_slice(&initial_copy);
+                        w.env.sim_disk().write_at(f, 0, buf).await.0.unwrap();
+                        w.env.sim_disk().fsync(f).await.unwrap();
+                        w.env.sim_disk().close(f).await.unwrap();
+                    }
+                    w.open(DiskFaults::default()).await
+                })
+                .unwrap();
+            if res.is_ok() {
+                bugs.push(
+                    "World::open excused losing 3 durable checkpoints after a crash-cut opening with 0 read errors",
+                );
+            }
+        }
+
+        // 2. After 3 fault-free acknowledged checkpoints (so sequence 1 is gone from
+        // both files on disk), 1 single bit-rot fault on one copy can at most lose
+        // the newest checkpoint (falling back to checkpoint 2), never all 3 back to sequence 1.
+        {
+            let (sim, _, world) = test_world(32, Trouble::Rot, Bug::None, None);
+            let w = Rc::clone(&world);
+            let res = sim
+                .block_on(async move {
+                    assert!(w.create(DiskFaults::default()).await.unwrap());
+                    let f = w.env.sim_disk().open(FILES[0]).await.unwrap();
+                    let (_, initial_copy) = w
+                        .env
+                        .sim_disk()
+                        .read_at(f, 0, AlignedBuf::zeroed(4096))
+                        .await;
+                    w.env.sim_disk().close(f).await.unwrap();
+                    let mut m = w.open(DiskFaults::default()).await.unwrap().unwrap();
+                    for i in 1..=3u32 {
+                        let prev = m.anchor();
+                        let next = Anchor {
+                            redo: prev.end,
+                            end: Lsn::new(prev.end.get() + 64),
+                            crc: i,
+                        };
+                        m.update(next).await.unwrap();
+                        w.ack(next);
+                    }
+                    assert!(w.env.sim_disk().corrupt(FILES[0], 0, 0));
+                    w.damaged.set(true);
+                    for name in FILES {
+                        let f = w.env.sim_disk().open(name).await.unwrap();
+                        let buf = AlignedBuf::from_slice(&initial_copy);
+                        w.env.sim_disk().write_at(f, 0, buf).await.0.unwrap();
+                        w.env.sim_disk().fsync(f).await.unwrap();
+                        w.env.sim_disk().close(f).await.unwrap();
+                    }
+                    w.open(DiskFaults::default()).await
+                })
+                .unwrap();
+            if res.is_ok() {
+                bugs.push(
+                    "World::open excused losing 3 previously durable checkpoints from a single later fault",
+                );
+            }
+        }
+
+        assert!(
+            bugs.is_empty(),
+            "World::open accepted violations: {bugs:#?}"
+        );
     }
 }

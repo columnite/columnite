@@ -19,6 +19,11 @@ use crate::page::{BODY, HEADER_SIZE, Owner, PAGE_FORMAT, PAGE_SIZE, PageType};
 pub struct Page<'a>(&'a [u8]);
 
 impl<'a> Page<'a> {
+    /// All bytes of the page.
+    pub(crate) const fn bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
     pub(crate) fn new(bytes: &'a [u8]) -> Self {
         debug_assert_eq!(bytes.len(), PAGE_SIZE);
         Self(bytes)
@@ -139,6 +144,18 @@ impl<'a> PageMut<'a> {
         })
     }
 
+    /// A copy of a page outside of the pool, to try records on.
+    ///
+    /// # Returns
+    /// `None` if `bytes` has not the size of a page.
+    #[must_use]
+    pub fn copy(page: Page<'_>, bytes: &'a mut [u8]) -> Option<Self> {
+        (bytes.len() == PAGE_SIZE).then(|| {
+            bytes.copy_from_slice(page.0);
+            Self::new(bytes)
+        })
+    }
+
     /// Makes it an empty page with this ID.
     pub(crate) fn clear(&mut self, id: PageId) {
         self.0.fill(0);
@@ -148,6 +165,11 @@ impl<'a> PageMut<'a> {
 
     /// Puts a full page image back.
     pub(crate) fn restore(&mut self, image: &[u8]) {
+        assert_eq!(
+            image.len(),
+            crate::change::IMAGE,
+            "an image is the header and body"
+        );
         self.0[..image.len()].copy_from_slice(image);
         self.0[image.len()..].fill(0);
     }

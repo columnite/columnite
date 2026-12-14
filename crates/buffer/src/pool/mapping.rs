@@ -3,13 +3,14 @@
 //! Finding and allocating pages through the mapping (P1-A20).
 
 use std::future::poll_fn;
+use std::rc::Rc;
 use std::task::Poll;
 
 use columnite_base::id::{PageId, Slot};
 use columnite_sys::Env;
 use columnite_wal::writer::WalCredit;
 
-use super::{Permit, Pin, Pool, PoolError, Waiter};
+use super::{Permit, Permitted, Pin, Pool, PoolError, Waiter};
 use crate::change::change_len;
 use crate::mapping::{
     self, END, END_SLOT, FANOUT, ROOT_LEVEL, SPACE, counters, counters_body, entry, node,
@@ -24,10 +25,11 @@ pub const MAX_NEW: usize = 64;
 pub const ALLOCATION_PINS: usize = 6;
 
 /// The right to allocate, for one at a time.
-struct Turn<E: Env>(Pool<E>);
+struct Turn<E: Env>(Pool<E>, Rc<Permitted<E>>);
 
 impl<E: Env> Drop for Turn<E> {
     fn drop(&mut self) {
+        self.1.allocating.set(false);
         self.0.with(|state| {
             state.allocating = false;
             state.wake.extend(state.turns.first());
@@ -100,7 +102,8 @@ impl<E: Env> Pool<E> {
     /// Makes sure that the file has durable space for this many bytes. Only
     /// the one whose turn it is may call it.
     async fn reserve(&self, bytes: u64) -> Result<(), PoolError> {
-        self.with(|state| state.growth.failed = false);
+        let target = bytes.next_multiple_of(self.0.config.grow_by);
+        self.with(|state| state.growth.failed = None);
         poll_fn(|cx| {
             self.with(|state| {
                 if let Err(e) = state.check() {
@@ -109,11 +112,19 @@ impl<E: Env> Pool<E> {
                 if state.growth.durable >= bytes {
                     return Poll::Ready(Ok(()));
                 }
-                if std::mem::take(&mut state.growth.failed) {
+                // A growth that a dropped call asked for, and that was larger,
+                // does not answer this one.
+                if state.growth.failed.take().is_some_and(|to| to <= target) {
                     state.growth.wanted = None;
-                    return Poll::Ready(Err(PoolError::Full));
+                    // A file that is too large is a limit, like the format's
+                    // (review 7B).
+                    return Poll::Ready(Err(if state.growth.too_large {
+                        PoolError::NoMorePages
+                    } else {
+                        PoolError::Full
+                    }));
                 }
-                state.growth.wanted = Some(bytes.next_multiple_of(self.0.config.grow_by));
+                state.growth.wanted = Some(target);
                 state.growth.waiting = Some(cx.waker().clone());
                 state.wake.append(&mut state.writers);
                 Poll::Pending
@@ -155,7 +166,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         // The lowest one on the path that is in memory.
         let mut at = level;
         let mut pin = loop {
-            if let Some(pin) = self.try_pin(id(at)) {
+            if let Some(pin) = self.pin_cached(id(at)) {
                 break pin;
             }
             if at == ROOT_LEVEL {
@@ -177,6 +188,50 @@ impl<E: Env + Clone + 'static> Permit<E> {
         Ok(Some(pin))
     }
 
+    /// The slot that the mapping gives a page, also one of the mapping.
+    /// Holds one pin at a time.
+    ///
+    /// # Returns
+    /// `None` if it is not mapped.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if a page of the mapping is not intact; those
+    /// of reading.
+    pub(crate) async fn mapped(&self, id: PageId) -> Result<Option<Slot>, PoolError> {
+        if id == SPACE {
+            return Ok(Some(space_slot()));
+        }
+        let (level, number) = match mapping::parse_node(id) {
+            Some((ROOT_LEVEL, 0)) => return Ok(Some(root_slot())),
+            Some((level, number)) if level < ROOT_LEVEL => (level, number),
+            None if (1..END).contains(&id.get()) => (0, id.get()),
+            Some(_) | None => return Ok(None),
+        };
+        let Some(parent) = self.find(level + 1, number / FANOUT).await? else {
+            return Ok(None);
+        };
+        let parent_id = node(level + 1, number / FANOUT);
+        let found = parent.read(|page| entry(page, number % FANOUT))?;
+        found.map_err(|()| PoolError::Mapping(parent_id))
+    }
+
+    /// The first page ID and the first slot that are not given out yet, from
+    /// the space page. Takes one pin while it reads.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if the space page is not intact; those of
+    /// reading it.
+    ///
+    /// # Panics
+    /// If the permit has no pin left.
+    pub async fn counters(&self) -> Result<(u64, u64), PoolError> {
+        let space = match self.pin_cached(SPACE) {
+            Some(pin) => pin,
+            None => self.load(SPACE, space_slot()).await?,
+        };
+        space.read(counters)?.ok_or(PoolError::Mapping(SPACE))
+    }
+
     /// Creates pages with consecutive IDs, for [`Pool::with_new`].
     ///
     /// Waits until nobody else allocates. So an operation allocates once, for
@@ -188,13 +243,19 @@ impl<E: Env + Clone + 'static> Permit<E> {
     ///   [`ALLOCATION_PINS`] more.
     ///
     /// # Errors
-    /// [`PoolError::Full`] if the disk or the space is full; otherwise those
+    /// [`PoolError::Full`] if the disk is full, [`PoolError::NoMorePages`] if
+    /// the IDs or slots are used up; otherwise those
     /// of [`Permit::page`].
     ///
     /// # Panics
     /// If `count` is out of range or the permit has too few pins left.
     pub async fn allocate(&self, count: usize) -> Result<Allocation<E>, PoolError> {
         assert!((1..=MAX_NEW).contains(&count), "{count} new pages");
+        // It would wait for itself for ever (review 7B).
+        assert!(
+            !self.0.allocating.get(),
+            "a second allocation while the permit's first one lives"
+        );
         let pool = &self.0.pool;
         let mut waiter = Waiter::new(pool, |state| &mut state.turns);
         poll_fn(|cx| {
@@ -203,17 +264,23 @@ impl<E: Env + Clone + 'static> Permit<E> {
             })
         })
         .await?;
-        let turn = Turn(pool.clone());
+        let turn = Turn(pool.clone(), Rc::clone(&self.0));
+        self.0.allocating.set(true);
 
-        let space = match self.try_pin(SPACE) {
+        let space = match self.pin_cached(SPACE) {
             Some(pin) => pin,
             None => self.load(SPACE, space_slot()).await?,
         };
         let found = space.read(counters)?;
         let (first, first_slot) = found.ok_or(PoolError::Mapping(SPACE))?;
+        // A space page that passes its checksum may still give out a slot in
+        // use, which a new page would overwrite (broad review B1).
+        if first > 1 && self.highest(first - 1).await? >= first_slot {
+            return Err(PoolError::Mapping(SPACE));
+        }
         let end = first + count as u64;
-        if end > END {
-            return Err(PoolError::Full);
+        if end > END || first_slot + count as u64 > END_SLOT {
+            return Err(PoolError::NoMorePages);
         }
         // The new pages get the first slots, and new mapping pages the next.
         let mut slot = first_slot + count as u64;
@@ -227,7 +294,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
             id += run;
         }
         if slot > END_SLOT {
-            return Err(PoolError::Full);
+            return Err(PoolError::NoMorePages);
         }
         pool.reserve(slot * PAGE_SIZE as u64).await?;
         let mut pages = Vec::with_capacity(count);
@@ -244,8 +311,50 @@ impl<E: Env + Clone + 'static> Permit<E> {
         })
     }
 
+    /// The highest slot in use, given the last page that was allocated.
+    ///
+    /// Slots are given out in order, and the new pages of the mapping get
+    /// the slots after the new pages; so it is the slot of that page, of its
+    /// leaf or of the page above that. A part of the path that is not mapped
+    /// counts nothing: a database made for tests may begin at a high ID.
+    /// Holds one pin at a time.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if a page of the mapping is not intact; those
+    /// of reading.
+    ///
+    /// # Complexity
+    /// Three entries, on pages that the allocation reads anyway.
+    async fn highest(&self, last: u64) -> Result<u64, PoolError> {
+        let root = node(ROOT_LEVEL, 0);
+        let mut pin = match self.pin_cached(root) {
+            Some(pin) => pin,
+            None => self.load(root, root_slot()).await?,
+        };
+        let mut high = 0;
+        for level in (0..ROOT_LEVEL).rev() {
+            let below = FANOUT.pow(u32::from(level));
+            let parent = node(level + 1, last / (below * FANOUT));
+            let found = pin.read(|page| entry(page, last / below % FANOUT))?;
+            let Some(slot) = found.map_err(|()| PoolError::Mapping(parent))? else {
+                break;
+            };
+            high = high.max(slot.get());
+            if level == 0 {
+                break;
+            }
+            drop(pin);
+            let child = node(level, last / below);
+            pin = match self.pin_cached(child) {
+                Some(pin) => pin,
+                None => self.load(child, slot).await?,
+            };
+        }
+        Ok(high)
+    }
+
     async fn fresh(&self, id: PageId, slot: u64) -> Result<Pin<E>, PoolError> {
-        let slot = Slot::new(slot).ok_or(PoolError::Full)?;
+        let slot = Slot::new(slot).ok_or(PoolError::NoMorePages)?;
         match self.create(id, slot).await {
             // An unused ID is in use.
             Err(PoolError::InUse(id)) => Err(PoolError::Mapping(id)),
@@ -285,6 +394,9 @@ impl<E: Env + Clone + 'static> Permit<E> {
             number /= FANOUT;
         };
         while let Some((id, number)) = missing.pop() {
+            if *slot >= END_SLOT {
+                return Err(PoolError::NoMorePages);
+            }
             map(&mut nodes[at], number % FANOUT, 1, *slot)?;
             nodes.push(Node {
                 id,

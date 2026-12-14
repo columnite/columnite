@@ -4,6 +4,11 @@
 //!
 //! Everything here is a pure function of a page. [`Node`] checks what it
 //! reads, so a damaged page is noticed and never causes a panic.
+//!
+//! [`Node::open`] checks only the header, for every visit; [`Node::problem`]
+//! checks all of a page. A record is applied only if it keeps a page that
+//! opens openable, and the tree asks the same questions before it logs one
+//! ([`Node::fits`], [`Node::removable`]), so a live change never fails.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -228,7 +233,67 @@ impl<'a> Node<'a> {
     #[must_use]
     pub fn child(&self, index: usize) -> Option<PageId> {
         let value = self.entry(index)?.value;
-        (self.level() > 0 && value.len() == 8).then(|| PageId::new(self.page.u64_at(value.start)))
+        if self.level() == 0 || value.len() != 8 {
+            return None;
+        }
+        // Page 0 is never allocated.
+        match self.page.u64_at(value.start) {
+            0 => None,
+            id => Some(PageId::new(id)),
+        }
+    }
+
+    /// `true` if the low fence is below the high one, or there is no high
+    /// one. Fences that do not rise could make a descent go round in circles.
+    #[must_use]
+    pub fn fences_rise(&self) -> bool {
+        self.high.is_empty()
+            || self
+                .page
+                .compare(self.low.clone(), &self.bytes(self.high.clone()))
+                == Ordering::Less
+    }
+
+    /// Bytes of the fences and entries, if they and the unused bytes add up
+    /// to the heap.
+    ///
+    /// # Complexity
+    /// O(n), without allocation.
+    fn used(&self) -> Option<usize> {
+        let mut used = self.low.len() + self.high.len();
+        for index in 0..self.count {
+            used += self.entry(index)?.all().len();
+        }
+        (used + usize::from(self.page.u16_at(GARBAGE)) == END - self.heap).then_some(used)
+    }
+
+    /// Whether an entry that takes `space` (see [`entry_space`]) fits in.
+    ///
+    /// # Returns
+    /// `None` if the sizes in the page do not add up, which an insert would
+    /// find when it lays out the heap again.
+    ///
+    /// # Complexity
+    /// O(1) if the free bytes in one piece suffice; else O(n), like the
+    /// compaction that the insert does then.
+    #[must_use]
+    pub fn fits(&self, space: usize) -> Option<bool> {
+        if self.gap() >= space {
+            return Some(true);
+        }
+        self.used()?;
+        Some(self.room() >= space)
+    }
+
+    /// The entry at `index` of a leaf, if removing it keeps the page whole.
+    ///
+    /// A removal leaves the bytes of the entry as they are, as garbage, so
+    /// that a damaged page whose parts share bytes loses no other part.
+    #[must_use]
+    pub fn removable(&self, index: usize) -> Option<Entry> {
+        let entry = self.entry(index)?;
+        let garbage = usize::from(self.page.u16_at(GARBAGE)) + entry.all().len();
+        (self.level() == 0 && garbage <= END - self.heap).then_some(entry)
     }
 
     /// Space for more entries, see [`entry_space`].
@@ -273,9 +338,21 @@ impl<'a> Node<'a> {
     ///
     /// # Returns
     /// What is wrong, if anything.
+    ///
+    /// # Complexity
+    /// O(n log n) for the n entries.
     #[must_use]
     pub fn problem(&self) -> Option<&'static str> {
-        let mut used = self.low.len() + self.high.len();
+        if self.page.flags() != 0 {
+            return Some("the flags are not zero");
+        }
+        if self.low.len() > MAX_KEY || self.high.len() > MAX_KEY {
+            return Some("a fence is too long");
+        }
+        if !self.fences_rise() || self.sibling() == Some(self.page.page_id()) {
+            return Some("the fences do not rise");
+        }
+        let mut ranges = vec![self.low.clone(), self.high.clone()];
         let mut last: Option<Vec<u8>> = None;
         for index in 0..self.count {
             let Some(entry) = self.entry(index) else {
@@ -284,7 +361,10 @@ impl<'a> Node<'a> {
             if self.level() > 0 && self.child(index).is_none() {
                 return Some("an entry has no child");
             }
-            used += entry.all().len();
+            if entry.key.len() > MAX_KEY || entry.key.len() + entry.value.len() > MAX_ENTRY {
+                return Some("an entry is too long");
+            }
+            ranges.push(entry.all());
             let key = self.bytes(entry.key);
             if last.is_some_and(|last| last >= key) {
                 return Some("the keys are not in order");
@@ -297,11 +377,24 @@ impl<'a> Node<'a> {
         if self.level() > 0 && (self.count == 0 || self.search(&self.low())? != Ok(0)) {
             return Some("the first child does not begin at the low fence");
         }
-        if used + usize::from(self.page.u16_at(GARBAGE)) != END - self.heap {
+        if self.used().is_none() {
             return Some("the sizes do not add up");
         }
+        // Each byte of the heap belongs to one thing at most, so that a
+        // change of one cannot change another.
+        ranges.retain(|range| !range.is_empty());
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut at = self.heap;
+        for range in ranges {
+            if range.start < at {
+                return Some("parts of the heap overlap");
+            }
+            at = range.end;
+        }
+        // Garbage in the heap may hold what was removed; the gap is zero.
         let gap = self.bytes(SLOTS + 2 * self.count..self.heap);
-        (self.page.u64_at(52) != 0 || self.page.u32_at(60) != 0 || gap.iter().any(|&b| b != 0))
+        let unused = gap.iter().any(|&b| b != 0);
+        (self.page.u64_at(52) != 0 || self.page.u32_at(60) != 0 || unused)
             .then_some("unused bytes are not zero")
     }
 }
@@ -420,20 +513,52 @@ impl<'a> Body<'a> {
 }
 
 /// Applies the records of trees ([`columnite_buffer::change::Apply`]).
+///
+/// # Returns
+/// `false` if the record does not fit the page; then the page may be half
+/// changed.
+///
+/// # Panics
+/// In debug builds, if a record that it accepts breaks a node that
+/// [`Node::problem`] found whole: the checks of the records are incomplete.
 #[must_use]
 pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    // The checks of each record keep a page whole, without the cost of
+    // `problem`; debug builds prove it.
+    #[cfg(debug_assertions)]
+    let whole = Node::open(page.as_page()).is_some_and(|node| node.problem().is_none());
     let body = Body(change.body);
     let applied = match change.kind {
-        REBUILD => rebuild(body, page),
+        REBUILD => rebuild(body, page, true),
         INSERT => insert(body, page),
         REMOVE => remove(body, page),
         CUT => cut(body, page),
         _ => None,
     };
+    #[cfg(debug_assertions)]
+    if applied.is_some() && whole {
+        let problem = Node::open(page.as_page()).map(|node| node.problem());
+        assert_eq!(
+            problem,
+            Some(None),
+            "record {} broke a whole node",
+            change.kind
+        );
+    }
     applied.is_some()
 }
 
-fn rebuild(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
+/// Like [`apply`], but [`REBUILD`] lays out any node, for tests that need a
+/// damaged one.
+#[cfg(test)]
+pub(crate) fn apply_unchecked(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
+    match change.kind {
+        REBUILD => rebuild(Body(change.body), page, false).is_some(),
+        _ => apply(change, page),
+    }
+}
+
+fn rebuild(mut body: Body<'_>, page: &mut PageMut<'_>, checked: bool) -> Option<()> {
     let first = body.u64()?;
     let owner = u32::try_from(first & 0xFFFF_FFFF).ok()?;
     let owner = Owner::from_raw(owner)?;
@@ -449,10 +574,28 @@ fn rebuild(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     }
     body.end()?;
     let found = page.as_page();
-    // A new page, or the root when it is split.
-    if found.page_type().is_some() && (Node::open(found).is_none() || found.owner() != owner.raw())
-    {
-        return None;
+    // A new page, or the root when it is split: it had no fences and gets
+    // none, and two children one level below it had.
+    if checked && found.page_type().is_some() {
+        let old = Node::open(found)?;
+        let children: Vec<u64> = entries
+            .iter()
+            .filter_map(|entry| entry.get(entry.len().checked_sub(8)?..))
+            .map(|id| Body(id).u64().unwrap_or(0))
+            .collect();
+        let root = found.owner() == owner.raw()
+            && old.low.is_empty()
+            && old.high.is_empty()
+            && low.is_empty()
+            && high.is_empty()
+            && sibling == 0
+            && level == old.level() + 1
+            && children.len() == 2
+            && children[0] != children[1]
+            && !children.contains(&found.page_id().get());
+        if !root {
+            return None;
+        }
     }
     let kind = if level == 0 {
         PageType::BtreeLeaf
@@ -460,11 +603,10 @@ fn rebuild(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
         PageType::BtreeInner
     };
     page.set_kind(kind, owner);
+    page.set_flags(0);
     lay(page, level, sibling, (low, high), entries.into_iter())?;
-    Node::open(page.as_page())?
-        .problem()
-        .is_none()
-        .then_some(())
+    let node = Node::open(page.as_page())?;
+    (!checked || node.problem().is_none()).then_some(())
 }
 
 fn insert(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
@@ -477,8 +619,12 @@ fn insert(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     // A misplaced entry would be durable damage.
     if node.search(key)? != Err(index)
         || node.side(key) != Side::Here
-        || node.room() < 2 + entry.len()
+        || key.len() > MAX_KEY
+        || entry.len() > ENTRY + MAX_ENTRY
+        || !node.fits(2 + entry.len())?
         || node.level() > 0 && entry.len() != ENTRY + key.len() + 8
+        // No page has ID 0, so no child either (broad review B1).
+        || node.level() > 0 && entry[entry.len() - 8..].iter().all(|&b| b == 0)
     {
         return None;
     }
@@ -486,7 +632,10 @@ fn insert(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
         compact(page)?;
     }
     let node = Node::open(page.as_page())?;
-    let (count, at) = (node.count, node.heap - entry.len());
+    if node.gap() < 2 + entry.len() {
+        return None;
+    }
+    let (count, at) = (node.count, node.heap.checked_sub(entry.len())?);
     page.put(at, entry);
     let slots = SLOTS + 2 * index..SLOTS + 2 * count;
     page.copy_within(slots.clone(), slots.start + 2);
@@ -501,12 +650,8 @@ fn remove(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     body.zeros(6)?;
     body.end()?;
     let node = Node::open(page.as_page())?;
-    let (count, entry) = (node.count, node.entry(index)?.all());
+    let (count, entry) = (node.count, node.removable(index)?.all());
     let garbage = usize::from(page.as_page().u16_at(GARBAGE)) + entry.len();
-    if node.level() > 0 {
-        return None;
-    }
-    page.fill(entry, 0);
     page.copy_within(
         SLOTS + 2 * (index + 1)..SLOTS + 2 * count,
         SLOTS + 2 * index,
@@ -525,7 +670,16 @@ fn cut(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     body.end()?;
     let node = Node::open(page.as_page())?;
     let first = node.entry(count)?.key;
-    if count == 0 || node.page.compare(first, high) != Ordering::Equal {
+    // The right half lives on in a new sibling. Its low fence is a key of
+    // this node, above the low fence.
+    if count == 0
+        || sibling == 0
+        || sibling == node.page.page_id().get()
+        || high.len() > MAX_KEY
+        || node.page.compare(first, high) != Ordering::Equal
+        || node.side(high) != Side::Here
+        || node.page.compare(node.low.clone(), high) != Ordering::Less
+    {
         return None;
     }
     relay(page, count, sibling, Some(high))

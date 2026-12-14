@@ -20,7 +20,7 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{Lsn, PageId, RowId, TableId};
 use columnite_btree::node::{MAX_KEY, entry_space};
 use columnite_btree::tree::{Batch, Refused, SPLIT_PINS, Tree, TreeError, write_log};
-use columnite_buffer::change::change_len;
+use columnite_buffer::change::{Change, change_len};
 use columnite_buffer::page::Owner;
 use columnite_buffer::pool::{Permit, Pin, Pool, PoolError};
 use columnite_hot::page::{
@@ -28,8 +28,8 @@ use columnite_hot::page::{
     State, UPDATE,
 };
 use columnite_sys::Env;
-use columnite_types::Datum;
 use columnite_types::key::{KeyColumn, encode, encode_row_id};
+use columnite_types::{DataType, Datum};
 use columnite_wal::writer::Wal;
 
 use crate::store::StoreError;
@@ -41,6 +41,13 @@ pub const FIRST_ROW: RowId = RowId::new(1);
 /// Pins of the largest operation: two pages of rows, two leaves for each
 /// index, and a split of one of them.
 pub const MAX_PINS: usize = pins(MAX_INDEXES);
+// The hints of `TableError` name these numbers.
+const _: () = assert!(
+    MAX_PINS == 43
+        && columnite_buffer::page::PAGE_SIZE == 16 * 1024
+        && MAX_VALUE == 2048
+        && MAX_KEY - 8 == 2032
+);
 /// Bytes of a value of the row ID tree.
 const TARGET: usize = 16;
 /// What a value of the row ID tree points to: a page of rows.
@@ -80,7 +87,10 @@ impl Schema {
             && self.indexes.len() <= MAX_INDEXES
             && self.indexes.iter().all(index)
             && hot::capacity(&self.columns, 0, 0).is_some();
-        if valid {
+        // Even the shortest key of each index fits into a tree (review 10B).
+        let shortest: Vec<_> = self.columns.iter().copied().map(shortest).collect();
+        let fit = |index| self.key(index, &shortest).is_ok();
+        if valid && (0..self.indexes.len()).all(fit) {
             Ok(())
         } else {
             Err(TableError::Schema)
@@ -88,7 +98,7 @@ impl Schema {
     }
 
     /// The key of a row in an index, without the row ID.
-    fn key(&self, index: usize, row: &[Datum<'_>]) -> Result<Vec<u8>, TableError> {
+    pub(crate) fn key(&self, index: usize, row: &[Datum<'_>]) -> Result<Vec<u8>, TableError> {
         let index = &self.indexes[index];
         let column = |&(column, descending): &(usize, bool)| KeyColumn {
             data_type: self.columns[column].data_type,
@@ -124,6 +134,27 @@ impl Schema {
     fn fits(&self, variable: usize) -> Result<(), TableError> {
         let capacity = hot::capacity(&self.columns, variable, variable);
         capacity.map(|_| ()).ok_or(TableError::TooLong)
+    }
+}
+
+/// The value of a column with the shortest key.
+fn shortest(column: Column) -> Datum<'static> {
+    if column.nullable {
+        return Datum::Null;
+    }
+    match column.data_type {
+        DataType::Bool => Datum::Bool(false),
+        DataType::Int2 => Datum::Int2(0),
+        DataType::Int4 => Datum::Int4(0),
+        DataType::Int8 => Datum::Int8(0),
+        DataType::Float4 => Datum::Float4(0.0),
+        DataType::Float8 => Datum::Float8(0.0),
+        DataType::Text => Datum::Text("".into()),
+        DataType::Bytea => Datum::Bytea(Vec::new().into()),
+        DataType::Date => Datum::Date(0),
+        DataType::Timestamp => Datum::Timestamp(0),
+        DataType::TimestampTz => Datum::TimestampTz(0),
+        DataType::Uuid => Datum::Uuid([0; 16]),
     }
 }
 
@@ -165,7 +196,7 @@ impl fmt::Display for TableError {
         match self {
             Self::Store(e) => e.fmt(f),
             Self::Damaged(id) => write!(f, "page {} is damaged", id.get()),
-            Self::Limits => f.write_str("log_buffer or memory_limit is too small"),
+            Self::Limits => f.write_str("the log buffer or memory.limit is too small"),
             Self::Schema => f.write_str("the schema is not possible for this table"),
             Self::NoTable(id) => write!(f, "there is no table {}", id.get()),
             Self::TooManyTables => f.write_str("there is no room for another table"),
@@ -204,8 +235,15 @@ impl SqlError for TableError {
     fn hint(&self) -> Option<&str> {
         match self {
             Self::Store(e) => e.hint(),
-            Self::Damaged(_) => Some("restore from a backup"),
-            Self::Limits => Some("log_buffer needs 1 MiB at least"),
+            Self::Damaged(_) => Some(
+                "run columnitectl check on the stopped database; restore from a backup if it finds damage",
+            ),
+            Self::TooLong => Some(
+                "a value has at most 2048 bytes, an index key at most 2032, and a row fits into a page of 16 KiB",
+            ),
+            Self::Limits => Some(
+                "the log buffer needs 1 MiB at least, and memory.limit room for the 43 pages of 16 KiB that a change may pin",
+            ),
             _ => None,
         }
     }
@@ -365,12 +403,23 @@ impl<E: Env + Clone + 'static> Table<E> {
         let Some((base, pin)) = found else {
             return Ok(());
         };
-        let (page, columns, count) = self.read(&pin, |hot, page| {
-            let columns: Option<Vec<_>> = (0..hot.columns()).map(|c| hot.column(c)).collect();
-            Some((page, columns?, hot.count()))
+        let (page, schema, count) = self.read_any(&pin, |hot, page| {
+            Some((page, self.has_schema(&hot), hot.count()))
         })?;
-        if columns != t.schema.columns {
-            return Err(TableError::Schema);
+        if !schema {
+            // Pages of one table disagree: the last one is damaged, unless
+            // the first one disagrees too (broad review B1).
+            drop(pin);
+            let (first, _) = self.page_of(&permit, FIRST_ROW).await?;
+            let first = match first {
+                Some((_, pin)) => self.read_any(&pin, |hot, _| Some(self.has_schema(&hot)))?,
+                None => false,
+            };
+            return Err(if first {
+                TableError::Damaged(page)
+            } else {
+                TableError::Schema
+            });
         }
         let base = base.get();
         t.last.set(Some(Last { page, base, count }));
@@ -395,8 +444,34 @@ impl<E: Env + Clone + 'static> Table<E> {
     }
 
     /// Reads a page of rows; `f` gets its ID too, and returns `None` if it
-    /// is damaged.
+    /// is damaged. A page that was made for another schema is damaged too:
+    /// in Phase 1 a table's schema does not change.
     fn read<T>(
+        &self,
+        pin: &Pin<E>,
+        f: impl FnOnce(HotPage<'_>, PageId) -> Option<T>,
+    ) -> Result<T, TableError> {
+        self.read_any(pin, |hot, page| {
+            self.has_schema(&hot).then(|| f(hot, page)).flatten()
+        })
+    }
+
+    /// Whether a page has the columns of the table's schema, and its version.
+    ///
+    /// # Complexity
+    /// O(columns).
+    fn has_schema(&self, hot: &HotPage<'_>) -> bool {
+        let schema = &self.0.schema;
+        let columns = schema.columns.iter().enumerate();
+        hot.schema_version() == schema.version
+            && hot.columns() == schema.columns.len()
+            && columns
+                .into_iter()
+                .all(|(at, &column)| hot.column(at) == Some(column))
+    }
+
+    /// [`Table::read`] without the schema.
+    fn read_any<T>(
         &self,
         pin: &Pin<E>,
         f: impl FnOnce(HotPage<'_>, PageId) -> Option<T>,
@@ -425,7 +500,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             return Err(TableError::Damaged(self.0.rows.root()));
         };
         let pin = permit.page(page).await?;
-        if self.read(&pin, |hot, _| Some(hot.base()))? != base {
+        if self.read_any(&pin, |hot, _| Some(hot.base()))? != base {
             return Err(TableError::Damaged(page));
         }
         let lsn = lsn.max(pin.read(|page| page.page_lsn())?);
@@ -525,6 +600,10 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// * `index` - its number in the schema.
     /// * `from` - the first key, or [`Batch::next`] of the last call.
     ///
+    /// # Returns
+    /// The entries. There can be none although there is more to come: only
+    /// [`Batch::next`] tells the end.
+    ///
     /// # Errors
     /// [`TableError::Store`], [`TableError::Damaged`].
     ///
@@ -623,14 +702,18 @@ impl<E: Env + Clone + 'static> Table<E> {
             let before = t.schema.key(index, &old)?;
             let after = t.schema.key(index, &new)?;
             // The keys count, not the values: 0.0 and -0.0 have the same.
+            // The refusal rests on the row as it was read too, which may come
+            // from a group that is not durable yet (broad review A1).
             if before != after
-                && let Some(lsn) = self.conflict(&permit, index, &new, &after).await?
+                && let Some(conflict) = self.conflict(&permit, index, &new, &after).await?
             {
                 drop((pin, permit, turn));
-                return self.refuse(index, lsn).await;
+                return self.refuse(index, lsn.max(conflict)).await;
             }
             keys.push((before, after));
         }
+        // The pool checked the whole page when it read it (broad review
+        // B1), which an update in place needs (review 10B).
         let (need, gap, room) = self.read(&pin, |hot, _| {
             Some((hot.update_space(slot, values)?, hot.gap(), hot.room()))
         })?;
@@ -733,8 +816,10 @@ impl<E: Env + Clone + 'static> Table<E> {
             let pin = permit.page(last.page).await?;
             let (free, gap, room);
             (free, gap, room, used) = self.read(&pin, |hot, _| {
+                // The page that the table knows as its last one.
+                let known = (hot.base().get(), hot.count()) == (last.base, last.count);
                 let free = hot.count() < hot.capacity();
-                Some((free, hot.gap(), hot.room(), hot.used()))
+                known.then(|| (free, hot.gap(), hot.room(), hot.used()))
             })?;
             if free && need <= room {
                 return Ok(Self::insertion(last, pin, row, need > gap));
@@ -797,8 +882,16 @@ impl<E: Env + Clone + 'static> Table<E> {
             let pin = permit.page(last.page).await?;
             let credit = t.pool.credit(bytes, 1).await?;
             let done = t.pool.with_write(&[&pin], credit, |w| {
+                let change = Change {
+                    rm: RM_HOT,
+                    kind: INIT,
+                    body: &body,
+                };
+                if !hot::accepts(change, w.page(0)) {
+                    return Err(TableError::Damaged(w.page(0).page_id()));
+                }
                 w.change(0, RM_HOT, INIT, &body);
-                Ok::<_, TableError>(())
+                Ok(())
             })?;
             done?;
             return Ok(pin);
@@ -841,11 +934,11 @@ impl<E: Env + Clone + 'static> Table<E> {
         let mut bytes = 0;
         let mut pins = Vec::new();
         let mut records = Vec::new();
-        for (at, change) in hot.into_iter().enumerate() {
-            for (kind, body) in change.records {
+        for change in hot {
+            for (_, body) in &change.records {
                 bytes += change_len(body.len()).ok_or(TableError::TooLong)?;
-                records.push((at, kind, body));
             }
+            records.push(change.records);
             pins.push(change.pin);
         }
         // For each edit the numbers of its leaves.
@@ -868,6 +961,13 @@ impl<E: Env + Clone + 'static> Table<E> {
         let credit = t.pool.credit(bytes, pins.len()).await?;
         let pins: Vec<_> = pins.iter().collect();
         let done = t.pool.with_write(&pins, credit, |w| {
+            // A record that the page refuses would stop the server after the
+            // others were logged: the page is damaged, and nothing is logged.
+            for (at, records) in records.iter().enumerate() {
+                if !hot::accepts_all(records, w.page(at)) {
+                    return Err(TableError::Damaged(w.page(at).page_id()));
+                }
+            }
             let mut places = Vec::new();
             for (edit, (new, old)) in edits.iter().zip(&leaves) {
                 let tree = &t.indexes[edit.index];
@@ -879,13 +979,21 @@ impl<E: Env + Clone + 'static> Table<E> {
                 }
                 places.push(match (&edit.new, *new) {
                     (Some(key), Some(at)) => {
-                        Some((at, tree.place(w.page(at), key, entry_space(key.len(), 0))?))
+                        let place = tree.place(w.page(at), key, entry_space(key.len(), 0))?;
+                        // Keys hold the row ID, and a new one differs from the
+                        // old: an entry that is there already is damage.
+                        if place.found() {
+                            return Err(TableError::Damaged(w.page(at).page_id()));
+                        }
+                        Some((at, place))
                     }
                     _ => None,
                 });
             }
-            for (at, kind, body) in &records {
-                w.change(*at, RM_HOT, *kind, body);
+            for (at, records) in records.iter().enumerate() {
+                for (kind, body) in records {
+                    w.change(at, RM_HOT, *kind, body);
+                }
             }
             for ((edit, (_, old)), place) in edits.iter().zip(&leaves).zip(places) {
                 let tree = &t.indexes[edit.index];
