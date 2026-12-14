@@ -248,6 +248,6 @@ gate of Phase 1 closes while a row here is pending.
 | Lens | Part | Status | Reviewed commit | Verdict | Report |
 | --- | --- | --- | --- | --- | --- |
 | A | 1, the running engine (questions 1–3, 7) | done | `55edbfc` | reject; fixed | [report](2026-12-14-gemini-phase-1-broad-lens-a-part-1.md) |
-| A | 2, opening and checking (questions 4–7) | pending | | | |
+| A | 2, opening and checking (questions 4–7) | done | `55edbfc` | reject; fixed, two items deferred | [report](2026-12-14-gemini-phase-1-broad-lens-a-part-2.md) |
 | B | 1, security and errors (questions 8–10) | done | `55edbfc` | reject; fixed, two limits documented | [report](2026-12-14-gemini-phase-1-broad-lens-b-part-1.md) |
 | B | 2, performance, resources and measurement (questions 11–13) | pending | | | |
