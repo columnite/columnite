@@ -1002,3 +1002,409 @@ fn independent_reference_model_differential() {
         assert_eq!(compare(&cols, &a, &decoded), Ordering::Equal);
     }
 }
+
+fn check_ordered_domain(data_type: DataType, ordered: &[Datum<'static>]) {
+    for column in [asc(data_type), desc(data_type)] {
+        let cols = [column];
+        let encoded: Vec<Vec<u8>> = ordered
+            .iter()
+            .map(|v| enc(&cols, std::slice::from_ref(v)))
+            .collect();
+        for (i, a) in ordered.iter().enumerate() {
+            let (decoded, rest) = decode(&cols, &encoded[i]).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(
+                compare(&cols, std::slice::from_ref(a), &decoded),
+                Ordering::Equal
+            );
+            assert_eq!(enc(&cols, &decoded), encoded[i]);
+            for (j, b) in ordered.iter().enumerate() {
+                let expected = compare(&cols, std::slice::from_ref(a), std::slice::from_ref(b));
+                assert_eq!(
+                    encoded[i].cmp(&encoded[j]),
+                    expected,
+                    "{column:?}: {a:?} vs {b:?}"
+                );
+                assert!(
+                    encoded[i] == encoded[j] || !encoded[j].starts_with(&encoded[i]),
+                    "prefix collision for {column:?}: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adversarial_integer_and_date_infinities() {
+    check_ordered_domain(
+        DataType::Int2,
+        &[
+            Datum::Int2(i16::MIN),
+            Datum::Int2(i16::MIN + 1),
+            Datum::Int2(-1),
+            Datum::Int2(0),
+            Datum::Int2(1),
+            Datum::Int2(i16::MAX - 1),
+            Datum::Int2(i16::MAX),
+            Datum::Null,
+        ],
+    );
+    check_ordered_domain(
+        DataType::Int4,
+        &[
+            Datum::Int4(i32::MIN),
+            Datum::Int4(i32::MIN + 1),
+            Datum::Int4(-1),
+            Datum::Int4(0),
+            Datum::Int4(1),
+            Datum::Int4(i32::MAX - 1),
+            Datum::Int4(i32::MAX),
+            Datum::Null,
+        ],
+    );
+    check_ordered_domain(
+        DataType::Date,
+        &[
+            Datum::Date(i32::MIN),
+            Datum::Date(i32::MIN + 1),
+            Datum::Date(-1),
+            Datum::Date(0),
+            Datum::Date(1),
+            Datum::Date(i32::MAX - 1),
+            Datum::Date(i32::MAX),
+            Datum::Null,
+        ],
+    );
+    for (dt, wrap) in [
+        (DataType::Int8, Datum::Int8 as fn(i64) -> Datum<'static>),
+        (DataType::Timestamp, Datum::Timestamp),
+        (DataType::TimestampTz, Datum::TimestampTz),
+    ] {
+        check_ordered_domain(
+            dt,
+            &[
+                wrap(i64::MIN),
+                wrap(i64::MIN + 1),
+                wrap(-1),
+                wrap(0),
+                wrap(1),
+                wrap(i64::MAX - 1),
+                wrap(i64::MAX),
+                Datum::Null,
+            ],
+        );
+    }
+}
+
+#[test]
+fn adversarial_float_nans_and_descending_noncanonical() {
+    let f32_nans = [
+        f32::NAN,
+        -f32::NAN,
+        f32::from_bits(0x7FC0_0000),
+        f32::from_bits(0x7FC0_0001),
+        f32::from_bits(0x7FFF_FFFF),
+        f32::from_bits(0xFFC0_0001),
+        f32::from_bits(0xFFFF_FFFF),
+        f32::from_bits(0x7F80_0001),
+        f32::from_bits(0xFF80_0001),
+    ];
+    for nan in f32_nans {
+        assert_eq!(
+            enc(&[asc(DataType::Float4)], &[Datum::Float4(nan)]),
+            [1, 0xFF, 0xC0, 0, 0]
+        );
+        assert_eq!(
+            enc(&[desc(DataType::Float4)], &[Datum::Float4(nan)]),
+            [0xFE, 0x00, 0x3F, 0xFF, 0xFF]
+        );
+    }
+
+    let f64_nans = [
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7FF8_0000_0000_0000),
+        f64::from_bits(0x7FF8_0000_0000_0001),
+        f64::from_bits(0x7FFF_FFFF_FFFF_FFFF),
+        f64::from_bits(0xFFF8_0000_0000_0001),
+        f64::from_bits(0xFFFF_FFFF_FFFF_FFFF),
+        f64::from_bits(0x7FF0_0000_0000_0001),
+        f64::from_bits(0xFFF0_0000_0000_0001),
+    ];
+    for nan in f64_nans {
+        assert_eq!(
+            enc(&[asc(DataType::Float8)], &[Datum::Float8(nan)]),
+            [1, 0xFF, 0xF8, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            enc(&[desc(DataType::Float8)], &[Datum::Float8(nan)]),
+            [0xFE, 0x00, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+    }
+
+    // Non-canonical float bit patterns (ascending encodings) must be rejected
+    // in both ascending and descending columns.
+    let bad_f32: &[[u8; 5]] = &[
+        [1, 0x7F, 0xFF, 0xFF, 0xFF], // -0.0
+        [1, 0xFF, 0xC0, 0x00, 0x01], // +qNaN payload 1
+        [1, 0xFF, 0xFF, 0xFF, 0xFF], // +qNaN max payload
+        [1, 0xFF, 0x80, 0x00, 0x01], // +sNaN
+        [1, 0x00, 0x3F, 0xFF, 0xFF], // -qNaN
+        [1, 0x00, 0x00, 0x00, 0x00], // -qNaN max payload
+        [1, 0x00, 0x7F, 0xFF, 0xFE], // -sNaN
+    ];
+    for asc_bytes in bad_f32 {
+        assert_eq!(
+            decode(&[asc(DataType::Float4)], asc_bytes),
+            Err(KeyError::Corrupt { column: 0 })
+        );
+        let desc_bytes = asc_bytes.map(|b| !b);
+        assert_eq!(
+            decode(&[desc(DataType::Float4)], &desc_bytes),
+            Err(KeyError::Corrupt { column: 0 })
+        );
+    }
+
+    let bad_f64: &[[u8; 9]] = &[
+        [1, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], // -0.0
+        [1, 0xFF, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], // +qNaN payload 1
+        [1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], // +qNaN max payload
+        [1, 0xFF, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], // +sNaN
+        [1, 0x00, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], // -qNaN
+        [1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // -qNaN max payload
+        [1, 0x00, 0x0F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE], // -sNaN
+    ];
+    for asc_bytes in bad_f64 {
+        assert_eq!(
+            decode(&[asc(DataType::Float8)], asc_bytes),
+            Err(KeyError::Corrupt { column: 0 })
+        );
+        let desc_bytes = asc_bytes.map(|b| !b);
+        assert_eq!(
+            decode(&[desc(DataType::Float8)], &desc_bytes),
+            Err(KeyError::Corrupt { column: 0 })
+        );
+    }
+}
+
+#[test]
+fn adversarial_descending_text_up_to_6_bytes() {
+    let col = [desc(DataType::Text)];
+    let verify = |bytes: &[u8], full_keys: &mut Vec<(Vec<u8>, Datum<'static>)>| {
+        if let Ok((values, rest)) = decode(&col, bytes) {
+            let consumed = &bytes[..bytes.len() - rest.len()];
+            assert_eq!(
+                enc(&col, &values),
+                consumed,
+                "non-canonical accepted: {bytes:?}"
+            );
+            if rest.is_empty() {
+                full_keys.push((
+                    consumed.to_vec(),
+                    values.into_iter().next().unwrap().into_owned(),
+                ));
+            }
+        }
+    };
+
+    let mut full_keys = Vec::new();
+    // All byte strings of length 0..=2 over all 256 byte values.
+    verify(&[], &mut full_keys);
+    for b0 in 0..=u8::MAX {
+        verify(&[b0], &mut full_keys);
+        for b1 in 0..=u8::MAX {
+            verify(&[b0, b1], &mut full_keys);
+        }
+    }
+
+    // All byte strings of length 0..=6 over the critical boundary alphabet:
+    // !0xFF (0x00), !0xC3 UTF-8 lead (0x3C), !0xA9 UTF-8 cont (0x56),
+    // !b'a' (0x9E), !NULL (0xFD), !VALUE (0xFE), !0x00 (0xFF).
+    let alpha = [0x00_u8, 0x3C, 0x56, 0x9E, 0xFD, 0xFE, 0xFF];
+    let mut buf = [0_u8; 6];
+    for len in 3..=6 {
+        let total = alpha.len().pow(u32::try_from(len).unwrap());
+        for mut n in 0..total {
+            for slot in &mut buf[..len] {
+                *slot = alpha[n % alpha.len()];
+                n /= alpha.len();
+            }
+            verify(&buf[..len], &mut full_keys);
+        }
+    }
+
+    full_keys.sort_by(|(a, _), (b, _)| a.cmp(b));
+    full_keys.dedup_by(|(a, _), (b, _)| a == b);
+    for pair in full_keys.windows(2) {
+        let ((ka, va), (kb, vb)) = (&pair[0], &pair[1]);
+        assert!(!kb.starts_with(ka), "prefix collision: {ka:?} vs {kb:?}");
+        assert_eq!(va.sql_cmp(vb), Some(Ordering::Greater), "{va:?} vs {vb:?}");
+    }
+}
+
+#[test]
+fn adversarial_long_shared_prefixes_and_row_id_bounds() {
+    let base = "é\0🦀a".repeat(200); // 1,600 UTF-8 bytes with zero bytes and multi-byte chars
+    let variants: Vec<String> = vec![
+        base.clone(),
+        format!("{base}\0"),
+        format!("{base}\0\0"),
+        format!("{base}\u{0001}"),
+        format!("{base}a"),
+        format!("{base}é"),
+        format!("{base}🦀"),
+    ];
+    let datums: Vec<Datum<'static>> = variants
+        .iter()
+        .map(|s| Datum::Text(Cow::Owned(s.clone())))
+        .chain(std::iter::once(Datum::Null))
+        .collect();
+    check_ordered_domain(DataType::Text, &datums);
+
+    let bytea_datums: Vec<Datum<'static>> = variants
+        .iter()
+        .map(|s| Datum::Bytea(Cow::Owned(s.as_bytes().to_vec())))
+        .chain(std::iter::once(Datum::Bytea(Cow::Owned({
+            let mut v = base.as_bytes().to_vec();
+            v.push(0xFF);
+            v
+        }))))
+        .chain(std::iter::once(Datum::Null))
+        .collect();
+    check_ordered_domain(DataType::Bytea, &bytea_datums);
+
+    // 5-column key (> 3 columns) with mixed directions and shared long prefixes.
+    let cols = [
+        asc(DataType::Text),
+        desc(DataType::Bytea),
+        asc(DataType::Date),
+        desc(DataType::Float4),
+        asc(DataType::Uuid),
+    ];
+    let k1 = [
+        Datum::Text(base.as_str().into()),
+        Datum::Bytea(base.as_bytes().into()),
+        Datum::Date(i32::MIN),
+        Datum::Float4(-0.0),
+        Datum::Uuid([0xAA; 16]),
+    ];
+    let k2 = [
+        Datum::Text(base.as_str().into()),
+        Datum::Bytea(base.as_bytes().into()),
+        Datum::Date(i32::MAX),
+        Datum::Float4(f32::from_bits(0x7FC0_0001)),
+        Datum::Uuid([0xAA; 16]),
+    ];
+    let (e1, e2) = (enc(&cols, &k1), enc(&cols, &k2));
+    assert_eq!(e1.cmp(&e2), compare(&cols, &k1, &k2));
+    assert_eq!(decode(&cols, &e1).unwrap().0, k1);
+
+    // Linear unescape on 32,768 escaped zero bytes (asc and desc) and missing terminator.
+    let zeros = vec![0_u8; 32_768];
+    for column in [asc(DataType::Bytea), desc(DataType::Bytea)] {
+        let mut encoded = enc(&[column], &[Datum::Bytea(zeros.as_slice().into())]);
+        let (decoded, rest) = decode(&[column], &encoded).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(decoded, [Datum::Bytea(zeros.as_slice().into())]);
+        encoded.pop(); // drop final byte of terminator -> ends on single 0x00 / 0xFF
+        assert_eq!(
+            decode(&[column], &encoded),
+            Err(KeyError::Corrupt { column: 0 })
+        );
+    }
+
+    // Error atomicity on column 4 and `decode_row_id` exact-length check (both < 8 and > 8).
+    let mut out = vec![0x42];
+    let bad = [
+        Datum::Null,
+        Datum::Bytea(b"ok".as_slice().into()),
+        Datum::Date(0),
+        Datum::Float4(1.0),
+        Datum::Int8(1),
+    ];
+    assert_eq!(
+        encode(&cols, &bad, &mut out),
+        Err(KeyError::Type {
+            column: 4,
+            expected: DataType::Uuid,
+            found: DataType::Int8,
+        })
+    );
+    assert_eq!(out, [0x42]);
+
+    for len in 0..=16 {
+        let slice = vec![0_u8; len];
+        assert_eq!(decode_row_id(&slice).is_some(), len == 8, "len = {len}");
+    }
+}
+
+#[test]
+#[ignore = "exhaustive 2^32 f32 sweep; run with --profile sim -- --ignored"]
+fn adversarial_exhaustive_f32_all_bits() {
+    // Pass 1: every raw IEEE-754 f32 bit pattern encodes to canonical order_f32 bits.
+    for raw in 0..=u32::MAX {
+        let v = f32::from_bits(raw);
+        let mapped = order_f32(v);
+        if v.is_nan() {
+            assert_eq!(mapped, 0xFFC0_0000, "raw NaN {raw:#010x}");
+        } else if v == 0.0 {
+            assert_eq!(mapped, 0x8000_0000, "raw zero {raw:#010x}");
+        }
+    }
+
+    // Pass 2: sweep all 2^32 encoded 4-byte payloads in memcmp order (0..=u32::MAX),
+    // checking both ascending and descending decode, canonical rejection, and neighbor order.
+    let mut prev: Option<f32> = None;
+    let mut accepted: u64 = 0;
+    for encoded_u32 in 0..=u32::MAX {
+        let be = encoded_u32.to_be_bytes();
+        let asc_buf = [VALUE, be[0], be[1], be[2], be[3]];
+        let desc_buf = asc_buf.map(|b| !b);
+
+        let mut asc_reader = Reader {
+            bytes: &asc_buf,
+            flip: 0,
+        };
+        let mut desc_reader = Reader {
+            bytes: &desc_buf,
+            flip: 0xFF,
+        };
+        let asc_val = asc_reader.value(DataType::Float4);
+        let desc_val = desc_reader.value(DataType::Float4);
+
+        let is_canonical = encoded_u32 != 0x7FFF_FFFF
+            && (0x007F_FFFF..=0xFF80_0000).contains(&encoded_u32)
+            || encoded_u32 == 0xFFC0_0000;
+
+        if is_canonical {
+            accepted += 1;
+            let Some(Datum::Float4(v_asc)) = asc_val else {
+                panic!("canonical rejected (asc): {encoded_u32:#010x}");
+            };
+            let Some(Datum::Float4(v_desc)) = desc_val else {
+                panic!("canonical rejected (desc): {encoded_u32:#010x}");
+            };
+            assert_eq!(v_asc.to_bits(), v_desc.to_bits());
+            assert_eq!(order_f32(v_asc), encoded_u32);
+            if let Some(p) = prev {
+                assert_eq!(
+                    Datum::Float4(p).sql_cmp(&Datum::Float4(v_asc)),
+                    Some(Ordering::Less),
+                    "order broken between {p:?} and {v_asc:?} at {encoded_u32:#010x}"
+                );
+            }
+            prev = Some(v_asc);
+        } else {
+            assert!(
+                asc_val.is_none(),
+                "non-canonical accepted (asc): {encoded_u32:#010x}"
+            );
+            assert!(
+                desc_val.is_none(),
+                "non-canonical accepted (desc): {encoded_u32:#010x}"
+            );
+        }
+    }
+    // 2^32 total - 1 (-0.0) - (2^24 - 2 - 1 non-canonical NaNs) = 4,278,190,082.
+    assert_eq!(accepted, 4_278_190_082);
+}
