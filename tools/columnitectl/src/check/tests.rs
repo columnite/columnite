@@ -902,3 +902,140 @@ fn overlay_refuses_rename_over_existing_directory() {
         })
         .unwrap();
 }
+
+#[test]
+fn review_newer_page_format_must_exit_unable_not_damaged() {
+    use columnite_base::id::Slot;
+    use columnite_storage::table::FIRST_ROW;
+
+    let directory = database(false);
+    let manifest = super::manifest(&directory.0).unwrap().0.unwrap();
+    let codec = PageCodec::new(manifest.log.cluster_id);
+
+    // Stamp a hot-row page (`type == 5`) with newer page format `2` (bytes 6..8)
+    // and reseal with a valid CRC32C.
+    let mut patched = false;
+    directory.edit(PAGE_FILE, |bytes| {
+        for (slot, page) in (0u64..).zip(bytes.chunks_mut(PAGE_SIZE)).skip(3) {
+            if page[4] == 5 && !patched {
+                page[6..8].copy_from_slice(&2_u16.to_le_bytes());
+                codec.seal(Slot::new(slot).unwrap(), page);
+                patched = true;
+            }
+        }
+    });
+    assert!(patched, "expected at least one hot-row page");
+
+    // 1. Confirm `Database` / `Pool` classifies reading this page as `0A000`
+    //    (`FEATURE_NOT_SUPPORTED`), distinguishing a newer format from `XX001` damage.
+    let srv_env = OverlayEnv::new(&directory.0, MAX_OVERLAY).unwrap();
+    let srv_cfg = Config {
+        geometry: manifest.log.geometry,
+        log_buffer: MIN_LOG_BUFFER,
+        budget: MemoryBudget::root("srv", Limit::Unlimited),
+        max_frames: FRAMES,
+        grow_by: 1 << 20,
+        apply: |_, _| false,
+        check: |_| None,
+        checkpoints: Checkpoints::OFF,
+    };
+    let schema = Schema {
+        version: 1,
+        columns: vec![Column {
+            data_type: DataType::Int8,
+            nullable: false,
+        }],
+        indexes: vec![IndexSchema {
+            columns: vec![(0, false)],
+            unique: true,
+        }],
+    };
+    let srv_err = srv_env
+        .run({
+            let e = srv_env.clone();
+            async move {
+                let db = Database::open(e, srv_cfg).await.unwrap();
+                let roots = db.tables().await.unwrap().remove(0);
+                let table = db.table(roots.table, &schema).await?;
+                let mut from = Some(FIRST_ROW);
+                while let Some(next) = from {
+                    let batch = table.scan(next).await?;
+                    from = batch.peek().next;
+                }
+                Ok::<_, columnite_storage::table::TableError>(())
+            }
+        })
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        srv_err.sqlstate(),
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "{srv_err}"
+    );
+
+    // 2. `columnitectl check` must exit 1 ("could not check"), not 3 ("damaged").
+    let (out, code) = directory.check();
+    assert_eq!(
+        code,
+        ExitCode::from(1),
+        "engine reported 0A000 FEATURE_NOT_SUPPORTED ({srv_err}), yet check exited {code:?}:\n{out}"
+    );
+}
+
+#[test]
+fn review_unmapped_high_slot_wal_record_must_not_pass_check() {
+    use columnite_base::id::{RowId, Slot, TableId};
+    use columnite_buffer::page::Owner;
+    use columnite_hot::page::{INIT as HOT_INIT, RM_HOT, init_body};
+    use columnite_wal::record::{RecordHeader, Seed, stamp};
+    use columnite_wal::segment::file_name;
+
+    let directory = database(false);
+    let manifest = super::manifest(&directory.0).unwrap().0.unwrap();
+
+    // Append one valid-CRC WAL group at `manifest.anchor.end` for unmapped
+    // `PageId(99_999)` claiming `Slot::MAX` (`4_294_967_295`, ~64 TiB offset).
+    let owner = Owner::table(TableId::new(1)).unwrap();
+    let cols = [Column {
+        data_type: DataType::Int8,
+        nullable: false,
+    }];
+    let init = init_body(owner, 1, RowId::new(999_999), 4, &cols);
+    let mut body = Vec::new();
+    body.extend_from_slice(&99_999_u64.to_le_bytes());
+    body.extend_from_slice(&u32::try_from(Slot::MAX.get()).unwrap().to_le_bytes());
+    body.extend_from_slice(&1_u32.to_le_bytes()); // Base::Empty
+    body.extend_from_slice(&init);
+
+    let hdr = RecordHeader {
+        rm: RM_HOT,
+        kind: HOT_INIT,
+        group_end: true,
+        page_images: false,
+        space: 0,
+        txn: None,
+    };
+    let mut rec = Vec::new();
+    hdr.append_to(&body, &mut rec).unwrap();
+    let start_lsn = manifest.anchor.end;
+    stamp(
+        Seed::new(&manifest.log),
+        &mut rec,
+        start_lsn,
+        manifest.anchor.crc,
+        start_lsn,
+    );
+
+    let (seg_no, seg_off) = manifest.log.geometry.locate(start_lsn);
+    let seg_rel = format!("wal/{}", file_name(seg_no));
+    directory.edit(&seg_rel, |bytes| {
+        bytes[seg_off..seg_off + rec.len()].copy_from_slice(&rec);
+    });
+
+    let (out, code) = directory.check();
+    assert_eq!(
+        code,
+        ExitCode::from(3),
+        "check returned {code:?} on a corrupt WAL record writing unmapped PageId(99999) to Slot::MAX:\n{out}"
+    );
+}
