@@ -2780,6 +2780,181 @@ fn the_system_root_type_belongs_to_its_page() {
     assert_eq!(problem, Some("only the system root has its type"));
 }
 
+#[test]
+fn pool_growth_starves_shared_wal_budget() {
+    run(|e| async move {
+        // Populate ~200 hot pages (> 1 chunk of 128 frames), checkpoint, and close cleanly.
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        let payload = "p".repeat(1500);
+        for n in 0..1900 {
+            insert(&table, &row(n, &payload, Some(f64::from(n))))
+                .await
+                .unwrap();
+        }
+        db.checkpoint().await.unwrap();
+        drop(table);
+        db.close().await.unwrap();
+
+        // Measure the WAL's resting reservation (`fixed`) on a clean open, then set a real
+        // `Limit::Bytes` budget with room for `fixed` + 2 chunks (256 frames = 4 MiB) of cache,
+        // while `max_frames` allows up to 512 frames.
+        let probe_budget = MemoryBudget::root("probe", Limit::Unlimited);
+        // Adapted: with the frames of the bounded opening, so that its peak
+        // is the bounded one's (broad review B2).
+        let probe = Database::open(
+            e.clone(),
+            Config {
+                budget: probe_budget.clone(),
+                max_frames: 512,
+                checkpoints: crate::store::Checkpoints::OFF,
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        // `prepare` pinned `SYSTEM_ROOT`, allocating one chunk of frames.
+        let chunk_bytes = 128 * PAGE_SIZE;
+        let wal_fixed = probe_budget.used() - chunk_bytes;
+        probe.close().await.unwrap();
+        assert_eq!(probe_budget.used(), 0);
+
+        // Adapted: the opening needs more than the running log (the replay
+        // of a group, broad review B2), so the limit lets it open.
+        let limit = (wal_fixed + 2 * chunk_bytes).max(probe_budget.peak());
+        let budget = MemoryBudget::root("bounded", Limit::Bytes(limit));
+        let db = Database::open(
+            e.clone(),
+            Config {
+                budget: budget.clone(),
+                max_frames: 512,
+                checkpoints: crate::store::Checkpoints::OFF,
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        let table = db.table(TableId::new(1), &schema()).await.unwrap();
+
+        // A read-only table scan warms 256 frames (4 MiB) of clean, evictable cache pages,
+        // consuming the shared budget down to 0 bytes remaining.
+        assert_eq!(rows(&table).await.len(), 1900);
+        assert!(limit - budget.used() < chunk_bytes, "{}", budget.used());
+
+        // Even with 4 MiB of clean evictable cache frames in `Pool`, `Wal::credit` and
+        // `Database::checkpoint` must still succeed rather than failing permanently with 53200.
+        let ins_res = insert(&table, &row(99_999, "after_scan", None)).await;
+        let ckpt_res = db.checkpoint().await;
+        drop(table);
+        let _ = db.close().await;
+
+        assert!(
+            ins_res.is_ok() && ckpt_res.is_ok(),
+            "Pool greedily consumed shared MemoryBudget ({limit} B), starving writes and checkpoints:\n\
+             insert={ins_res:?}\ncheckpoint={ckpt_res:?}"
+        );
+    });
+}
+
+#[test]
+fn close_after_io_error_releases_budget_and_handles() {
+    use columnite_sys::sim::DiskFaults;
+
+    run(|e| async move {
+        let budget = MemoryBudget::root("bounded_close", Limit::Bytes(32 << 20));
+        create(e.clone(), Geometry::new(1 << 20).unwrap(), &budget)
+            .await
+            .unwrap();
+        let db = Database::open(
+            e.clone(),
+            Config {
+                budget: budget.clone(),
+                max_frames: 256,
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        for n in 0..20 {
+            insert(&table, &row(n, "ok", None)).await.unwrap();
+        }
+        assert!(budget.used() > 0);
+
+        // Inject guaranteed fsync failure so the WAL flusher stops the engine with IO_ERROR.
+        e.sim_disk().set_faults(DiskFaults {
+            fsync_error_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let wal = db.store().wal().clone();
+        let err = insert(&table, &row(99, "boom", None)).await.unwrap_err();
+        assert_eq!(err.sqlstate(), SqlState::IO_ERROR, "{err}");
+        drop(table);
+
+        // Keep a cloned `Wal` handle alive across `db.close()`: `Wal::close` must explicitly
+        // release its reservation and buffers even on an error path, and all files must close.
+        e.sim_disk().set_faults(DiskFaults::default());
+        let close_err = db.close().await.unwrap_err();
+        assert_eq!(close_err.sqlstate(), SqlState::IO_ERROR, "{close_err}");
+        assert_eq!(
+            budget.used(),
+            0,
+            "MemoryBudget leaked {} bytes after close() while a Wal handle lived",
+            budget.used()
+        );
+        drop(wal);
+
+        // Reopening under the same bounded budget must succeed cleanly with the 20 durable rows.
+        let reopened = Database::open(
+            e.clone(),
+            Config {
+                budget: budget.clone(),
+                max_frames: 256,
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        let table = reopened.table(TableId::new(1), &schema()).await.unwrap();
+        assert!(rows(&table).await.len() >= 20);
+        drop(table);
+        reopened.close().await.unwrap();
+        assert_eq!(budget.used(), 0);
+    });
+}
+
+#[test]
+fn pool_close_retains_frame_reservations_while_table_handle_lives() {
+    run(|e| async move {
+        let budget = MemoryBudget::root("pool_close", Limit::Bytes(32 << 20));
+        create(e.clone(), Geometry::new(1 << 20).unwrap(), &budget)
+            .await
+            .unwrap();
+        let db = Database::open(
+            e.clone(),
+            Config {
+                budget: budget.clone(),
+                max_frames: 128,
+                ..config()
+            },
+        )
+        .await
+        .unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        insert(&table, &row(1, "held", None)).await.unwrap();
+
+        // A concurrent client task still holding a `Table` clone after `db.close()` completes
+        // receives `ADMIN_SHUTDOWN`, yet `Pool::close` never clears `state.frames` or `state.memory`.
+        db.close().await.unwrap();
+        let used_after_close = budget.used();
+        drop(table);
+        assert_eq!(
+            used_after_close, 0,
+            "Pool::close retained {used_after_close} B of frames/reservations after db.close() finished"
+        );
+    });
+}
+
 /// What the log can need is reserved when it opens: a budget that the pool
 /// has filled afterwards refuses no write and no checkpoint (broad review
 /// B2).
