@@ -1544,7 +1544,7 @@ heap in place, at O(1). Adopted from them: say that records do not detect (desig
 (inventive, design), that the hot format differs on purpose (zoom-out), and that `problem` keeps the zero gap and header bytes
 (inventive). Rejected: an exception to the rule until Phase 2 (all); a sorted index of heap offsets or a "laid out" bit for exact
 detection, and a removal that lays the node out again, which cost as much as the check (inventive). The hot format writes in
-place too (an update that fits); whether its records survive parts that share bytes is checked with review 10B.
+place too (an update that fits); P1-A22 says how it keeps the same promise (review 10B).
 
 **For later steps:**
 
@@ -1638,6 +1638,28 @@ which zoom-out and inventive proposed to remove the class of bug for every resou
 a change panics") and copy every page of every group; with the plans, every record that the table logs has been checked. It is an
 item for Phase 2, with the check of pages on load from 8A. Phase 2 also needs stable column IDs in the directory and a map from
 schema versions to schemas before pages of older versions may exist (design).
+
+**Review 10B.** An UPDATE writes a variable value that is not longer than the old one in its place, so on a damaged page whose
+values share bytes it would change another row. That row could then fail to decode or stop matching its index entry, and the
+next compaction separates the values, so nothing finds it afterwards. The table now runs `problem` on a page of rows before its first
+update since the table was opened and keeps the pages that passed in a bitset: O(n log n) once per page, then O(1). A page that
+passed stays whole: every accepted record keeps a page whole (proven in debug builds), and what the process reads back is what it
+wrote, under the checksum, the slot check and the directory lock. Redo needs no check, since every logged update was planned on a
+checked page. Also from 10B: the system root refuses two trees with one root and roots that cannot be mapped; a schema is refused
+if the shortest key of an index does not fit into a tree; `hot::capacity` saturates; the hints name the limits. The simulation now
+requires that a unique key is refused only on a row that was durable after the refusal, and that an index scan waits for the change
+that made each entry it returns: without the waits, 416 and 802 of 1,000 seeds fail.
+
+**EGM review of the update in place** (review 10B; `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`,
+`egm-codebase-details`). Measured on full pages: scanning for an overlap costs 0.85 to 2.5 µs per value, against about 30 ns for
+the plan and 0.6 µs for `apply`. Zoom-out proposed accepting and documenting it, since compaction alone also hides the overlap;
+design rejected that, as the update changes a row that nobody touched. Writing every update below the heap was rejected by all
+but design: on a full page even an update of the same length would compact or move the row with all its index entries. Design's
+variant, a record that lays the page out again without the old value, would copy up to 16 KiB per update on packed pages.
+Adopted: the inventive catalyst's check once per page, with the mark in the table rather than the buffer pool (the pool knows no
+page types and would need resets on eviction and redo, codebase). Not adopted: a scan per update, refusing or writing below the
+heap when it finds an overlap (codebase: the table sized the update for writing in place). Checking pages when they are loaded,
+in the pool, stays the Phase 2 item of 8A; it would replace this mark.
 
 ### P1-A23. `columnitectl check`, reviewed before implementation
 
