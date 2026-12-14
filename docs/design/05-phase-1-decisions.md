@@ -1669,6 +1669,40 @@ the first rule: an update's refusal must conflict in a durable state of the row 
 2,000 seeds fail. Not in the simulation yet: several tables at once, 16 indexes and `close` while writers wait,
 which a unit test covers; and a disk that refuses to overwrite allocated blocks when full (copy on write).
 
+**Broad review A2.** Records outside their pages' domain, `columnitectl check` more lenient than the server,
+and an oracle that excused the target of a misdirected write. Decided after a review by `egm-design`,
+`egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details`.
+
+- *Domains in redo.* The space page and the mapping's pages take only the mapping's records, every other page
+  only the others'; slot 1 holds only the space page, slot 2 only the mapping's root, ID 0 and IDs beyond the
+  mapping are never named. A type belongs to its IDs ([page.md](../format/page.md#verification)), checked with
+  the format on every read, every image and every record that gives a page its type. A checkpoint record
+  with a body is refused.
+- *Slots against the mapping at the end of redo.* Each slot that redo used or gave out is then compared with
+  the slot the mapping gives the page: every page of the mapping is by now restored by the log or intact in the
+  file. This only detects: an image can land only at a slot that holds no intact page of another ID, so it
+  overwrites nothing that matters, and a page put at the wrong slot would otherwise be read stale from its own
+  slot later. Cost: one lookup per page changed since the redo LSN. The rule that the first record of a page
+  after the redo LSN is an image or an `init` stays checked in debug builds only; release relies on the
+  comparison of `page_lsn` with the redo LSN, on the map of slots and on this check.
+- *`check` as the server.* It requires the server's segment size (64 MiB), pages of rows have 1 to 256
+  columns, and the pages of a table must agree on schema version and columns.
+- *The oracle.* A misdirected write is two faults; its source is a lost write, out of scope (P1-A7), so wrong
+  answers after one stay excused, and that excuse also covered its target. The simulator gets the *stray
+  write*: a write lands where it was meant to and a copy lands at a random place in `pages/main.db`, from any
+  file. With no lost write the check stays exact, and a refusal is excused only if it names a slot that the copy
+  hit; one round in nine of `storage` draws it. Without that excuse 74 of 2,000 seeds fail, so the copies are
+  read and detected. A refusal of a page that redo could have repaired is accepted: the check is of
+  correctness, not availability. Only targets in the page file are drawn: in the WAL a hit is judged as any
+  prefix, which would excuse a lost committed record.
+- *Not done.* A second table in the workload: a static one is not exact, since lost writes of the space page,
+  the mapping and the system root, which both share, can hurt it; it is coverage, not an oracle, and stays a
+  Phase 2 item with several tables at once (broad review A1). The overlay of `check` keeps opening every file
+  at its start: an unrelated FIFO or link makes it exit 1, which is honest, while opening lazily would need the
+  names and types kept as the server lists them. The lazy comparison of `page_lsn` stays in Phase 3.
+- *The manifest copies in the server's order.* The first refused copy decides: damage in copy a and a newer
+  format in copy b is damage (exit 3), as the server refuses it; the reverse cannot be checked (exit 1).
+
 **Broad review B1.** Pages that pass their checksum but break their format, and records that pass theirs but
 lie, must not panic or overwrite another page. Decided after two rounds of EGM review (design, inventive
 catalyst, zoom-out, codebase details); the second round followed a flaw that the scenario `pages` found in the

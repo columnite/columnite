@@ -267,7 +267,9 @@ pub fn expect(faults: &[InjectedFault], since: usize) -> Expectation {
         let source = file_class(f.path.as_deref());
         let target = f.landed_in.as_deref().map(|p| (p, file_class(Some(p))));
         match (source, f.kind) {
-            (_, FaultKind::DiskFull)
+            // A stray write lands where it was meant to as well: only its
+            // copy, judged below, can hurt (broad review A2).
+            (_, FaultKind::DiskFull | FaultKind::StrayWrite)
             | (FileClass::Other, _)
             | (FileClass::Manifest, FaultKind::DroppedWrite) => {}
             (FileClass::Manifest, _) => {

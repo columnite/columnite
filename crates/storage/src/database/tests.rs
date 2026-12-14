@@ -2433,3 +2433,22 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
         db.close().await.unwrap();
     });
 }
+
+/// Only the system root has the system root's type, and the system root no
+/// other (broad review A2).
+#[test]
+fn the_system_root_type_belongs_to_its_page() {
+    use columnite_buffer::page::{Owner, PageType};
+    let page_of = |id: u64, kind: PageType| {
+        let mut bytes = vec![0_u8; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, PageId::new(id)).unwrap();
+        page.set_kind(kind, Owner::SYSTEM);
+        bytes
+    };
+    let elsewhere = page_of(5, PageType::SystemRoot);
+    let problem = crate::database::check(Page::from_bytes(&elsewhere).unwrap());
+    assert_eq!(problem, Some("only the system root has its type"));
+    let rows = page_of(SYSTEM_ROOT.get(), PageType::HotRow);
+    let problem = crate::database::check(Page::from_bytes(&rows).unwrap());
+    assert_eq!(problem, Some("only the system root has its type"));
+}

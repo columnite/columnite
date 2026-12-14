@@ -78,6 +78,22 @@ fn open_directory(root: &Path) -> std::io::Result<File> {
         .open(root)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The segment size the check requires: the server's, or that of the
+    /// small databases of tests.
+    pub(crate) static GEOMETRY: std::cell::Cell<Geometry> =
+        const { std::cell::Cell::new(Geometry::DEFAULT) };
+}
+
+/// The segment size that the server requires, and so the check.
+fn geometry() -> Geometry {
+    #[cfg(test)]
+    return GEOMETRY.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    Geometry::DEFAULT
+}
+
 fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
     let unable = |e: &dyn std::fmt::Display| CheckError::Unable(format!("{}: {e}", root.display()));
     // A directory, not a link or a FIFO that would block (broad review B1).
@@ -90,10 +106,9 @@ fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
     let (manifest, notes) = manifest(root).map_err(|e| unable(&e))?;
 
     let config = Config {
-        // Without a copy the opening refuses before it compares geometries.
-        geometry: manifest
-            .as_ref()
-            .map_or(Geometry::DEFAULT, |m| m.log.geometry),
+        // The server's: a database of another segment size is one that the
+        // server refuses (broad review A2).
+        geometry: geometry(),
         log_buffer: MIN_LOG_BUFFER,
         budget: MemoryBudget::root("check", Limit::Unlimited),
         max_frames: FRAMES,
@@ -134,6 +149,9 @@ fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
 )]
 fn manifest(root: &Path) -> Result<(Option<Manifest>, Vec<String>), String> {
     let (mut damaged, mut newest) = (Vec::new(), None::<Manifest>);
+    // The server judges the first refused copy, in this order (broad review
+    // A2): a newer format there cannot be checked, damage there is damage.
+    let mut refused = false;
     for file in FILES {
         // No more than a copy can be, and one byte to tell it is longer.
         let read = File::open(root.join(file)).and_then(|copy| {
@@ -148,8 +166,11 @@ fn manifest(root: &Path) -> Result<(Option<Manifest>, Vec<String>), String> {
                     newest = Some(copy);
                 }
             }
-            Ok(Err(e)) if e.is_unsupported() => return Err(format!("{file}: {e}")),
-            Ok(Err(e)) => damaged.push(format!("{file}: {e}")),
+            Ok(Err(e)) if e.is_unsupported() && !refused => return Err(format!("{file}: {e}")),
+            Ok(Err(e)) => {
+                refused |= e.is_refused();
+                damaged.push(format!("{file}: {e}"));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 damaged.push(format!("{file}: it is missing"));
             }

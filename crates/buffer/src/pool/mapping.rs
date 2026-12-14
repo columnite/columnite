@@ -188,8 +188,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         Ok(Some(pin))
     }
 
-    /// The slot that the mapping gives a page, also one of the mapping. For
-    /// tests.
+    /// The slot that the mapping gives a page, also one of the mapping.
     /// Holds one pin at a time.
     ///
     /// # Returns
@@ -198,7 +197,6 @@ impl<E: Env + Clone + 'static> Permit<E> {
     /// # Errors
     /// [`PoolError::Mapping`] if a page of the mapping is not intact; those
     /// of reading.
-    #[cfg(test)]
     pub(crate) async fn mapped(&self, id: PageId) -> Result<Option<Slot>, PoolError> {
         if id == SPACE {
             return Ok(Some(space_slot()));

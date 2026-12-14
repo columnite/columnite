@@ -32,8 +32,10 @@ use columnite_wal::writer::{Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
 use crate::change::{Apply, Base, Change, Check, IMAGE, decode, encode, header};
-use crate::mapping::{COUNTERS, FANOUT, INIT, RM_MAPPING, SET, counters, node, parse_node};
-use crate::page::{PAGE_SIZE, PageCodec, PageError, PageHeader, slot_offset};
+use crate::mapping::{
+    COUNTERS, END, FANOUT, INIT, RM_MAPPING, ROOT_LEVEL, SET, SPACE, counters, node, parse_node,
+};
+use crate::page::{PAGE_SIZE, PageCodec, PageError, PageHeader, PageType, slot_offset};
 
 mod error;
 mod mapping;
@@ -235,8 +237,9 @@ struct State<E: Env> {
     window: Option<Window>,
     /// In redo, the page that each slot belongs to, as far as redo has seen:
     /// no slot is given to two pages (broad review B1). Bounded by the pages
-    /// changed since the redo LSN; dropped when the log is attached.
-    claims: HashMap<u64, PageId, BuildHasherDefault<PageHasher>>,
+    /// changed since the redo LSN; dropped when the log is attached. With
+    /// the record that first gave or used it.
+    claims: Claims,
     error: Option<PoolError>,
     closing: bool,
     /// Writer tasks that have not ended.
@@ -1004,7 +1007,8 @@ impl<E: Env> Pool<E> {
                 let verified = config.codec.verify(slot, &buf, id);
                 // Once per read, and records keep a page whole (broad
                 // review B1).
-                let whole = |header| match Page::from_bytes(&buf).and_then(config.check) {
+                let checked = Page::from_bytes(&buf).and_then(|page| config.checked(page));
+                let whole = |header| match checked {
                     Some(problem) => Err(PageError::Malformed(problem)),
                     None => Ok(header),
                 };
@@ -1152,6 +1156,9 @@ impl<E: Env + Clone + 'static> Pool<E> {
         let decoded = decode(h.page_images, record.body());
         let (id, slot, base, _) = decoded.ok_or(PoolError::Redo(record.start(), None))?;
         let corrupt = || PoolError::Redo(record.start(), Some(id));
+        if !in_domain(id, slot, h.rm) {
+            return Err(corrupt());
+        }
         assert!(
             Rc::ptr_eq(&permit.0.pool.0, &self.0),
             "a permit of another pool"
@@ -1169,7 +1176,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 let (given, claimed) = self.with(|state| {
                     let window = state.window.as_ref();
                     let given = window.is_some_and(|w| w.given.contains(&(id, slot.get())));
-                    (given, state.claims.get(&slot.get()).copied())
+                    (given, state.claims.get(&slot.get()).map(|c| c.0))
                 });
                 // A slot of another page is refused by the claim below.
                 let fits = match (base, claimed) {
@@ -1178,14 +1185,14 @@ impl<E: Env + Clone + 'static> Pool<E> {
                     (_, Some(_)) => true,
                     (_, None) => self.free_for(id, slot).await?,
                 };
-                if !fits || !self.claim(id, slot) {
+                if !fits || !self.claim(id, slot, record.start()) {
                     return Err(corrupt());
                 }
                 (permit.create(id, slot).await?, false)
             }
             // A page sealed for another slot or ID is refused as it is read.
             None => {
-                if !self.claim(id, slot) {
+                if !self.claim(id, slot, record.start()) {
                     return Err(corrupt());
                 }
                 (permit.load(id, slot).await?, true)
@@ -1205,17 +1212,42 @@ impl<E: Env + Clone + 'static> Pool<E> {
 
     /// Records in redo that a slot belongs to a page; `false` if it belongs
     /// to another.
-    fn claim(&self, id: PageId, slot: Slot) -> bool {
-        self.with(|state| *state.claims.entry(slot.get()).or_insert(id) == id)
+    fn claim(&self, id: PageId, slot: Slot, lsn: Lsn) -> bool {
+        self.with(|state| state.claims.entry(slot.get()).or_insert((id, lsn)).0 == id)
+    }
+
+    /// Ends redo: every page that redo put in a slot or read from one is
+    /// where the mapping says. Redo itself does not ask the mapping, whose
+    /// pages may be torn until their records are replayed; now each is
+    /// restored or intact (broad review A2).
+    ///
+    /// # Errors
+    /// [`PoolError::Redo`] for the first record that put a page elsewhere;
+    /// those of [`Permit::mapped`].
+    ///
+    /// # Complexity
+    /// One lookup per page changed since the redo LSN, which reads each
+    /// page of the mapping on the way at most once into the pool.
+    pub async fn check_slots(&self, permit: &Permit<E>) -> Result<(), PoolError> {
+        let mut claims: Vec<_> =
+            self.with(|state| state.claims.iter().map(|(&s, &c)| (s, c)).collect());
+        claims.sort_unstable_by_key(|&(slot, _)| slot);
+        for (slot, (id, lsn)) in claims {
+            if permit.mapped(id).await? != Slot::new(slot) {
+                return Err(PoolError::Redo(lsn, Some(id)));
+            }
+        }
+        Ok(())
     }
 
     /// Whether a record of the mapping in redo gives out slots of its group's
     /// allocation only, and each once (broad review B1).
     fn allocated(
         window: Option<&mut Window>,
-        claims: &mut HashMap<u64, PageId, BuildHasherDefault<PageHasher>>,
+        claims: &mut Claims,
         page: PageId,
         change: Change<'_>,
+        lsn: Lsn,
     ) -> bool {
         if change.kind != SET {
             return true;
@@ -1243,7 +1275,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 1 => PageId::new(child),
                 _ => node(level - 1, child),
             };
-            if *claims.entry(s).or_insert(id) != id {
+            if claims.entry(s).or_insert((id, lsn)).0 != id {
                 return false;
             }
             window.given.push((id, s));
@@ -1332,7 +1364,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
             // sealed into the file as it is (review 6A).
             let bad_image = matches!(base, Base::Image(_))
                 && (PageHeader::read_from(found.bytes()).is_err()
-                    || (config.check)(found).is_some());
+                    || config.checked(found).is_some());
             if found.page_id() != id || found.page_lsn() > record.start() || old || bad_image {
                 return Err(corrupt());
             }
@@ -1343,10 +1375,17 @@ impl<E: Env + Clone + 'static> Pool<E> {
             };
             let before = counters(page.as_page());
             if h.rm == RM_MAPPING
-                && !Self::allocated(state.window.as_mut(), &mut state.claims, id, change)
+                && !Self::allocated(
+                    state.window.as_mut(),
+                    &mut state.claims,
+                    id,
+                    change,
+                    record.start(),
+                )
             {
                 return Err(corrupt());
             }
+            let typed = page.as_page().page_type();
             if !apply(config.apply, change, &mut page) {
                 return Err(corrupt());
             }
@@ -1357,6 +1396,13 @@ impl<E: Env + Clone + 'static> Pool<E> {
                     given,
                 });
             }
+            // A record that gives a page its type, from empty or from an
+            // image without one, is checked as a read is: once per page
+            // (broad review A2).
+            let retyped = page.as_page().page_type() != typed;
+            if retyped && config.checked(page.as_page()).is_some() {
+                return Err(corrupt());
+            }
             // Normal, as the live change gave it (review 5A).
             page.set_lsn(geometry.normalize(record.end()));
             state.changed(pin.frame, record.start());
@@ -1365,6 +1411,43 @@ impl<E: Env + Clone + 'static> Pool<E> {
             }
             Ok(())
         }
+    }
+}
+
+/// The slots that redo has seen, and the page and record of each.
+type Claims = HashMap<u64, (PageId, Lsn), BuildHasherDefault<PageHasher>>;
+
+/// Whether a page record may name `id` at `slot`: the space page and the
+/// mapping's pages belong to the mapping's records, each at its own slots,
+/// and every other page to the other resource managers (broad review A2).
+fn in_domain(id: PageId, slot: Slot, rm: u8) -> bool {
+    let reserved = id == SPACE || parse_node(id).is_some();
+    let place = match slot.get() {
+        1 => id == SPACE,
+        2 => id == node(ROOT_LEVEL, 0),
+        _ => id != SPACE && id != node(ROOT_LEVEL, 0),
+    };
+    place && reserved == (rm == RM_MAPPING) && (reserved || (1..END).contains(&id.get()))
+}
+
+/// Whether a page's type belongs to its ID: the space page's and the
+/// mapping's types to their IDs, the others to the rest.
+fn typed_for_id(page: Page<'_>) -> Option<&'static str> {
+    let id = page.page_id();
+    let fits = match page.page_type() {
+        None => true,
+        Some(PageType::Space) => id == SPACE,
+        Some(PageType::Mapping) => parse_node(id).is_some(),
+        Some(_) => id != SPACE && parse_node(id).is_none(),
+    };
+    (!fits).then_some("its type does not belong to its page ID")
+}
+
+impl Config {
+    /// The checks of a page as it comes into memory: its type against its
+    /// ID, then the database's format check.
+    fn checked(&self, page: Page<'_>) -> Option<&'static str> {
+        typed_for_id(page).or_else(|| (self.check)(page))
     }
 }
 

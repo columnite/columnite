@@ -298,9 +298,14 @@ async fn redo<E: Env + Clone + 'static>(
         for record in groups.records() {
             if record.header().rm != RM_LOG {
                 pool.redo(&permit, &record).await?;
+            } else if record.is_checkpoint() && !record.body().is_empty() {
+                // Format 1 gives the checkpoint record no body; the log
+                // leaves its body to recovery (wal.md, broad review A2).
+                return Err(PoolError::Redo(record.start(), None).into());
             }
         }
     }
+    pool.check_slots(&permit).await?;
     Ok(())
 }
 

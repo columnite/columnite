@@ -111,6 +111,9 @@ pub async fn check<X>(
             return Err(fault(id, "an entry of the row ID tree is damaged"));
         }
         let (mut next, mut live) = (FIRST_ROW, Bits::default());
+        // A table has one schema in Phase 1: the server refuses a table
+        // whose pages disagree on it (broad review A2).
+        let mut schema: Option<(u32, Vec<_>)> = None;
         for (base, id) in targets {
             let bytes = read(id).await.map_err(Stopped::Read)?;
             let page = Page::from_bytes(&bytes).ok_or_else(|| fault(id, "not a page"))?;
@@ -123,6 +126,11 @@ pub async fn check<X>(
             }
             if hot.base() != base || base != next {
                 return Err(fault(id, "it has the wrong row IDs"));
+            }
+            let columns = (0..hot.columns()).map(|c| hot.column(c)).collect();
+            let this = (hot.schema_version(), columns);
+            if schema.get_or_insert_with(|| this.clone()) != &this {
+                return Err(fault(id, "its schema differs from the table's first page"));
             }
             for slot in 0..hot.count() {
                 if hot.state(slot) == Some(Some(State::Live)) {

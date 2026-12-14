@@ -61,8 +61,17 @@ impl Directory {
         std::fs::write(path, bytes).unwrap();
     }
 
-    /// Checks it as the command does, and that nothing has changed.
+    /// Checks it as the command does, and that nothing has changed; with
+    /// the segment size of the tests' databases.
     fn check(&self) -> (String, ExitCode) {
+        crate::check::GEOMETRY.with(|g| g.set(Geometry::new(1 << 20).unwrap()));
+        let found = self.check_as_server();
+        crate::check::GEOMETRY.with(|g| g.set(Geometry::DEFAULT));
+        found
+    }
+
+    /// Checks it as the command does, with the server's segment size.
+    fn check_as_server(&self) -> (String, ExitCode) {
         let before = self.contents();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let read = |_: &str, _: Option<(u64, usize)>| unreachable!();
@@ -235,7 +244,10 @@ fn what_cannot_be_checked() {
 
     let directory = database(true);
     // Too little memory for what the recovery changes.
-    let Err(CheckError::Unable(e)) = check_with(&directory.0, 1 << 16) else {
+    crate::check::GEOMETRY.with(|g| g.set(Geometry::new(1 << 20).unwrap()));
+    let found = check_with(&directory.0, 1 << 16);
+    crate::check::GEOMETRY.with(|g| g.set(Geometry::DEFAULT));
+    let Err(CheckError::Unable(e)) = found else {
         panic!("64 KiB are enough");
     };
     assert!(e.contains("the limit of this check"), "{e}");
@@ -1038,4 +1050,37 @@ fn review_unmapped_high_slot_wal_record_must_not_pass_check() {
         ExitCode::from(3),
         "check returned {code:?} on a corrupt WAL record writing unmapped PageId(99999) to Slot::MAX:\n{out}"
     );
+}
+
+/// The manifest copies are judged in the server's order: a refused copy a
+/// with damage and a copy b of a newer format is damage (exit 3), as the
+/// server refuses it, not "cannot be checked" (broad review A2).
+#[test]
+fn the_manifest_copies_are_judged_in_the_servers_order() {
+    use columnite_base::crc32c::crc32c;
+    use columnite_storage::manifest::MANIFEST_SIZE;
+    let seal = |bytes: &mut Vec<u8>| {
+        for at in [32, MANIFEST_SIZE - 4] {
+            let crc = crc32c(&bytes[..at]);
+            bytes[at..at + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+    };
+    let page_size = |bytes: &mut Vec<u8>| {
+        bytes[12..16].copy_from_slice(&8192_u32.to_le_bytes());
+        seal(bytes);
+    };
+    let newer = |bytes: &mut Vec<u8>| {
+        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        seal(bytes);
+    };
+    let damaged_then_newer = database(false);
+    damaged_then_newer.edit("MANIFEST.a", page_size);
+    damaged_then_newer.edit("MANIFEST.b", newer);
+    let (out, code) = damaged_then_newer.check();
+    assert_eq!(code, ExitCode::from(3), "{out}");
+    let newer_then_damaged = database(false);
+    newer_then_damaged.edit("MANIFEST.a", newer);
+    newer_then_damaged.edit("MANIFEST.b", page_size);
+    let (out, code) = newer_then_damaged.check();
+    assert_eq!(code, ExitCode::from(1), "{out}");
 }

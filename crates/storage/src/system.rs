@@ -117,6 +117,7 @@ impl System {
     pub fn read(page: Page<'_>) -> Option<Self> {
         let end = usize::from(page.free());
         let header = page.page_type() == Some(PageType::SystemRoot)
+            && page.page_id() == SYSTEM_ROOT
             && page.owner() == Owner::SYSTEM.raw()
             && page.flags() == 0;
         if !header || !(TABLES..=BODY.end).contains(&end) {

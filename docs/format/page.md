@@ -171,6 +171,11 @@ A page read for logical page *p* is accepted only if, in this order:
 Checks 2 to 4 are rules of the file format, so they hold for pages of every type format and come
 first. The page ID is compared last: it tests the mapping, not the page.
 
+A type belongs to IDs: type 2 to the space page's ID, type 1 to the IDs of mapping pages, type 7
+to page ID 1, and the other types to the other IDs. A page of another type at an ID is corruption
+however it came to be, from the file, from an image in the log or by a record that gave it its
+type (broad review A2).
+
 A failure of check 5 with a format above 1 means the page is intact but written by a newer
 release: SQLSTATE `0A000`, with the advice to use a release that supports the format. The same
 holds for a file format above 1 in slot 0. The page size is versioned only through the file
