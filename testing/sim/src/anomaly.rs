@@ -309,21 +309,42 @@ fn writers(history: &History) -> Result<HashMap<u64, Writer>, Anomaly> {
     Ok(writers)
 }
 
-/// Every list that was observed: returned or not, and after recoveries.
+/// Every list that a client received, and the lists after recoveries. A
+/// result never returned may show a version that a crash then took away,
+/// which is allowed (P2-D5), so it takes no part in the order of versions
+/// nor in the dependencies.
 fn observed(history: &History) -> impl Iterator<Item = (u64, &[u64])> {
-    let reads = history
-        .txns
-        .iter()
-        .flat_map(|t| &t.ops)
-        .filter_map(|op| match op {
-            Op::Read { key, seen, .. } => Some((*key, seen.as_slice())),
-            Op::Append { .. } => None,
-        });
+    let reads = history.txns.iter().flat_map(move |t| {
+        t.ops.iter().filter_map(move |op| match op {
+            Op::Read {
+                key,
+                seen,
+                returned: Some(_),
+                ..
+            } => Some((*key, received(t, seen))),
+            _ => None,
+        })
+    });
     let recovered = history
         .recoveries
         .iter()
         .flat_map(|r| r.lists.iter().map(|(k, l)| (*k, l.as_slice())));
     reads.chain(recovered)
+}
+
+/// What a read shows of other transactions: a reader that did not commit
+/// may have read its own appends, which a crash or its rollback took away;
+/// they come last, and are left out.
+fn received<'a>(t: &Txn, seen: &'a [u64]) -> &'a [u64] {
+    if matches!(t.outcome, Outcome::Committed { .. }) {
+        return seen;
+    }
+    let own: BTreeSet<u64> = appends(t).map(|(_, e)| e).collect();
+    let keep = seen
+        .iter()
+        .rposition(|e| !own.contains(e))
+        .map_or(0, |at| at + 1);
+    &seen[..keep]
 }
 
 /// The order of versions of each key: its longest observed list, of which
@@ -332,6 +353,17 @@ fn orders(
     history: &History,
     writers: &HashMap<u64, Writer>,
 ) -> Result<BTreeMap<u64, Vec<u64>>, Anomaly> {
+    for t in &history.txns {
+        for op in &t.ops {
+            if let Op::Read { key, seen, .. } = op
+                && let Some(&elem) = seen
+                    .iter()
+                    .find(|e| writers.get(e).is_none_or(|w| w.key != *key))
+            {
+                return Err(Anomaly::UnknownElement { key: *key, elem });
+            }
+        }
+    }
     let mut longest: BTreeMap<u64, &[u64]> = BTreeMap::new();
     for (key, list) in observed(history) {
         for &elem in list {
@@ -407,6 +439,7 @@ fn durability(history: &History, writers: &HashMap<u64, Writer>, found: &mut Vec
         }
         // Whatever a returned result showed before the recovery survives it.
         for t in &history.txns {
+            let own: BTreeSet<u64> = appends(t).map(|(_, e)| e).collect();
             for op in &t.ops {
                 if let Op::Read {
                     key,
@@ -416,7 +449,11 @@ fn durability(history: &History, writers: &HashMap<u64, Writer>, found: &mut Vec
                 } = op
                     && *at < recovery.at
                 {
-                    for &elem in seen.iter().filter(|e| !present.contains(e)) {
+                    // Its own appends are the acknowledgement's business.
+                    let lost = seen
+                        .iter()
+                        .filter(|e| !present.contains(e) && !own.contains(e));
+                    for &elem in lost {
                         found.push(Anomaly::LostDurable { key: *key, elem });
                     }
                 }
@@ -543,9 +580,16 @@ fn graph(
     }
     for (reader, t) in history.txns.iter().enumerate() {
         for op in &t.ops {
-            let Op::Read { key, seen, .. } = op else {
+            let Op::Read {
+                key,
+                seen,
+                returned: Some(_),
+                ..
+            } = op
+            else {
                 continue;
             };
+            let seen = received(t, seen);
             if let Some(last) = seen.last() {
                 add(writers[last].txn, reader, Kind::WriteRead);
             }

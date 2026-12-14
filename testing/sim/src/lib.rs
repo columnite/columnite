@@ -3,6 +3,8 @@
 //! Deterministic simulation runner.
 //!
 //! * [`anomaly`] — the isolation anomaly checker of Phase 2 (P2-D14).
+//! * [`isolation`] — a model of Phase 2's transactions with deliberate bugs,
+//!   the proof of [`anomaly`].
 //! * [`durability`] — the "write, fsync, crash, read" scenario and checker.
 //! * [`wal`] — the write-ahead log under crashes, kills and disk errors.
 //! * [`manifest`] — the two files of the manifest, also with one silent fault.
@@ -24,6 +26,7 @@ pub mod anomaly;
 pub mod cli;
 pub mod determinism;
 pub mod durability;
+pub mod isolation;
 pub mod manifest;
 pub mod oracle;
 pub mod pages;
@@ -242,6 +245,7 @@ pub fn run_rounds(scenario: &str, seed: u64, rounds: u32) -> Result<(), Failure>
     let result = match scenario {
         "crash-durability" => durability::run(&durability::Params::new(seed)),
         "determinism" => determinism::in_process(seed),
+        "isolation" => isolation::run(&isolation::Params::new(seed)),
         "wal" => {
             let mut p = wal::Params::new(seed);
             p.rounds = cut(p.rounds);
