@@ -1618,3 +1618,247 @@ fn a_refused_update_waits_for_the_row_it_read() {
         db.close().await.unwrap();
     });
 }
+
+#[test]
+fn update_refusal_waits_for_target_row_durability() {
+    let e = SimEnv::new(17, SimConfig::default());
+    let s = Schema {
+        version: 1,
+        columns: vec![column(DataType::Text, false), column(DataType::Int4, false)],
+        indexes: vec![index(&[(0, false), (1, false)], true)],
+    };
+    let key_of = |i: usize| format!("k{i:02}-{}", "x".repeat(1600));
+    let high_key = key_of(11);
+
+    let (r_low, unconfirmed_lsn, durable_at_refusal) = e
+        .block_on({
+            let e = e.clone();
+            let s = s.clone();
+            let high_key = high_key.clone();
+            async move {
+                let db = start(&e).await;
+                let table = db.create_table(s).await.unwrap();
+                let mut first_id = FIRST_ROW;
+                for i in 0..12 {
+                    let col1 = if i == 11 { 2 } else { 1 };
+                    let r = vec![Datum::Text(key_of(i).into()), Datum::Int4(col1)];
+                    let id = insert(&table, &r).await.unwrap();
+                    if i == 0 {
+                        first_id = id;
+                    }
+                }
+                // Update r_low from ("k00-...", 1) to ("k00-...", 2) without confirming:
+                // only the left index leaf and the hot page are dirtied; the right index
+                // leaf holding ("k11-...", 2) still has its already-durable page_lsn.
+                let unconfirmed = table
+                    .update(first_id, &[(1, Datum::Int4(2))])
+                    .await
+                    .unwrap();
+                assert_eq!(*unconfirmed.peek(), Some(first_id));
+                assert!(db.store().wal().durable() < unconfirmed.lsn());
+
+                // Updating r_low's col0 to "k11-..." sees old = ("k00-...", 2) at
+                // unconfirmed.lsn() and conflicts with ("k11-...", 2) on the right leaf.
+                let refused = table
+                    .update(first_id, &[(0, Datum::Text(high_key.into()))])
+                    .await;
+                assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+                let durable = db.store().wal().durable();
+                (first_id, unconfirmed.lsn(), durable)
+            }
+        })
+        .unwrap();
+
+    // Crash immediately after the caller received Err(TableError::Unique).
+    e.crash();
+
+    let after_crash = e
+        .block_on({
+            let e = e.clone();
+            async move {
+                let db = Database::open(e.clone(), config()).await.unwrap();
+                let reopened = db.table(TableId::new(1), &s).await.unwrap();
+                let retried = update(&reopened, r_low, &[(0, Datum::Text(high_key.into()))]).await;
+                drop(reopened);
+                db.close().await.unwrap();
+                retried
+            }
+        })
+        .unwrap();
+
+    assert!(
+        durable_at_refusal >= unconfirmed_lsn,
+        "Table::update returned Unique refusal at durable={durable_at_refusal:?} \
+         before target row LSN {unconfirmed_lsn:?} was durable; after crash, the \
+         refused update succeeded with {after_crash:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // three rounds of one story
+fn multi_table_checkpoint_split_move_full_disk_and_close_while_writers_wait() {
+    use columnite_sys::sim::DiskFaults;
+    use std::time::Duration;
+
+    let e = SimEnv::new(23, SimConfig::default());
+    let mut cols = vec![column(DataType::Text, false), column(DataType::Text, false)];
+    cols.extend(std::iter::repeat_n(column(DataType::Int2, false), 16));
+    let idx: Vec<_> = (0..16)
+        .map(|i| index(&[(0, i % 2 == 1), (2 + i, false)], true))
+        .collect();
+    let wide_schema = Schema {
+        version: 1,
+        columns: cols,
+        indexes: idx,
+    };
+    let make_row = |prefix: char, tag: i16, pad: usize| {
+        let key_str = format!("{prefix}{tag:03}{}", "m".repeat(1200));
+        let mut r = vec![
+            Datum::Text(key_str.into()),
+            Datum::Text("p".repeat(pad).into()),
+        ];
+        r.extend((0..16).map(|i| Datum::Int2(tag * 50 + i)));
+        r
+    };
+
+    let cluster_id = e
+        .block_on({
+            let e = e.clone();
+            let wide_schema = wide_schema.clone();
+            async move {
+                let mut c = config();
+                // Tight frame budget: two 43-pin writers must contend on permits and evict dirty pages.
+                c.max_frames = MAX_PINS + 4;
+                create(e.clone(), c.geometry, &c.budget).await.unwrap();
+                let db = Database::open(e.clone(), c).await.unwrap();
+                let t1 = db.create_table(wide_schema.clone()).await.unwrap();
+                let t2 = db.create_table(wide_schema).await.unwrap();
+
+                // Concurrent writers on two 16-index tables causing splits and moving updates,
+                // racing explicit checkpoints and a temporary full disk.
+                let w1 = {
+                    let t = t1.clone();
+                    e.spawn(async move {
+                        let mut ids = Vec::new();
+                        for tag in 1..=10_i16 {
+                            if let Ok(id) = insert(&t, &make_row('a', tag, 1400)).await {
+                                ids.push(id);
+                            }
+                        }
+                        for id in ids {
+                            let big = [(1, Datum::Text("g".repeat(2048).into()))];
+                            let _ = update(&t, id, &big).await;
+                        }
+                    })
+                };
+                let w2 = {
+                    let t = t2.clone();
+                    e.spawn(async move {
+                        let mut ids = Vec::new();
+                        for tag in 1..=10_i16 {
+                            if let Ok(id) = insert(&t, &make_row('b', tag, 1400)).await {
+                                ids.push(id);
+                            }
+                        }
+                        for id in ids {
+                            let big = [(1, Datum::Text("h".repeat(2048).into()))];
+                            let _ = update(&t, id, &big).await;
+                        }
+                    })
+                };
+
+                e.sleep(Duration::from_micros(200)).await;
+                db.checkpoint().await.unwrap();
+
+                // Cap disk capacity mid-run so writers or checkpoint hit NoSpace, then lift it.
+                let used = e.sim_disk().used();
+                e.sim_disk().set_faults(DiskFaults {
+                    capacity: Some(used),
+                    ..DiskFaults::default()
+                });
+                let _ = db.checkpoint().await;
+                e.sleep(Duration::from_micros(500)).await;
+                e.sim_disk().set_faults(DiskFaults::default());
+
+                w1.await;
+                w2.await;
+                db.checkpoint().await.unwrap();
+                let summary = checked(&db).await.unwrap();
+                assert_eq!(summary.tables, 2);
+                assert!(summary.rows > 0);
+
+                // Spawn writers on both tables and run `db.close()` while they are in flight/waiting.
+                let mut waiters = Vec::new();
+                for (prefix, t) in [('c', t1), ('d', t2)] {
+                    for tag in 1..=4_i16 {
+                        let t = t.clone();
+                        waiters.push(
+                            e.spawn(async move { insert(&t, &make_row(prefix, tag, 1000)).await }),
+                        );
+                    }
+                }
+                let cluster_id = db.store().log().cluster_id;
+                db.close().await.unwrap();
+                for h in waiters {
+                    if let Err(err) = h.await {
+                        assert_eq!(err.sqlstate(), SqlState::ADMIN_SHUTDOWN, "{err:?}");
+                    }
+                }
+                cluster_id
+            }
+        })
+        .unwrap();
+
+    // Round 2: reopen, run concurrent moving updates + checkpoint under 100% torn writes,
+    // and crash mid-flight before page writeback is fsynced, so recovery relies on full page images.
+    let acked_t1 = e
+        .block_on({
+            let e = e.clone();
+            let wide_schema = wide_schema.clone();
+            async move {
+                let db = Database::open(e.clone(), config()).await.unwrap();
+                let t1 = db.table(TableId::new(1), &wide_schema).await.unwrap();
+                let t2 = db.table(TableId::new(2), &wide_schema).await.unwrap();
+                db.checkpoint().await.unwrap();
+
+                e.sim_disk().set_faults(DiskFaults {
+                    torn_ppm: 1_000_000,
+                    ..DiskFaults::default()
+                });
+                let id_a = insert(&t1, &make_row('e', 1, 1500)).await.unwrap();
+                let moved_a = update(&t1, id_a, &[(1, Datum::Text("z".repeat(2048).into()))])
+                    .await
+                    .unwrap()
+                    .unwrap();
+                // Trigger background writeback of post-checkpoint pages without fsyncing main.db,
+                // while concurrent unconfirmed writes dirty t2.
+                let _ = t2.insert(&make_row('f', 1, 1500)).await.unwrap();
+                e.sleep(Duration::from_millis(5)).await;
+                moved_a
+            }
+        })
+        .unwrap();
+
+    e.crash();
+    e.sim_disk().set_faults(DiskFaults::default());
+
+    // Round 3: reopen after torn-write crash and verify acknowledged moving update and structure.
+    e.block_on({
+        let e = e.clone();
+        async move {
+            let db = Database::open(e.clone(), config()).await.unwrap();
+            let summary = checked(&db).await.unwrap();
+            assert_eq!(summary.tables, 2);
+            let t1 = db.table(TableId::new(1), &wide_schema).await.unwrap();
+            let row_a = get(&t1, acked_t1).await.unwrap();
+            assert_eq!(row_a[1], Datum::Text("z".repeat(2048).into()));
+            drop(t1);
+            db.checkpoint().await.unwrap();
+            let end = db.store().wal().insert_position();
+            db.close().await.unwrap();
+            let report = crate::verify::verify(&e, cluster_id, end).await.unwrap();
+            assert_eq!(report.tables.rows, summary.rows);
+        }
+    })
+    .unwrap();
+}

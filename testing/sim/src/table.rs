@@ -1420,4 +1420,128 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn checker_rejects_undurable_update_unique_refusal() {
+        use columnite_hot::page::Column;
+
+        let env = SimEnv::new(29, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let composite_schema = Schema {
+            version: 1,
+            columns: vec![
+                Column {
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+                Column {
+                    data_type: DataType::Int4,
+                    nullable: false,
+                },
+            ],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false), (1, false)],
+                unique: true,
+            }],
+        };
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget: MemoryBudget::root("table-oracle-test", Limit::Unlimited),
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: composite_schema,
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            crashed: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: false,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        });
+
+        let key_of = |i: usize| format!("k{i:02}-{}", "x".repeat(1600));
+        let checker_verdict = env
+            .block_on({
+                let (env, world) = (env.clone(), Rc::clone(&world));
+                async move {
+                    create(env.clone(), geometry, &world.config.budget)
+                        .await
+                        .unwrap();
+                    let db = Database::open(env.clone(), world.config.clone())
+                        .await
+                        .unwrap();
+                    let wal = db.store().wal().clone();
+                    let table = world.compare(&db).await.ok().unwrap();
+                    let mut r_low = FIRST_ROW;
+                    for i in 0..12 {
+                        let col1 = if i == 11 { 2 } else { 1 };
+                        let r = vec![Datum::Text(key_of(i).into()), Datum::Int4(col1)];
+                        let ans = table.insert(&r).await.unwrap();
+                        let id = *ans.peek();
+                        if i == 0 {
+                            r_low = id;
+                        }
+                        world.new_id(id).ok().unwrap();
+                        world
+                            .changed(&table, &ans, vec![(id, Some(r))])
+                            .await
+                            .ok()
+                            .unwrap();
+                    }
+
+                    // Task A updates r_low's col1 to 2 and places it in World (before confirm finishes).
+                    let u1 = table.update(r_low, &[(1, Datum::Int4(2))]).await.unwrap();
+                    assert!(wal.durable() < u1.lsn());
+                    let undurable_row = vec![Datum::Text(key_of(0).into()), Datum::Int4(2)];
+                    let done = Change {
+                        end: u1.lsn(),
+                        rows: vec![(r_low, Some(undurable_row.clone()))],
+                    };
+                    change(&mut world.now.borrow_mut(), &done);
+                    world.since.borrow_mut().push(done);
+
+                    // Task B begins while u1 is still undurable, updates r_low's col0 to key_of(11),
+                    // and gets an immediate Err(TableError::Unique { index: 0 }) while wal.durable() < u1.lsn().
+                    let before = world.since.borrow().len();
+                    let undurable = wal.durable();
+                    let res = table
+                        .update(r_low, &[(0, Datum::Text(key_of(11).into()))])
+                        .await;
+                    assert_eq!(res, Err(TableError::Unique { index: 0 }));
+                    // Since the review the refusal waits for u1.
+                    let durable = wal.durable();
+                    assert!(durable >= u1.lsn());
+
+                    // The check that `World::update` makes since the review: it
+                    // accepts the refusal now, and would refuse it at the
+                    // durable end from before the wait.
+                    let updated = |rows: &Rows| {
+                        let mut new = rows.get(&r_low)?.clone();
+                        new[0] = Datum::Text(key_of(11).into());
+                        Some(new)
+                    };
+                    let now = world.check_durable_refusal(0, Some(r_low), updated, before, durable);
+                    assert!(now.is_ok());
+                    world.check_durable_refusal(0, Some(r_low), updated, before, undurable)
+                }
+            })
+            .unwrap();
+
+        assert!(
+            checker_verdict.is_err(),
+            "World::check_unique / durably_conflicts accepted a Unique refusal on Table::update \
+             whose target row change was still undurable"
+        );
+    }
 }
