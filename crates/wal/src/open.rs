@@ -1918,7 +1918,9 @@ mod tests {
 
             let (rss_during_64, hwm_during_64, anon_during_64, rss_replay_64, hwm_replay_64) = rt
                 .block_on(async move {
-                    let budget = MemoryBudget::root("wal", Limit::Bytes(128 << 20));
+                    // The opening's peak: the log's buffers and credit, and
+                    // the replay of a segment and a group (broad review B2).
+                    let budget = MemoryBudget::root("wal", Limit::Bytes(192 << 20));
                     let cfg = Config {
                         log: log_64,
                         buffer_limit: 16 << 20,
