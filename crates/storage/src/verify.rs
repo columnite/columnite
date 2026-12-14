@@ -7,7 +7,7 @@
 //! checkpoint. Nothing here uses the pool, so what it would hide is seen:
 //! every page is read from its slot, and found through the mapping alone.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use columnite_base::error::{SqlError, SqlState};
@@ -44,6 +44,13 @@ pub enum VerifyError {
         /// What is wrong.
         problem: String,
     },
+    /// A page has a format that is newer than this version knows.
+    Unsupported {
+        /// The page.
+        page: PageId,
+        /// What is newer.
+        problem: String,
+    },
     /// It could not be read.
     Io(SysError),
 }
@@ -56,6 +63,9 @@ impl fmt::Display for VerifyError {
                 problem,
             } => write!(f, "{PAGE_FILE}: page {}: {problem}", page.get()),
             Self::Fault { problem, .. } => write!(f, "{PAGE_FILE}: {problem}"),
+            Self::Unsupported { page, problem } => {
+                write!(f, "{PAGE_FILE}: page {}: {problem}", page.get())
+            }
             Self::Io(e) => write!(f, "read of {PAGE_FILE}: {e}"),
         }
     }
@@ -67,6 +77,8 @@ impl SqlError for VerifyError {
     fn sqlstate(&self) -> SqlState {
         match self {
             Self::Fault { .. } => SqlState::DATA_CORRUPTED,
+            // Not damage: a newer version reads it (broad review B1).
+            Self::Unsupported { .. } => SqlState::FEATURE_NOT_SUPPORTED,
             Self::Io(_) => SqlState::IO_ERROR,
         }
     }
@@ -100,6 +112,8 @@ struct Reader<'a, D: Disk> {
     log_end: Lsn,
     /// Slots that a page was read from or that the mapping names.
     slots: RefCell<Bits>,
+    /// Slots in use, as far as known: where a misplaced page is looked for.
+    in_use: Cell<u64>,
 }
 
 impl<D: Disk> Reader<'_, D> {
@@ -111,7 +125,10 @@ impl<D: Disk> Reader<'_, D> {
         let header = match self.codec.verify(slot, &page, id) {
             Ok(header) => header,
             Err(e @ PageError::Checksum { .. }) => {
+                // Not past the slots in use: the file may claim far more
+                // (broad review B1).
                 let slots = self.disk.len(self.file).await? / PAGE_SIZE as u64;
+                let slots = slots.min(self.in_use.get());
                 let others = (1..slots)
                     .filter(|&s| s != slot.get())
                     .filter_map(Slot::new);
@@ -124,6 +141,10 @@ impl<D: Disk> Reader<'_, D> {
                     None => format!("slot {}: {e}", slot.get()),
                 };
                 return Err(fault(id, problem));
+            }
+            Err(e) if e.is_unsupported() => {
+                let problem = format!("slot {}: {e}", slot.get());
+                return Err(VerifyError::Unsupported { page: id, problem });
             }
             Err(e) => return Err(fault(id, format!("slot {}: {e}", slot.get()))),
         };
@@ -175,6 +196,7 @@ pub async fn verify<E: Env>(
         codec: PageCodec::new(cluster_id),
         log_end,
         slots: RefCell::default(),
+        in_use: Cell::new(3),
     };
     let result = walk(&reader).await;
     let closed = disk.close(reader.file).await;
@@ -207,6 +229,7 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
     if next_id > next_slot {
         return Err(fault(SPACE, "there are more pages than slots"));
     }
+    reader.in_use.set(next_slot);
     let slots = mapped(reader, next_id, next_slot).await?;
     let mapping = reader.slots.borrow().len - slots.len() as u64;
 

@@ -77,6 +77,7 @@ async fn start_at(
         max_frames,
         grow_by: 4 * PAGE_SIZE as u64,
         apply,
+        check: |_| None,
     };
     let pool = Pool::start(e, config, anchor.redo, opening.end(), geometry);
     let wal = opening.into_wal();
@@ -710,6 +711,17 @@ fn texts_states_and_hints() {
             false,
             true,
         ),
+        // A full copy-on-write file system (broad review B1).
+        (
+            PoolError::Io {
+                operation: "write",
+                cause: SysError::NoSpace,
+            },
+            "write of pages/main.db",
+            SqlState::DISK_FULL,
+            true,
+            true,
+        ),
         (
             PoolError::Log(WalError::DiskFull),
             "space",
@@ -745,8 +757,16 @@ fn texts_states_and_hints() {
 fn redo_refuses_a_page_without_an_image() {
     use columnite_wal::record::{Record, Seed, stamp};
     run(1, |e| async move {
-        let (pool, wal) = start(&e, 4, unlimited()).await;
-        make(&pool, 5).await;
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        // A page that an allocation mapped: redo creates a page only at its
+        // slot (broad review B1).
+        let id = PageId::new(grow(&pool, 1).await.unwrap());
+        let (slot, image) = {
+            let permit = pool.permit(1).await.unwrap();
+            let slot = permit.mapped(id).await.unwrap().unwrap();
+            let pin = permit.page(id).await.unwrap();
+            (slot, pin.read(|p| p.bytes()[..IMAGE].to_vec()).unwrap())
+        };
         let redo = pool.begin_checkpoint();
         pool.flush_before(redo).await.unwrap();
         close(pool, wal).await;
@@ -756,7 +776,6 @@ fn redo_refuses_a_page_without_an_image() {
             geometry: Geometry::new(128 << 10).unwrap(),
         };
         let seed = Seed::new(&log);
-        let (id, slot) = page(5);
         let record = |base: Base<'_>, start: Lsn| {
             let body = encode(id, slot, base, &7_u64.to_le_bytes());
             let mut bytes = Vec::new();
@@ -773,16 +792,18 @@ fn redo_refuses_a_page_without_an_image() {
                 max_frames: 4,
                 grow_by: 4 * PAGE_SIZE as u64,
                 apply,
+                check: |_| None,
             };
             let end = Lsn::new(redo.get() + (1 << 20));
             let pool = Pool::start(&e, config, redo, end, Geometry::new(128 << 10).unwrap());
             let permit = pool.permit(1).await.unwrap();
             let mut at = redo;
             if image_first {
-                // Starts from an empty page, as a new one does.
+                // Starts from an image, as the first change after a
+                // checkpoint does.
                 let mut bytes = Vec::new();
-                let body = encode(id, slot, Base::Empty, &[]);
-                header(9, 1, false).append_to(&body, &mut bytes).unwrap();
+                let body = encode(id, slot, Base::Image(&image), &[]);
+                header(9, 3, true).append_to(&body, &mut bytes).unwrap();
                 stamp(seed, &mut bytes, at, 0, at);
                 let first = Record::decode(seed, &bytes, at).unwrap();
                 pool.redo(&permit, &first).await.unwrap();
@@ -803,32 +824,34 @@ fn redo_refuses_a_page_without_an_image() {
 /// must stop the attached WAL as well.
 #[test]
 fn a_failed_write_before_attach_stops_the_log() {
-    use columnite_wal::record::{Record, Seed, stamp};
     let mut hit = false;
     for seed_num in 1..=30 {
         let env = SimEnv::new(seed_num, SimConfig::default());
         let e = env.clone();
         let triggered = env
             .block_on(async move {
+                // Pages that an allocation mapped, in the log only: redo
+                // creates them, at the slots of the mapping (broad review B1).
+                let (first, wal) = start(&e, 16, unlimited()).await;
+                grow(&first, 3).await.unwrap();
+                drop(first);
+                wal.close().await.unwrap();
                 let geometry = Geometry::new(128 << 10).unwrap();
                 let log = LogId {
                     cluster_id: [3; 16],
                     timeline: 1,
                     geometry,
                 };
-                let root = MemoryBudget::root("log", Limit::Unlimited);
-                e.disk().create_dir("wal").await.unwrap();
-                open::create(&e, &log, &root).await.unwrap();
                 let anchor = Anchor::new_log(geometry.segment_start(1).unwrap());
                 let wal_cfg = open::Config {
                     log,
                     buffer_limit: 256 << 10,
-                    budget: root,
+                    budget: MemoryBudget::root("log", Limit::Unlimited),
                 };
                 let opening = Opening::start(e.clone(), wal_cfg, anchor, anchor.redo, &mut |_| {})
                     .await
                     .unwrap();
-                let file = e.disk().create(FILE).await.unwrap();
+                let file = e.disk().open(FILE).await.unwrap();
                 let config = Config {
                     file,
                     codec: PageCodec::new([3; 16]),
@@ -836,26 +859,23 @@ fn a_failed_write_before_attach_stops_the_log() {
                     max_frames: 2,
                     grow_by: 4 * PAGE_SIZE as u64,
                     apply,
+                    check: |_| None,
                 };
-                let end = Lsn::new(anchor.redo.get() + 4096);
-                let pool = Pool::start(&e, config, anchor.redo, end, geometry);
+                let pool = Pool::start(&e, config, anchor.redo, opening.end(), geometry);
                 e.sim_disk().set_faults(DiskFaults {
                     short_io_ppm: 1_000_000,
                     ..DiskFaults::default()
                 });
                 let permit = pool.permit(1).await.unwrap();
-                let seed = Seed::new(&log);
-                let mut at = anchor.redo;
-                for n in 1..=3 {
-                    let (id, slot) = page(n);
-                    let body = encode(id, slot, Base::Empty, &[]);
-                    let mut bytes = Vec::new();
-                    header(9, 1, false).append_to(&body, &mut bytes).unwrap();
-                    stamp(seed, &mut bytes, at, 0, at);
-                    let rec = Record::decode(seed, &bytes, at).unwrap();
-                    pool.redo(&permit, &rec).await.unwrap();
-                    at = rec.end();
+                let mut replay = opening.replay().unwrap();
+                while let Some(groups) = replay.next().await.unwrap() {
+                    for rec in groups.records() {
+                        if rec.header().rm != columnite_wal::record::RM_LOG {
+                            pool.redo(&permit, &rec).await.unwrap();
+                        }
+                    }
                 }
+                drop(replay);
                 drop(permit);
                 let writing = pool.with(|s| s.frames.iter().any(|f| f.writing));
                 if !writing {
@@ -1028,11 +1048,16 @@ fn redo_normalizes_page_lsn_at_segment_end() {
     run(1, |e| async move {
         let geometry = Geometry::new(128 << 10).unwrap();
         let seg2 = geometry.segment_start(2).unwrap();
-        let (pool, wal) = start(&e, 4, unlimited()).await;
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        // The mapping's pages exist after a first allocation, so that the
+        // next one logs the counters, an entry and the new page's `init`,
+        // in this order (broad review B1).
+        grow(&pool, 1).await.unwrap();
+        let group = change_len(16).unwrap() + change_len(8).unwrap() + change_len(0).unwrap();
 
-        // Advance the log to 48 bytes before `seg2`, so a 40-byte `init` record
-        // leaves 8 unused bytes in segment 1 and normalizes to `seg2`.
-        let target = seg2.get() - 48;
+        // Advance the log to 8 bytes and that group before `seg2`, so the
+        // group leaves 8 unused bytes in segment 1 and normalizes to `seg2`.
+        let target = seg2.get() - 8 - group as u64;
         let pad_hdr = header(9, 3, false);
         while wal.insert_position().get() < target {
             let rem = usize::try_from(target - wal.insert_position().get()).unwrap();
@@ -1050,18 +1075,22 @@ fn redo_normalizes_page_lsn_at_segment_end() {
         }
         assert_eq!(wal.insert_position().get(), target);
 
-        let permit = pool.permit(1).await.unwrap();
-        let (id, slot) = page(50);
-        let pin = permit.create(id, slot).await.unwrap();
-        let credit = pool.credit(change_len(0).unwrap(), 0).await.unwrap();
+        let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
+        let new = permit.allocate(1).await.unwrap();
+        let id = new.first();
+        let credit = pool
+            .credit_new(change_len(0).unwrap(), 0, &new)
+            .await
+            .unwrap();
         let ((), end) = pool
-            .with_write(&[&pin], credit, |w| {
+            .with_new(&[], new, credit, |w| {
                 w.init(0, 9, 1, &[]);
                 Ok::<_, ()>(())
             })
             .unwrap()
             .unwrap();
         assert_eq!(end, Some(seg2));
+        let pin = permit.page(id).await.unwrap();
         assert_eq!(pin.read(|p| p.page_lsn()).unwrap(), seg2);
         drop((pin, permit));
         pool.flush_before(pool.begin_checkpoint()).await.unwrap();
@@ -1089,13 +1118,16 @@ fn redo_normalizes_page_lsn_at_segment_end() {
             max_frames: 4,
             grow_by: 4 * PAGE_SIZE as u64,
             apply,
+            check: |_| None,
         };
         let recovered = Pool::start(&e, config, anchor.redo, opening.end(), geometry);
         let permit = recovered.permit(1).await.unwrap();
         let mut replay = opening.replay().unwrap();
         while let Some(groups) = replay.next().await.unwrap() {
             for rec in groups.records() {
-                if rec.header().rm != RM_LOG && rec.header().kind != 3 {
+                // Not the padding records of resource manager 9.
+                let padding = rec.header().rm == 9 && rec.header().kind == 3;
+                if rec.header().rm != RM_LOG && !padding {
                     recovered.redo(&permit, &rec).await.unwrap();
                 }
             }
@@ -1133,6 +1165,7 @@ fn foreign_pin_in_with_write_panics() {
             max_frames: 4,
             grow_by: 4 * PAGE_SIZE as u64,
             apply,
+            check: |_| None,
         };
         let pool_b = Pool::start(
             &e,
@@ -1636,6 +1669,7 @@ fn mapping_redo_refuses_reinit_and_forged_image_and_overwrite_entry() {
                 max_frames: 16,
                 grow_by: 4 * PAGE_SIZE as u64,
                 apply,
+                check: |_| None,
             };
             let geometry = Geometry::new(128 << 10).unwrap();
             let end = Lsn::new(redo.get() + (1 << 20));
@@ -1661,12 +1695,14 @@ fn mapping_redo_refuses_reinit_and_forged_image_and_overwrite_entry() {
             } else {
                 // A leaf made and filled as an allocation does, then made
                 // again from empty, and its entry given another slot.
+                // Since broad review B1 the first `INIT` is refused already:
+                // no allocation in its group gave slot 10 out.
                 let raw = make_rec(leaf1, slot10, Base::Empty, INIT, &[], at);
-                assert!(redo_one(raw, &mut at).await);
+                let made = redo_one(raw, &mut at).await;
                 let raw = make_rec(leaf1, slot10, Base::Page, SET, &set_body(0, 1, 3), at);
-                assert!(redo_one(raw, &mut at).await);
+                let made = made && redo_one(raw, &mut at).await;
                 let raw = make_rec(leaf1, slot10, Base::Empty, INIT, &[], at);
-                if redo_one(raw, &mut at).await {
+                if made && redo_one(raw, &mut at).await {
                     let raw = make_rec(leaf1, slot10, Base::Page, SET, &set_body(0, 1, 11), at);
                     if redo_one(raw, &mut at).await {
                         accepted.push(
@@ -1916,6 +1952,7 @@ async fn reopen_with_redo(e: &SimEnv, log: LogId) -> (Pool<SimEnv>, Wal<SimEnv>,
             max_frames: 20,
             grow_by: 8 * PAGE_SIZE as u64,
             apply,
+            check: |_| None,
         },
         anchor.redo,
         opening.end(),
@@ -2141,6 +2178,7 @@ fn redo_rejects_corrupt_image_header_and_uncaches_failed_page() {
             max_frames: 4,
             grow_by: 4 * PAGE_SIZE as u64,
             apply,
+            check: |_| None,
         };
         let pool = Pool::start(
             &e,
@@ -2763,6 +2801,7 @@ fn mapping_redo_refuses_root_init_image_init_and_page_zero() {
                 max_frames: 8,
                 grow_by: 4 * PAGE_SIZE as u64,
                 apply,
+                check: |_| None,
             };
             let pool = Pool::start(&e, config, at, end, geometry);
             let permit = pool.permit(2).await.unwrap();
@@ -2833,7 +2872,8 @@ fn mapping_redo_refuses_root_init_image_init_and_page_zero() {
                 );
                 let init_leaf = Record::decode(seed, &raw, at).unwrap();
                 at = init_leaf.end();
-                pool.redo(&permit, &init_leaf).await.unwrap();
+                // Refused since broad review B1: no allocation gave slot 5.
+                let made = pool.redo(&permit, &init_leaf).await.is_ok();
                 let raw = make_record(
                     node(1, 0),
                     Slot::new(5).unwrap(),
@@ -2843,10 +2883,11 @@ fn mapping_redo_refuses_root_init_image_init_and_page_zero() {
                     at,
                 );
                 let set_zero = Record::decode(seed, &raw, at).unwrap();
-                if !pool
-                    .redo(&permit, &set_zero)
-                    .await
-                    .is_err_and(|err| err.sqlstate() == SqlState::DATA_CORRUPTED)
+                if made
+                    && !pool
+                        .redo(&permit, &set_zero)
+                        .await
+                        .is_err_and(|err| err.sqlstate() == SqlState::DATA_CORRUPTED)
                 {
                     accepted.push("SET of page ID 0");
                 }
@@ -2942,6 +2983,156 @@ fn a_second_allocation_on_one_permit_panics() {
         assert!(caught.is_err());
         drop((first, permit));
         assert_eq!(grow(&pool, 1).await, Ok(1));
+        close(pool, wal).await;
+    });
+}
+
+/// Redo gives no slot to two pages: an image at a slot that another page
+/// took in this redo is corruption (broad review B1).
+#[test]
+fn redo_gives_no_slot_to_two_pages() {
+    use columnite_wal::record::{Record, Seed, stamp};
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        let first = grow(&pool, 2).await.unwrap();
+        let (one, two) = (PageId::new(first), PageId::new(first + 1));
+        let (slot, image) = {
+            let permit = pool.permit(1).await.unwrap();
+            let slot = permit.mapped(one).await.unwrap().unwrap();
+            let pin = permit.page(one).await.unwrap();
+            (slot, pin.read(|p| p.bytes()[..IMAGE].to_vec()).unwrap())
+        };
+        let redo = pool.begin_checkpoint();
+        pool.flush_before(redo).await.unwrap();
+        close(pool, wal).await;
+
+        let log = LogId {
+            cluster_id: [3; 16],
+            timeline: 1,
+            geometry: Geometry::new(128 << 10).unwrap(),
+        };
+        let seed = Seed::new(&log);
+        let file = e.disk().open(FILE).await.unwrap();
+        let config = Config {
+            file,
+            codec: PageCodec::new([3; 16]),
+            budget: unlimited(),
+            max_frames: 4,
+            grow_by: 4 * PAGE_SIZE as u64,
+            apply,
+            check: |_| None,
+        };
+        let end = Lsn::new(redo.get() + (1 << 20));
+        let pool = Pool::start(&e, config, redo, end, Geometry::new(128 << 10).unwrap());
+        let permit = pool.permit(1).await.unwrap();
+        let mut at = redo;
+        let mut results = Vec::new();
+        for id in [one, two] {
+            // The image of page one, claimed for both: the second ID is
+            // refused, though slot one in the file holds page one intact.
+            let mut forged = image.clone();
+            forged[16..24].copy_from_slice(&id.get().to_le_bytes());
+            let body = encode(id, slot, Base::Image(&forged), &[]);
+            let mut bytes = Vec::new();
+            header(9, 3, true).append_to(&body, &mut bytes).unwrap();
+            stamp(seed, &mut bytes, at, 0, at);
+            let record = Record::decode(seed, &bytes, at).unwrap();
+            at = record.end();
+            results.push(pool.redo(&permit, &record).await.map_err(|e| e.sqlstate()));
+        }
+        assert_eq!(results, [Ok(()), Err(SqlState::DATA_CORRUPTED)]);
+        drop(permit);
+        let _ = pool.close().await;
+        e.disk().close(file).await.unwrap();
+    });
+}
+
+/// An allocation whose operation changes nothing logs nothing and leaves
+/// the mapping as it was, though its records were made first (broad review
+/// B1).
+#[test]
+fn an_allocation_that_changes_nothing_leaves_the_mapping() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 16, unlimited()).await;
+        grow(&pool, 1).await.unwrap();
+        let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
+        let before = permit.counters().await.unwrap();
+        let position = wal.insert_position();
+        let new = permit.allocate(1).await.unwrap();
+        let first = new.first();
+        let credit = pool
+            .credit_new(change_len(0).unwrap(), 0, &new)
+            .await
+            .unwrap();
+        let done = pool.with_new(&[], new, credit, |_| Err::<(), _>(()));
+        assert_eq!(done.unwrap(), Err(()));
+        assert_eq!(permit.counters().await.unwrap(), before);
+        assert_eq!(wal.insert_position(), position);
+        let again = permit.allocate(1).await.unwrap();
+        assert_eq!(again.first(), first);
+        drop((again, permit));
+        close(pool, wal).await;
+    });
+}
+
+/// A page that fails the format check is refused as it is read, as damage
+/// (broad review B1).
+#[test]
+fn a_page_that_fails_the_check_is_refused_as_it_is_read() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        make(&pool, 7).await;
+        make(&pool, 8).await;
+        let redo = pool.begin_checkpoint();
+        pool.flush_before(redo).await.unwrap();
+        close(pool, wal).await;
+
+        let file = e.disk().open(FILE).await.unwrap();
+        let config = Config {
+            file,
+            codec: PageCodec::new([3; 16]),
+            budget: unlimited(),
+            max_frames: 4,
+            grow_by: 4 * PAGE_SIZE as u64,
+            apply,
+            check: |page| (page.u64_at(32) == 7).then_some("seven"),
+        };
+        let geometry = Geometry::new(128 << 10).unwrap();
+        let end = Lsn::new(redo.get() + (1 << 20));
+        let pool = Pool::start(&e, config, redo, end, geometry);
+        assert_eq!(value(&pool, 8).await, Ok(8));
+        let refused = value(&pool, 7).await.unwrap_err();
+        assert_eq!(refused.sqlstate(), SqlState::DATA_CORRUPTED);
+        assert!(refused.to_string().contains("seven"), "{refused}");
+        let _ = pool.close().await;
+        e.disk().close(file).await.unwrap();
+    });
+}
+
+/// A space page that passes its checksum but gives out a slot in use is
+/// refused before anything is allocated (broad review B1).
+#[test]
+fn an_allocation_refuses_a_slot_in_use() {
+    use crate::mapping::SPACE;
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 16, unlimited()).await;
+        grow(&pool, 3).await.unwrap();
+        let permit = pool.permit(1).await.unwrap();
+        let (_, next_slot) = permit.counters().await.unwrap();
+        let space = permit.pin_cached(SPACE).unwrap();
+        for slot in [3, next_slot - 1, next_slot] {
+            pool.with(|s| {
+                let buf = s.frames[space.frame].buf.as_mut().unwrap();
+                PageMut::new(buf).put_u64(40, slot);
+            });
+            let grown = grow(&pool, 1).await;
+            if slot == next_slot {
+                assert!(grown.is_ok(), "{grown:?}");
+            } else {
+                assert_eq!(grown, Err(PoolError::Mapping(SPACE)), "slot {slot}");
+            }
+        }
+        drop((space, permit));
         close(pool, wal).await;
     });
 }

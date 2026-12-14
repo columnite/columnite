@@ -188,6 +188,35 @@ impl<E: Env + Clone + 'static> Permit<E> {
         Ok(Some(pin))
     }
 
+    /// The slot that the mapping gives a page, also one of the mapping. For
+    /// tests.
+    /// Holds one pin at a time.
+    ///
+    /// # Returns
+    /// `None` if it is not mapped.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if a page of the mapping is not intact; those
+    /// of reading.
+    #[cfg(test)]
+    pub(crate) async fn mapped(&self, id: PageId) -> Result<Option<Slot>, PoolError> {
+        if id == SPACE {
+            return Ok(Some(space_slot()));
+        }
+        let (level, number) = match mapping::parse_node(id) {
+            Some((ROOT_LEVEL, 0)) => return Ok(Some(root_slot())),
+            Some((level, number)) if level < ROOT_LEVEL => (level, number),
+            None if (1..END).contains(&id.get()) => (0, id.get()),
+            Some(_) | None => return Ok(None),
+        };
+        let Some(parent) = self.find(level + 1, number / FANOUT).await? else {
+            return Ok(None);
+        };
+        let parent_id = node(level + 1, number / FANOUT);
+        let found = parent.read(|page| entry(page, number % FANOUT))?;
+        found.map_err(|()| PoolError::Mapping(parent_id))
+    }
+
     /// The first page ID and the first slot that are not given out yet, from
     /// the space page. Takes one pin while it reads.
     ///
@@ -246,6 +275,11 @@ impl<E: Env + Clone + 'static> Permit<E> {
         };
         let found = space.read(counters)?;
         let (first, first_slot) = found.ok_or(PoolError::Mapping(SPACE))?;
+        // A space page that passes its checksum may still give out a slot in
+        // use, which a new page would overwrite (broad review B1).
+        if first > 1 && self.highest(first - 1).await? >= first_slot {
+            return Err(PoolError::Mapping(SPACE));
+        }
         let end = first + count as u64;
         if end > END || first_slot + count as u64 > END_SLOT {
             return Err(PoolError::NoMorePages);
@@ -277,6 +311,48 @@ impl<E: Env + Clone + 'static> Permit<E> {
             nodes,
             _turn: turn,
         })
+    }
+
+    /// The highest slot in use, given the last page that was allocated.
+    ///
+    /// Slots are given out in order, and the new pages of the mapping get
+    /// the slots after the new pages; so it is the slot of that page, of its
+    /// leaf or of the page above that. A part of the path that is not mapped
+    /// counts nothing: a database made for tests may begin at a high ID.
+    /// Holds one pin at a time.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if a page of the mapping is not intact; those
+    /// of reading.
+    ///
+    /// # Complexity
+    /// Three entries, on pages that the allocation reads anyway.
+    async fn highest(&self, last: u64) -> Result<u64, PoolError> {
+        let root = node(ROOT_LEVEL, 0);
+        let mut pin = match self.pin_cached(root) {
+            Some(pin) => pin,
+            None => self.load(root, root_slot()).await?,
+        };
+        let mut high = 0;
+        for level in (0..ROOT_LEVEL).rev() {
+            let below = FANOUT.pow(u32::from(level));
+            let parent = node(level + 1, last / (below * FANOUT));
+            let found = pin.read(|page| entry(page, last / below % FANOUT))?;
+            let Some(slot) = found.map_err(|()| PoolError::Mapping(parent))? else {
+                break;
+            };
+            high = high.max(slot.get());
+            if level == 0 {
+                break;
+            }
+            drop(pin);
+            let child = node(level, last / below);
+            pin = match self.pin_cached(child) {
+                Some(pin) => pin,
+                None => self.load(child, slot).await?,
+            };
+        }
+        Ok(high)
     }
 
     async fn fresh(&self, id: PageId, slot: u64) -> Result<Pin<E>, PoolError> {

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::memory::MemoryBudget;
-use columnite_buffer::change::Apply;
+use columnite_buffer::change::{Apply, Check};
 use columnite_buffer::page::PageCodec;
 use columnite_buffer::pool::{self, Pool, PoolError};
 use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
@@ -41,6 +41,8 @@ pub struct Config {
     /// Applies the records of all resource managers but the log
     /// and the mapping.
     pub apply: Apply,
+    /// Checks a page that comes into memory from the file or from an image.
+    pub check: Check,
     /// When checkpoints are taken without being asked for.
     pub checkpoints: Checkpoints,
 }
@@ -178,6 +180,7 @@ impl<E: Env + Clone + 'static> Store<E> {
             max_frames: config.max_frames,
             grow_by: config.grow_by,
             apply: config.apply,
+            check: config.check,
         };
         let pool = Pool::start(
             &env,

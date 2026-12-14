@@ -124,8 +124,15 @@ impl SqlError for PoolError {
             Self::AheadOfLog { .. } | Self::Redo(..) | Self::Unmapped(_) | Self::Mapping(_) => {
                 SqlState::DATA_CORRUPTED
             }
-            // P1-D3: a file with the most pages is full too (review 7A).
-            Self::Full | Self::NoMorePages => SqlState::DISK_FULL,
+            // P1-D3: a file with the most pages is full too (review 7A). A
+            // copy-on-write file system may refuse to overwrite a block when
+            // it is full (broad review B1).
+            Self::Full
+            | Self::NoMorePages
+            | Self::Io {
+                cause: SysError::NoSpace,
+                ..
+            } => SqlState::DISK_FULL,
             Self::Io { .. } => SqlState::IO_ERROR,
             Self::OutOfMemory(_) | Self::TooManyPins(_) => SqlState::OUT_OF_MEMORY,
             Self::InUse(_) => SqlState::INTERNAL_ERROR,
@@ -146,7 +153,7 @@ impl SqlError for PoolError {
             )),
             Self::Full => Some("free space on the device"),
             Self::NoMorePages => Some("move tables to another database"),
-            Self::OutOfMemory(_) | Self::TooManyPins(_) => Some("raise memory_limit"),
+            Self::OutOfMemory(_) | Self::TooManyPins(_) => Some("raise memory.limit"),
             Self::Log(e) => e.hint(),
             Self::InUse(_) | Self::Closed => None,
         }

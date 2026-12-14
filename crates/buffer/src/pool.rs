@@ -31,8 +31,8 @@ use columnite_wal::segment::Geometry;
 use columnite_wal::writer::{Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
-use crate::change::{Apply, Base, Change, IMAGE, decode, encode, header};
-use crate::mapping::{COUNTERS, INIT, RM_MAPPING, SET};
+use crate::change::{Apply, Base, Change, Check, IMAGE, decode, encode, header};
+use crate::mapping::{COUNTERS, FANOUT, INIT, RM_MAPPING, SET, counters, node, parse_node};
 use crate::page::{PAGE_SIZE, PageCodec, PageError, PageHeader, slot_offset};
 
 mod error;
@@ -63,6 +63,8 @@ pub struct Config {
     /// Applies the records of all resource managers but the log and the
     /// mapping.
     pub apply: Apply,
+    /// Checks a page that comes into memory from the file or from an image.
+    pub check: Check,
 }
 
 /// What is in a frame.
@@ -100,6 +102,14 @@ impl Frame {
     fn evictable(&self) -> bool {
         self.contents == Contents::Ready && self.pins == 0 && self.dirty.is_none()
     }
+}
+
+/// The slots that the allocation of a group gives out, in redo: from the old
+/// first free slot to the new one (broad review B1).
+struct Window {
+    slots: std::ops::Range<u64>,
+    /// The pages that a record of the mapping has given a slot already.
+    given: Vec<(PageId, u64)>,
 }
 
 /// Those who wait for something that is given out in order.
@@ -221,6 +231,12 @@ struct State<E: Env> {
     /// to check the image rule of the log exactly (P1-A19, review 6A).
     #[cfg(debug_assertions)]
     redone: HashMap<PageId, Slot, BuildHasherDefault<PageHasher>>,
+    /// In redo, the slots that the current group's allocation gives out.
+    window: Option<Window>,
+    /// In redo, the page that each slot belongs to, as far as redo has seen:
+    /// no slot is given to two pages (broad review B1). Bounded by the pages
+    /// changed since the redo LSN; dropped when the log is attached.
+    claims: HashMap<u64, PageId, BuildHasherDefault<PageHasher>>,
     error: Option<PoolError>,
     closing: bool,
     /// Writer tasks that have not ended.
@@ -680,24 +696,41 @@ impl<E: Env> Pool<E> {
                     last: None,
                 });
             }
-            let hidden = pages.split_off(visible);
+            // The mapping's records come first, so that redo finds every
+            // page it creates mapped already (broad review B1). If nothing
+            // else changes, the group is dropped and the mapping's pages get
+            // their bytes back.
+            let saved: Vec<AlignedBuf> = match new {
+                Some(_) => pages[visible..]
+                    .iter()
+                    .map(|page| AlignedBuf::from_slice(&page.buf))
+                    .collect(),
+                None => Vec::new(),
+            };
             let mut writer = Writer {
                 pages,
+                visible,
                 group,
                 apply: self.0.config.apply,
             };
-            let result = f(&mut writer);
-            let changed = writer.pages.iter().any(|p| p.last.is_some());
-            assert!(result.is_ok() || !changed, "an error after a change");
-            writer.pages.extend(hidden);
-            if let Some(new) = new
-                && changed
-            {
+            if let Some(new) = new {
                 writer.map(new, visible);
+            }
+            let result = f(&mut writer);
+            let changed = writer.pages[..visible].iter().any(|p| p.last.is_some());
+            assert!(result.is_ok() || !changed, "an error after a change");
+            if new.is_some() && changed {
+                let fresh = writer.pages[..visible].iter().any(|page| page.fresh);
+                assert!(!fresh, "a new page was not initialised");
             }
             let Writer {
                 mut pages, group, ..
             } = writer;
+            if !changed {
+                for (page, saved) in pages[visible..].iter_mut().zip(saved) {
+                    page.buf = saved;
+                }
+            }
             let mut end = None;
             if changed {
                 // Before `finish`: at or above the redo LSN of every
@@ -967,10 +1000,18 @@ impl<E: Env> Pool<E> {
                 operation: "read",
                 cause,
             }),
-            Ok(_) => config
-                .codec
-                .verify(slot, &buf, id)
-                .map_err(|error| PoolError::Page { id, slot, error }),
+            Ok(_) => {
+                let verified = config.codec.verify(slot, &buf, id);
+                // Once per read, and records keep a page whole (broad
+                // review B1).
+                let whole = |header| match Page::from_bytes(&buf).and_then(config.check) {
+                    Some(problem) => Err(PageError::Malformed(problem)),
+                    None => Ok(header),
+                };
+                verified
+                    .and_then(whole)
+                    .map_err(|error| PoolError::Page { id, slot, error })
+            }
         };
         self.with(|state| {
             let end = match &state.log {
@@ -1055,6 +1096,8 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 reads: 0,
                 #[cfg(debug_assertions)]
                 redone: HashMap::default(),
+                window: None,
+                claims: HashMap::default(),
                 error: None,
                 closing: false,
                 writing: WRITERS,
@@ -1084,7 +1127,10 @@ impl<E: Env + Clone + 'static> Pool<E> {
         if let Some(PoolError::Io { operation, cause }) = self.with(|state| state.error.clone()) {
             wal.stop(operation, "pages/main.db", cause);
         }
-        self.with(|state| state.log = Log::Open(wal));
+        self.with(|state| {
+            state.log = Log::Open(wal);
+            state.claims = HashMap::default();
+        });
     }
 
     /// Applies a page record of the log, in the log's order.
@@ -1115,9 +1161,35 @@ impl<E: Env + Clone + 'static> Pool<E> {
             // (review 7A).
             Some(_) if base == Base::Empty => return Err(corrupt()),
             Some(pin) => (pin, false),
-            // What is in the file may be torn. It is not needed.
-            None if base != Base::Page => (permit.create(id, slot).await?, false),
-            None => (permit.load(id, slot).await?, true),
+            // What is in the file may be torn. It is not needed. But the
+            // slot must be the page's: the mapping's records of a group come
+            // first, and a new page has a slot that its allocation gave out
+            // (broad review B1).
+            None if base != Base::Page => {
+                let (given, claimed) = self.with(|state| {
+                    let window = state.window.as_ref();
+                    let given = window.is_some_and(|w| w.given.contains(&(id, slot.get())));
+                    (given, state.claims.get(&slot.get()).copied())
+                });
+                // A slot of another page is refused by the claim below.
+                let fits = match (base, claimed) {
+                    (Base::Empty, _) => given,
+                    // Seen in this redo: maybe not in the file yet.
+                    (_, Some(_)) => true,
+                    (_, None) => self.free_for(id, slot).await?,
+                };
+                if !fits || !self.claim(id, slot) {
+                    return Err(corrupt());
+                }
+                (permit.create(id, slot).await?, false)
+            }
+            // A page sealed for another slot or ID is refused as it is read.
+            None => {
+                if !self.claim(id, slot) {
+                    return Err(corrupt());
+                }
+                (permit.load(id, slot).await?, true)
+            }
         };
         self.with(|state| {
             let redone = Self::redo_in(state, &self.0.config, &pin, record, loaded);
@@ -1129,6 +1201,87 @@ impl<E: Env + Clone + 'static> Pool<E> {
             }
             redone
         })
+    }
+
+    /// Records in redo that a slot belongs to a page; `false` if it belongs
+    /// to another.
+    fn claim(&self, id: PageId, slot: Slot) -> bool {
+        self.with(|state| *state.claims.entry(slot.get()).or_insert(id) == id)
+    }
+
+    /// Whether a record of the mapping in redo gives out slots of its group's
+    /// allocation only, and each once (broad review B1).
+    fn allocated(
+        window: Option<&mut Window>,
+        claims: &mut HashMap<u64, PageId, BuildHasherDefault<PageHasher>>,
+        page: PageId,
+        change: Change<'_>,
+    ) -> bool {
+        if change.kind != SET {
+            return true;
+        }
+        let Some(window) = window else {
+            return false;
+        };
+        let Some(body) = change.body.get(..8) else {
+            return false;
+        };
+        let body = body.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b));
+        let (index, count, slot) = (body & 0xFFFF, body >> 16 & 0xFFFF, body >> 32);
+        let slots = slot..slot.saturating_add(count);
+        let inside = window.slots.contains(&slots.start) && slots.end <= window.slots.end;
+        let used = |s: u64| window.given.iter().any(|&(_, given)| given == s);
+        let Some((level, number)) = parse_node(page) else {
+            return false;
+        };
+        if !inside || slots.clone().any(used) {
+            return false;
+        }
+        for (i, s) in (index..index + count).zip(slots) {
+            let child = number * FANOUT + i;
+            let id = match level {
+                1 => PageId::new(child),
+                _ => node(level - 1, child),
+            };
+            if *claims.entry(s).or_insert(id) != id {
+                return false;
+            }
+            window.given.push((id, s));
+        }
+        true
+    }
+
+    /// Whether a page may be created from an image at a slot in redo: the
+    /// slot is in the file, and holds no page of another ID (broad review
+    /// B1). Slots are never given out twice, so a page that the slot holds
+    /// intact is this one; one that is torn or was never written guards
+    /// nothing. The mapping is not asked: its pages in the file may be torn
+    /// until redo has restored them.
+    ///
+    /// # Errors
+    /// [`PoolError::Io`] if the file cannot be read.
+    ///
+    /// # Complexity
+    /// One read of a page.
+    async fn free_for(&self, id: PageId, slot: Slot) -> Result<bool, PoolError> {
+        let (disk, config) = (self.0.env.disk(), &self.0.config);
+        let io = |cause| PoolError::Io {
+            operation: "read",
+            cause,
+        };
+        let size = disk.len(config.file).await.map_err(io)?;
+        if slot_offset(slot) + PAGE_SIZE as u64 > size {
+            return Ok(false);
+        }
+        let (mut buf, mut page) = (AlignedBuf::zeroed(PAGE_SIZE), Vec::new());
+        let at = slot_offset(slot);
+        read_all(disk, config.file, at, PAGE_SIZE, &mut buf, &mut page)
+            .await
+            .map_err(io)?;
+        Ok(!matches!(
+            config.codec.verify(slot, &page, id),
+            Err(PageError::WrongPage { .. })
+        ))
     }
 
     /// The synchronous part of [`Pool::redo`].
@@ -1177,8 +1330,9 @@ impl<E: Env + Clone + 'static> Pool<E> {
             let old = loaded && found.page_lsn() <= state.image_from;
             // An image must have a header that the format allows; it is
             // sealed into the file as it is (review 6A).
-            let bad_image =
-                matches!(base, Base::Image(_)) && PageHeader::read_from(found.bytes()).is_err();
+            let bad_image = matches!(base, Base::Image(_))
+                && (PageHeader::read_from(found.bytes()).is_err()
+                    || (config.check)(found).is_some());
             if found.page_id() != id || found.page_lsn() > record.start() || old || bad_image {
                 return Err(corrupt());
             }
@@ -1187,12 +1341,28 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 kind: h.kind,
                 body,
             };
+            let before = counters(page.as_page());
+            if h.rm == RM_MAPPING
+                && !Self::allocated(state.window.as_mut(), &mut state.claims, id, change)
+            {
+                return Err(corrupt());
+            }
             if !apply(config.apply, change, &mut page) {
                 return Err(corrupt());
+            }
+            if let (Some((_, from)), Some((_, to))) = (before, counters(page.as_page())) {
+                let given = Vec::new();
+                state.window = (from < to).then_some(Window {
+                    slots: from..to,
+                    given,
+                });
             }
             // Normal, as the live change gave it (review 5A).
             page.set_lsn(geometry.normalize(record.end()));
             state.changed(pin.frame, record.start());
+            if h.group_end {
+                state.window = None;
+            }
             Ok(())
         }
     }
@@ -1485,6 +1655,8 @@ struct Changing {
 /// in its list of pins.
 pub struct Writer<E: Env> {
     pages: Vec<Changing>,
+    /// The pages that the caller sees; the mapping's follow.
+    visible: usize,
     group: WalGroup<E>,
     apply: Apply,
 }
@@ -1494,7 +1666,7 @@ impl<E: Env> Writer<E> {
     /// position yet, so its `page_lsn` is still the old one.
     #[must_use]
     pub fn page(&self, index: usize) -> Page<'_> {
-        Page::new(&self.pages[index].buf)
+        Page::new(&self.pages[..self.visible][index].buf)
     }
 
     /// Makes a new page a real one.
@@ -1503,6 +1675,7 @@ impl<E: Env> Writer<E> {
     /// If it is one already, or as [`Writer::change`] does.
     pub fn init(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert_ne!(rm, RM_MAPPING, "only an allocation changes the mapping");
+        assert!(index < self.visible, "page {index} of {}", self.visible);
         self.init_any(index, rm, kind, body);
     }
 
@@ -1511,7 +1684,7 @@ impl<E: Env> Writer<E> {
         assert!(self.pages[index].fresh, "a page is initialised twice");
         self.record(index, Change { rm, kind, body });
         self.pages[index].fresh = false;
-        let page_type = self.page(index).page_type();
+        let page_type = Page::new(&self.pages[index].buf).page_type();
         assert!(page_type.is_some(), "a page was initialised without a type");
     }
 
@@ -1528,6 +1701,7 @@ impl<E: Env> Writer<E> {
     /// not fit into a record or exceeds the credit.
     pub fn change(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert_ne!(rm, RM_MAPPING, "only an allocation changes the mapping");
+        assert!(index < self.visible, "page {index} of {}", self.visible);
         self.change_any(index, rm, kind, body);
     }
 
@@ -1540,8 +1714,6 @@ impl<E: Env> Writer<E> {
     /// Logs what an allocation changes in the mapping, whose pages are those
     /// from `at` on.
     fn map(&mut self, new: &Allocation<E>, at: usize) {
-        let fresh = self.pages[..at].iter().any(|page| page.fresh);
-        assert!(!fresh, "a new page was not initialised");
         self.change_any(at, RM_MAPPING, COUNTERS, &new.counters);
         for (index, node) in (at + 1..).zip(&new.nodes) {
             if node.fresh {

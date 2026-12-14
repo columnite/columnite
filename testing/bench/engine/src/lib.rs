@@ -184,6 +184,7 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
         grow_by: 64 << 20,
         // The database sets it.
         apply: |_, _| false,
+        check: |_| None,
         checkpoints: Checkpoints::DEFAULT,
     };
     let start = env.now();

@@ -79,6 +79,7 @@ async fn start_with(
         max_frames,
         grow_by: 1 << 20,
         apply,
+        check: |_| None,
     };
     let pool = Pool::start(e, config, anchor.redo, opening.end(), geometry);
     let wal = opening.into_wal();

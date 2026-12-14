@@ -65,13 +65,23 @@ pub fn check(root: &str) -> Result<String, CheckError> {
     check_with(Path::new(root), MAX_OVERLAY)
 }
 
+/// Opens a directory without following a link at its end.
 #[expect(
     clippy::disallowed_methods,
     reason = "a tool, not the engine (rule M2 scope)"
 )]
+fn open_directory(root: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(root)
+}
+
 fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
     let unable = |e: &dyn std::fmt::Display| CheckError::Unable(format!("{}: {e}", root.display()));
-    let lock = File::open(root).map_err(|e| unable(&e))?;
+    // A directory, not a link or a FIFO that would block (broad review B1).
+    let lock = open_directory(root).map_err(|e| unable(&e))?;
     // The same lock as the server's. It ends with the file.
     lock.try_lock()
         .map_err(|_| unable(&"a server or another check uses it"))?;
@@ -90,6 +100,7 @@ fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
         grow_by: 1 << 20,
         // The database sets it.
         apply: |_, _| false,
+        check: |_| None,
         // It changes the overlay, not the files, and only by recovery.
         checkpoints: Checkpoints::OFF,
     };

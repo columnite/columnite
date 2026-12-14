@@ -79,7 +79,7 @@ pub struct Config {
     pub listen: String,
     /// Data directory.
     pub data_dir: String,
-    /// Global memory budget (`memory_limit`).
+    /// Global memory budget (`memory.limit`).
     pub memory_limit: MemoryLimit,
     /// Log verbosity.
     pub log_level: LogLevel,

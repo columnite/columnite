@@ -22,6 +22,7 @@ fn config() -> Config {
         max_frames: 8,
         grow_by: 1 << 16,
         apply: |_, _| false,
+        check: |_| None,
         checkpoints: Checkpoints::DEFAULT,
     }
 }
@@ -258,6 +259,7 @@ fn redo_corrupt_page_image_header_must_be_xx001() {
         let c = Config {
             max_frames: 1,
             apply: cell_apply,
+            check: |_| None,
             checkpoints: Checkpoints::OFF,
             ..config()
         };
@@ -364,6 +366,7 @@ fn checkpointer_wakes_once_full_disk_at_open_clears() {
         let c = Config {
             max_frames: 20,
             apply: cell_apply,
+            check: |_| None,
             checkpoints: Checkpoints {
                 wal_bytes: 16 << 10,
                 interval: Duration::from_secs(2),
@@ -413,6 +416,7 @@ fn clean_shutdown_and_idle_checkpoint_after_same_block_write() {
         let c = Config {
             max_frames: 20,
             apply: cell_apply,
+            check: |_| None,
             checkpoints: Checkpoints {
                 wal_bytes: 0,
                 interval: Duration::ZERO,
@@ -535,6 +539,7 @@ fn no_checkpoint_while_log_stays_still_after_cross_block_padding() {
         let c = Config {
             max_frames: 20,
             apply: cell_apply,
+            check: |_| None,
             checkpoints: Checkpoints {
                 wal_bytes: 0,
                 interval: Duration::ZERO,
@@ -640,6 +645,7 @@ fn redo_does_not_catch_a_broken_log_over_a_later_page() {
         let c = Config {
             max_frames: 8,
             apply: cell_apply,
+            check: |_| None,
             checkpoints: Checkpoints::OFF,
             ..config()
         };
@@ -727,6 +733,7 @@ fn checkpoint_crash_and_kill_at_every_io_and_after_failed_fsync() {
     let base_cfg = Config {
         max_frames: 20,
         apply: cell_apply,
+        check: |_| None,
         checkpoints: Checkpoints::OFF,
         ..config()
     };
@@ -923,6 +930,7 @@ fn full_log_frees_segments_and_resumes_writes_without_manual_checkpoint() {
             log_buffer: 64 << 10,
             max_frames: 20,
             apply: cell_apply,
+            check: |_| None,
             checkpoints: Checkpoints {
                 wal_bytes: 0,
                 interval: Duration::ZERO,
@@ -1025,6 +1033,7 @@ fn corrupt_image_header_in_redo_returns_xx001() {
         let c = Config {
             max_frames: 1,
             apply: test_apply,
+            check: |_| None,
             checkpoints: Checkpoints::OFF,
             ..config()
         };
@@ -1093,6 +1102,7 @@ fn unimaged_first_record_in_redo_when_disk_page_lsn_exceeds_r_is_refused() {
     let c = Config {
         max_frames: 20,
         apply: test_apply,
+        check: |_| None,
         checkpoints: Checkpoints::OFF,
         ..config()
     };
@@ -1156,6 +1166,7 @@ fn still_log_after_sub_header_block_padding_takes_no_extra_checkpoint() {
     run(|e| async move {
         let c = Config {
             apply: test_apply,
+            check: |_| None,
             checkpoints: Checkpoints {
                 wal_bytes: 0,
                 interval: Duration::ZERO,
@@ -1236,6 +1247,7 @@ fn idle_after_disk_full_stops_polling_and_reports_deadlock() {
         geometry: Geometry::new(512 << 10).unwrap(),
         log_buffer: 64 << 10,
         apply: test_apply,
+        check: |_| None,
         checkpoints: Checkpoints::DEFAULT,
         ..config()
     };
@@ -1294,6 +1306,7 @@ fn full_disk_frees_old_segments_automatically_and_writes_continue() {
         let c = Config {
             log_buffer: 64 << 10,
             apply: test_apply,
+            check: |_| None,
             checkpoints: Checkpoints {
                 // Turn off periodic/idle triggers so ONLY `is_space_short` can
                 // free space automatically.
@@ -1365,6 +1378,7 @@ fn checkpoint_survives_crash_and_kill_at_every_single_io() {
         log_buffer: 128 << 10,
         max_frames: 16,
         apply: test_apply,
+        check: |_| None,
         checkpoints: Checkpoints::OFF,
         ..config()
     };

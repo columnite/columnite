@@ -29,6 +29,7 @@ fn config() -> Config {
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
         apply: |_, _| false,
+        check: |_| None,
         checkpoints: crate::store::Checkpoints::DEFAULT,
     }
 }
@@ -759,11 +760,11 @@ fn damaged_garbage_does_not_panic_after_logging() {
         .await;
 
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let table = db.table(TableId::new(1), &s).await.unwrap();
-        // Needs 600 variable bytes (> ~398 gap, <= ~1,398 claimed room).
-        let res = table.insert(&[Datum::Text("y".repeat(600).into())]).await;
-        assert!(matches!(res, Err(TableError::Damaged(_))), "{res:?}");
-        drop(table);
+        // The pool refuses the page as it reads it (broad review B1), here
+        // when the table is opened and its last page is read.
+        let res = db.table(TableId::new(1), &s).await.err();
+        let state = res.as_ref().map(SqlError::sqlstate);
+        assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
     });
 }
@@ -868,7 +869,8 @@ fn damaged_base_overflow_does_not_panic() {
         // The page is refused when it is first read, here as the last page of
         // the table when it is opened.
         let res = db.table(TableId::new(1), &s).await.err();
-        assert!(matches!(res, Some(TableError::Damaged(_))), "{res:?}");
+        let state = res.as_ref().map(SqlError::sqlstate);
+        assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
     });
 }
@@ -1213,7 +1215,13 @@ fn pages_of_another_schema_version_are_refused() {
             let db = Database::open(e.clone(), config()).await.unwrap();
             let opened = db.table(TableId::new(1), &schema()).await;
             if last {
-                assert_eq!(opened.err(), Some(TableError::Schema));
+                // Its first page has the schema: the last one is damaged
+                // (broad review B1).
+                assert!(
+                    matches!(opened, Err(TableError::Damaged(_))),
+                    "{:?}",
+                    opened.err()
+                );
             } else {
                 let table = opened.unwrap();
                 let damaged = |r| matches!(r, Err(TableError::Damaged(_)));
@@ -1265,6 +1273,13 @@ fn hints_name_the_limits() {
         hint.contains("1 MiB") && hint.contains("43 pages"),
         "{hint}"
     );
+    // The setting as the configuration names it (broad review B1).
+    for hint in [hint, PoolError::TooManyPins(44).hint().unwrap()] {
+        assert!(
+            hint.contains("memory.limit") && !hint.contains('_'),
+            "{hint}"
+        );
+    }
 }
 
 #[test]
@@ -1301,15 +1316,14 @@ fn an_update_in_place_on_values_that_share_bytes_is_refused() {
         )
         .await;
 
+        // The pool refuses the page as it reads it, before any update could
+        // write into it (broad review B1); here when the table is opened,
+        // which reads its last page.
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let table = db.table(TableId::new(1), &s).await.unwrap();
-        let same = [(0, Datum::Text("HELLO".into()))];
-        let res = update(&table, FIRST_ROW, &same).await;
-        assert!(matches!(res, Err(TableError::Damaged(_))), "{res:?}");
-        // The other row keeps its bytes.
-        let other = get(&table, second).await;
-        assert_eq!(other, Some(vec![Datum::Text("hello".into())]));
-        drop(table);
+        let opened = db.table(TableId::new(1), &s).await.err();
+        let state = opened.as_ref().map(SqlError::sqlstate);
+        assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{opened:?}");
+        let _ = second;
         db.close().await.unwrap();
     });
 }
@@ -1375,10 +1389,11 @@ fn damaged_garbage_field_returns_damaged_without_panicking() {
         .await;
 
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let table = db.table(TableId::new(1), &s).await.unwrap();
-        let res = table.insert(&[Datum::Text("z".repeat(500).into())]).await;
-        assert!(matches!(res, Err(TableError::Damaged(_))), "{res:?}");
-        drop(table);
+        // The pool refuses the page as it reads it (broad review B1), here
+        // when the table is opened and its last page is read.
+        let res = db.table(TableId::new(1), &s).await.err();
+        let state = res.as_ref().map(SqlError::sqlstate);
+        assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
     });
 }
@@ -1422,7 +1437,8 @@ fn damaged_base_max_returns_damaged_without_overflow_panic() {
         let db = Database::open(e.clone(), config()).await.unwrap();
         // Its last page is read when the table is opened.
         let res = db.table(TableId::new(1), &s).await.err();
-        assert!(matches!(res, Some(TableError::Damaged(_))), "{res:?}");
+        let state = res.as_ref().map(SqlError::sqlstate);
+        assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
     });
 }
