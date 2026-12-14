@@ -630,3 +630,190 @@ fn a_removal_leaves_parts_that_share_bytes_alone() {
         assert_eq!(node.problem(), None, "{at:?}");
     }
 }
+
+#[test]
+fn cut_with_empty_fence_leaves_unopenable_page() {
+    let mut twin = Twin::new(&contents(0, &[], &[]));
+    assert!(twin.put(b"a", b"1") && twin.put(b"b", b"2"));
+    let mut bytes = twin.0;
+    // Corrupt entry 1's key length to 0 while keeping header invariants intact.
+    let slot1 = usize::from(u16::from_le_bytes([bytes[66], bytes[67]]));
+    bytes[slot1..slot1 + 2].copy_from_slice(&0u16.to_le_bytes());
+    assert!(Node::open(Page::from_bytes(&bytes).unwrap()).is_some());
+
+    let accepted = with(&mut bytes, |page| {
+        apply(change(CUT, &cut_body(1, PageId::new(9), b"")), page)
+    });
+    if accepted {
+        assert!(
+            Node::open(Page::from_bytes(&bytes).unwrap()).is_some(),
+            "CUT returned true but left a page that Node::open refuses"
+        );
+    }
+}
+
+#[test]
+fn insert_and_remove_with_inflated_garbage_panic_and_corrupt() {
+    // 1. REMOVE with GARBAGE near END - heap leaves a page that does not open.
+    let mut twin = Twin::new(&contents(0, &[], &[]));
+    assert!(twin.put(b"abc", b"xyz"));
+    let mut rem_bytes = twin.0.clone();
+    let heap = usize::from(Page::from_bytes(&rem_bytes).unwrap().free());
+    let max_garbage = u16::try_from(END - heap).unwrap();
+    rem_bytes[GARBAGE..GARBAGE + 2].copy_from_slice(&max_garbage.to_le_bytes());
+    assert!(Node::open(Page::from_bytes(&rem_bytes).unwrap()).is_some());
+    let rem_ok = with(&mut rem_bytes, |page| {
+        apply(change(REMOVE, &remove_body(0)), page)
+    });
+    let reopens = Node::open(Page::from_bytes(&rem_bytes).unwrap()).is_some();
+
+    // 2. INSERT that triggers compact() with inflated GARBAGE underflows/panics or corrupts slots.
+    let mut full = Twin::new(&contents(0, &[], &[]));
+    for n in 0..8u8 {
+        assert!(full.put(&[n * 2], &[n; 2000]));
+    }
+    let mut ins_bytes = full.0;
+    let ins_heap = usize::from(Page::from_bytes(&ins_bytes).unwrap().free());
+    let inflated = u16::try_from(END - ins_heap).unwrap();
+    ins_bytes[GARBAGE..GARBAGE + 2].copy_from_slice(&inflated.to_le_bytes());
+    assert!(Node::open(Page::from_bytes(&ins_bytes).unwrap()).is_some());
+
+    let panicked = std::panic::catch_unwind(|| {
+        let mut copy = ins_bytes.clone();
+        with(&mut copy, |page| {
+            apply(change(INSERT, &insert_body(1, &[1], &[7; 500])), page)
+        })
+    });
+    assert!(
+        !rem_ok || reopens,
+        "REMOVE returned true but left an unopenable page"
+    );
+    assert!(
+        panicked.is_ok(),
+        "INSERT panicked on damaged page with inflated GARBAGE"
+    );
+}
+
+#[test]
+fn problem_rejects_overlapping_heap_oversized_keys_and_nonzero_flags() {
+    // 1. Entry overlapping the high fence, with sizes summing to END - heap.
+    let mut bytes = vec![0u8; PAGE_SIZE];
+    {
+        let mut page = PageMut::empty(&mut bytes, PageId::new(9)).unwrap();
+        page.set_kind(PageType::BtreeLeaf, OWNER);
+        page.set_count(1);
+        page.set_free(short(END - 7));
+        page.put_u64(SIBLING, 77);
+        // High fence "z" at END - 1..END (1 byte).
+        page.put_u16(HIGH, short(END - 1));
+        page.put_u16(HIGH + 2, 1);
+        // Entry "b" -> "z" at END - 6..END (6 bytes), sharing END - 1 with high fence.
+        page.put_u16(SLOTS, short(END - 6));
+        page.put(END - 6, b"\x01\0\x01\0bz");
+    }
+    let overlap_clean = Node::open(Page::from_bytes(&bytes).unwrap())
+        .and_then(|n| n.problem().map(|_| ()).or(Some(())))
+        .is_some()
+        && Node::open(Page::from_bytes(&bytes).unwrap())
+            .unwrap()
+            .problem()
+            .is_none();
+
+    // 2. Oversized 9,000-byte key (> MAX_KEY = 2,040 and > MAX_ENTRY = 2,048).
+    let mut big = Twin::new(&contents(0, &[], &[]));
+    let huge_accepted = big.apply(INSERT, &insert_body(0, &vec![b'k'; 9000], b""));
+    let huge_clean =
+        Node::open(Page::from_bytes(&big.0).unwrap()).is_some_and(|n| n.problem().is_none());
+
+    // 3. Non-zero common header flags (docs/format/btree.md: "flags are 0").
+    let mut flagged = Twin::new(&contents(0, &[], &[])).0;
+    flagged[5] = 1;
+    let flags_clean =
+        Node::open(Page::from_bytes(&flagged).unwrap()).is_some_and(|n| n.problem().is_none());
+
+    assert!(!overlap_clean, "problem() accepted entry overlapping fence");
+    assert!(!huge_accepted, "apply accepted a 9000-byte key");
+    // Refused, so the page stays as it was: empty and whole.
+    assert!(huge_clean);
+    assert!(!flags_clean, "problem() accepted non-zero header flags");
+}
+
+#[test]
+fn rebuild_over_non_root_leaf_is_refused() {
+    let mut non_root = Twin::new(&contents(0, b"a", b"m"));
+    assert!(non_root.put(b"b", b"1"));
+    let replacement = contents(0, b"a", b"m");
+    assert!(
+        !non_root.apply(REBUILD, &replacement.body()),
+        "REBUILD accepted over an existing non-root leaf"
+    );
+}
+
+#[test]
+fn record_truncations_and_padding_boundaries() {
+    let mut base = Twin::new(&contents(0, b"a", b"z"));
+    assert!(base.put(b"d", b"111") && base.put(b"m", b"222"));
+
+    let mut fresh = vec![0u8; PAGE_SIZE];
+    let rebuild_body = contents(0, b"a", b"z").body();
+    for cut_at in 0..rebuild_body.len() {
+        let mut p = PageMut::empty(&mut fresh, PageId::new(9)).unwrap();
+        assert!(!apply(change(REBUILD, &rebuild_body[..cut_at]), &mut p));
+    }
+    for pad in 0..=7 {
+        let mut padded = rebuild_body.clone();
+        padded.resize(rebuild_body.len() + pad, 0);
+        let mut p = PageMut::empty(&mut fresh, PageId::new(9)).unwrap();
+        assert!(apply(change(REBUILD, &padded), &mut p));
+        if pad > 0 {
+            padded[rebuild_body.len() + pad - 1] = 1;
+            let mut p = PageMut::empty(&mut fresh, PageId::new(9)).unwrap();
+            assert!(!apply(change(REBUILD, &padded), &mut p));
+        }
+    }
+    let mut eight = rebuild_body.clone();
+    eight.resize(rebuild_body.len() + 8, 0);
+    let mut p = PageMut::empty(&mut fresh, PageId::new(9)).unwrap();
+    assert!(!apply(change(REBUILD, &eight), &mut p));
+
+    for (kind, valid_body) in [
+        (INSERT, insert_body(1, b"g", b"333")),
+        (REMOVE, remove_body(0).to_vec()),
+        (CUT, cut_body(1, PageId::new(88), b"m")),
+    ] {
+        for cut_at in 0..valid_body.len() {
+            let mut copy = base.0.clone();
+            assert!(!with(&mut copy, |p| apply(
+                change(kind, &valid_body[..cut_at]),
+                p
+            )));
+        }
+        for pad in 0..=7 {
+            let mut padded = valid_body.clone();
+            padded.resize(valid_body.len() + pad, 0);
+            let mut copy = base.0.clone();
+            assert!(with(&mut copy, |p| apply(change(kind, &padded), p)));
+            if pad > 0 {
+                padded[valid_body.len() + pad - 1] = 1;
+                let mut copy = base.0.clone();
+                assert!(!with(&mut copy, |p| apply(change(kind, &padded), p)));
+            }
+        }
+        let mut eight = valid_body.clone();
+        eight.resize(valid_body.len() + 8, 0);
+        let mut copy = base.0.clone();
+        assert!(!with(&mut copy, |p| apply(change(kind, &eight), p)));
+    }
+}
+
+#[test]
+fn split_point_uses_middle_when_node_has_sibling() {
+    // Non-last node (sibling = 77) with 6 entries so `last` (5) != midpoint (1).
+    let mut twin = Twin::new(&contents(0, &[], &[99]));
+    assert!(twin.put(&[0], &[0; 1000]));
+    assert!(twin.put(&[1], &[0; 1000]));
+    for k in 2..6u8 {
+        assert!(twin.put(&[k], &[0; 10]));
+    }
+    assert_eq!(twin.node().split_point(&[50]), Some(1));
+}

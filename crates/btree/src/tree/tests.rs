@@ -824,3 +824,305 @@ fn a_place_of_another_page_panics() {
 fn a_right_place_writes() {
     misplace(b"c", 0);
 }
+
+#[test]
+fn a_put_over_an_overlapping_heap_hurts_no_other_entry() {
+    run(|e| async move {
+        let apply: columnite_buffer::change::Apply = |change, page| {
+            let done = change.rm == RM_BTREE && crate::node::apply(change, page);
+            if change.body.windows(7).any(|w| w == b"overlap") {
+                let end = BODY.end;
+                page.fill(BODY, 0);
+                page.set_count(2);
+                page.set_free(u16::try_from(end - 20).unwrap());
+                // Entry 0 at end - 16 (12 bytes): key "aa", value [2, 0, 2, 0, 'z', 'z'].
+                page.put_u16(64, u16::try_from(end - 16).unwrap());
+                page.put(end - 16, b"\x02\0\x06\0aa\x02\0\x02\0zz");
+                // Entry 1 at end - 10 (8 bytes, overlapping entry 0's value!): key "zz", value "vv".
+                page.put_u16(66, u16::try_from(end - 10).unwrap());
+                page.put(end - 6, b"zzvv");
+            }
+            done
+        };
+        let (tree, wal) = start_with(&e, 2 * SPLIT_PINS, apply).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, b"overlap", b"1").await.unwrap();
+        drop(permit);
+
+        let read = async |id| page(&tree, id).await;
+        let check_res = check(tree.root, OWNER, read, |_, _| {}).await;
+        eprintln!("check result on overlapping-entries leaf: {check_res:?}");
+
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        // Overwriting "aa" runs REMOVE(0), which leaves the bytes of entry 0 and so entry 1 as
+        // they are, and INSERT(0).
+        let res = tree.put(&permit, b"aa", b"x").await;
+        assert!(
+            check_res.is_err() && res.is_ok(),
+            "check={check_res:?}, put={res:?}"
+        );
+        let (zz, _) = tree.get(&permit, b"zz").await.unwrap();
+        assert_eq!(zz.as_deref(), Some(&b"vv"[..]));
+        drop(permit);
+        close(tree, wal).await;
+    });
+}
+
+#[test]
+fn leaf_with_room_loops_forever_on_non_rising_fence_cycle() {
+    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering as AtomicOrdering};
+    static LAST_LEAF: AtomicU64 = AtomicU64::new(0);
+    static LOOP_TO: AtomicU64 = AtomicU64::new(0);
+    static LOOP_BYTE: AtomicU8 = AtomicU8::new(0);
+
+    LAST_LEAF.store(0, AtomicOrdering::Relaxed);
+    let cfg = SimConfig {
+        max_steps: 40_000,
+        ..SimConfig::default()
+    };
+    let env = SimEnv::new(1, cfg);
+    let e = env.clone();
+    let outcome = env.block_on(async move {
+        let apply: columnite_buffer::change::Apply = |change, page| {
+            let done = change.rm == RM_BTREE && crate::node::apply(change, page);
+            let target = LAST_LEAF.load(AtomicOrdering::Relaxed);
+            if target != 0 && page.as_page().page_id().get() == target {
+                let end = BODY.end;
+                let node = Node::open(page.as_page()).unwrap();
+                let low = node.low();
+                let high = [LOOP_BYTE.load(AtomicOrdering::Relaxed)];
+                page.fill(BODY, 0);
+                page.put_u64(32, LOOP_TO.load(AtomicOrdering::Relaxed));
+                let low_at = end - low.len();
+                let high_at = low_at - high.len();
+                page.put(low_at, &low);
+                page.put(high_at, &high);
+                page.put_u16(44, u16::try_from(low_at).unwrap());
+                page.put_u16(46, u16::try_from(low.len()).unwrap());
+                page.put_u16(48, u16::try_from(high_at).unwrap());
+                page.put_u16(50, 1);
+                page.set_count(0);
+                page.set_free(u16::try_from(high_at).unwrap());
+            }
+            done
+        };
+        // Pool holds SPLIT_PINS (9) frames; cycling across >9 leaves evicts and yields each round.
+        let (tree, _wal) = start_with(&e, SPLIT_PINS, apply).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        for n in 1..=100u8 {
+            tree.put(&permit, &[n], &[n; 2000]).await.unwrap();
+        }
+        drop(permit);
+
+        let mut leaves = Vec::new();
+        let read = async |id| page(&tree, id).await;
+        check(tree.root, OWNER, read, |id, node| {
+            if node.level() == 0 {
+                leaves.push((id, node.low()));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(leaves.len() > SPLIT_PINS + 2);
+        let (second_id, second_low) = leaves[1].clone();
+        let last_id = leaves.last().unwrap().0;
+        LOOP_TO.store(second_id.get(), AtomicOrdering::Relaxed);
+        LOOP_BYTE.store(second_low[0], AtomicOrdering::Relaxed);
+        LAST_LEAF.store(last_id.get(), AtomicOrdering::Relaxed);
+
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        // Trigger the damage on `last_id` so its high fence < low fence and sibling = `second_id`.
+        tree.put(&permit, &[101], b"trigger").await.unwrap();
+        LAST_LEAF.store(0, AtomicOrdering::Relaxed);
+
+        // Now `put` for key `[250]` enters `leaf_with_room` -> `descend_from` and spins forever.
+        tree.put(&permit, &[250], b"1").await
+    });
+    assert!(
+        matches!(outcome, Ok(Err(TreeError::Damaged(_)))),
+        "put spun until SimError::StepLimit instead of reporting XX001 Damaged: {outcome:?}"
+    );
+}
+
+#[test]
+fn split_below_panics_when_early_slot_is_damaged_in_ascending_load() {
+    run(|e| async move {
+        let apply: columnite_buffer::change::Apply = |change, page| {
+            let done = change.rm == RM_BTREE && crate::node::apply(change, page);
+            if change.body.windows(8).any(|w| w == b"poison78") {
+                // Corrupt slot 0 of the full rightmost non-root leaf.
+                page.put_u16(64, 0);
+            }
+            done
+        };
+        let (tree, wal) = start_with(&e, 2 * SPLIT_PINS, apply).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        // 738 entries of 22 bytes split the root once (2 levels); find where the 2nd leaf fills up.
+        let step_space = entry_space(8, 8);
+        let mut n = 0u64;
+        loop {
+            tree.put(&permit, &n.to_be_bytes(), b"12345678")
+                .await
+                .unwrap();
+            n += 1;
+            if n > 800 {
+                let leaf = tree.leaf(&permit, &n.to_be_bytes()).await.unwrap();
+                let room = leaf.read(|p| Node::open(p).unwrap().room()).unwrap();
+                if room >= step_space && room < 2 * step_space {
+                    break;
+                }
+            }
+        }
+        // Fill the last remaining slot of the rightmost leaf and poison slot[0].
+        tree.put(&permit, &n.to_be_bytes(), b"poison78")
+            .await
+            .unwrap();
+        n += 1;
+        // Next ascending key triggers `split_below`, which panics after `w.init` instead of returning Damaged.
+        let res = tree.put(&permit, &n.to_be_bytes(), b"12345678").await;
+        assert!(matches!(res, Err(TreeError::Damaged(_))), "{res:?}");
+        drop(permit);
+        close(tree, wal).await;
+    });
+}
+
+#[test]
+fn too_long_key_with_empty_value_falsely_claims_entry_exceeds_2048() {
+    run(|e| async move {
+        let (tree, wal) = start(&e, SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        // Key is 2,041 bytes (> MAX_KEY = 2,040), value is empty -> total entry is 2,041 <= 2,048 bytes.
+        let err = tree
+            .put(&permit, &vec![b'k'; MAX_KEY + 1], b"")
+            .await
+            .unwrap_err();
+        assert_eq!(err, TreeError::TooLong);
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("longer than 2048 bytes"),
+            "2041-byte entry falsely reported as: {msg}"
+        );
+        drop(permit);
+        close(tree, wal).await;
+    });
+}
+
+#[test]
+fn descent_catches_skipped_sibling_and_concurrent_splits_restart_cleanly() {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static SKIP_FROM: AtomicU64 = AtomicU64::new(0);
+    static SKIP_TO: AtomicU64 = AtomicU64::new(0);
+
+    SKIP_FROM.store(0, AtomicOrdering::Relaxed);
+    run(|e| async move {
+        let apply: columnite_buffer::change::Apply = |change, page| {
+            let done = change.rm == RM_BTREE && crate::node::apply(change, page);
+            let target = SKIP_FROM.load(AtomicOrdering::Relaxed);
+            if target != 0 && page.as_page().page_id().get() == target {
+                page.put_u64(32, SKIP_TO.load(AtomicOrdering::Relaxed));
+            }
+            done
+        };
+        let (tree, wal) = start_with(&e, 6 * SPLIT_PINS, apply).await;
+
+        // Part 1: Concurrent tasks inserting 2,040-byte keys (2,048-byte entries) in ascending,
+        // descending, and interleaved order until the tree reaches 4 levels, contending on splits.
+        let mut tasks = Vec::new();
+        for task_id in 0..3u64 {
+            let t_clone = tree.clone();
+            tasks.push(e.spawn(async move {
+                let permit = t_clone.pool.permit(SPLIT_PINS).await.unwrap();
+                for i in 0..80u64 {
+                    let ord = match task_id {
+                        0 => i,
+                        1 => 300 - i,
+                        _ => (i * 73) % 240 + 301,
+                    };
+                    let mut key = vec![b'p'; MAX_KEY - 8];
+                    key.extend_from_slice(&ord.to_be_bytes());
+                    assert_eq!(key.len(), MAX_KEY);
+                    let val = ord.to_le_bytes();
+                    assert_eq!(key.len() + val.len(), MAX_ENTRY);
+                    t_clone.put(&permit, &key, &val).await.unwrap();
+                }
+            }));
+        }
+        for task in tasks {
+            task.await;
+        }
+        let summary = checked(&tree).await;
+        assert!(summary.levels >= 4, "{summary:?}");
+
+        // Part 2: Corrupt leaf 0's sibling pointer to skip leaf 1 and point directly to leaf 2.
+        let mut leaves = Vec::new();
+        let read = async |id| page(&tree, id).await;
+        check(tree.root, OWNER, read, |id, node| {
+            if node.level() == 0 {
+                leaves.push((id, node.low()));
+            }
+        })
+        .await
+        .unwrap();
+        let (leaf0, leaf2, leaf2_low) = (leaves[0].0, leaves[2].0, leaves[2].1.clone());
+        SKIP_FROM.store(leaf0.get(), AtomicOrdering::Relaxed);
+        SKIP_TO.store(leaf2.get(), AtomicOrdering::Relaxed);
+
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        // Write into leaf 0 to apply the skipped-sibling pointer, then step right from leaf 0 to leaf 2.
+        tree.put(&permit, &[0], b"x").await.unwrap();
+        SKIP_FROM.store(0, AtomicOrdering::Relaxed);
+
+        let first = tree.leaf(&permit, &[0]).await.unwrap();
+        let res = tree.descend_from(&permit, first, &leaf2_low, 0).await;
+        assert_eq!(res.err(), Some(TreeError::Damaged(leaf2)));
+        drop(permit);
+        close(tree, wal).await;
+    });
+}
+
+#[test]
+#[should_panic(expected = "an entry is longer than a tree allows")]
+fn a_key_longer_than_a_key_may_be_panics_in_write() {
+    run(|e| async move {
+        let (tree, _wal) = start(&e, 2 * SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        tree.put(&permit, b"a", b"1").await.unwrap();
+
+        // Bypass `leaf_with_room` via public `leaf` + `place` + `write` with a 9,000-byte key (> MAX_KEY).
+        let huge = vec![b'k'; 9_000];
+        let pin = tree.leaf(&permit, &huge).await.unwrap();
+        let credit = tree
+            .pool
+            .credit(change_len(8 + huge.len()).unwrap(), 1)
+            .await
+            .unwrap();
+        let _ = tree.pool.with_write(&[&pin], credit, |w| {
+            let place = tree.place(w.page(0), &huge, entry_space(huge.len(), 0))?;
+            tree.write(w, 0, place, &huge, b"");
+            Ok::<(), Refused>(())
+        });
+    });
+}
+
+#[test]
+#[should_panic(expected = "a place of another page or tree")]
+fn a_place_used_by_another_tree_panics() {
+    run(|e| async move {
+        let (tree, _wal) = start(&e, 2 * SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        for k in [b"a", b"c", b"e"] {
+            tree.put(&permit, k, b"orig").await.unwrap();
+        }
+        // Another Tree handle with a different Owner (`Owner::SYSTEM`), which must reject `tree`'s pages.
+        let wrong_tree = Tree::new(tree.pool.clone(), tree.root, Owner::SYSTEM);
+
+        // The place of "c" (`found = true, index = 1`), used by the other tree with key "d".
+        let pin = tree.leaf(&permit, b"c").await.unwrap();
+        let credit = tree.pool.credit(write_log(1, 3), 1).await.unwrap();
+        let _ = tree.pool.with_write(&[&pin], credit, |w| {
+            let place = tree.place(w.page(0), b"c", entry_space(1, 3)).unwrap();
+            wrong_tree.write(w, 0, place, b"d", b"new");
+            Ok::<(), ()>(())
+        });
+    });
+}
