@@ -164,7 +164,8 @@ impl fmt::Display for ManifestError {
                 }
             }
             Self::SegmentSize(n) => write!(f, "WAL segment size {n} is not supported"),
-            Self::PageFile(e) => write!(f, "{PAGE_FILE}: {e}"),
+            // Slot 0: the error of a page alone would not say which one.
+            Self::PageFile(e) => write!(f, "{PAGE_FILE}: the file header (slot 0): {e}"),
             Self::OtherPageFile => write!(f, "{PAGE_FILE} belongs to another database"),
             Self::Io {
                 operation,

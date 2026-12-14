@@ -707,10 +707,12 @@ fn texts_hints_and_sources() {
         ),
         (ManifestError::Stopped, "58030", "earlier update", false),
         (ManifestError::Exhausted, "XX001", "largest sequence", false),
+        // The slot is named: a page's error alone does not tell it (the
+        // 1-million-seed gate run of Phase 1).
         (
             ManifestError::PageFile(PageError::NeverWritten),
             "XX001",
-            "main.db",
+            "pages/main.db: the file header (slot 0): page was never written",
             true,
         ),
         (
