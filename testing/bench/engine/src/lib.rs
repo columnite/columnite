@@ -42,7 +42,7 @@ COMMANDS:
     empty    Open an empty database and show the memory of the process
 
 OPTIONS (default):
-    --rows N (1000000)  --lookups N (100000)  --clients N (16)  --seconds N (10)
+    --rows N (1000000)  --lookups N (1000000)  --clients N (16)  --seconds N (10)
     --pool-mib N (1024)        memory for pages
     --checkpoint-mib N (1024)  log between two checkpoints";
 
@@ -102,7 +102,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> 
         command,
         directory: args.next().ok_or("DIR is missing")?,
         rows: 1_000_000,
-        lookups: 100_000,
+        lookups: 1_000_000,
         clients: 16,
         seconds: 10,
         pool_mib: 1024,
