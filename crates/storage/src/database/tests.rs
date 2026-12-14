@@ -2434,6 +2434,331 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
     });
 }
 
+async fn setup_with_appended_wal(
+    env: &SimEnv,
+    record_header: columnite_wal::record::RecordHeader,
+    record_body: Vec<u8>,
+) {
+    use columnite_sys::Disk;
+    use columnite_sys::buf::AlignedBuf;
+    use columnite_wal::record::{Seed, stamp};
+    use columnite_wal::segment::file_name;
+
+    let db = start(env).await;
+    let table = db.create_table(schema()).await.unwrap();
+    insert(&table, &row(1, "durable", Some(1.5))).await.unwrap();
+    db.checkpoint().await.unwrap();
+    drop(table);
+    db.close().await.unwrap();
+
+    let disk = env.disk();
+    let mut manifests = Vec::new();
+    for name in ["MANIFEST.a", "MANIFEST.b"] {
+        let mf = disk.open(name).await.unwrap();
+        let (n, mbuf) = disk.read_at(mf, 0, AlignedBuf::zeroed(4096)).await;
+        assert_eq!(n.unwrap(), 4096);
+        disk.close(mf).await.unwrap();
+        manifests.push(crate::manifest::Manifest::decode(&mbuf).unwrap());
+    }
+    let manifest = manifests.into_iter().max_by_key(|m| m.sequence).unwrap();
+    let (seg_no, offset) = manifest.log.geometry.locate(manifest.anchor.end);
+
+    let mut raw_rec = Vec::new();
+    record_header.append_to(&record_body, &mut raw_rec).unwrap();
+    stamp(
+        Seed::new(&manifest.log),
+        &mut raw_rec,
+        manifest.anchor.end,
+        manifest.anchor.crc,
+        manifest.anchor.end,
+    );
+
+    let wal_path = format!("wal/{}", file_name(seg_no));
+    let wf = disk.open(&wal_path).await.unwrap();
+    let seg_len = usize::try_from(disk.len(wf).await.unwrap()).unwrap();
+    let (rn, mut seg) = disk.read_at(wf, 0, AlignedBuf::zeroed(seg_len)).await;
+    assert_eq!(rn.unwrap(), seg_len);
+    // Replace the post-checkpoint block padding filler with our crafted record
+    // and zero the rest of the segment tail so WAL scan ends cleanly after it.
+    seg[offset..].fill(0);
+    seg[offset..offset + raw_rec.len()].copy_from_slice(&raw_rec);
+    let (wn, _) = disk.write_at(wf, 0, seg).await;
+    assert_eq!(wn.unwrap(), seg_len);
+    disk.fsync(wf).await.unwrap();
+    disk.close(wf).await.unwrap();
+}
+
+#[test]
+fn redo_rejects_foreign_rm_on_space_page_and_nonempty_checkpoint_record() {
+    use columnite_buffer::mapping::{SPACE, space_slot};
+    use columnite_hot::page::{INIT as HOT_INIT, RM_HOT, init_body};
+    use columnite_wal::record::RecordHeader;
+
+    // 1. Non-empty `KIND_CHECKPOINT` (`RM_LOG`, kind 2) body: `docs/format/wal.md:104`
+    //    requires an empty body in format 1, and `wal::record::KIND_CHECKPOINT`
+    //    delegates body validation to recovery, but `store::redo` silently skips `RM_LOG`.
+    let ckpt_env = SimEnv::new(41, SimConfig::default());
+    let ckpt = ckpt_env.clone();
+    let ckpt_accepted = ckpt_env
+        .block_on(async move {
+            setup_with_appended_wal(
+                &ckpt,
+                RecordHeader::CHECKPOINT,
+                vec![0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4],
+            )
+            .await;
+            match Database::open(ckpt, config()).await {
+                Ok(db) => {
+                    let _ = db.close().await;
+                    true
+                }
+                Err(e) => {
+                    assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
+                    false
+                }
+            }
+        })
+        .unwrap();
+
+    // 2. Foreign RM record (`RM_HOT::INIT` with `Base::Empty`) targeting `(SPACE, Slot(1))`:
+    //    `Pool::redo` and `hot::plan_init` accept `(SPACE, Slot(1))`, turning the database's
+    //    Space page into a `HotRow` page; `Database::open`, read queries, and even
+    //    `db.checkpoint()` succeed (flushing `HotRow` permanently over `Slot(1)`), while
+    //    `verify` (`columnitectl check`) and any subsequent allocation fail with `XX001`.
+    let foreign_env = SimEnv::new(42, SimConfig::default());
+    let foreign = foreign_env.clone();
+    let (foreign_accepted, served_rows, verify_corrupt) = foreign_env
+        .block_on(async move {
+            let hot_init = init_body(
+                Owner::table(TableId::new(1)).unwrap(),
+                1,
+                FIRST_ROW,
+                16,
+                &[column(DataType::Int8, false)],
+            );
+            // Prefix: page_id (SPACE) | slot (1) | flags (1 = Base::Empty)
+            let mut page_body = SPACE.get().to_le_bytes().to_vec();
+            page_body.extend_from_slice(&u32::try_from(space_slot().get()).unwrap().to_le_bytes());
+            page_body.extend_from_slice(&1u32.to_le_bytes());
+            page_body.extend_from_slice(&hot_init);
+            let hdr = RecordHeader {
+                rm: RM_HOT,
+                kind: HOT_INIT,
+                group_end: true,
+                page_images: false,
+                space: 0,
+                txn: None,
+            };
+            setup_with_appended_wal(&foreign, hdr, page_body).await;
+            match Database::open(foreign.clone(), config()).await {
+                Ok(db) => {
+                    let cluster_id = db.store().log().cluster_id;
+                    let t = db.table(TableId::new(1), &schema()).await.unwrap();
+                    let count = rows(&t).await.len();
+                    drop(t);
+                    db.checkpoint().await.unwrap();
+                    let end = db.store().wal().insert_position();
+                    db.close().await.unwrap();
+                    let verify_err = crate::verify::verify(&foreign, cluster_id, end)
+                        .await
+                        .err()
+                        .is_some_and(|e| e.sqlstate() == SqlState::DATA_CORRUPTED);
+                    (true, count, verify_err)
+                }
+                Err(e) => {
+                    assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
+                    (false, 0, false)
+                }
+            }
+        })
+        .unwrap();
+
+    assert!(
+        !ckpt_accepted && !foreign_accepted,
+        "redo accepted forbidden records: nonempty_checkpoint_accepted={ckpt_accepted}, \
+         foreign_hot_on_space_accepted={foreign_accepted} \
+         (served_rows={served_rows}, verify_corrupt={verify_corrupt})"
+    );
+}
+
+fn build_killed_state() -> (SimEnv, Vec<(RowId, Row)>, Row, [u8; 16]) {
+    use columnite_sys::sim::DiskFaults;
+
+    let sim_cfg = SimConfig {
+        max_io_latency_ns: 200_000,
+        ..SimConfig::default()
+    };
+    let env = SimEnv::new(77, sim_cfg);
+    let sim = env.clone();
+    let (expected, extra_row, cluster_id) = env
+        .block_on(async move {
+            let db = start(&sim).await;
+            let cluster_id = db.store().log().cluster_id;
+            let table = db.create_table(schema()).await.unwrap();
+            for n in 1..=8 {
+                insert(&table, &row(n, "init", Some(f64::from(n))))
+                    .await
+                    .unwrap();
+            }
+            db.checkpoint().await.unwrap();
+
+            for n in 9..=16 {
+                insert(&table, &row(n, "after", Some(f64::from(n))))
+                    .await
+                    .unwrap();
+            }
+            let big = "m".repeat(1900);
+            for n in 1..=6 {
+                update(
+                    &table,
+                    RowId::new(n),
+                    &[(1, Datum::Text(big.as_str().into()))],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            }
+            update(&table, RowId::new(10), &[(1, Datum::Text("edited".into()))])
+                .await
+                .unwrap();
+            let del = table.delete(RowId::new(11)).await.unwrap();
+            assert!(table.confirm(del).await.unwrap());
+            let acked = rows(&table).await;
+
+            // Arm 100% fsync failure and append one unconfirmed row so its WAL write
+            // lands in the OS page cache (`current`) while `fsync` fails (`durable`
+            // lacks/tears it and `pending` is drained, Linux errseq semantics).
+            sim.sim_disk().set_faults(DiskFaults {
+                fsync_error_ppm: 1_000_000,
+                ..DiskFaults::default()
+            });
+            let extra = row(999, "unconfirmed-page-cache", Some(999.0));
+            if let Ok(unconfirmed) = table.insert(&extra).await {
+                let _ = table.confirm(unconfirmed).await;
+            }
+            (acked, extra, cluster_id)
+        })
+        .unwrap();
+    env.kill();
+    env.sim_disk().set_faults(DiskFaults::default());
+    // Also corrupt one manifest copy so recovery must repair it before WAL redo.
+    assert!(env.sim_disk().corrupt("MANIFEST.a", 120, 3));
+    (env, expected, extra_row, cluster_id)
+}
+
+#[test]
+fn crash_and_kill_at_every_io_of_recovery_preserves_acknowledged_rows() {
+    use columnite_sys::sim::DiskFaults;
+
+    // Measure how many I/Os a full recovery + prepare takes on this killed state.
+    let total_recovery_ios = {
+        let (env, _, _, _) = build_killed_state();
+        let before = env.sim_disk().io_count();
+        let sim = env.clone();
+        env.block_on(async move {
+            let db = Database::open(sim, config()).await.unwrap();
+            db.close().await.unwrap();
+        })
+        .unwrap();
+        env.sim_disk().io_count() - before
+    };
+    assert!(
+        total_recovery_ios >= 10,
+        "too few recovery I/Os: {total_recovery_ios}"
+    );
+
+    // Interrupt `Database::open` at EVERY I/O `k` in `1..=total_recovery_ios` with both
+    // power loss (`crash`) and process death (`kill`), then recover cleanly and verify.
+    for recovery_kill in [false, true] {
+        for k in 1..=total_recovery_ios {
+            let (env, acked, extra_row, cluster_id) = build_killed_state();
+            let base_io = env.sim_disk().io_count();
+            env.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(base_io + k),
+                torn_ppm: 1_000_000,
+                strict_dir_sync: true,
+                ..DiskFaults::default()
+            });
+            let e1 = env.clone();
+            let first_open = env
+                .block_on(async move {
+                    match Database::open(e1, config()).await {
+                        Ok(db) => {
+                            let _ = db.close().await;
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                })
+                .unwrap();
+            if recovery_kill {
+                env.kill();
+            } else {
+                env.crash();
+            }
+            env.sim_disk().set_faults(DiskFaults::default());
+
+            let e2 = env.clone();
+            let (recovered, open_end) = env
+                .block_on(async move {
+                    let db = Database::open(e2, config()).await.unwrap_or_else(|err| {
+                        panic!(
+                            "failed to open after interrupted recovery at I/O {k}/{total_recovery_ios} \
+                             (recovery_kill={recovery_kill}, first_open={first_open}): {err}"
+                        )
+                    });
+                    let open_end = db.store().wal().insert_position();
+                    let summary = checked(&db).await.unwrap();
+                    let table = db.table(TableId::new(1), &schema()).await.unwrap();
+                    let found = rows(&table).await;
+                    assert_eq!(summary.rows, found.len() as u64);
+
+                    let max_seen = found.iter().map(|(id, _)| *id).max().unwrap();
+                    let fresh = insert(&table, &row(2000, "post-recovery", None))
+                        .await
+                        .unwrap();
+                    assert!(fresh > max_seen, "reused RowId {fresh} <= {max_seen}");
+
+                    db.checkpoint().await.unwrap();
+                    let verify_end = db.store().wal().insert_position();
+                    drop(table);
+                    db.close().await.unwrap();
+                    (found, open_end.max(verify_end))
+                })
+                .unwrap();
+
+            if recovered.len() == acked.len() {
+                assert_eq!(recovered, acked, "k={k} kill={recovery_kill}");
+            } else {
+                assert_eq!(
+                    recovered.len(),
+                    acked.len() + 1,
+                    "k={k} kill={recovery_kill}"
+                );
+                assert_eq!(
+                    &recovered[..acked.len()],
+                    &acked[..],
+                    "k={k} kill={recovery_kill}"
+                );
+                assert_eq!(
+                    recovered.last().unwrap().1,
+                    extra_row,
+                    "k={k} kill={recovery_kill}"
+                );
+            }
+
+            let e3 = env.clone();
+            env.block_on(async move {
+                let report = crate::verify::verify(&e3, cluster_id, open_end)
+                    .await
+                    .unwrap();
+                assert_eq!(report.tables.rows, (recovered.len() + 1) as u64);
+            })
+            .unwrap();
+        }
+    }
+}
+
 /// Only the system root has the system root's type, and the system root no
 /// other (broad review A2).
 #[test]
