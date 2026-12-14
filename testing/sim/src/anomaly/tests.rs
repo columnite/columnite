@@ -369,3 +369,28 @@ fn anomalies_are_displayed() {
     let text = Anomaly::LostAppend { key: 1, elem: 2 }.to_string();
     assert!(text.contains("LostAppend"), "{text}");
 }
+
+#[test]
+fn a_reader_that_did_not_commit_may_lose_its_own_appends() {
+    // It read its own append, the client got the result, then a crash took
+    // the transaction away; a later append took the place.
+    let mut h = history(vec![
+        committed(RR, 1, vec![append(1, 10)]),
+        txn(
+            RR,
+            Outcome::Unknown,
+            vec![append(1, 11), read(1, &[10, 11], 3)],
+        ),
+        committed(RR, 6, vec![append(1, 12)]),
+    ]);
+    h.recoveries.push(recovery(4, &[(1, &[10])]));
+    h.recoveries.push(recovery(7, &[(1, &[10, 12])]));
+    assert_eq!(check(&h), []);
+    // Another transaction's value in the same result must survive.
+    h.recoveries[0] = recovery(4, &[]);
+    let found = check(&h);
+    assert!(
+        found.contains(&Anomaly::LostDurable { key: 1, elem: 10 }),
+        "{found:?}"
+    );
+}
