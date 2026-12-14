@@ -466,3 +466,72 @@ fn index_keys_hold_more_than_the_row_id() {
         );
     });
 }
+
+#[test]
+fn an_empty_index_with_live_rows_is_rejected() {
+    use crate::system::{SYSTEM_ROOT, System};
+    use columnite_buffer::page::BODY;
+
+    run(|e| async move {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        for n in 0..10 {
+            let _ = table.insert(&[Datum::Int8(n)]).await.unwrap();
+        }
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+
+        let codec = PageCodec::new(id);
+        let slot_in = |page: &[u8], idx: u64| entry(Page::from_bytes(page).unwrap(), idx).unwrap();
+        let middle = slot_in(&read(&e, 2).await, 0).unwrap().get();
+        let leaf = slot_in(&read(&e, middle).await, 0).unwrap().get();
+        let mapping = read(&e, leaf).await;
+
+        let sys_slot = slot_in(&mapping, SYSTEM_ROOT.get()).unwrap().get();
+        let sys_bytes = read(&e, sys_slot).await;
+        let sys = System::read(Page::from_bytes(&sys_bytes).unwrap()).unwrap();
+        let (index_id, index_root) = sys.tables[0].indexes[0];
+        let index_slot = slot_in(&mapping, index_root.get()).unwrap();
+
+        let mut empty_leaf = vec![0; PAGE_SIZE];
+        let mut header = PageHeader::new(
+            PageType::BtreeLeaf,
+            index_root,
+            Owner::index(index_id).unwrap(),
+        );
+        header.free = u16::try_from(BODY.end).unwrap();
+        header.write_to(&mut empty_leaf);
+        codec.seal(index_slot, &mut empty_leaf);
+        write(&e, index_slot.get(), &empty_leaf).await;
+
+        let error = verify(&e, id, end).await.unwrap_err();
+        // Since review 11A the message names the slot.
+        let problem = format!("slot {index_slot}: the index lacks the entry of a row");
+        assert_eq!(error, fault(index_root, problem));
+    });
+}
