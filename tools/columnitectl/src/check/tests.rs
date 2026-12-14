@@ -682,3 +682,219 @@ fn overlay_remove_must_reclaim_used_blocks_below_limit() {
         })
         .unwrap();
 }
+
+#[test]
+fn crashed_metadata_lock_exclusion_and_two_flipped_bits() {
+    use columnite_buffer::page::PageType;
+
+    // 1. Crashed database check leaves every file's bytes, size and mtime untouched,
+    //    and shares the exclusive directory flock.
+    let crashed = database(true);
+    let snapshot = |dir: &Directory| {
+        let mut snap = BTreeMap::new();
+        for sub in ["", "wal", "pages"] {
+            for entry in std::fs::read_dir(dir.0.join(sub)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    let meta = std::fs::metadata(&path).unwrap();
+                    let rel = path.strip_prefix(&dir.0).unwrap().display().to_string();
+                    snap.insert(
+                        rel,
+                        (
+                            meta.len(),
+                            meta.modified().ok(),
+                            std::fs::read(&path).unwrap(),
+                        ),
+                    );
+                }
+            }
+        }
+        snap
+    };
+    let before = snapshot(&crashed);
+    let (out, code) = crashed.check();
+    assert_eq!(code, ExitCode::SUCCESS, "{out}");
+    assert_eq!(snapshot(&crashed), before);
+
+    let held = File::open(&crashed.0).unwrap();
+    held.try_lock().unwrap();
+    let (locked_out, locked_code) = crashed.check();
+    assert_eq!(locked_code, ExitCode::from(1), "{locked_out}");
+    assert!(
+        locked_out.contains("a server or another check uses it"),
+        "{locked_out}"
+    );
+    drop(held);
+    assert_eq!(crashed.check().1, ExitCode::SUCCESS);
+
+    // 2. Flip one bit in a mapping page and one in a hot-row page: exit 3,
+    //    blames the mapping slot's checksum, and does not blame the hot-row slot.
+    let closed = database(false);
+    let (mut mapping_slot, mut hot_slot) = (None, None);
+    closed.edit(PAGE_FILE, |bytes| {
+        for (slot, page) in (0u64..).zip(bytes.chunks_mut(PAGE_SIZE)).skip(2) {
+            if page[4] == PageType::Mapping as u8 && mapping_slot.is_none() {
+                page[200] ^= 0x01;
+                mapping_slot = Some(slot);
+            } else if page[4] == PageType::HotRow as u8 && hot_slot.is_none() {
+                page[400] ^= 0x80;
+                hot_slot = Some(slot);
+            }
+        }
+    });
+    let (mapping_slot, hot_slot) = (mapping_slot.unwrap(), hot_slot.unwrap());
+    let (out, code) = closed.check();
+    assert_eq!(code, ExitCode::from(3), "{out}");
+    assert!(out.contains(&format!("slot {mapping_slot}")), "{out}");
+    assert!(out.contains("checksum mismatch"), "{out}");
+    assert!(!out.contains(&format!("slot {hot_slot}")), "{out}");
+    assert!(out.ends_with("status: damaged\n"), "{out}");
+}
+
+#[test]
+fn newer_type_headers_truncated_slots_and_foreign_pages() {
+    use columnite_base::id::{PageId, Slot};
+    use columnite_buffer::page::{Owner, PageHeader, PageType};
+
+    // 3. dump-page on newer type format (format = 2) for types 3, 4, 5, 7,
+    //    plus truncated slot and foreign database status lines.
+    let codec = PageCodec::new([0x42; 16]);
+    for (page_type, name) in [
+        (PageType::BtreeInner, "btree-inner"),
+        (PageType::BtreeLeaf, "btree-leaf"),
+        (PageType::HotRow, "hot-row"),
+        (PageType::SystemRoot, "system-root"),
+    ] {
+        let mut page = vec![0u8; PAGE_SIZE];
+        let mut h = PageHeader::new(page_type, PageId::new(17), Owner::SYSTEM);
+        h.flags = 0x5a;
+        h.format = 2;
+        h.page_lsn = Lsn::new(8192);
+        h.count = 11;
+        h.free = 900;
+        h.write_to(&mut page);
+        codec.seal(Slot::MIN, &mut page);
+        let rendered = crate::dump_page(Some(Slot::MIN), &page, &Ok(codec));
+        assert!(
+            rendered.contains(&format!("header: unknown {name} page format 2\n")),
+            "{rendered}"
+        );
+        for field in [
+            "flags: 0x5a\n",
+            "page_lsn: 8192\n",
+            "page_id: 17\n",
+            "count: 11\n",
+            "free: 900\n",
+        ] {
+            assert!(rendered.contains(field), "missing {field} in {rendered}");
+        }
+        assert!(
+            rendered.ends_with(&format!("status: unknown {name} page format 2\n")),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("status: ok"), "{rendered}");
+    }
+    let trunc = crate::dump_page(Some(Slot::MIN), &[0xAA; 500], &Ok(codec));
+    assert!(
+        trunc.ends_with("status: truncated: 500 of 16384 bytes\n"),
+        "{trunc}"
+    );
+    let mut foreign = vec![0u8; PAGE_SIZE];
+    PageHeader::new(PageType::HotRow, PageId::new(3), Owner::SYSTEM).write_to(&mut foreign);
+    codec.seal(Slot::MIN, &mut foreign);
+    let other_codec = PageCodec::new([0x99; 16]);
+    let foreign_out = crate::dump_page(Some(Slot::MIN), &foreign, &Ok(other_codec));
+    assert!(
+        foreign_out.contains("written by another database or to another slot"),
+        "{foreign_out}"
+    );
+    assert!(!foreign_out.ends_with("status: ok\n"), "{foreign_out}");
+}
+
+#[test]
+fn xx001_opening_faults_exit_damaged_not_unable() {
+    let damaged = ExitCode::from(3);
+
+    // 1. Both manifest copies corrupted by bit rot: `Manifests::open` classifies
+    //    `NoCopy([Invalid(..), Invalid(..)])` as `SqlState::DATA_CORRUPTED` (XX001).
+    let both_corrupt = database(false);
+    both_corrupt.edit("MANIFEST.a", |bytes| bytes[100] ^= 1);
+    both_corrupt.edit("MANIFEST.b", |bytes| bytes[100] ^= 1);
+    let (_, code_corrupt) = both_corrupt.check();
+
+    // 2. Both manifests missing while `wal/` and `pages/` exist: `Manifests::open`
+    //    returns `ManifestError::Lost("the manifest")` (`XX001`).
+    let lost_manifests = database(false);
+    std::fs::remove_file(lost_manifests.0.join("MANIFEST.a")).unwrap();
+    std::fs::remove_file(lost_manifests.0.join("MANIFEST.b")).unwrap();
+    let (_, code_lost) = lost_manifests.check();
+
+    // 3. `pages/main.db` truncated to 2 slots (missing mapping root in slot 2):
+    //    `verify` classifies `< 3` slots as `XX001` ("the file is too short").
+    let short_pages = database(false);
+    short_pages.edit(PAGE_FILE, |bytes| bytes.truncate(2 * PAGE_SIZE));
+    let (_, code_short) = short_pages.check();
+
+    assert_eq!(
+        [
+            ("corrupt_manifests", code_corrupt),
+            ("lost_manifests", code_lost),
+            ("truncated_page_file", code_short),
+        ],
+        [
+            ("corrupt_manifests", damaged),
+            ("lost_manifests", damaged),
+            ("truncated_page_file", damaged),
+        ]
+    );
+}
+
+#[test]
+fn overlay_subtracts_blocks_of_removed_files() {
+    let directory = Directory::new();
+    std::fs::create_dir(directory.0.join("wal")).unwrap();
+    // 128 KiB limit (32 blocks). Writing and removing one 64 KiB file at a time
+    // never holds more than 64 KiB in memory.
+    let overlay = OverlayEnv::new(&directory.0, 128 << 10).unwrap();
+    let o = overlay.clone();
+    overlay
+        .run(async move {
+            let disk = o.disk();
+            for i in 0..4 {
+                let path = format!("wal/seg-{i}.tmp");
+                let file = disk.create(&path).await.unwrap();
+                let buf = AlignedBuf::from_slice(&vec![0xA5; 64 << 10]);
+                let (res, _) = disk.write_at(file, 0, buf).await;
+                assert_eq!(res, Ok(64 << 10), "iteration {i} failed: {:?}", o.failure());
+                disk.close(file).await.unwrap();
+                disk.remove(&path).await.unwrap();
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn overlay_refuses_rename_over_existing_directory() {
+    let directory = Directory::new();
+    std::fs::write(directory.0.join("a"), b"hello").unwrap();
+    std::fs::create_dir(directory.0.join("wal")).unwrap();
+    let overlay = OverlayEnv::new(&directory.0, 1 << 20).unwrap();
+    let o = overlay.clone();
+    overlay
+        .run(async move {
+            let (sim, ov) = (o.sim.disk(), o.disk());
+            sim.create_dir("m").await.unwrap();
+            sim.create_dir("m/wal").await.unwrap();
+            copy(sim, "m/a", b"hello").await;
+
+            let sim_res = sim.rename("m/a", "m/wal").await;
+            let ov_res = ov.rename("a", "wal").await;
+            assert_eq!(
+                sim_res.is_ok(),
+                ov_res.is_ok(),
+                "SimDisk returned {sim_res:?}, Overlay returned {ov_res:?} (list: {:?})",
+                ov.list("").await
+            );
+        })
+        .unwrap();
+}
