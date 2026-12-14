@@ -167,7 +167,14 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
     let names = env.disk().list("").await.map_err(text)?;
     let there = names.iter().any(|n| FILES.contains(&&**n));
     let geometry = Geometry::new(64 << 20).ok_or("the segment size")?;
-    let budget = MemoryBudget::root("bench", Limit::Unlimited);
+    // Bounded, as the server's will be (broad review B2): the pool, and room
+    // for the log, which reserves its buffers and credit when it opens, and
+    // for the opening's replay of a segment.
+    let bytes = (options.pool_mib << 20).saturating_add(256 << 20);
+    let budget = MemoryBudget::root(
+        "bench",
+        Limit::Bytes(usize::try_from(bytes).unwrap_or(usize::MAX)),
+    );
     match options.command {
         Command::Verify if !there => return Err("there is no database".into()),
         Command::Load | Command::Empty if there => {
@@ -188,15 +195,34 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
         checkpoints: Checkpoints::DEFAULT,
     };
     let start = env.now();
-    let db = Database::open(env.clone(), config).await.map_err(text)?;
+    let mut db = Database::open(env.clone(), config.clone())
+        .await
+        .map_err(text)?;
     let opened = since(&env, start);
     let done = match options.command {
         Command::Empty => {
             env.sleep(Duration::from_secs(1)).await;
-            Ok(memory())
+            // The measurement itself: without it the run has done nothing
+            // (broad review B2).
+            match memory() {
+                memory if memory.is_empty() => {
+                    Err("the memory of the process cannot be read here (Linux only)".into())
+                }
+                memory => Ok(memory),
+            }
         }
         Command::Load => load(&env, &db, &options).await,
-        Command::Verify => check(&env, &db, &options).await,
+        Command::Verify => match check(&env, &db, &options).await {
+            Ok((report, rows)) => {
+                // Lookups on a cold pool, so that they miss as the gate
+                // says (broad review B2).
+                db.close().await.map_err(text)?;
+                db = Database::open(env.clone(), config).await.map_err(text)?;
+                let lookups = look_ups(&env, &db, &options, rows).await;
+                lookups.map(|lookups| report + &lookups)
+            }
+            Err(e) => Err(e),
+        },
         Command::Commit => commit(&env, &db, &options).await,
     };
     let start = env.now();
@@ -298,7 +324,7 @@ async fn check<E: Env + Clone + 'static>(
     env: &E,
     db: &Database<E>,
     options: &Options,
-) -> Result<String, String> {
+) -> Result<(String, u64), String> {
     let table = table(db).await?;
     let start = env.now();
     let (mut n, mut from) = (0, Some(FIRST_ROW));
@@ -316,22 +342,38 @@ async fn check<E: Env + Clone + 'static>(
         return Err(format!("{n} rows instead of {}", options.rows));
     }
     let scan = since(env, start);
+    let report = format!(
+        "rows: {n}\nscan_seconds: {scan:.3}\nscan_rows_per_second: {:.0}\n",
+        rate(n, scan),
+    );
+    Ok((report, n))
+}
+
+/// Random lookups of `rows` rows through the index, each read confirmed.
+async fn look_ups<E: Env + Clone + 'static>(
+    env: &E,
+    db: &Database<E>,
+    options: &Options,
+    rows: u64,
+) -> Result<String, String> {
+    let table = table(db).await?;
+    let misses = db.store().pool().misses();
     let (times, start) = (Histogram::new(), env.now());
     for _ in 0..options.lookups {
-        let (n, begin) = (env.below(n), env.now());
+        let (n, begin) = (env.below(rows), env.now());
         let id = look_up(&table, n).await?;
         let row = table.get(id).await.map_err(text)?;
-        let found = row.peek().as_ref();
+        let found = row.peek().clone();
+        table.confirm(row).await.map_err(text)?;
         if !found.is_some_and(|row| row[..] == [key(n), Datum::Int8(value(n))]) {
             return Err(format!("key {n} leads to another row"));
         }
         times.record(nanos(env, begin));
     }
     let seconds = since(env, start);
+    let misses = db.store().pool().misses() - misses;
     Ok(format!(
-        "rows: {n}\nscan_seconds: {scan:.3}\nscan_rows_per_second: {:.0}\n\
-         lookups: {}\nlookups_per_second: {:.0}\n{}{}",
-        rate(n, scan),
+        "lookups: {}\nlookups_per_second: {:.0}\nlookup_page_misses: {misses}\n{}{}",
         options.lookups,
         rate(options.lookups, seconds),
         quantiles("lookup", &times),
@@ -384,13 +426,19 @@ async fn commit<E: Env + Clone + 'static>(
         let (times, running) = (Rc::clone(&times), Rc::clone(&running));
         clients.push(env.spawn(async move {
             let work = async {
-                while env2.now() < end {
+                // At least one commit per client, however late it starts
+                // (broad review B2).
+                loop {
                     let begin = env2.now();
-                    let n = next.replace(next.get() + 1);
+                    let after = next.get().checked_add(1).ok_or("no keys are left")?;
+                    let n = next.replace(after);
                     let row = [key(n), Datum::Int8(value(n))];
                     let done = table.insert(&row).await.map_err(text)?;
                     table.confirm(done).await.map_err(text)?;
                     times.record(nanos(&env2, begin));
+                    if env2.now() >= end {
+                        break;
+                    }
                 }
                 Ok::<(), String>(())
             };
@@ -404,6 +452,9 @@ async fn commit<E: Env + Clone + 'static>(
         client.await?;
     }
     let (taken, seconds) = (taken?, since(env, start));
+    if times.count() == 0 {
+        return Err("no commit was made".into());
+    }
     Ok(format!(
         "clients: {}\ncommits: {}\ncommits_per_second: {:.0}\ncheckpoints: {taken}\n{}{}",
         options.clients,
@@ -488,6 +539,14 @@ mod tests {
         assert!(bench("load d").unwrap_err().contains("already"));
         assert!(bench("empty d").unwrap_err().contains("already"));
         let report = bench("verify d --rows 30000 --lookups 5000 --pool-mib 1").unwrap();
+        // The lookups run on a cold pool and miss (broad review B2).
+        let misses = report
+            .lines()
+            .find_map(|l| l.strip_prefix("lookup_page_misses: "));
+        assert!(
+            misses.is_some_and(|m| m.parse::<u64>().unwrap() >= 2500),
+            "{report}"
+        );
         assert!(report.contains("lookups: 5000\n"), "{report}");
         let wrong = bench("verify d --rows 29999 --lookups 1").unwrap_err();
         assert_eq!(wrong, "30000 rows instead of 29999");
@@ -498,10 +557,18 @@ mod tests {
         assert!(wrong.contains("is not what was loaded"), "{wrong}");
     }
 
+    /// The memory of an empty database: measured where the system tells
+    /// it, refused elsewhere (broad review B2).
     #[test]
     fn an_empty_database() {
         let env = SimEnv::new(1, SimConfig::default());
         let report = env.block_on(run(env.clone(), options("empty d").unwrap()));
-        assert!(report.unwrap().unwrap().contains("open_seconds: "));
+        let report = report.unwrap();
+        if cfg!(target_os = "linux") {
+            let report = report.unwrap();
+            assert!(report.contains("open_seconds: ") && report.contains("rss_kib: "));
+        } else {
+            assert!(report.unwrap_err().contains("Linux only"));
+        }
     }
 }

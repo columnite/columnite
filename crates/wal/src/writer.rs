@@ -1112,9 +1112,16 @@ mod tests {
             let long = wal.checkpoint(|| vec![0; MAX_CHECKPOINT + 1]).await;
             assert!(matches!(long, Err(WalError::InvalidRecord(_))), "{long:?}");
             assert_eq!(wal.with(|s| s.credit.outstanding()), 0);
+            // What the credit can grant is reserved when the log opens: a
+            // budget that is full by then refuses nothing (broad review B2).
             wal.0.config.budget.set_limit(Limit::Bytes(1));
-            let memory = wal.credit(60_000).await.err();
-            assert!(matches!(memory, Some(WalError::OutOfMemory(_))));
+            let credit = wal.credit(60_000).await;
+            assert!(
+                credit.as_ref().err().is_none(),
+                "{:?}",
+                credit.as_ref().err()
+            );
+            drop(credit);
             wal.0.config.budget.set_limit(Limit::Bytes(1 << 30));
             assert!(append(&wal, 1, 60_000 / 2).await.is_ok());
         });

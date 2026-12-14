@@ -44,6 +44,18 @@ const fn charge(bytes: usize) -> u64 {
     (bytes as u64).saturating_add(MAX_PADDING as u64)
 }
 
+/// The most that groups being built can be granted at once: ordinary
+/// requests keep within `limit`, and one checkpoint may go past it. The log
+/// reserves it when it opens, so that it never asks the budget for memory
+/// while it runs: the pool, which shares the budget and can evict, could
+/// have taken it (broad review B2).
+///
+/// # Complexity
+/// O(1).
+pub(crate) const fn most_outstanding(limit: u64) -> u64 {
+    limit.saturating_add(charge(CHECKPOINT_BYTES))
+}
+
 /// Capacity of each of the two record buffers of a log whose buffer limit
 /// is `limit`: the most one batch can hold (review 3B). Ordinary requests
 /// keep what is not durable within `limit`, and one checkpoint may go past

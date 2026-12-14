@@ -3406,3 +3406,26 @@ fn redo_checks_a_page_that_gets_its_type() {
     });
     assert_eq!(*found.borrow(), [Ok(()), Err(SqlState::DATA_CORRUPTED)]);
 }
+
+/// After `close`, the pages' memory goes back to the budget once no permit
+/// is left: at once without one, else when the last goes (broad review B2).
+#[test]
+fn close_gives_the_memory_back_once_no_permit_is_left() {
+    run(1, |e| async move {
+        let budget = MemoryBudget::root("pool", Limit::Bytes(64 << 20));
+        let (pool, wal) = start(&e, 16, budget.clone()).await;
+        make(&pool, 7).await;
+        assert!(budget.used() > 0);
+        let permit = pool.permit(1).await.unwrap();
+        let pin = permit.page(PageId::new(7)).await.unwrap();
+        assert!(pool.close().await.is_ok());
+        assert!(budget.used() > 0, "a pin is held");
+        assert_eq!(pin.read(|p| p.u64_at(32)), Err(PoolError::Closed));
+        drop(pin);
+        assert!(budget.used() > 0, "its permit is still held");
+        assert!(permit.try_pin(PageId::new(7)).is_none());
+        drop(permit);
+        assert_eq!(budget.used(), 0);
+        let _ = wal.close().await;
+    });
+}
