@@ -21,9 +21,10 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{Lsn, PageId, TableId};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::{Stopped, check};
-use columnite_btree::node::{MAX_ENTRY, MAX_KEY, RM_BTREE, apply};
+use columnite_btree::node::{MAX_ENTRY, MAX_KEY, Node, RM_BTREE, apply};
 use columnite_btree::tree::{INIT_LOG, SPLIT_PINS, Tree, TreeError, init_root};
-use columnite_buffer::page::{Owner, PAGE_SIZE};
+use columnite_buffer::access::Page;
+use columnite_buffer::page::{Owner, PAGE_SIZE, PageType};
 use columnite_buffer::pool::{ALLOCATION_PINS, PoolError};
 use columnite_storage::create::create;
 use columnite_storage::store::{Config, Store, StoreError};
@@ -41,6 +42,16 @@ const KEYS: u64 = 120;
 const ROOT: PageId = PageId::new(1);
 
 type Map = BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The engine's check of the pages of a B+tree; others pass.
+fn whole(page: Page<'_>) -> Option<&'static str> {
+    match page.page_type()? {
+        PageType::BtreeInner | PageType::BtreeLeaf => {
+            Node::open(page).map_or(Some("not a node"), |node| node.problem())
+        }
+        _ => None,
+    }
+}
 
 fn owner() -> Owner {
     Owner::table(TableId::new(1)).unwrap_or(Owner::SYSTEM)
@@ -432,6 +443,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             max_frames: SPLIT_PINS + spare,
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |change, page| change.rm == RM_BTREE && apply(change, page),
+            check: whole,
             checkpoints: crate::checkpoints(&env),
         },
         now: RefCell::default(),
@@ -508,6 +520,7 @@ mod tests {
                 max_frames: 2 * SPLIT_PINS,
                 grow_by: 16 * PAGE_SIZE as u64,
                 apply: |change, page| change.rm == RM_BTREE && apply(change, page),
+                check: whole,
                 checkpoints: crate::checkpoints(&env),
             },
             now: RefCell::default(),
@@ -597,6 +610,7 @@ mod tests {
             max_frames: 2 * SPLIT_PINS,
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |change, page| change.rm == RM_BTREE && apply(change, page),
+            check: whole,
             checkpoints: crate::checkpoints(&env),
         };
         let (e, budget) = (env.clone(), config.budget.clone());

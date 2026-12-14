@@ -2,7 +2,7 @@
 
 //! Hierarchical memory budget.
 //!
-//! All memory the server uses hangs off one `memory_limit` (see "Memory
+//! All memory the server uses hangs off one `memory.limit` (see "Memory
 //! management" in `docs/design/02-architecture-and-rules.md`). The budget is a
 //! tree: the root is the server limit, children are the buffer pool, version
 //! store, query memory (with one child per query) and so on. A reservation is
@@ -324,7 +324,7 @@ impl SqlError for OutOfBudget {
     }
 
     fn hint(&self) -> Option<&str> {
-        Some("reduce the query's working set or raise memory_limit")
+        Some("reduce the query's working set or raise memory.limit")
     }
 }
 

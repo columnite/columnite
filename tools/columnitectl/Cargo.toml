@@ -17,6 +17,7 @@ columnite-buffer = { workspace = true }
 columnite-storage = { workspace = true }
 columnite-sys = { workspace = true }
 columnite-wal = { workspace = true }
+libc = { workspace = true }
 
 [dev-dependencies]
 columnite-hot = { workspace = true }

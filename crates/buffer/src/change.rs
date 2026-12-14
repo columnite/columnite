@@ -5,7 +5,7 @@
 use columnite_base::id::{PageId, Slot};
 use columnite_wal::record::RecordHeader;
 
-use crate::access::PageMut;
+use crate::access::{Page, PageMut};
 use crate::page::BODY;
 
 /// Bytes at the start of the body of every page record.
@@ -35,6 +35,15 @@ pub struct Change<'a> {
 /// `false` if there is no such change or it does not fit to the page: a
 /// programming error when it is made, corruption in redo.
 pub type Apply = fn(Change<'_>, &mut PageMut<'_>) -> bool;
+
+/// Checks the format of a whole page of any type, when it comes into memory
+/// from the file or from an image in the log (broad review B1).
+///
+/// It must depend on nothing but its argument.
+///
+/// # Returns
+/// What is wrong, or `None` if the owner of the page can use it.
+pub type Check = fn(Page<'_>) -> Option<&'static str>;
 
 /// What a change starts from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

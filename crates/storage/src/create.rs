@@ -317,7 +317,14 @@ async fn is_unused<D: Disk>(disk: &D, path: &str) -> Result<bool, SysError> {
     let read = async {
         let file = disk.open(path).await?;
         let read = async {
-            let size = usize::try_from(disk.len(file).await?).unwrap_or(usize::MAX);
+            // No segment is larger; a larger file is not one a creation
+            // left (broad review B1).
+            const LARGEST: u64 = 1 << 30;
+            let size = disk.len(file).await?;
+            if size > LARGEST {
+                return Ok(false);
+            }
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
             let (mut io, mut bytes) = (AlignedBuf::zeroed(PIECE), Vec::new());
             let mut at = SEGMENT_HEADER;
             while at < size {

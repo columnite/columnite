@@ -41,7 +41,11 @@ system root: the first allocation in a database must be for it.
 ## Records
 
 [Page records](wal.md#page-records) of resource manager 1. An allocation is in the same group as the records that
-initialise the new pages.
+initialise the new pages, and comes first in it: the counters, then for each mapping page its `init` if it is new
+and its entries, a parent before its new children; then the records of the operation. Redo relies on this order
+(P1-A22, broad review B1): the counters open a window from the old next slot to the new one, every entry gives a
+slot of that window to one page, and a page that starts from empty must be at the slot that an entry of its group
+gave it.
 
 | `kind` | Page | Body | Change |
 | --- | --- | --- | --- |

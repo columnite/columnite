@@ -1669,6 +1669,44 @@ the first rule: an update's refusal must conflict in a durable state of the row 
 2,000 seeds fail. Not in the simulation yet: several tables at once, 16 indexes and `close` while writers wait,
 which a unit test covers; and a disk that refuses to overwrite allocated blocks when full (copy on write).
 
+**Broad review B1.** Pages that pass their checksum but break their format, and records that pass theirs but
+lie, must not panic or overwrite another page. Decided after two rounds of EGM review (design, inventive
+catalyst, zoom-out, codebase details); the second round followed a flaw that the scenario `pages` found in the
+first outcome.
+
+- *Every page is checked once as it comes into memory.* The pool calls a `check` hook, set by the database like
+  `apply`, on every page it reads from the file and on every image that redo restores: B+tree nodes get
+  `Node::problem`, pages of rows `HotPage::problem`, the system root `System::read`. A broken page fails the
+  read as damage (XX001). Records keep a page whole once it is (P1-A21, P1-A22), so no owner meets a broken
+  page; the check of 10B before an update in place, and its bitmap per table, are gone. Cost: 0.4–2.7 µs per
+  page read from the device, nothing on a hit. Redo also refuses an `INSERT` into an inner node whose child is 0.
+- *A new slot is not in use.* Slots are given out in order and new mapping pages get the slots after the new
+  pages, so the highest slot in use is that of the last page, of its leaf or of the page above that.
+  `allocate` refuses counters whose next slot is not above all three (XX001), through pages it reads anyway. A
+  part of that path that is not mapped counts nothing, for databases of tests that begin at a high ID; so a
+  space page whose two counters are both damaged in agreement can still give out a slot in use.
+- *Redo creates a page only at its own slot.* The mapping's records of a group come first
+  ([mapping.md](../format/mapping.md#records)); a group that changes nothing is dropped, and the mapping's
+  pages get their bytes back. Redo then allows a page that starts from empty only at the slot that an entry of
+  its group gave it, inside the window of the group's counters, each slot once; and records for the whole redo
+  which page each slot belongs to, so that no slot goes to two pages. A page restored from an image at a slot
+  that redo has not seen must lie inside the file, and the slot must not hold an intact page sealed for another
+  ID: slots are never given out twice, so an intact page there is this one, and a torn one guards nothing.
+  Redo does not ask the mapping: its pages in the file may be torn until their own records have restored them,
+  which the first outcome missed (seed 78 of `pages`). Cost: one read per image during recovery, that is per
+  page changed since the redo LSN; the map of slots holds one entry per such page and is dropped when the log
+  is attached. Checking images against the mapping after the last record instead, with fewer reads, needs the
+  pages from images kept from being written until then; a Phase 2 item. The threat is the same as damage to the
+  page file itself: these checks contain bugs and misplaced writes, they are no defence against someone who
+  can write the files.
+- *Errors.* A page of a newer format is `0A000` in `columnitectl check` too (exit 1, not 3); a last page of rows
+  that disagrees with the schema while the first agrees is damage, not a wrong schema; `ENOSPC` on a write of the
+  page file is `53100`; hints name `memory.limit`. `verify` looks for a misplaced page only below the next
+  slot, a WAL file larger than a segment is not one that a creation left, and `columnitectl check` opens the
+  directory with `O_NOFOLLOW | O_DIRECTORY`. `verify`'s bitmap of slots can still reach `next slot / 8` bytes
+  when a space page and a sparse file claim that much; it is an offline tool, and the memory is one bit per
+  16 KiB that the file claims.
+
 ### P1-A23. `columnitectl check`, reviewed before implementation
 
 Three EGM reviewers (design, inventive catalyst, zoom-out) read the draft.

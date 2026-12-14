@@ -568,6 +568,8 @@ pub enum PageError {
     ReservedBytes,
     /// Bytes 36.. of slot 0 are not zero.
     FileHeaderPadding,
+    /// The page passes its checksum, but its type's format is broken.
+    Malformed(&'static str),
     /// The page type's format version is not one this release reads.
     UnknownFormat {
         /// The page's type.
@@ -608,6 +610,7 @@ impl fmt::Display for PageError {
                 f.write_str("reserved bytes at the end of the page are not zero")
             }
             Self::FileHeaderPadding => f.write_str("file header padding is not zero"),
+            Self::Malformed(problem) => write!(f, "the page is damaged: {problem}"),
             Self::UnknownFormat { page_type, format } => {
                 write!(f, "unknown {} page format {format}", page_type.name())
             }

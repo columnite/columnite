@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use columnite_base::id::{IndexId, Lsn, PageId, TableId};
 use columnite_btree::node;
 use columnite_btree::tree::{INIT_LOG, init_root};
-use columnite_buffer::access::PageMut;
+use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::{Change, change_len};
-use columnite_buffer::page::Owner;
+use columnite_buffer::page::{Owner, PageType};
 use columnite_buffer::pool::{ALLOCATION_PINS, PoolError};
 use columnite_hot::page as hot;
 use columnite_sys::Env;
@@ -48,12 +48,35 @@ fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     }
 }
 
+/// Checks a page of any type above the pool as it comes into memory, so
+/// that its owner never meets one that is broken (broad review B1).
+///
+/// # Complexity
+/// O(n log n) for n entries or values of the page.
+fn check(page: Page<'_>) -> Option<&'static str> {
+    match page.page_type()? {
+        PageType::BtreeInner | PageType::BtreeLeaf => match node::Node::open(page) {
+            Some(node) => node.problem(),
+            None => Some("not a node of a B+tree"),
+        },
+        PageType::HotRow => match hot::HotPage::open(page) {
+            Some(hot) => hot.problem(),
+            None => Some("not a page of rows"),
+        },
+        PageType::SystemRoot => System::read(page)
+            .is_none()
+            .then_some("the system root is damaged"),
+        // The mapping checks its pages at every use.
+        PageType::Mapping | PageType::Space => None,
+    }
+}
+
 impl<E: Env + Clone + 'static> Database<E> {
     /// Opens a database that [`crate::create::create`] has made, see
     /// [`Store::open`].
     ///
     /// # Arguments
-    /// * `config` - its `apply` is replaced.
+    /// * `config` - its `apply` and `check` are replaced.
     ///
     /// # Errors
     /// [`TableError::Limits`] if the log buffer or the pool is too small;
@@ -64,6 +87,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             return Err(TableError::Limits);
         }
         config.apply = apply;
+        config.check = check;
         let store = Store::open(env, config).await?;
         match Self::prepare(&store).await {
             Ok(()) => Ok(Self {

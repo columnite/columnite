@@ -35,6 +35,7 @@ async fn closed(e: &SimEnv) -> ([u8; 16], Lsn) {
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
         apply: |_, _| false,
+        check: |_| None,
         checkpoints: crate::store::Checkpoints::DEFAULT,
     };
     let created = create(e.clone(), config.geometry, &config.budget).await;
@@ -219,6 +220,7 @@ fn empty_index_on_nonempty_table_is_rejected() {
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
             apply: |_, _| false,
+            check: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -280,6 +282,7 @@ fn index_entry_with_nonempty_value_is_rejected() {
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
             apply: |_, _| false,
+            check: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -339,6 +342,7 @@ fn overlapping_hot_row_variable_values_are_rejected() {
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
             apply: |_, _| false,
+            check: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -418,6 +422,7 @@ fn index_keys_hold_more_than_the_row_id() {
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
             apply: |_, _| false,
+            check: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -480,6 +485,7 @@ fn an_empty_index_with_live_rows_is_rejected() {
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
             apply: |_, _| false,
+            check: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -533,5 +539,23 @@ fn an_empty_index_with_live_rows_is_rejected() {
         // Since review 11A the message names the slot.
         let problem = format!("slot {index_slot}: the index lacks the entry of a row");
         assert_eq!(error, fault(index_root, problem));
+    });
+}
+
+/// A page of a newer format is not damage: `0A000`, so that the check says
+/// it could not check (broad review B1).
+#[test]
+fn a_newer_page_format_is_unsupported() {
+    run(|e| async move {
+        let (id, end) = closed(&e).await;
+        let codec = PageCodec::new(id);
+        let mut page = read(&e, 3).await;
+        page[6..8].copy_from_slice(&2_u16.to_le_bytes());
+        codec.seal(columnite_base::id::Slot::new(3).unwrap(), &mut page);
+        write(&e, 3, &page).await;
+        let error = verify(&e, id, end).await.unwrap_err();
+        assert!(matches!(error, VerifyError::Unsupported { .. }), "{error}");
+        assert_eq!(error.sqlstate(), SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(error.to_string().contains("format 2"), "{error}");
     });
 }

@@ -623,6 +623,8 @@ fn insert(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
         || entry.len() > ENTRY + MAX_ENTRY
         || !node.fits(2 + entry.len())?
         || node.level() > 0 && entry.len() != ENTRY + key.len() + 8
+        // No page has ID 0, so no child either (broad review B1).
+        || node.level() > 0 && entry[entry.len() - 8..].iter().all(|&b| b == 0)
     {
         return None;
     }

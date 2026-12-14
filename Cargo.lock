@@ -394,6 +394,7 @@ dependencies = [
  "columnite-sys",
  "columnite-types",
  "columnite-wal",
+ "libc",
 ]
 
 [[package]]
