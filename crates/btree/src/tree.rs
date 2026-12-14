@@ -103,6 +103,7 @@ pub enum Refused {
 pub struct Place {
     index: usize,
     found: bool,
+    page: PageId,
 }
 
 impl Place {
@@ -239,11 +240,16 @@ impl<E: Env> Tree<E> {
         Ok(match found {
             Ok(index) => {
                 node.removable(index).ok_or(damaged)?;
-                Place { index, found: true }
+                Place {
+                    index,
+                    found: true,
+                    page: page.page_id(),
+                }
             }
             Err(index) => Place {
                 index,
                 found: false,
+                page: page.page_id(),
             },
         })
     }
@@ -255,8 +261,15 @@ impl<E: Env> Tree<E> {
     ///   leaf since.
     ///
     /// # Panics
-    /// If the place is wrong.
+    /// If the key or the entry is longer than [`MAX_KEY`] or [`MAX_ENTRY`]
+    /// bytes, if the place was found in another page or tree, or if the key
+    /// is not where the place says. Nothing is logged then by this call.
     pub fn write(&self, w: &mut Writer<E>, index: usize, place: Place, key: &[u8], value: &[u8]) {
+        assert!(
+            key.len() <= MAX_KEY && key.len() + value.len() <= MAX_ENTRY,
+            "an entry is longer than a tree allows"
+        );
+        self.check_place(w.page(index), place, Some(key));
         if place.found {
             self.erase(w, index, place);
         }
@@ -267,10 +280,40 @@ impl<E: Env> Tree<E> {
     /// Removes the entry at a place that was found.
     ///
     /// # Panics
-    /// If the place is wrong.
+    /// If the key of the place was not found, or the place was found in
+    /// another page or tree; also if the leaf has changed since, unless the
+    /// entry at the place can still be removed.
     pub fn erase(&self, w: &mut Writer<E>, index: usize, place: Place) {
         assert!(place.found, "there is nothing to erase");
+        self.check_place(w.page(index), place, None);
         w.change(index, RM_BTREE, REMOVE, &remove_body(place.index));
+    }
+
+    /// Stops a caller that mixed up places, before it logs anything.
+    ///
+    /// # Arguments
+    /// * `key` - the key of the place.
+    ///
+    /// # Panics
+    /// If `page` is not the one of the place or not of this tree, or `key`
+    /// is not or does not belong where the place says.
+    ///
+    /// # Complexity
+    /// O(log n) with a key.
+    fn check_place(&self, page: Page<'_>, place: Place, key: Option<&[u8]>) {
+        let node = self
+            .node(page)
+            .ok()
+            .filter(|_| page.page_id() == place.page);
+        let node = node.unwrap_or_else(|| panic!("a place of another page or tree"));
+        if let Some(key) = key {
+            let at = if place.found {
+                Ok(place.index)
+            } else {
+                Err(place.index)
+            };
+            assert_eq!(node.search(key), Some(at), "the place is of another key");
+        }
     }
 
     /// Like [`Tree::erase`], for a leaf that has changed since the place was

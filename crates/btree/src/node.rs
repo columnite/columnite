@@ -286,6 +286,9 @@ impl<'a> Node<'a> {
     }
 
     /// The entry at `index` of a leaf, if removing it keeps the page whole.
+    ///
+    /// A removal leaves the bytes of the entry as they are, as garbage, so
+    /// that a damaged page whose parts share bytes loses no other part.
     #[must_use]
     pub fn removable(&self, index: usize) -> Option<Entry> {
         let entry = self.entry(index)?;
@@ -381,21 +384,16 @@ impl<'a> Node<'a> {
         // change of one cannot change another.
         ranges.retain(|range| !range.is_empty());
         ranges.sort_unstable_by_key(|range| range.start);
-        let mut free = Vec::with_capacity(ranges.len() + 2);
-        free.push(SLOTS + 2 * self.count..self.heap);
         let mut at = self.heap;
         for range in ranges {
             if range.start < at {
                 return Some("parts of the heap overlap");
             }
-            free.push(at..range.start);
             at = range.end;
         }
-        free.push(at..END);
-        let page = self.bytes(0..END);
-        let unused = free
-            .into_iter()
-            .any(|range| page[range].iter().any(|&b| b != 0));
+        // Garbage in the heap may hold what was removed; the gap is zero.
+        let gap = self.bytes(SLOTS + 2 * self.count..self.heap);
+        let unused = gap.iter().any(|&b| b != 0);
         (self.page.u64_at(52) != 0 || self.page.u32_at(60) != 0 || unused)
             .then_some("unused bytes are not zero")
     }
@@ -652,7 +650,6 @@ fn remove(mut body: Body<'_>, page: &mut PageMut<'_>) -> Option<()> {
     let node = Node::open(page.as_page())?;
     let (count, entry) = (node.count, node.removable(index)?.all());
     let garbage = usize::from(page.as_page().u16_at(GARBAGE)) + entry.len();
-    page.fill(entry, 0);
     page.copy_within(
         SLOTS + 2 * (index + 1)..SLOTS + 2 * count,
         SLOTS + 2 * index,

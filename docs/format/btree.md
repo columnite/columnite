@@ -34,8 +34,8 @@ start of the heap.
   long; key and value together at most 2,048.
 - In an inner node the value is the page ID (8) of a child one level below. The key is the child's low fence, and the first one is the
   node's own. The tree's root has no fences.
-- The bytes between the offsets and the heap, and unused bytes in the heap, are zero. The lengths of fences and entries and the unused bytes add
-  up to the length of the heap.
+- The bytes between the offsets and the heap are zero. Unused bytes in the heap (garbage) may hold anything: a removal leaves its
+  entry there. The lengths of fences and entries and the garbage add up to the length of the heap.
 
 ## Records
 
@@ -45,7 +45,7 @@ start of the heap.
 | --- | --- | --- |
 | 1 | owner (4), level (2), count (2), sibling (8), length of the low (2) and the high fence (2), zero (4), low fence, high fence, entries | the page becomes this node: a new page, or the root when it is split |
 | 2 | index (2), zero (2), entry | a new entry at this index. If the free bytes are not in one piece, the heap is laid out again first |
-| 3 | index (2), zero (6) | the entry goes; only in leaves |
+| 3 | index (2), zero (6) | the entry goes; its bytes stay as garbage; only in leaves |
 | 4 | count (2), length of the fence (2), zero (4), sibling (8), high fence | only the first entries stay; the fence is the key of the first one that goes |
 
 Laying out means: low fence, high fence and the entries in order, from 16,320 downwards; everything else zero.

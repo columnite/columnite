@@ -1249,6 +1249,14 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             _ if end == End::Closed && !sim.sim_disk().has_crashed() => {}
             _ => sim.kill(),
         }
+        if number == p.rounds {
+            // What the last crash left must hold all that was acknowledged.
+            sim.sim_disk().set_faults(DiskFaults::default());
+            let end = sim
+                .block_on(round(Rc::clone(&world), 0, false))
+                .map_err(|e| fail(format!("after the last round: simulation error: {e}")))?;
+            end.map_err(|e| fail(format!("after the last round: {e}")))?;
+        }
     }
     Ok(world.coverage.get())
 }
