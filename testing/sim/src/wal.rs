@@ -1256,6 +1256,8 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
                 .block_on(round(Rc::clone(&world), 0, false))
                 .map_err(|e| fail(format!("after the last round: simulation error: {e}")))?;
             end.map_err(|e| fail(format!("after the last round: {e}")))?;
+            // A log left running holds the environment, and with it the disk.
+            sim.kill();
         }
     }
     Ok(world.coverage.get())
