@@ -948,6 +948,18 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         }
         env.sim_disk().set_faults(DiskFaults::default());
     }
+    if world.corrupt.get() {
+        return Ok(world.coverage.get());
+    }
+    // What the last crash left must hold all that was acknowledged.
+    let check = Params {
+        tasks: 0,
+        ..p.clone()
+    };
+    let ended = env.block_on(round(Rc::clone(&world), check, None));
+    ended
+        .map_err(stuck)?
+        .map_err(|e| fail(format!("after the last round: {e}")))?;
     Ok(world.coverage.get())
 }
 
@@ -992,7 +1004,8 @@ mod tests {
         assert!(sum.lost > 30 && sum.checkpoints > 100, "{sum:?}");
         assert!(sum.automatic > 300, "{sum:?}");
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");
-        assert!(sum.pages > 3000 && sum.verified == 150, "{sum:?}");
+        // Two rounds of each seed have no faults: the last and the check after it.
+        assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
     }
 
     #[test]

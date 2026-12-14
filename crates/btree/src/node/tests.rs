@@ -450,14 +450,22 @@ fn problem_after(damage: impl FnOnce(&mut Vec<u8>)) -> Option<&'static str> {
 fn problem_covers_all_rules_of_the_format() {
     assert_eq!(problem_after(|_| {}), None);
     assert_eq!(problem_after(|b| b[5] = 1), Some("the flags are not zero"));
-    // A byte of the heap that nothing uses.
+    // A byte of the heap that nothing uses may hold anything: a removal
+    // leaves the entry there.
     assert_eq!(
         problem_after(|b| {
             let heap = usize::from(u16::from_le_bytes([b[30], b[31]]));
-            b[heap - 1] = 0;
             let free = u16::try_from(heap - 1).unwrap();
             b[30..32].copy_from_slice(&free.to_le_bytes());
             b[GARBAGE..GARBAGE + 2].copy_from_slice(&1_u16.to_le_bytes());
+            b[heap - 1] = 7;
+        }),
+        None
+    );
+    // A byte between the offsets and the heap may not.
+    assert_eq!(
+        problem_after(|b| {
+            let heap = usize::from(u16::from_le_bytes([b[30], b[31]]));
             b[heap - 1] = 7;
         }),
         Some("unused bytes are not zero")
@@ -547,4 +555,78 @@ fn fits_and_removable_see_garbage_that_does_not_add_up() {
     assert_eq!(node.fits(10), Some(true), "the gap alone suffices");
     assert_eq!(node.fits(3000), None);
     assert_eq!(node.removable(0), None);
+}
+
+/// A leaf with entries 0 = "aa" and 1 = "zz" at `at`, a high fence "~" at
+/// `END - 1` and the heap from `END - 20`; the header adds up if they do not
+/// share bytes.
+fn shared(at: [usize; 2]) -> Vec<u8> {
+    let mut bytes = vec![0; PAGE_SIZE];
+    let mut page = PageMut::empty(&mut bytes, PageId::new(9)).unwrap();
+    page.set_kind(PageType::BtreeLeaf, OWNER);
+    page.set_count(2);
+    page.set_free(short(END - 20));
+    page.put_u64(SIBLING, 77);
+    page.put_u16(GARBAGE, 2);
+    page.put_u16(HIGH, short(END - 1));
+    page.put_u16(HIGH + 2, 1);
+    page.put(END - 1, b"~");
+    for (index, (at, entry)) in at
+        .into_iter()
+        .zip([&b"\x02\0\x05\0aa12345"[..], b"\x02\0\0\0zz"])
+        .enumerate()
+    {
+        page.put_u16(SLOTS + 2 * index, short(at));
+        page.put(at, entry);
+    }
+    bytes
+}
+
+#[test]
+fn a_removal_leaves_parts_that_share_bytes_alone() {
+    let apart = shared([END - 20, END - 9]);
+    assert_eq!(
+        Node::open(Page::from_bytes(&apart).unwrap())
+            .unwrap()
+            .problem(),
+        None
+    );
+    // Entry 1 starts inside entry 0, or reaches into the high fence; the
+    // entry that goes shares its bytes with the one or the fence that stays.
+    for (at, index) in [([END - 20, END - 14], 0), ([END - 20, END - 6], 1)] {
+        let mut bytes = shared(at);
+        assert!(
+            Node::open(Page::from_bytes(&bytes).unwrap())
+                .unwrap()
+                .problem()
+                .is_some()
+        );
+        let before = bytes.clone();
+        assert!(with(&mut bytes, |page| apply(
+            change(REMOVE, &remove_body(index)),
+            page
+        )));
+        assert_eq!(bytes[END - 20..END], before[END - 20..END], "{at:?}");
+        // Fill the gap up to 30 bytes, then insert an entry that needs a
+        // compaction, which lays out what stays from a copy.
+        let insert = |bytes: &mut Vec<u8>, key: &[u8], len: usize| {
+            let node = Node::open(Page::from_bytes(bytes).unwrap()).unwrap();
+            let Some(Err(at)) = node.search(key) else {
+                panic!()
+            };
+            let body = insert_body(at, key, &vec![7; len]);
+            with(bytes, |page| apply(change(INSERT, &body), page))
+        };
+        let gap = |bytes: &Vec<u8>| Node::open(Page::from_bytes(bytes).unwrap()).unwrap().gap();
+        let mut n = 0;
+        while insert(&mut bytes, &[b'b', n], 2_000) {
+            n += 1;
+        }
+        let filler = gap(&bytes) - 2 - 5 - 30;
+        assert!(insert(&mut bytes, b"c", filler));
+        assert_eq!(gap(&bytes), 30);
+        assert!(insert(&mut bytes, b"d", 30 - 2 - 5 + 1), "{at:?}");
+        let node = Node::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+        assert_eq!(node.problem(), None, "{at:?}");
+    }
 }

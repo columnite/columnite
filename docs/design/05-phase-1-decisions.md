@@ -1498,7 +1498,7 @@ that does not yield. `Node::open` stays O(1), because every visit pays for it; `
   that does not apply in a live group panics (P1-A19). `Node::fits` is the room for an insert: O(1) if the free bytes in one piece
   suffice, else it adds up the lengths, as the compaction that follows does anyway, and a sum that does not match the header is
   damage. `Node::removable` is the condition of a removal. `place`, both split decisions and `apply` use these two.
-- *Each record checks what keeps a page openable:* the gap after compaction, the unused bytes after a removal, a cut's fence (a key
+- *Each record checks what keeps a page openable:* the gap after compaction, the garbage after a removal, a cut's fence (a key
   of the node, above the low fence, not longer than a key may be, sibling neither 0 nor the page itself), key and entry lengths.
   `REBUILD` of a page that exists is allowed only as a root split makes it: no fences before or after, one level more, two
   different children, neither the page itself.
@@ -1513,8 +1513,17 @@ that does not yield. `Node::open` stays O(1), because every visit pays for it; `
   change ranges and every split holds that turn until its group is written. If it does not, the tree is damaged: `XX001`, not
   a restart. Merging or freeing nodes later must take the turn as well. As a backstop, `leaf_with_room` gives up after 1,024
   rounds, each of which splits or finds that another task did.
-- `problem` also checks flags, fence and entry lengths, rising fences, that heap ranges do not overlap and unused bytes are zero, and
-  that no child is page 0.
+- `problem` also checks flags, fence and entry lengths, rising fences, that heap ranges do not overlap, that the bytes between the
+  offsets and the heap are zero, and that no child is page 0.
+- *No record writes into the heap in place* (review 8B). A removal leaves the bytes of its entry as garbage; an insert writes below
+  the heap; a cut, a compaction and a rebuild lay the node out from a copy, zeroing the body first. So parts that share bytes on a
+  damaged page cannot hurt each other: a write over such a page neither panics nor damages another entry, and the next layout
+  separates them. Records promise no panic and no added damage, not detection; `problem` (split, `columnitectl check`) finds the
+  overlap. Replay leaves the same bytes, so redo stays deterministic.
+- *Deleted bytes stay* until the leaf is laid out again, also after the log segments that held them are recycled; a leaf that gets
+  no insert and no split keeps them. Phase 1 makes no promise to erase deleted data. A later one can scrub garbage when a page is
+  written out, since no record reads it. Hot pages (`docs/format/hot.md`) keep zeroing unused bytes; the two formats differ on
+  purpose.
 
 **EGM review of the damage rules** (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`). All three accepted the split argument and
 the strictly rising fences. Adopted: one function per condition, shared by `place` and `apply` (zoom-out, design); checked
@@ -1526,6 +1535,16 @@ and every split checks what it needs; it would catch damage that leads to wrong 
 adopted: denying `clippy::arithmetic_side_effects` in `node.rs` (design, inventive), as most of its arithmetic is bounded by the
 16-bit fields and the page size; and progress detection by page LSNs (inventive), which would have to track every page of a
 cascade, where the cap is enough.
+
+**EGM review of the removal** (review 8B; `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`). A put
+over a leaf whose entries shared bytes still panicked: the removal zeroed part of the other entry, so the insert of the same group
+did not apply. Checking overlaps in `removable` costs O(n), measured at 0.4 µs (100 entries) to 2.7 µs (1,161) against 3 to 6 ns,
+and runs up to three times per update. All four adopted the removal that leaves its bytes, which removes the only write into the
+heap in place, at O(1). Adopted from them: say that records do not detect (design), that deleted bytes outlive the log
+(inventive, design), that the hot format differs on purpose (zoom-out), and that `problem` keeps the zero gap and header bytes
+(inventive). Rejected: an exception to the rule until Phase 2 (all); a sorted index of heap offsets or a "laid out" bit for exact
+detection, and a removal that lays the node out again, which cost as much as the check (inventive). The hot format writes in
+place too (an update that fits); whether its records survive parts that share bytes is checked with review 10B.
 
 **For later steps:**
 

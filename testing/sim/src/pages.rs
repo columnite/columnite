@@ -541,6 +541,15 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         }
         env.sim_disk().set_faults(DiskFaults::default());
     }
+    // What the last crash left must hold all that was acknowledged.
+    let check = Params {
+        tasks: 0,
+        ..p.clone()
+    };
+    let ended = env.block_on(round(Rc::clone(&world), check, None));
+    ended
+        .map_err(stuck)?
+        .map_err(|e| fail(format!("after the last round: {e}")))?;
     Ok(world.coverage.get())
 }
 

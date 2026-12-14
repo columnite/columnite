@@ -781,3 +781,46 @@ fn a_damaged_node_is_not_split() {
         close(tree, wal).await;
     });
 }
+
+/// Puts `a`, `c`, `e`, finds the place of `c`, and writes `key` there in
+/// `page` of the leaves of `c` and of a key far right.
+fn misplace(key: &'static [u8], page: usize) {
+    run(move |e| async move {
+        let (tree, _wal) = start(&e, 2 * SPLIT_PINS).await;
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        for k in [b"a", b"c", b"e"] {
+            tree.put(&permit, k, b"1").await.unwrap();
+        }
+        // Enough to split the root: the leaf of "z..." is another page.
+        for n in 0..12u8 {
+            tree.put(&permit, &[b'z', n], &[n; 1_500]).await.unwrap();
+        }
+        let near = tree.leaf(&permit, b"c").await.unwrap();
+        let far = tree.leaf(&permit, &[b'z', 11]).await.unwrap();
+        let ids = [&near, &far].map(|pin| pin.read(|page| page.page_id()).unwrap());
+        assert_ne!(ids[0], ids[1]);
+        let credit = tree.pool.credit(write_log(1, 1), 2).await.unwrap();
+        let _ = tree.pool.with_write(&[&near, &far], credit, |w| {
+            let place = tree.place(w.page(0), b"c", entry_space(1, 1)).unwrap();
+            tree.write(w, page, place, key, b"2");
+            Ok::<(), ()>(())
+        });
+    });
+}
+
+#[test]
+#[should_panic(expected = "the place is of another key")]
+fn a_place_of_another_key_panics() {
+    misplace(b"d", 0);
+}
+
+#[test]
+#[should_panic(expected = "a place of another page or tree")]
+fn a_place_of_another_page_panics() {
+    misplace(b"c", 1);
+}
+
+#[test]
+fn a_right_place_writes() {
+    misplace(b"c", 0);
+}
