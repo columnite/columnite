@@ -559,3 +559,58 @@ fn a_newer_page_format_is_unsupported() {
         assert!(error.to_string().contains("format 2"), "{error}");
     });
 }
+
+#[test]
+fn single_checksum_error_scans_all_file_slots_and_detects_tail_misdirect() {
+    run(|e| async move {
+        let (id, end) = closed(&e).await;
+        let codec = PageCodec::new(id);
+        // Adapted: since broad review B1 the search ends at the next slot,
+        // the highest a page can have been written for; the tail slot is
+        // the last one below it.
+        let space = read(&e, 1).await;
+        let (_, next_slot) = counters(Page::from_bytes(&space).unwrap()).unwrap();
+        let tail_slot = next_slot - 1;
+
+        // Grow `pages/main.db` sparsely to 2,048 slots (32 MiB logical length).
+        let file = e.disk().open(PAGE_FILE).await.unwrap();
+        e.disk()
+            .set_len(file, 2048 * PAGE_SIZE as u64)
+            .await
+            .unwrap();
+        e.disk().close(file).await.unwrap();
+
+        // 1. A page sealed for the very last slot (`tail_slot`) but misplaced into slot 2
+        //    must be identified by `sealed_for` as written for `tail_slot`.
+        // Adapted: slot 2, the mapping's root, which is read after the space
+        // page has told the next slot; a damaged space page leaves it unknown.
+        let intact_root = read(&e, 2).await;
+        let mut misdirected = intact_root.clone();
+        codec.seal(Slot::new(tail_slot).unwrap(), &mut misdirected);
+        write(&e, 2, &misdirected).await;
+        let err = verify(&e, id, end).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("it was written for slot {tail_slot}")),
+            "expected misdirected tail slot {tail_slot}, got: {err}"
+        );
+
+        // 2. Flipping 1 bit in slot 2 forces `Reader::read` -> `sealed_for` to run `tail_slot`
+        //    full-page (16 KiB) CRC32C passes before reporting a checksum mismatch.
+        let mut rotten = intact_root.clone();
+        rotten[512] ^= 0x01;
+        write(&e, 2, &rotten).await;
+        let err = verify(&e, id, end).await.unwrap_err();
+        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+
+        // Restore slot 2 and shrink back to `next_slot` so intact verification succeeds.
+        write(&e, 2, &intact_root).await;
+        let file = e.disk().open(PAGE_FILE).await.unwrap();
+        e.disk()
+            .set_len(file, next_slot * PAGE_SIZE as u64)
+            .await
+            .unwrap();
+        e.disk().close(file).await.unwrap();
+        assert_eq!(verify(&e, id, end).await.unwrap().tables.rows, 3000);
+    });
+}

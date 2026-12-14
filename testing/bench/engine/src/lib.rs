@@ -571,4 +571,41 @@ mod tests {
             assert!(report.unwrap_err().contains("Linux only"));
         }
     }
+
+    #[test]
+    fn commit_and_empty_report_success_without_doing_their_work() {
+        // 1. `empty` is meant to measure the memory of an empty database (P1-D13 / P1-A23),
+        //    yet succeeds with zero memory fields whenever `/proc/self/status` is unavailable.
+        // Adapted: outside Linux the measurement cannot be taken, and the
+        // run fails instead (broad review B2).
+        let sim = SimEnv::new(1, SimConfig::default());
+        let empty_report = sim
+            .block_on(run(sim.clone(), options("empty d_empty").unwrap()))
+            .unwrap()
+            .unwrap_or_else(|e| format!("rss_kib: refused: {e}\n"));
+
+        // 2. `commit` computes `end = start + seconds` before spawning client tasks; if
+        //    scheduling/startup takes >= `seconds` before a client task is polled, the loop
+        //    executes 0 iterations and `commit` still returns `Ok` with `commits: 0`.
+        let delayed = SimEnv::new(
+            1,
+            SimConfig {
+                max_step_ns: 2_000_000_000,
+                ..SimConfig::default()
+            },
+        );
+        let commit_report = delayed
+            .block_on(run(
+                delayed.clone(),
+                options("commit d_commit --clients 1 --seconds 1").unwrap(),
+            ))
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            !commit_report.contains("\ncommits: 0\n") && empty_report.contains("rss_kib:"),
+            "benchmark commands reported Ok without doing their work:\n\
+             --- commit ---\n{commit_report}--- empty ---\n{empty_report}"
+        );
+    }
 }
