@@ -236,3 +236,18 @@ closes while a row here is pending.
 | 10 | hot row page, system root, row ID tree, indexes and the table | [step-10-rows-and-tables.md](../phase-1/step-10-rows-and-tables.md) | B | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-10-lens-b.md) |
 | 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | A | done | `192deb5` | reject; fixed | [report](2026-12-14-gemini-phase-1-step-11-lens-a.md) |
 | 11 | `columnitectl check`, the scenario `storage` and the measurement tools | [step-11-check-and-gate.md](../phase-1/step-11-check-and-gate.md) | B | done | `192deb5` | approve with findings; fixed | [report](2026-12-14-gemini-phase-1-step-11-lens-b.md) |
+
+## Phase 1: broad reviews of the whole phase (ADR 0021, item 1)
+
+Two lenses over the storage engine end to end, each in two parts, one fresh session per part, with the
+[prompt](../s4-review-prompt.md) and the [brief](../phase-1/milestone.md). The reviewed commit is the one that
+adds the brief and this table, frozen before the first run; the per-step reviews above are done. Gemini 4
+Carbon, high effort, run by the maintainer, is of another model family than the author (ADR 0015, item 4). No
+gate of Phase 1 closes while a row here is pending.
+
+| Lens | Part | Status | Reviewed commit | Verdict | Report |
+| --- | --- | --- | --- | --- | --- |
+| A | 1, the running engine (questions 1–3, 7) | pending | | | |
+| A | 2, opening and checking (questions 4–7) | pending | | | |
+| B | 1, security and errors (questions 8–10) | pending | | | |
+| B | 2, performance, resources and measurement (questions 11–13) | pending | | | |
