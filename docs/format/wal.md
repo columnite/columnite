@@ -107,6 +107,27 @@ A record never crosses the end of a segment. If it does not fit, the rest of the
 filler (or nothing, if fewer than 32 bytes are left). A group may continue in the
 next segment, so a filler can stand inside a group there.
 
+### Page records
+
+Every other record changes one page of the space. Its body starts with 16 bytes:
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 8 | page ID |
+| 8 | 4 | slot, not 0 |
+| 12 | 4 | bit 0: the change starts from an empty page; others zero |
+
+If flag bit 2 of the record is set, bytes 0 to 16,319 of the page follow, as they were before the change; the
+checksum in them is meaningless, and the remaining 64 bytes of the page are zero. Bit 0 and an image exclude each
+other. The rest is the change, defined by `rm` and `kind`; its length is a multiple of 8, or the padding
+is part of it.
+
+An empty page is all zero except for its page ID and the page format (1). After a record was applied, the
+page's `page_lsn` is the record's end.
+
+**The first record of a page at or after any redo LSN has an image or starts from an empty page.** So recovery
+never depends on a page that a crash may have torn. Anything else there is corruption.
+
 ### Test vector
 
 For the cluster ID `000102…0f`, timeline 1 and *S* = 64 MiB, computed independently of the

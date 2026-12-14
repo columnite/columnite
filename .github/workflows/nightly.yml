@@ -48,6 +48,10 @@ jobs:
         run: >-
           cargo run --locked -q -p columnite-sim --profile sim --
           manifest --seeds 3000000 --record failures.txt
+      - name: Pages, one million seeds
+        run: >-
+          cargo run --locked -q -p columnite-sim --profile sim --
+          pages --seeds 1000000 --record failures.txt
       - name: Determinism, one million seeds (1000 across processes)
         run: >-
           cargo run --locked -q -p columnite-sim --profile sim --

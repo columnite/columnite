@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! An open database below its tables: manifest, log and page pool, with
+//! recovery when it is opened and checkpoints while it runs (P1-D6).
+
+use std::cell::RefCell;
+use std::fmt;
+
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::memory::MemoryBudget;
+use columnite_buffer::change::Apply;
+use columnite_buffer::page::PageCodec;
+use columnite_buffer::pool::{self, Pool, PoolError};
+use columnite_sys::{Disk, Env, FileId, SysError};
+use columnite_wal::error::WalError;
+use columnite_wal::open::{self, Opening};
+use columnite_wal::record::RM_LOG;
+use columnite_wal::scan::Anchor;
+use columnite_wal::segment::Geometry;
+use columnite_wal::writer::Wal;
+
+use crate::manifests::{ManifestError, Manifests, PAGE_FILE};
+
+/// How a database is opened.
+#[derive(Clone)]
+pub struct Config {
+    /// Size of the log segments that this server uses.
+    pub geometry: Geometry,
+    /// Limit of the log buffer in bytes, 64 KiB to 1 GiB.
+    pub log_buffer: u64,
+    /// Where all memory is reserved.
+    pub budget: MemoryBudget,
+    /// The most pages in memory.
+    pub max_frames: usize,
+    /// Applies the records of all resource managers but the log's own.
+    pub apply: Apply,
+}
+
+/// Why a database cannot be opened or go on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    /// The manifest.
+    Manifest(ManifestError),
+    /// The log.
+    Log(WalError),
+    /// The pages.
+    Pages(PoolError),
+    /// The page file could not be opened.
+    Open(SysError),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Manifest(e) => e.fmt(f),
+            Self::Log(e) => e.fmt(f),
+            Self::Pages(e) => e.fmt(f),
+            Self::Open(e) => write!(f, "open of {PAGE_FILE}: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(match self {
+            Self::Manifest(e) => e,
+            Self::Log(e) => e,
+            Self::Pages(e) => e,
+            Self::Open(e) => e,
+        })
+    }
+}
+
+impl SqlError for StoreError {
+    fn sqlstate(&self) -> SqlState {
+        match self {
+            Self::Manifest(e) => e.sqlstate(),
+            Self::Log(e) => e.sqlstate(),
+            Self::Pages(e) => e.sqlstate(),
+            Self::Open(_) => SqlState::IO_ERROR,
+        }
+    }
+
+    fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Manifest(e) => e.hint(),
+            Self::Log(e) => e.hint(),
+            Self::Pages(e) => e.hint(),
+            Self::Open(_) => Some("check the device and the system log, then try again"),
+        }
+    }
+}
+
+impl From<ManifestError> for StoreError {
+    fn from(e: ManifestError) -> Self {
+        Self::Manifest(e)
+    }
+}
+
+impl From<WalError> for StoreError {
+    fn from(e: WalError) -> Self {
+        Self::Log(e)
+    }
+}
+
+impl From<PoolError> for StoreError {
+    fn from(e: PoolError) -> Self {
+        Self::Pages(e)
+    }
+}
+
+/// An open database below its tables.
+///
+/// It must be closed with [`Store::close`] before it is opened again in the
+/// same process, also after an error.
+pub struct Store<E: Env> {
+    env: E,
+    /// Taken while a checkpoint runs.
+    manifests: RefCell<Option<Manifests<E>>>,
+    wal: Wal<E>,
+    pool: Pool<E>,
+    file: FileId,
+}
+
+impl<E: Env + Clone + 'static> Store<E> {
+    /// Opens a database and brings its pages to the state of the log's end.
+    ///
+    /// The database may have been open before only if its process is gone
+    /// with all its I/O, or if it was closed. Must be awaited to the end.
+    ///
+    /// # Errors
+    /// [`StoreError`]. Everything is closed then, and after an I/O error it
+    /// can be tried again.
+    pub async fn open(env: E, config: Config) -> Result<Self, StoreError> {
+        let manifests = Manifests::open(env.clone(), config.geometry).await?;
+        let log = open::Config {
+            log: manifests.log(),
+            buffer_limit: config.log_buffer,
+            budget: config.budget.clone(),
+        };
+        let (anchor, keep) = (manifests.anchor(), manifests.keep());
+        let opening = Opening::start(env.clone(), log, anchor, keep, &mut |_| {}).await?;
+        let file = match env.disk().open(PAGE_FILE).await {
+            Ok(file) => file,
+            Err(e) => {
+                opening.close().await;
+                return Err(StoreError::Open(e));
+            }
+        };
+        let pages = pool::Config {
+            file,
+            codec: PageCodec::new(manifests.log().cluster_id),
+            budget: config.budget,
+            max_frames: config.max_frames,
+            apply: config.apply,
+        };
+        let pool = Pool::start(&env, pages, anchor.redo, opening.end());
+        if let Err(e) = redo(&pool, &opening).await {
+            // The first error counts.
+            let _ = pool.close().await;
+            let _ = env.disk().close(file).await;
+            opening.close().await;
+            return Err(e);
+        }
+        let wal = opening.into_wal();
+        pool.attach(wal.clone());
+        Ok(Self {
+            env,
+            manifests: RefCell::new(Some(manifests)),
+            wal,
+            pool,
+            file,
+        })
+    }
+
+    /// The pages.
+    pub const fn pool(&self) -> &Pool<E> {
+        &self.pool
+    }
+
+    /// The log.
+    pub const fn wal(&self) -> &Wal<E> {
+        &self.wal
+    }
+
+    /// Takes a checkpoint: recovery starts from here the next time, and log
+    /// that nobody needs is removed. Others can go on.
+    ///
+    /// # Errors
+    /// [`StoreError`]. After [`WalError::DiskFull`] it can be tried again;
+    /// after any other the database has to be closed.
+    ///
+    /// # Panics
+    /// If another call is under way or was not awaited to the end.
+    pub async fn checkpoint(&self) -> Result<(), StoreError> {
+        let manifests = self.manifests.borrow_mut().take();
+        let Some(mut manifests) = manifests else {
+            panic!("two checkpoints at a time");
+        };
+        let result = self.advance(&mut manifests).await;
+        *self.manifests.borrow_mut() = Some(manifests);
+        result
+    }
+
+    async fn advance(&self, manifests: &mut Manifests<E>) -> Result<(), StoreError> {
+        let redo = self.pool.begin_checkpoint();
+        self.pool.flush_before(redo).await?;
+        let end = self.wal.checkpoint(Vec::new).await?;
+        let anchor = Anchor {
+            redo,
+            end: end.end,
+            crc: end.crc,
+        };
+        if let Err(e) = manifests.update(anchor).await {
+            // Nobody knows which copy the next opening finds.
+            self.wal.stop("update", "MANIFEST", SysError::Io);
+            return Err(e.into());
+        }
+        Ok(self.wal.remove_below(manifests.keep()).await?)
+    }
+
+    /// Ends all tasks and closes all files. Changes whose records are durable
+    /// are found by the next opening. Must be awaited to the end.
+    ///
+    /// # Errors
+    /// Why the database had stopped, or that of closing the page file.
+    pub async fn close(self) -> Result<(), StoreError> {
+        // The pool may wait for the log, which must outlive it.
+        let pages = self.pool.close().await;
+        let log = self.wal.close().await;
+        let file = self.env.disk().close(self.file).await;
+        pages?;
+        log?;
+        file.map_err(StoreError::Open)
+    }
+}
+
+/// Applies the log to the pages, from the redo LSN to its end.
+async fn redo<E: Env + Clone + 'static>(
+    pool: &Pool<E>,
+    opening: &Opening<E>,
+) -> Result<(), StoreError> {
+    let permit = pool.permit(1).await?;
+    let mut replay = opening.replay()?;
+    while let Some(groups) = replay.next().await? {
+        for record in groups.records() {
+            if record.header().rm != RM_LOG {
+                pool.redo(&permit, &record).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

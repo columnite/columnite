@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Errors of the pool.
+
+use std::fmt;
+
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::id::{Lsn, PageId, Slot};
+use columnite_base::memory::OutOfBudget;
+use columnite_sys::SysError;
+use columnite_wal::error::WalError;
+
+use crate::page::PageError;
+
+/// Why the pool cannot do something.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolError {
+    /// A page in the file is damaged or of a newer format.
+    Page {
+        /// The page asked for.
+        id: PageId,
+        /// Where it should be.
+        slot: Slot,
+        /// What is wrong.
+        error: PageError,
+    },
+    /// A page in the file has changes that are not in the log.
+    AheadOfLog {
+        /// The page.
+        id: PageId,
+        /// Where it is.
+        slot: Slot,
+        /// Its last change.
+        lsn: Lsn,
+    },
+    /// An I/O error of the page file. After a write or an fsync the pool has
+    /// stopped.
+    Io {
+        /// What failed.
+        operation: &'static str,
+        /// The error.
+        cause: SysError,
+    },
+    /// The memory budget has no room for another page.
+    OutOfMemory(OutOfBudget),
+    /// An operation needs this many pages at once, more than the pool may
+    /// hold.
+    TooManyPins(usize),
+    /// Somebody else is creating this page: start the operation again.
+    InUse(PageId),
+    /// The record at this position cannot be applied.
+    Redo(Lsn),
+    /// The log failed.
+    Log(WalError),
+    /// The pool is closed or closing.
+    Closed,
+}
+
+impl fmt::Display for PoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Page { id, slot, error } => write!(
+                f,
+                "page {} in slot {} of pages/main.db: {error}",
+                id.get(),
+                slot.get()
+            ),
+            Self::AheadOfLog { id, slot, lsn } => write!(
+                f,
+                "page {} in slot {} of pages/main.db was changed at {}, after the end of the WAL",
+                id.get(),
+                slot.get(),
+                lsn.get()
+            ),
+            Self::Io { operation, cause } => write!(f, "{operation} of pages/main.db: {cause}"),
+            Self::OutOfMemory(e) => e.fmt(f),
+            Self::TooManyPins(n) => {
+                write!(f, "an operation needs {n} pages at once, more than fit")
+            }
+            Self::InUse(id) => write!(f, "page {} is being created", id.get()),
+            Self::Redo(lsn) => write!(f, "the WAL record at {} cannot be applied", lsn.get()),
+            Self::Log(e) => e.fmt(f),
+            Self::Closed => f.write_str("the page pool is closed"),
+        }
+    }
+}
+
+impl std::error::Error for PoolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Page { error, .. } => Some(error),
+            Self::Io { cause, .. } => Some(cause),
+            Self::OutOfMemory(e) => Some(e),
+            Self::Log(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl SqlError for PoolError {
+    fn sqlstate(&self) -> SqlState {
+        match self {
+            Self::Page { error, .. } => error.sqlstate(),
+            Self::AheadOfLog { .. } | Self::Redo(_) => SqlState::DATA_CORRUPTED,
+            Self::Io { .. } => SqlState::IO_ERROR,
+            Self::OutOfMemory(_) | Self::TooManyPins(_) => SqlState::OUT_OF_MEMORY,
+            Self::InUse(_) => SqlState::INTERNAL_ERROR,
+            Self::Log(e) => e.sqlstate(),
+            Self::Closed => SqlState::ADMIN_SHUTDOWN,
+        }
+    }
+
+    fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Page { error, .. } => Some(error.hint()),
+            Self::AheadOfLog { .. } | Self::Redo(_) => {
+                Some("restore from a backup; do not delete WAL or manifest files")
+            }
+            Self::Io { .. } => {
+                Some("check the device and the system log, then restart the database")
+            }
+            Self::OutOfMemory(_) | Self::TooManyPins(_) => Some("raise memory_limit"),
+            Self::Log(e) => e.hint(),
+            Self::InUse(_) | Self::Closed => None,
+        }
+    }
+}

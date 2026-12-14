@@ -1,0 +1,1273 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The pages in memory (P1-A19).
+//!
+//! The pool reads pages, changes them together with the log, and writes them
+//! back. It belongs to one thread. Its contents are reachable only inside
+//! synchronous closures, so nobody sees a page in the middle of a change.
+//!
+//! An operation takes a [`Permit`] for all the pages that it will hold, pins
+//! them, takes credit in the log, and then changes them in one step with
+//! [`Pool::with_write`]. While it holds credit it must not wait for anything.
+//!
+//! The two rules of a log that is written first: a page goes to the file
+//! only when all its records are durable, and the first record of a page
+//! after the start of a checkpoint carries the whole page.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::future::poll_fn;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+use columnite_base::id::{Lsn, PageId, Slot};
+use columnite_base::memory::{MemoryBudget, MemoryReservation, OutOfBudget};
+use columnite_sys::buf::AlignedBuf;
+use columnite_sys::io::{read_all, write_all};
+use columnite_sys::{Disk, Env, FileId, JoinHandle};
+use columnite_wal::record::Record;
+use columnite_wal::writer::{Wal, WalCredit, WalGroup};
+
+use crate::access::{Page, PageMut};
+use crate::change::{Apply, Base, Change, IMAGE, decode, encode, header};
+use crate::page::{PAGE_SIZE, PageCodec, slot_offset};
+
+mod error;
+pub use error::PoolError;
+
+/// Frames that the pool grows by.
+pub const CHUNK: usize = 128;
+/// Tasks that write pages.
+const WRITERS: usize = 8;
+/// Pages that a writer looks at to find one whose log is durable already.
+const LOOK_AHEAD: usize = 64;
+
+/// How a pool is set up.
+#[derive(Clone)]
+pub struct Config {
+    /// The open page file. The caller closes it, after [`Pool::close`].
+    pub file: FileId,
+    /// Seals and verifies the pages of this database.
+    pub codec: PageCodec,
+    /// Where the memory is reserved.
+    pub budget: MemoryBudget,
+    /// The most frames, at least 1.
+    pub max_frames: usize,
+    /// Applies the records of all resource managers.
+    pub apply: Apply,
+}
+
+/// What is in a frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Contents {
+    Free,
+    /// A task is reading it.
+    Loading,
+    /// Created and not initialised: known to its creator only.
+    Fresh,
+    Ready,
+    /// Reading failed. Only those who waited for it still hold it.
+    Failed(PoolError),
+}
+
+struct Frame {
+    /// Taken while it is read.
+    buf: Option<AlignedBuf>,
+    contents: Contents,
+    id: PageId,
+    slot: Slot,
+    pins: usize,
+    /// Used since the clock hand last passed.
+    used: bool,
+    /// Start of the first change that is not in the file.
+    dirty: Option<Lsn>,
+    /// A writer has a copy of it.
+    writing: bool,
+    /// Start of the first change after that copy.
+    later: Option<Lsn>,
+    waiting: Vec<Waker>,
+}
+
+impl Frame {
+    fn evictable(&self) -> bool {
+        self.contents == Contents::Ready && self.pins == 0 && self.dirty.is_none()
+    }
+}
+
+/// Those who wait for something that is given out in order.
+#[derive(Default)]
+struct Queue {
+    next: u64,
+    waiting: VecDeque<(u64, Waker)>,
+}
+
+impl Queue {
+    /// `true` if it is the turn of the one with this ticket.
+    fn is_next(&self, ticket: Option<u64>) -> bool {
+        self.waiting.front().map(|w| w.0) == ticket
+    }
+
+    fn wait(&mut self, ticket: &mut Option<u64>, cx: &Context<'_>) {
+        if let Some(t) = *ticket
+            && let Some(w) = self.waiting.iter_mut().find(|w| w.0 == t)
+        {
+            w.1.clone_from(cx.waker());
+            return;
+        }
+        self.next += 1;
+        *ticket = Some(self.next);
+        self.waiting.push_back((self.next, cx.waker().clone()));
+    }
+
+    fn leave(&mut self, ticket: Option<u64>) {
+        self.waiting.retain(|w| Some(w.0) != ticket);
+    }
+
+    fn first(&self) -> Option<Waker> {
+        self.waiting.front().map(|w| w.1.clone())
+    }
+}
+
+/// A request to write everything before a position and fsync the file.
+struct Flush {
+    id: u64,
+    below: Lsn,
+    syncing: bool,
+    done: bool,
+    waiting: Option<Waker>,
+}
+
+/// Page IDs are numbers given out in order; one multiplication spreads them.
+#[derive(Default)]
+struct PageHasher(u64);
+
+impl Hasher for PageHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        let x = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = x ^ x >> 32;
+    }
+}
+
+enum Log<E: Env> {
+    /// Recovery: everything that is applied is durable. The log ends here.
+    Recovering(Lsn),
+    Open(Wal<E>),
+}
+
+struct State<E: Env> {
+    frames: Vec<Frame>,
+    free: Vec<usize>,
+    table: HashMap<PageId, usize, BuildHasherDefault<PageHasher>>,
+    /// Frames with [`Frame::dirty`], by that position.
+    dirty: BTreeSet<(Lsn, usize)>,
+    /// Number of frames that are [`Frame::evictable`].
+    evictable: usize,
+    /// The clock hand.
+    hand: usize,
+    memory: Vec<MemoryReservation>,
+    log: Log<E>,
+    /// A page that was not changed since this position needs an image.
+    image_from: Lsn,
+    /// Pins that permits allow, at most the number of frames.
+    permitted: usize,
+    permits: Queue,
+    frames_wanted: Queue,
+    writers: Vec<Waker>,
+    flush: Option<Flush>,
+    flushes: u64,
+    /// Reads under way.
+    reads: usize,
+    error: Option<PoolError>,
+    closing: bool,
+    closer: Option<Waker>,
+    /// To be woken when the borrow of the state has ended.
+    wake: Vec<Waker>,
+}
+
+impl<E: Env> State<E> {
+    fn check(&self) -> Result<(), PoolError> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.closing {
+            return Err(PoolError::Closed);
+        }
+        match &self.log {
+            Log::Recovering(_) => Ok(()),
+            Log::Open(wal) => wal.check().map_err(PoolError::Log),
+        }
+    }
+
+    /// Changes a frame and everything that is derived from it.
+    fn edit<R>(&mut self, at: usize, f: impl FnOnce(&mut Frame) -> R) -> R {
+        let frame = &mut self.frames[at];
+        let (evictable, dirty) = (frame.evictable(), frame.dirty);
+        let result = f(frame);
+        let now = (frame.evictable(), frame.dirty);
+        if now.1 != dirty {
+            if let Some(lsn) = dirty {
+                self.dirty.remove(&(lsn, at));
+            }
+            if let Some(lsn) = now.1 {
+                self.dirty.insert((lsn, at));
+            }
+        }
+        if now.0 && !evictable {
+            self.evictable += 1;
+            self.wake.extend(self.frames_wanted.first());
+        } else if !now.0 && evictable {
+            self.evictable -= 1;
+        }
+        result
+    }
+
+    fn release(&mut self, at: usize) {
+        self.frames[at].contents = Contents::Free;
+        self.free.push(at);
+        self.wake.extend(self.frames_wanted.first());
+    }
+
+    fn unpin(&mut self, at: usize) {
+        self.edit(at, |frame| frame.pins -= 1);
+        let frame = &self.frames[at];
+        if frame.pins > 0 {
+            return;
+        }
+        match frame.contents {
+            Contents::Fresh => {
+                self.table.remove(&frame.id);
+                self.release(at);
+            }
+            Contents::Failed(_) => self.release(at),
+            // A dirty one can now be written for those who wait.
+            _ if !self.frames_wanted.waiting.is_empty() => self.wake.append(&mut self.writers),
+            _ => {}
+        }
+    }
+
+    /// Adds frames.
+    fn grow(&mut self, budget: &MemoryBudget, max: usize) -> Result<bool, OutOfBudget> {
+        let more = CHUNK.min(max - self.frames.len());
+        if more == 0 {
+            return Ok(false);
+        }
+        self.memory.push(budget.try_reserve(more * PAGE_SIZE)?);
+        for _ in 0..more {
+            self.free.push(self.frames.len());
+            self.frames.push(Frame {
+                buf: Some(AlignedBuf::zeroed(PAGE_SIZE)),
+                contents: Contents::Free,
+                id: PageId::new(0),
+                slot: Slot::MIN,
+                pins: 0,
+                used: false,
+                dirty: None,
+                writing: false,
+                later: None,
+                waiting: Vec::new(),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Finds a frame for another page.
+    fn grab(&mut self, config: &Config) -> Option<usize> {
+        if self.free.is_empty() {
+            // Without memory for more, a page has to go.
+            let _ = self.grow(&config.budget, config.max_frames);
+        }
+        if let Some(at) = self.free.pop() {
+            return Some(at);
+        }
+        if self.evictable == 0 {
+            return None;
+        }
+        // Ends in the second round at the latest.
+        loop {
+            let at = self.hand;
+            self.hand = (at + 1) % self.frames.len();
+            let frame = &mut self.frames[at];
+            if frame.evictable() && !std::mem::take(&mut frame.used) {
+                self.evictable -= 1;
+                frame.contents = Contents::Free;
+                let id = frame.id;
+                self.table.remove(&id);
+                return Some(at);
+            }
+        }
+    }
+
+    /// Puts a page into a frame that [`State::grab`] returned, pinned once.
+    fn occupy(&mut self, at: usize, id: PageId, slot: Slot, contents: Contents) {
+        let frame = &mut self.frames[at];
+        debug_assert!(frame.contents == Contents::Free && frame.pins == 0);
+        frame.contents = contents;
+        (frame.id, frame.slot) = (id, slot);
+        (frame.pins, frame.used) = (1, true);
+        self.table.insert(id, at);
+    }
+
+    fn pin(&mut self, at: usize) {
+        self.edit(at, |frame| {
+            frame.pins += 1;
+            frame.used = true;
+        });
+    }
+
+    /// Records that the page in this frame was changed from `start` on.
+    fn changed(&mut self, at: usize, start: Lsn) {
+        self.edit(at, |frame| {
+            frame.contents = Contents::Ready;
+            frame.dirty.get_or_insert(start);
+            if frame.writing {
+                frame.later.get_or_insert(start);
+            }
+        });
+    }
+
+    fn page(&self, at: usize) -> Page<'_> {
+        match &self.frames[at].buf {
+            Some(buf) => Page::new(buf),
+            None => panic!("a page is used twice in one operation"),
+        }
+    }
+
+    fn wake_all(&mut self) {
+        for queue in [&mut self.permits, &mut self.frames_wanted] {
+            self.wake.extend(queue.waiting.iter().map(|w| w.1.clone()));
+        }
+        for frame in &mut self.frames {
+            self.wake.append(&mut frame.waiting);
+        }
+        self.wake.append(&mut self.writers);
+        self.wake
+            .extend(self.flush.as_mut().and_then(|f| f.waiting.take()));
+        self.wake.extend(self.closer.take());
+    }
+
+    /// What a writer does next; `None` if there is nothing.
+    fn work(&mut self) -> Option<Work> {
+        let mut below = Lsn::ZERO;
+        if let Some(flush) = &mut self.flush
+            && !flush.syncing
+        {
+            below = flush.below;
+            if self.dirty.first().is_none_or(|d| d.0 >= below) {
+                flush.syncing = true;
+                return Some(Work::Fsync(flush.id));
+            }
+        }
+        let wanted =
+            !self.frames_wanted.waiting.is_empty() && self.evictable == 0 && self.free.is_empty();
+        let durable = match &self.log {
+            Log::Recovering(end) => *end,
+            Log::Open(wal) => wal.durable(),
+        };
+        let mut found = None;
+        let mut looked = 0;
+        for &(start, at) in &self.dirty {
+            let frame = &self.frames[at];
+            if start >= below && !wanted || looked > LOOK_AHEAD {
+                break;
+            }
+            if frame.writing || start >= below && frame.pins > 0 {
+                continue;
+            }
+            if self.page(at).page_lsn() <= durable {
+                found = Some(at);
+                break;
+            }
+            found = found.or(Some(at));
+            looked += 1;
+        }
+        let at = found?;
+        self.frames[at].writing = true;
+        Some(Work::Write(at))
+    }
+}
+
+enum Work {
+    /// The page in this frame.
+    Write(usize),
+    /// For the flush with this number.
+    Fsync(u64),
+}
+
+struct Inner<E: Env> {
+    env: E,
+    config: Config,
+    state: RefCell<State<E>>,
+    writers: RefCell<Vec<JoinHandle<()>>>,
+}
+
+/// The pool. Clones are handles of the same one.
+///
+/// It must be closed with [`Pool::close`], before the log and the file are.
+pub struct Pool<E: Env>(Rc<Inner<E>>);
+
+impl<E: Env> Clone for Pool<E> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<E: Env> Pool<E> {
+    /// Looks at the state or changes it. Wakes others after the borrow has
+    /// ended.
+    fn with<R>(&self, f: impl FnOnce(&mut State<E>) -> R) -> R {
+        let (result, wake) = {
+            let mut state = self.0.state.borrow_mut();
+            let result = f(&mut state);
+            (result, std::mem::take(&mut state.wake))
+        };
+        wake.into_iter().for_each(Waker::wake);
+        result
+    }
+
+    /// Nothing is read or written any more, and the log stops too. The first
+    /// error counts.
+    fn stop(&self, error: PoolError) {
+        let wal = self.with(|state| {
+            state.error.get_or_insert_with(|| error.clone());
+            state.wake_all();
+            match &state.log {
+                Log::Recovering(_) => None,
+                Log::Open(wal) => Some(wal.clone()),
+            }
+        });
+        if let (Some(wal), PoolError::Io { operation, cause }) = (wal, error) {
+            wal.stop(operation, "pages/main.db", cause);
+        }
+    }
+
+    /// Waits for the right to hold `pins` pins at a time. Requests are
+    /// served in order.
+    ///
+    /// An operation takes one permit for everything it will pin, before
+    /// anything else, and never waits for a second one.
+    ///
+    /// # Errors
+    /// [`PoolError::OutOfMemory`] or [`PoolError::TooManyPins`] if the pool
+    /// can never hold so many; [`PoolError`] of a pool that has stopped.
+    pub async fn permit(&self, pins: usize) -> Result<Permit<E>, PoolError> {
+        let mut waiter = Waiter::new(self, |state| &mut state.permits);
+        poll_fn(|cx| {
+            waiter.poll(cx, |state, config| {
+                while state.permitted + pins > state.frames.len() {
+                    match state.grow(&config.budget, config.max_frames) {
+                        Ok(true) => {}
+                        Ok(false) if pins > config.max_frames => {
+                            return Some(Err(PoolError::TooManyPins(pins)));
+                        }
+                        Err(e) if pins > state.frames.len() => {
+                            return Some(Err(PoolError::OutOfMemory(e)));
+                        }
+                        _ => return None,
+                    }
+                }
+                state.permitted += pins;
+                Some(Ok(()))
+            })
+        })
+        .await?;
+        Ok(Permit(Rc::new(Permitted {
+            pool: self.clone(),
+            pins,
+            used: Cell::new(0),
+        })))
+    }
+
+    /// Takes space in the log for an operation's records.
+    ///
+    /// # Arguments
+    /// * `bytes` - the sum of [`crate::change::change_len`] over the records.
+    /// * `pages` - how many pages that exist it may change. Each may need an
+    ///   image.
+    ///
+    /// # Errors
+    /// Those of [`Wal::credit`].
+    ///
+    /// # Panics
+    /// Before [`Pool::attach`].
+    pub async fn credit(&self, bytes: usize, pages: usize) -> Result<WalCredit<E>, PoolError> {
+        self.with(|state| state.check())?;
+        let credit = self.wal().credit(bytes + pages * IMAGE).await;
+        credit.map_err(PoolError::Log)
+    }
+
+    fn wal(&self) -> Wal<E> {
+        match &self.0.state.borrow().log {
+            Log::Open(wal) => wal.clone(),
+            Log::Recovering(_) => panic!("the pool has no log yet"),
+        }
+    }
+
+    /// Changes pages in one step: either all records of `f` get into the
+    /// log and the pages, or nothing has happened.
+    ///
+    /// # Arguments
+    /// * `pins` - the pages, each once.
+    /// * `f` - looks at the pages, and then changes them or returns an error.
+    ///   It must not call the pool.
+    ///
+    /// # Returns
+    /// What `f` returned, with the end of the records. The operation is
+    /// acknowledged when [`Wal::wait_durable`] has returned for that.
+    ///
+    /// # Errors
+    /// [`PoolError`] if the pool or the log has stopped; `f` did not run.
+    ///
+    /// # Panics
+    /// If `f` returns an error after a change, if a change cannot be applied
+    /// or needs more than the credit, or if a page is used twice.
+    pub fn with_write<T, X>(
+        &self,
+        pins: &[&Pin<E>],
+        credit: WalCredit<E>,
+        f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
+    ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
+        let wal = self.wal();
+        self.with(|state| {
+            state.check()?;
+            let group = wal.begin(credit).map_err(PoolError::Log)?;
+            let mut pages = Vec::with_capacity(pins.len());
+            for pin in pins {
+                let lsn = state.page(pin.frame).page_lsn();
+                let frame = &mut state.frames[pin.frame];
+                let fresh = frame.contents == Contents::Fresh;
+                pages.push(Changing {
+                    id: frame.id,
+                    slot: frame.slot,
+                    buf: frame.buf.take().unwrap_or_else(|| AlignedBuf::zeroed(0)),
+                    fresh,
+                    image: !fresh && lsn <= state.image_from,
+                    last: None,
+                });
+            }
+            let mut writer = Writer {
+                pages,
+                group,
+                apply: self.0.config.apply,
+            };
+            let result = f(&mut writer);
+            let Writer {
+                mut pages, group, ..
+            } = writer;
+            let changed = pages.iter().any(|p| p.last.is_some());
+            assert!(result.is_ok() || !changed, "an error after a change");
+            let mut end = None;
+            if changed {
+                // Before `finish`: at or above the redo LSN of every
+                // checkpoint that has begun.
+                let start = wal.insert_position();
+                let ends = group.finish();
+                end = Some(ends.last());
+                for (page, pin) in pages.iter_mut().zip(pins) {
+                    if let Some(last) = page.last {
+                        PageMut::new(&mut page.buf).set_lsn(ends.of(last));
+                        state.changed(pin.frame, start);
+                    }
+                }
+            }
+            for (page, pin) in pages.into_iter().zip(pins) {
+                state.frames[pin.frame].buf = Some(page.buf);
+            }
+            Ok(result.map(|r| (r, end)))
+        })
+    }
+
+    /// Begins a checkpoint. From now on the first change of every page logs
+    /// all of it.
+    ///
+    /// # Returns
+    /// The redo LSN, for [`Pool::flush_before`] and the checkpoint's record.
+    ///
+    /// # Panics
+    /// Before [`Pool::attach`].
+    pub fn begin_checkpoint(&self) -> Lsn {
+        let redo = self.wal().insert_position();
+        self.with(|state| state.image_from = redo);
+        redo
+    }
+
+    /// Writes every change that was logged before `redo`, and fsyncs the
+    /// file. Others can go on changing pages.
+    ///
+    /// # Errors
+    /// [`PoolError`] if the pool has stopped.
+    ///
+    /// # Panics
+    /// If another call is under way.
+    pub async fn flush_before(&self, redo: Lsn) -> Result<(), PoolError> {
+        let id = self.with(|state| {
+            state.check()?;
+            assert!(state.flush.is_none(), "two checkpoints at a time");
+            state.flushes += 1;
+            state.flush = Some(Flush {
+                id: state.flushes,
+                below: redo,
+                syncing: false,
+                done: false,
+                waiting: None,
+            });
+            state.wake.append(&mut state.writers);
+            Ok::<_, PoolError>(state.flushes)
+        })?;
+        let _flushing = Flushing(self);
+        poll_fn(|cx| {
+            self.with(|state| {
+                let done = match &mut state.flush {
+                    Some(flush) if flush.id == id => {
+                        flush.waiting = Some(cx.waker().clone());
+                        flush.done
+                    }
+                    _ => false,
+                };
+                if done {
+                    Poll::Ready(Ok(()))
+                } else if let Err(e) = state.check() {
+                    Poll::Ready(Err(e))
+                } else {
+                    Poll::Pending
+                }
+            })
+        })
+        .await
+    }
+
+    /// Ends the tasks of the pool, after the I/O that has begun. Changes that
+    /// were not written stay in the log only. Must be awaited to the end.
+    ///
+    /// # Errors
+    /// Why the pool had stopped.
+    pub async fn close(&self) -> Result<(), PoolError> {
+        self.with(|state| {
+            state.closing = true;
+            state.wake_all();
+        });
+        let writers = std::mem::take(&mut *self.0.writers.borrow_mut());
+        for writer in writers {
+            writer.await;
+        }
+        poll_fn(|cx| {
+            self.with(|state| {
+                if state.reads == 0 {
+                    return Poll::Ready(());
+                }
+                state.closer = Some(cx.waker().clone());
+                Poll::Pending
+            })
+        })
+        .await;
+        self.with(|state| state.error.clone().map_or(Ok(()), Err))
+    }
+
+    /// The page file, if I/O may still be started.
+    fn file(&self) -> Result<FileId, PoolError> {
+        self.with(|state| match &state.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.0.config.file),
+        })
+    }
+
+    async fn write(&self, at: usize, mut buf: AlignedBuf) -> (Result<(), PoolError>, AlignedBuf) {
+        let (slot, lsn, wal) = self.with(|state| {
+            let frame = &state.frames[at];
+            buf.set_len(PAGE_SIZE);
+            if let Some(page) = &frame.buf {
+                buf.copy_from_slice(page);
+            }
+            let wal = match &state.log {
+                Log::Recovering(_) => None,
+                Log::Open(wal) => Some(wal.clone()),
+            };
+            (frame.slot, Page::new(&buf).page_lsn(), wal)
+        });
+        self.0.config.codec.seal(slot, &mut buf);
+        if let Some(wal) = wal
+            && let Err(e) = wal.wait_durable(lsn).await
+        {
+            return (Err(PoolError::Log(e)), buf);
+        }
+        let failed = |cause| PoolError::Io {
+            operation: "write",
+            cause,
+        };
+        let disk = self.0.env.disk();
+        write_all(disk, &|| self.file(), &failed, slot_offset(slot), buf).await
+    }
+
+    async fn run_writer(self) {
+        let mut buf = AlignedBuf::zeroed(PAGE_SIZE);
+        loop {
+            let work = poll_fn(|cx| {
+                self.with(|state| {
+                    if state.closing || state.error.is_some() {
+                        return Poll::Ready(None);
+                    }
+                    let work = state.work();
+                    if work.is_none() {
+                        state.writers.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(work)
+                })
+            });
+            match work.await {
+                None => return,
+                Some(Work::Write(at)) => {
+                    let (written, back) = self.write(at, buf).await;
+                    buf = back;
+                    self.with(|state| {
+                        state.edit(at, |frame| {
+                            frame.writing = false;
+                            let later = frame.later.take();
+                            if written.is_ok() {
+                                frame.dirty = later;
+                            }
+                        });
+                        state.wake.append(&mut state.writers);
+                    });
+                    if let Err(e) = written {
+                        self.stop(e);
+                    }
+                }
+                Some(Work::Fsync(id)) => {
+                    let synced = self.0.env.disk().fsync(self.0.config.file).await;
+                    if let Err(cause) = synced {
+                        self.stop(PoolError::Io {
+                            operation: "fsync",
+                            cause,
+                        });
+                        return;
+                    }
+                    self.with(|state| {
+                        if let Some(flush) = &mut state.flush
+                            && flush.id == id
+                        {
+                            flush.done = true;
+                            state.wake.extend(flush.waiting.take());
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Reads a page into its frame, whoever still waits for it.
+    async fn read(self, at: usize) {
+        let (slot, id, buf) = self.with(|state| {
+            let frame = &mut state.frames[at];
+            (frame.slot, frame.id, frame.buf.take())
+        });
+        let buf = buf.unwrap_or_else(|| AlignedBuf::zeroed(PAGE_SIZE));
+        let (disk, config) = (self.0.env.disk(), &self.0.config);
+        let (mut result, mut buf) = disk.read_at(config.file, slot_offset(slot), buf).await;
+        if result.as_ref().is_ok_and(|&n| n < PAGE_SIZE) {
+            let (mut io, mut page) = (AlignedBuf::zeroed(PAGE_SIZE), Vec::new());
+            let offset = slot_offset(slot);
+            let read = read_all(disk, config.file, offset, PAGE_SIZE, &mut io, &mut page).await;
+            result = read.map(|()| {
+                buf.copy_from_slice(&page);
+                PAGE_SIZE
+            });
+        }
+        let result = match result {
+            Err(cause) => Err(PoolError::Io {
+                operation: "read",
+                cause,
+            }),
+            Ok(_) => config
+                .codec
+                .verify(slot, &buf, id)
+                .map_err(|error| PoolError::Page { id, slot, error }),
+        };
+        self.with(|state| {
+            let end = match &state.log {
+                Log::Recovering(end) => *end,
+                Log::Open(wal) => wal.insert_position(),
+            };
+            let result = result.and_then(|header| {
+                if let Some(error) = &state.error {
+                    return Err(error.clone());
+                }
+                if header.page_lsn > end {
+                    return Err(PoolError::AheadOfLog {
+                        id,
+                        slot,
+                        lsn: header.page_lsn,
+                    });
+                }
+                Ok(())
+            });
+            let failed = result.is_err();
+            let pins = state.edit(at, |frame| {
+                frame.buf = Some(buf);
+                frame.contents = match result {
+                    Ok(()) => Contents::Ready,
+                    Err(e) => Contents::Failed(e),
+                };
+                frame.pins
+            });
+            if failed {
+                state.table.remove(&id);
+                if pins == 0 {
+                    state.release(at);
+                }
+            }
+            let mut waiting = std::mem::take(&mut state.frames[at].waiting);
+            state.wake.append(&mut waiting);
+            state.reads -= 1;
+            state.wake.extend(state.closer.take());
+        });
+    }
+}
+
+impl<E: Env + Clone + 'static> Pool<E> {
+    /// Starts a pool for recovery: [`Pool::redo`] applies the log, until
+    /// [`Pool::attach`] ends that.
+    ///
+    /// # Arguments
+    /// * `redo` - where recovery starts to read the log. Pages that were not
+    ///   changed since then need an image at their first change, because the
+    ///   log has none.
+    /// * `log_end` - where the log ended. All of it is durable.
+    ///
+    /// # Panics
+    /// If the configuration allows no frame.
+    pub fn start(env: &E, config: Config, redo: Lsn, log_end: Lsn) -> Self {
+        assert!(config.max_frames > 0, "a pool without frames");
+        let pool = Self(Rc::new(Inner {
+            env: env.clone(),
+            config,
+            state: RefCell::new(State {
+                frames: Vec::new(),
+                free: Vec::new(),
+                table: HashMap::default(),
+                dirty: BTreeSet::new(),
+                evictable: 0,
+                hand: 0,
+                memory: Vec::new(),
+                log: Log::Recovering(log_end),
+                image_from: redo,
+                permitted: 0,
+                permits: Queue::default(),
+                frames_wanted: Queue::default(),
+                writers: Vec::new(),
+                flush: None,
+                flushes: 0,
+                reads: 0,
+                error: None,
+                closing: false,
+                closer: None,
+                wake: Vec::new(),
+            }),
+            writers: RefCell::default(),
+        }));
+        let writers = (0..WRITERS).map(|_| env.spawn(pool.clone().run_writer()));
+        *pool.0.writers.borrow_mut() = writers.collect();
+        pool
+    }
+
+    /// Ends recovery: pages can be changed from now on, and not be redone.
+    pub fn attach(&self, wal: Wal<E>) {
+        self.with(|state| state.log = Log::Open(wal));
+    }
+
+    /// Applies a page record of the log, in the log's order.
+    ///
+    /// # Errors
+    /// [`PoolError::Redo`] if the record contradicts the format, the page or
+    /// the resource manager; those of [`Permit::load`]. Recovery has failed
+    /// then.
+    ///
+    /// # Panics
+    /// After [`Pool::attach`].
+    pub async fn redo(&self, permit: &Permit<E>, record: &Record<'_>) -> Result<(), PoolError> {
+        let corrupt = || PoolError::Redo(record.start());
+        let h = record.header();
+        let decoded = decode(h.page_images, record.body());
+        let (id, slot, base, body) = decoded.ok_or_else(corrupt)?;
+        let pin = match permit.try_pin(id) {
+            Some(pin) => pin,
+            // What is in the file may be torn. It is not needed.
+            None if base != Base::Page => permit.create(id, slot).await?,
+            None => permit.load(id, slot).await?,
+        };
+        self.with(|state| {
+            assert!(
+                matches!(state.log, Log::Recovering(_)),
+                "redo after recovery"
+            );
+            state.check()?;
+            let frame = &mut state.frames[pin.frame];
+            let (Some(buf), true) = (&mut frame.buf, frame.slot == slot) else {
+                return Err(corrupt());
+            };
+            let mut page = PageMut::new(buf);
+            match base {
+                Base::Page => {}
+                Base::Empty => page.clear(id),
+                Base::Image(image) => page.restore(image),
+            }
+            let found = page.as_page();
+            if found.page_id() != id || found.page_lsn() > record.start() {
+                return Err(corrupt());
+            }
+            let change = Change {
+                rm: h.rm,
+                kind: h.kind,
+                body,
+            };
+            if !(self.0.config.apply)(change, &mut page) {
+                return Err(corrupt());
+            }
+            page.set_lsn(record.end());
+            state.changed(pin.frame, record.start());
+            Ok(())
+        })
+    }
+}
+
+/// Ends a flush, also one that nobody waits for any more.
+struct Flushing<'a, E: Env>(&'a Pool<E>);
+
+impl<E: Env> Drop for Flushing<'_, E> {
+    fn drop(&mut self) {
+        self.0.with(|state| state.flush = None);
+    }
+}
+
+/// Waits in one of the pool's queues and leaves it when dropped.
+struct Waiter<'a, E: Env> {
+    pool: &'a Pool<E>,
+    queue: fn(&mut State<E>) -> &mut Queue,
+    ticket: Option<u64>,
+}
+
+impl<'a, E: Env> Waiter<'a, E> {
+    const fn new(pool: &'a Pool<E>, queue: fn(&mut State<E>) -> &mut Queue) -> Self {
+        Self {
+            pool,
+            queue,
+            ticket: None,
+        }
+    }
+
+    /// Takes what `take` finds, when it is this one's turn.
+    fn poll<T>(
+        &mut self,
+        cx: &Context<'_>,
+        take: impl FnOnce(&mut State<E>, &Config) -> Option<Result<T, PoolError>>,
+    ) -> Poll<Result<T, PoolError>> {
+        let pool = self.pool;
+        pool.with(|state| {
+            if let Err(e) = state.check() {
+                return Poll::Ready(Err(e));
+            }
+            if (self.queue)(state).is_next(self.ticket)
+                && let Some(taken) = take(state, &pool.0.config)
+            {
+                (self.queue)(state).leave(self.ticket);
+                self.ticket = None;
+                let next = (self.queue)(state).first();
+                state.wake.extend(next);
+                return Poll::Ready(taken);
+            }
+            (self.queue)(state).wait(&mut self.ticket, cx);
+            // Dirty pages may have to be written first.
+            state.wake.append(&mut state.writers);
+            Poll::Pending
+        })
+    }
+}
+
+impl<E: Env> Drop for Waiter<'_, E> {
+    fn drop(&mut self) {
+        if self.ticket.is_some() {
+            self.pool.with(|state| {
+                (self.queue)(state).leave(self.ticket);
+                let next = (self.queue)(state).first();
+                state.wake.extend(next);
+            });
+        }
+    }
+}
+
+struct Permitted<E: Env> {
+    pool: Pool<E>,
+    pins: usize,
+    used: Cell<usize>,
+}
+
+impl<E: Env> Drop for Permitted<E> {
+    fn drop(&mut self) {
+        self.pool.with(|state| {
+            state.permitted -= self.pins;
+            state.wake.extend(state.permits.first());
+        });
+    }
+}
+
+/// The right to hold a number of pins. It lasts as long as they do.
+pub struct Permit<E: Env>(Rc<Permitted<E>>);
+
+/// One pin of a permit.
+struct Share<E: Env>(Rc<Permitted<E>>);
+
+impl<E: Env> Drop for Share<E> {
+    fn drop(&mut self) {
+        self.0.used.set(self.0.used.get() - 1);
+    }
+}
+
+impl<E: Env> Permit<E> {
+    fn share(&self) -> Share<E> {
+        let used = self.0.used.get();
+        assert!(used < self.0.pins, "more pins than the permit allows");
+        self.0.used.set(used + 1);
+        Share(Rc::clone(&self.0))
+    }
+
+    /// Pins a page if it is in memory.
+    ///
+    /// # Panics
+    /// If the permit has no pin left.
+    #[must_use]
+    pub fn try_pin(&self, id: PageId) -> Option<Pin<E>> {
+        let frame = self.0.pool.with(|state| {
+            let at = *state.table.get(&id)?;
+            (state.frames[at].contents == Contents::Ready).then(|| {
+                state.pin(at);
+                at
+            })
+        })?;
+        Some(Pin {
+            frame,
+            share: self.share(),
+        })
+    }
+
+    /// Takes a frame and puts the page into it, unless the page is in memory
+    /// by then.
+    ///
+    /// # Returns
+    /// The frame, pinned, and whether the page was put there now.
+    async fn occupy(
+        &self,
+        id: PageId,
+        slot: Slot,
+        contents: Contents,
+    ) -> Result<(usize, bool), PoolError> {
+        let pool = &self.0.pool;
+        let found = |state: &mut State<E>| {
+            let at = *state.table.get(&id)?;
+            if contents == Contents::Fresh || state.frames[at].contents == Contents::Fresh {
+                return Some(Err(PoolError::InUse(id)));
+            }
+            assert!(state.frames[at].slot == slot, "{id:?} is in two slots");
+            state.pin(at);
+            Some(Ok((at, false)))
+        };
+        pool.with(|state| state.check())?;
+        if let Some(found) = pool.with(found) {
+            return found;
+        }
+        let mut waiter = Waiter::new(pool, |state| &mut state.frames_wanted);
+        poll_fn(|cx| {
+            waiter.poll(cx, |state, config| {
+                // Somebody else may have brought it in the meantime.
+                if let Some(found) = found(state) {
+                    return Some(found);
+                }
+                let at = state.grab(config)?;
+                state.occupy(at, id, slot, contents.clone());
+                Some(Ok((at, true)))
+            })
+        })
+        .await
+    }
+
+    /// Creates a page. Nothing is read. Until [`Writer::init`] nobody else
+    /// can pin it, and it vanishes with its pin.
+    ///
+    /// # Errors
+    /// [`PoolError::InUse`] if somebody else has created it; [`PoolError`] of
+    /// a pool that has stopped.
+    ///
+    /// # Panics
+    /// If the permit has no pin left.
+    pub async fn create(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
+        let share = self.share();
+        let (frame, _) = self.occupy(id, slot, Contents::Fresh).await?;
+        self.0.pool.with(|state| {
+            if let Some(buf) = &mut state.frames[frame].buf {
+                PageMut::new(buf).clear(id);
+            }
+        });
+        Ok(Pin { frame, share })
+    }
+}
+
+impl<E: Env + Clone + 'static> Permit<E> {
+    /// Pins a page and reads it if it is not in memory.
+    ///
+    /// # Arguments
+    /// * `slot` - where the mapping says it is.
+    ///
+    /// # Errors
+    /// [`PoolError::Page`], [`PoolError::AheadOfLog`] and [`PoolError::Io`] if
+    /// it cannot be read; it can be tried again. [`PoolError::InUse`] if it
+    /// is being created. [`PoolError`] of a pool that has stopped.
+    ///
+    /// # Panics
+    /// If the permit has no pin left, or the page is in memory from another
+    /// slot.
+    pub async fn load(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
+        let share = self.share();
+        let pool = &self.0.pool;
+        let (frame, new) = self.occupy(id, slot, Contents::Loading).await?;
+        let pin = Pin { frame, share };
+        if new {
+            pool.with(|state| state.reads += 1);
+            drop(pool.0.env.spawn(pool.clone().read(frame)));
+        }
+        poll_fn(|cx| {
+            pool.with(|state| {
+                let frame = &mut state.frames[pin.frame];
+                match &frame.contents {
+                    Contents::Loading => {
+                        frame.waiting.push(cx.waker().clone());
+                        Poll::Pending
+                    }
+                    Contents::Failed(e) => Poll::Ready(Err(e.clone())),
+                    _ => Poll::Ready(Ok(())),
+                }
+            })
+        })
+        .await?;
+        Ok(pin)
+    }
+}
+
+/// Keeps a page in memory.
+pub struct Pin<E: Env> {
+    frame: usize,
+    share: Share<E>,
+}
+
+impl<E: Env> Pin<E> {
+    /// Looks at the page.
+    ///
+    /// # Arguments
+    /// * `f` - must not change the pool or drop a pin.
+    ///
+    /// # Errors
+    /// [`PoolError`] if the pool or the log has stopped.
+    pub fn read<R>(&self, f: impl FnOnce(Page<'_>) -> R) -> Result<R, PoolError> {
+        let state = self.share.0.pool.0.state.borrow();
+        state.check()?;
+        Ok(f(state.page(self.frame)))
+    }
+}
+
+impl<E: Env> Drop for Pin<E> {
+    fn drop(&mut self) {
+        self.share.0.pool.with(|state| state.unpin(self.frame));
+    }
+}
+
+/// A page in [`Pool::with_write`].
+struct Changing {
+    id: PageId,
+    slot: Slot,
+    buf: AlignedBuf,
+    /// Not initialised yet.
+    fresh: bool,
+    /// Its next record needs an image.
+    image: bool,
+    /// Index of its last record.
+    last: Option<usize>,
+}
+
+/// Changes pages inside [`Pool::with_write`]. Pages are named by their place
+/// in its list of pins.
+pub struct Writer<E: Env> {
+    pages: Vec<Changing>,
+    group: WalGroup<E>,
+    apply: Apply,
+}
+
+impl<E: Env> Writer<E> {
+    /// Looks at a page, with the changes made so far. Their records have no
+    /// position yet, so its `page_lsn` is still the old one.
+    #[must_use]
+    pub fn page(&self, index: usize) -> Page<'_> {
+        Page::new(&self.pages[index].buf)
+    }
+
+    /// Makes a page that was created with [`Permit::create`] a real one.
+    ///
+    /// # Panics
+    /// If it is one already, or as [`Writer::change`] does.
+    pub fn init(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
+        assert!(self.pages[index].fresh, "a page is initialised twice");
+        self.record(index, Change { rm, kind, body });
+        self.pages[index].fresh = false;
+        let page_type = self.page(index).page_type();
+        assert!(page_type.is_some(), "a page was initialised without a type");
+    }
+
+    /// Logs a change and applies it.
+    ///
+    /// # Arguments
+    /// * `rm` - the resource manager.
+    /// * `kind` - its operation.
+    /// * `body` - all that the operation needs. Zeros of padding follow it
+    ///   in redo.
+    ///
+    /// # Panics
+    /// If the page is not initialised, or the change cannot be applied, does
+    /// not fit into a record or exceeds the credit.
+    pub fn change(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
+        assert!(!self.pages[index].fresh, "a page is not initialised");
+        self.record(index, Change { rm, kind, body });
+    }
+
+    fn record(&mut self, index: usize, change: Change<'_>) {
+        let page = &mut self.pages[index];
+        let base = if page.fresh {
+            Base::Empty
+        } else if page.image {
+            Base::Image(&page.buf[..IMAGE])
+        } else {
+            Base::Page
+        };
+        let body = encode(page.id, page.slot, base, change.body);
+        let header = header(change.rm, change.kind, page.image);
+        match self.group.append(&header, &body) {
+            Ok(record) => page.last = Some(record),
+            Err(e) => panic!("a change of {:?} cannot be logged: {e}", page.id),
+        }
+        page.image = false;
+        assert!(
+            (self.apply)(change, &mut PageMut::new(&mut page.buf)),
+            "change {}/{} does not fit to {:?}",
+            change.rm,
+            change.kind,
+            page.id
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;
