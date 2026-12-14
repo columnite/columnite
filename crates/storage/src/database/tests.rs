@@ -1878,3 +1878,558 @@ fn multi_table_checkpoint_split_move_full_disk_and_close_while_writers_wait() {
     })
     .unwrap();
 }
+
+#[test]
+fn review_update_on_unsorted_checksum_valid_index_leaf_must_not_panic() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        for (k, s) in [(10, "a"), (50, "b"), (80, "c"), (90, "d")] {
+            insert(&table, &row(k, s, None)).await.unwrap();
+        }
+        db.checkpoint().await.unwrap();
+        let cluster_id = db.store().log().cluster_id;
+        let idx0_root = db.tables().await.unwrap().remove(0).indexes[0].1;
+        drop(table);
+        db.close().await.unwrap();
+
+        // Permute the first 3 slot offsets in index 0's leaf from sorted
+        // `[10, 50, 80, 90]` to `[50, 80, 10, 90]` and reseal with a valid CRC32C.
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |h, _| h.page_id == idx0_root,
+            |bytes| {
+                assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]), 4);
+                let s0 = [bytes[64], bytes[65]];
+                let s1 = [bytes[66], bytes[67]];
+                let s2 = [bytes[68], bytes[69]];
+                bytes[64..66].copy_from_slice(&s1);
+                bytes[66..68].copy_from_slice(&s2);
+                bytes[68..70].copy_from_slice(&s0);
+            },
+        )
+        .await;
+
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let table = db.table(TableId::new(1), &schema()).await.unwrap();
+        let res = table.update(FIRST_ROW, &[(0, Datum::Int4(5))]).await;
+        assert_eq!(
+            res.expect_err("unsorted index leaf must be rejected as XX001")
+                .sqlstate(),
+            SqlState::DATA_CORRUPTED
+        );
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+fn current_rss_kib() -> u64 {
+    let pid = std::process::id().to_string();
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &pid])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+async fn read_slot(e: &SimEnv, slot: u64) -> Vec<u8> {
+    use columnite_base::id::Slot;
+    use columnite_buffer::page::slot_offset;
+    use columnite_sys::buf::AlignedBuf;
+    use columnite_sys::{Disk, Env};
+
+    let disk = e.disk();
+    let f = disk.open("pages/main.db").await.unwrap();
+    let (r, buf) = disk
+        .read_at(
+            f,
+            slot_offset(Slot::new(slot).unwrap()),
+            AlignedBuf::zeroed(PAGE_SIZE),
+        )
+        .await;
+    assert_eq!(r.unwrap(), PAGE_SIZE);
+    disk.close(f).await.unwrap();
+    buf.to_vec()
+}
+
+async fn write_sealed(
+    e: &SimEnv,
+    codec: &columnite_buffer::page::PageCodec,
+    slot: u64,
+    mut page: Vec<u8>,
+) {
+    use columnite_base::id::Slot;
+    use columnite_buffer::page::slot_offset;
+    use columnite_sys::buf::AlignedBuf;
+    use columnite_sys::{Disk, Env};
+
+    let disk = e.disk();
+    let f = disk.open("pages/main.db").await.unwrap();
+    let s = Slot::new(slot).unwrap();
+    codec.seal(s, &mut page);
+    let (w, _) = disk
+        .write_at(f, slot_offset(s), AlignedBuf::from_slice(&page))
+        .await;
+    assert_eq!(w.unwrap(), PAGE_SIZE);
+    disk.fsync(f).await.unwrap();
+    disk.close(f).await.unwrap();
+}
+
+async fn craft_high_hot_page(e: &SimEnv, cluster_id: [u8; 16], lsn: Lsn, high_id: PageId) {
+    use columnite_buffer::access::PageMut;
+    use columnite_buffer::change::Change;
+    use columnite_buffer::mapping::{END, FANOUT, node};
+    use columnite_buffer::page::{PageCodec, PageHeader, PageType};
+
+    let codec = PageCodec::new(cluster_id);
+    let stamp_lsn = |mut bytes: Vec<u8>| {
+        bytes[8..16].copy_from_slice(&lsn.get().to_le_bytes());
+        bytes
+    };
+    let put_entry = |page: &mut [u8], idx: u64, slot: u64| {
+        let at = 32 + 16 * usize::try_from(idx).unwrap();
+        page[at..at + 8].copy_from_slice(&(slot | (1_u64 << 48)).to_le_bytes());
+    };
+    let make_map_page = |id: PageId, idx: u64, slot: u64| {
+        let mut page = vec![0u8; PAGE_SIZE];
+        PageHeader::new(PageType::Mapping, id, Owner::SYSTEM).write_to(&mut page);
+        put_entry(&mut page, idx, slot);
+        stamp_lsn(page)
+    };
+
+    let l2_idx = high_id.get() / (FANOUT * FANOUT);
+    let l1_num = high_id.get() / FANOUT;
+    let mut root_bytes = read_slot(e, 2).await;
+    put_entry(&mut root_bytes, l2_idx, 8);
+    write_sealed(e, &codec, 2, stamp_lsn(root_bytes)).await;
+    write_sealed(
+        e,
+        &codec,
+        8,
+        make_map_page(node(2, l2_idx), l1_num % FANOUT, 9),
+    )
+    .await;
+    write_sealed(
+        e,
+        &codec,
+        9,
+        make_map_page(node(1, l1_num), high_id.get() % FANOUT, 10),
+    )
+    .await;
+
+    let mut hot_bytes = vec![0u8; PAGE_SIZE];
+    let owner = Owner::table(TableId::new(1)).unwrap();
+    let cols = [column(DataType::Int4, false)];
+    let mut pm = PageMut::empty(&mut hot_bytes, high_id).unwrap();
+    assert!(crate::database::hot::apply(
+        Change {
+            rm: crate::database::hot::RM_HOT,
+            kind: crate::database::hot::INIT,
+            body: &crate::database::hot::init_body(owner, 1, RowId::new(2), 4, &cols),
+        },
+        &mut pm,
+    ));
+    assert!(crate::database::hot::apply(
+        Change {
+            rm: crate::database::hot::RM_HOT,
+            kind: crate::database::hot::INSERT,
+            body: &crate::database::hot::insert_body(0, &[Datum::Int4(20)]),
+        },
+        &mut pm,
+    ));
+    write_sealed(e, &codec, 10, stamp_lsn(hot_bytes)).await;
+
+    let mut space_bytes = read_slot(e, 1).await;
+    space_bytes[32..40].copy_from_slice(&END.to_le_bytes());
+    space_bytes[40..48].copy_from_slice(&11_u64.to_le_bytes());
+    write_sealed(e, &codec, 1, stamp_lsn(space_bytes)).await;
+}
+
+#[test]
+fn review_high_mapped_page_id_must_respect_memory_budget() {
+    use columnite_buffer::mapping::END;
+
+    run(|e| async move {
+        let s = Schema {
+            version: 1,
+            columns: vec![column(DataType::Int4, false)],
+            indexes: vec![],
+        };
+        let db = start(&e).await;
+        let table = db.create_table(s.clone()).await.unwrap();
+        insert(&table, &[Datum::Int4(10)]).await.unwrap();
+        db.checkpoint().await.unwrap();
+
+        let roots = db.tables().await.unwrap().remove(0);
+        let high_id = PageId::new(END - 1);
+        let pool = db.store().pool().clone();
+        let row_tree = Tree::new(pool.clone(), roots.rows, Owner::table(roots.table).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        let mut target_val = 1_u64.to_le_bytes().to_vec();
+        target_val.extend_from_slice(&high_id.get().to_le_bytes());
+        row_tree
+            .put(&permit, &2_u64.to_be_bytes(), &target_val)
+            .await
+            .unwrap();
+        drop(permit);
+        db.checkpoint().await.unwrap();
+        let cluster_id = db.store().log().cluster_id;
+        let lsn = db.store().wal().insert_position();
+        drop(table);
+        db.close().await.unwrap();
+
+        craft_high_hot_page(&e, cluster_id, lsn, high_id).await;
+
+        let budget = MemoryBudget::root("strict_8mib", Limit::Bytes(8 << 20));
+        let bounded_cfg = Config {
+            budget: budget.clone(),
+            ..config()
+        };
+        let db = Database::open(e.clone(), bounded_cfg).await.unwrap();
+        let rss_before = current_rss_kib();
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let t = db.table(TableId::new(1), &s).await.unwrap();
+            let _ = t.update(FIRST_ROW, &[(0, Datum::Int4(11))]).await;
+            let _ = t.update(RowId::new(2), &[(0, Datum::Int4(21))]).await;
+            handles.push(t);
+        }
+
+        let rss_after = current_rss_kib();
+        let rss_growth_mib = rss_after.saturating_sub(rss_before) / 1024;
+        let budgeted_mib = budget.used() / (1 << 20);
+        assert!(
+            rss_growth_mib <= 32,
+            "unbudgeted allocation: RSS grew by {rss_growth_mib} MiB under an 8 MiB MemoryBudget \
+             (budget.used() = {budgeted_mib} MiB) from two Table handles on a 176 KiB page file"
+        );
+        drop(handles);
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
+fn review_damaged_space_slot_counter_must_not_overwrite_system_root() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        insert(&table, &row(1, "one", None)).await.unwrap();
+        db.checkpoint().await.unwrap();
+        let cluster_id = db.store().log().cluster_id;
+        drop(table);
+        db.close().await.unwrap();
+
+        // Corrupt `SPACE`'s `next_slot` (bytes 40..48 of slot 1) back to 3,
+        // which is `SYSTEM_ROOT`'s mapped slot, and reseal slot 1.
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |h, _| h.page_id == columnite_buffer::mapping::SPACE,
+            |bytes| {
+                bytes[40..48].copy_from_slice(&3_u64.to_le_bytes());
+            },
+        )
+        .await;
+
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        match db.create_table(schema()).await {
+            Err(err) => {
+                assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED, "{err}");
+                db.close().await.unwrap();
+            }
+            Ok(second) => {
+                drop(second);
+                db.checkpoint().await.unwrap();
+                db.close().await.unwrap();
+                let reopened = Database::open(e.clone(), config()).await.unwrap();
+                let tables = reopened
+                    .tables()
+                    .await
+                    .expect("allocation overwrote SYSTEM_ROOT's slot on disk, adding damage");
+                assert_eq!(tables.len(), 2);
+                reopened.close().await.unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn review_wal_record_aliasing_existing_slot_must_fail_redo() {
+    use columnite_sys::buf::AlignedBuf;
+    use columnite_sys::io::{read_all, write_all};
+    use columnite_sys::{Disk, Env};
+    use columnite_wal::record::{RecordHeader, Seed, stamp};
+    use columnite_wal::segment::file_name;
+
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        insert(&table, &row(1, "intact", None)).await.unwrap();
+        db.checkpoint().await.unwrap();
+        drop(table);
+        db.close().await.unwrap();
+
+        let disk = e.disk();
+        let mut manifest = None::<crate::manifest::Manifest>;
+        for name in crate::manifests::FILES {
+            let mf = disk.open(name).await.unwrap();
+            let mlen = usize::try_from(disk.len(mf).await.unwrap()).unwrap();
+            let (mut io, mut mbytes) = (AlignedBuf::zeroed(4096), Vec::new());
+            read_all(disk, mf, 0, mlen, &mut io, &mut mbytes)
+                .await
+                .unwrap();
+            disk.close(mf).await.unwrap();
+            let decoded = crate::manifest::Manifest::decode(&mbytes).unwrap();
+            if manifest
+                .as_ref()
+                .is_none_or(|m| decoded.sequence > m.sequence)
+            {
+                manifest = Some(decoded);
+            }
+        }
+        let manifest = manifest.unwrap();
+
+        let owner = Owner::table(TableId::new(1)).unwrap();
+        let cols = [column(DataType::Int4, false)];
+        let init = crate::database::hot::init_body(owner, 1, RowId::new(100), 4, &cols);
+        let mut rec_body = Vec::new();
+        rec_body.extend_from_slice(&99_u64.to_le_bytes());
+        rec_body.extend_from_slice(&3_u32.to_le_bytes());
+        rec_body.extend_from_slice(&1_u32.to_le_bytes());
+        rec_body.extend_from_slice(&init);
+
+        let hdr = RecordHeader {
+            rm: crate::database::hot::RM_HOT,
+            kind: crate::database::hot::INIT,
+            group_end: true,
+            page_images: false,
+            space: 0,
+            txn: None,
+        };
+        let mut rec = Vec::new();
+        hdr.append_to(&rec_body, &mut rec).unwrap();
+        let start_lsn = manifest.anchor.end;
+        stamp(
+            Seed::new(&manifest.log),
+            &mut rec,
+            start_lsn,
+            manifest.anchor.crc,
+            start_lsn,
+        );
+
+        let (seg_no, seg_off) = manifest.log.geometry.locate(start_lsn);
+        let seg_path = format!("wal/{}", file_name(seg_no));
+        let sf = disk.open(&seg_path).await.unwrap();
+        let slen = usize::try_from(disk.len(sf).await.unwrap()).unwrap();
+        let (mut sio, mut sbytes) = (AlignedBuf::zeroed(1 << 16), Vec::new());
+        read_all(disk, sf, 0, slen, &mut sio, &mut sbytes)
+            .await
+            .unwrap();
+        sbytes[seg_off..seg_off + rec.len()].copy_from_slice(&rec);
+        write_all(
+            disk,
+            &|| Ok(sf),
+            &|err| err,
+            0,
+            AlignedBuf::from_slice(&sbytes),
+        )
+        .await
+        .0
+        .unwrap();
+        disk.fsync(sf).await.unwrap();
+        disk.close(sf).await.unwrap();
+
+        match Database::open(e.clone(), config()).await {
+            Err(err) => assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED, "{err}"),
+            Ok(db) => {
+                db.checkpoint().await.unwrap();
+                db.close().await.unwrap();
+                let reopened = Database::open(e.clone(), config()).await.unwrap();
+                let tables = reopened
+                    .tables()
+                    .await
+                    .expect("Pool::redo trusted WAL record slot=3 and overwrote SYSTEM_ROOT");
+                assert_eq!(tables.len(), 1);
+                reopened.close().await.unwrap();
+            }
+        }
+    });
+}
+
+#[test]
+fn review_error_hints_must_name_configurable_settings() {
+    use columnite_base::config::Config as UserConfig;
+    use columnite_base::memory::OutOfBudget;
+
+    let oom = OutOfBudget {
+        budget: "pool",
+        requested: 16384,
+        limit: 16384,
+        used: 16384,
+    };
+    let hints = [
+        ("OutOfBudget", oom.hint().unwrap()),
+        (
+            "PoolError::TooManyPins",
+            PoolError::TooManyPins(44).hint().unwrap(),
+        ),
+        ("TableError::Limits", TableError::Limits.hint().unwrap()),
+    ];
+
+    for (source, hint) in hints {
+        for (mentioned, sample_value) in [("memory_limit", "512MiB"), ("log_buffer", "2MiB")] {
+            if hint.contains(mentioned) {
+                let mut cfg = UserConfig::default();
+                let res = cfg.set(&format!("{mentioned}={sample_value}"));
+                assert!(
+                    res.is_ok(),
+                    "{source} hint `{hint}` tells user to change `{mentioned}`, \
+                     which Config::set rejects with: {}",
+                    res.unwrap_err()
+                );
+            }
+        }
+    }
+}
+
+async fn find_table_hot_page(e: &SimEnv, orig_leaf: &[u8], table: TableId) -> PageId {
+    use columnite_buffer::mapping::entry;
+    use columnite_buffer::page::{PageHeader, PageType};
+
+    for pid in 2..64_u64 {
+        if let Ok(Some(s)) = entry(
+            columnite_buffer::access::Page::from_bytes(orig_leaf).unwrap(),
+            pid,
+        ) {
+            let p = read_slot(e, s.get()).await;
+            if let Ok(h) = PageHeader::read_from(&p)
+                && h.page_type == PageType::HotRow
+                && h.owner == Owner::table(table).unwrap()
+            {
+                return h.page_id;
+            }
+        }
+    }
+    panic!("expected hot-row page for {table:?}");
+}
+
+fn map_slot(bytes: &[u8], idx: u64) -> u64 {
+    let page = columnite_buffer::access::Page::from_bytes(bytes).unwrap();
+    columnite_buffer::mapping::entry(page, idx)
+        .unwrap()
+        .unwrap()
+        .get()
+}
+
+#[test]
+fn review_cross_layer_checksum_valid_damage_returns_xx001() {
+    use columnite_buffer::mapping::node;
+    use columnite_buffer::page::{PageCodec, PageHeader, PageType};
+
+    run(|e| async move {
+        let db = start(&e).await;
+        let t1 = db.create_table(schema()).await.unwrap();
+        let pad = "p".repeat(1500);
+        for n in 0..40 {
+            insert(&t1, &row(n, &format!("{n}{pad}"), Some(f64::from(n))))
+                .await
+                .unwrap();
+        }
+        let t2 = db.create_table(schema()).await.unwrap();
+        insert(&t2, &row(100, "other_table", None)).await.unwrap();
+        db.checkpoint().await.unwrap();
+        let codec = PageCodec::new(db.store().log().cluster_id);
+        let all_roots = db.tables().await.unwrap();
+        let (r1, r2) = (&all_roots[0], &all_roots[1]);
+        drop((t1, t2));
+        db.close().await.unwrap();
+
+        let l2_slot = map_slot(&read_slot(&e, 2).await, 0);
+        let leaf_slot = map_slot(&read_slot(&e, l2_slot).await, 0);
+        let orig_leaf = read_slot(&e, leaf_slot).await;
+        let slot_of = |pid: PageId| map_slot(&orig_leaf, pid.get());
+
+        // 1. Mapping page points two PageIds (`r2.rows` and `r1.rows`) at the same slot.
+        let mut leaf = orig_leaf.clone();
+        let off_src = 32 + 16 * usize::try_from(r1.rows.get()).unwrap();
+        let off_dst = 32 + 16 * usize::try_from(r2.rows.get()).unwrap();
+        leaf.copy_within(off_src..off_src + 16, off_dst);
+        assert_eq!(PageHeader::read_from(&leaf).unwrap().page_id, node(1, 0));
+        write_sealed(&e, &codec, leaf_slot, leaf).await;
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let err = db.table(r2.table, &schema()).await.err().unwrap();
+        assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED, "case 1: {err}");
+        db.close().await.unwrap();
+        write_sealed(&e, &codec, leaf_slot, orig_leaf.clone()).await;
+
+        // 2. B+tree inner node whose child points to `r2.rows` (owned by another tree).
+        let inner_slot = slot_of(r1.indexes[1].1);
+        let orig_inner = read_slot(&e, inner_slot).await;
+        assert_eq!(orig_inner[4], PageType::BtreeInner as u8);
+        let mut damaged_inner = orig_inner.clone();
+        let e0 = usize::from(u16::from_le_bytes([damaged_inner[64], damaged_inner[65]]));
+        let klen = usize::from(u16::from_le_bytes([
+            damaged_inner[e0],
+            damaged_inner[e0 + 1],
+        ]));
+        damaged_inner[e0 + 4 + klen..e0 + 12 + klen].copy_from_slice(&r2.rows.get().to_le_bytes());
+        write_sealed(&e, &codec, inner_slot, damaged_inner).await;
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let t1 = db.table(r1.table, &schema()).await.unwrap();
+        assert_eq!(
+            t1.scan_index(1, &[]).await.unwrap_err().sqlstate(),
+            SqlState::DATA_CORRUPTED
+        );
+        drop(t1);
+        db.close().await.unwrap();
+        write_sealed(&e, &codec, inner_slot, orig_inner).await;
+
+        // 3. SYSTEM_ROOT names a HotRow page (`t2_hot_id`) as table 2's row-ID tree root.
+        let t2_hot_id = find_table_hot_page(&e, &orig_leaf, r2.table).await;
+        let sys_slot = slot_of(crate::system::SYSTEM_ROOT);
+        let orig_sys = read_slot(&e, sys_slot).await;
+        let mut damaged_sys = orig_sys.clone();
+        let needle = r2.rows.get().to_le_bytes();
+        let pos = damaged_sys[64..]
+            .windows(8)
+            .position(|w| w == needle)
+            .unwrap()
+            + 64;
+        damaged_sys[pos..pos + 8].copy_from_slice(&t2_hot_id.get().to_le_bytes());
+        write_sealed(&e, &codec, sys_slot, damaged_sys).await;
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        assert_eq!(
+            db.table(r2.table, &schema())
+                .await
+                .err()
+                .unwrap()
+                .sqlstate(),
+            SqlState::DATA_CORRUPTED
+        );
+        db.close().await.unwrap();
+        write_sealed(&e, &codec, sys_slot, orig_sys).await;
+
+        // 4. Table 1's row-ID tree entry for `FIRST_ROW` points to `t2_hot_id` (owned by table 2).
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let pool = db.store().pool().clone();
+        let tree = Tree::new(pool.clone(), r1.rows, Owner::table(r1.table).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        let mut val = 1_u64.to_le_bytes().to_vec();
+        val.extend_from_slice(&t2_hot_id.get().to_le_bytes());
+        tree.put(&permit, &1_u64.to_be_bytes(), &val).await.unwrap();
+        drop(permit);
+        let t1 = db.table(r1.table, &schema()).await.unwrap();
+        assert_eq!(
+            t1.get(FIRST_ROW).await.unwrap_err().sqlstate(),
+            SqlState::DATA_CORRUPTED
+        );
+        drop(t1);
+        db.close().await.unwrap();
+    });
+}
