@@ -340,6 +340,9 @@ Changed by P1-A19: one thread, no `unsafe`, no latches in Phase 1.
   different key. Searches use `encode_prefix`, which takes the first columns. `KeyError` has
   no SQLSTATE: only the caller knows the index and page of a damaged key, and it reports the
   error with them (P1-D1).
+- **Review 9B:** the fuzz target `key` decodes any bytes for one to five columns of any type and
+  direction, and checks that what is accepted encodes to the same bytes and leaves a row ID of
+  exactly eight bytes. It catches a decoder that accepts a descending minus zero within seconds.
 
 ## P1-D10. Hot row page (PAX)
 

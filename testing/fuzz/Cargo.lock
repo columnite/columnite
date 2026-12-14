@@ -97,6 +97,7 @@ dependencies = [
  "columnite-buffer",
  "columnite-hot",
  "columnite-storage",
+ "columnite-types",
  "columnite-wal",
  "libfuzzer-sys",
 ]
