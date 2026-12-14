@@ -2534,3 +2534,65 @@ fn a_stray_supersedes_earlier_writes_and_not_later_ones() {
     }
     assert_eq!(fates.into_iter().collect::<Vec<_>>(), [3, 4]);
 }
+
+/// A stray write lands where it was meant to and as a copy inside the file
+/// it strays into, never at its own place there; the copy is durable when
+/// the file written to is synced (broad review A2).
+#[test]
+fn a_stray_write_lands_twice() {
+    use crate::sim::FaultKind;
+    let mut landed = 0;
+    for (seed, into) in (0..40).map(|s| (s, if s % 2 == 0 { "t" } else { "f" })) {
+        let e = env_with(
+            seed,
+            DiskFaults {
+                stray_write_ppm: 1_000_000,
+                stray_into: into,
+                ..DiskFaults::default()
+            },
+        );
+        let e2 = e.clone();
+        e.block_on(async move {
+            let d = e2.disk();
+            let t = d.create("t").await.unwrap();
+            let (r, _) = d.write_at(t, 0, AlignedBuf::zeroed(8 * ALIGN)).await;
+            assert_eq!(r.unwrap(), 8 * ALIGN);
+            let f = d.create("f").await.unwrap();
+            let (r, _) = d.write_at(f, 0, AlignedBuf::zeroed(8 * ALIGN)).await;
+            assert_eq!(r.unwrap(), 8 * ALIGN);
+            let (r, _) = d.write_at(f, 0, sector(9)).await;
+            assert_eq!(r.unwrap(), ALIGN);
+            d.fsync(f).await.unwrap();
+            d.fsync(t).await.unwrap();
+            d.sync_dir("").await.unwrap();
+        })
+        .unwrap();
+        let faults = e.sim_disk().injected();
+        // The zeros stray too. Into `f`, the nine may draw its own place:
+        // then it does not stray.
+        let nine = faults
+            .iter()
+            .rfind(|f| f.path.as_deref() == Some("f") && f.sectors == 1);
+        let Some(stray) = nine else {
+            assert_eq!(into, "f", "seed {seed}");
+            continue;
+        };
+        landed += 1;
+        assert_eq!(stray.kind, FaultKind::StrayWrite);
+        assert_eq!(stray.landed_in.as_deref(), Some(into));
+        let at = stray.landed.unwrap();
+        e.crash();
+        let e3 = e.clone();
+        e.block_on(async move {
+            let d = e3.disk();
+            for (path, offset) in [("f", 0), (into, at * ALIGN as u64)] {
+                let file = d.open(path).await.unwrap();
+                let (r, buf) = d.read_at(file, offset, AlignedBuf::zeroed(ALIGN)).await;
+                assert_eq!(r.unwrap(), ALIGN);
+                assert_eq!(buf[0], 9, "seed {seed}: {path} at {offset}");
+            }
+        })
+        .unwrap();
+    }
+    assert!(landed >= 30, "{landed}");
+}

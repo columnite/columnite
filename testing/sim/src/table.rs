@@ -223,6 +223,12 @@ fn manifest(env: &SimEnv, faults: &[InjectedFault], error: &str) -> bool {
 /// Whether a refusal names the slot that a flipped bit hit: slot 0 is the
 /// header of the page file, which is told without a page.
 fn names_slot(error: &str, slot: u64) -> bool {
+    mentions_slot(error, slot) && (slot == 0 || error.contains("checksum"))
+}
+
+/// Whether an error is about the slot `slot` of the page file, or about its
+/// header for slot 0.
+fn mentions_slot(error: &str, slot: u64) -> bool {
     if slot == 0 {
         let header = error
             .strip_prefix(PAGE_FILE)
@@ -233,7 +239,17 @@ fn names_slot(error: &str, slot: u64) -> bool {
         e.contains(&format!("in slot {slot} of {PAGE_FILE}:"))
             || e.contains(&format!(": slot {slot}:"))
     };
-    named(error) && error.contains("checksum")
+    named(error)
+}
+
+/// Whether a stray copy in the page file hit the slot that an error names.
+fn names_stray(error: &str, f: &InjectedFault) -> bool {
+    let per_slot = (PAGE_SIZE / SECTOR) as u64;
+    let (Some(at), Some(PAGE_FILE)) = (f.landed, f.landed_in.as_deref()) else {
+        return false;
+    };
+    f.kind == FaultKind::StrayWrite
+        && (at / per_slot..=(at + f.sectors - 1) / per_slot).any(|slot| mentions_slot(error, slot))
 }
 
 fn pick(env: &SimEnv, n: usize) -> usize {
@@ -394,17 +410,20 @@ impl World {
                     let class = file_class(f.path.as_deref());
                     f.kind != FaultKind::DiskFull
                         && (f.kind, class) != (FaultKind::BitRot, FileClass::Pages)
+                        && !(f.kind == FaultKind::StrayWrite
+                            && f.landed_in.as_deref() == Some(PAGE_FILE))
                         && (class != FileClass::Manifest || i >= opened)
                 });
                 // A flipped bit in one copy, and a crash while the other was
                 // written: the scenario `manifest` knows when this is right.
                 let others = others || manifest(&self.env, recent, &e);
                 let per_slot = (PAGE_SIZE / SECTOR) as u64;
-                let named = faults
-                    .iter()
-                    .any(|f| f.kind == FaultKind::BitRot && names_slot(&e, f.sector / per_slot));
+                let named = faults.iter().any(|f| {
+                    (f.kind == FaultKind::BitRot && names_slot(&e, f.sector / per_slot))
+                        || names_stray(&e, f)
+                });
                 if !others && !named {
-                    return Err(format!("no flipped bit explains this: {e}"));
+                    return Err(format!("no flipped bit or stray write explains this: {e}"));
                 }
                 self.count(|c| {
                     c.corrupt += 1;
@@ -894,7 +913,7 @@ impl World {
             ..DiskFaults::default()
         };
         if self.silent {
-            match env.below(8) {
+            match env.below(9) {
                 0..=2 => {
                     faults.bit_rot_ppm = 500_000;
                     faults.bit_rot_in = PAGE_FILE;
@@ -903,6 +922,12 @@ impl World {
                 4 => faults.lost_write_ppm = 10_000,
                 5 => faults.dropped_write_ppm = 10_000,
                 6 => faults.misdirected_write_ppm = 10_000,
+                // The target half of a misdirected write, from any file,
+                // without the lost source: judged exactly (broad review A2).
+                7 => {
+                    faults.stray_write_ppm = 10_000;
+                    faults.stray_into = PAGE_FILE;
+                }
                 _ => {}
             }
         }
@@ -1548,5 +1573,53 @@ mod tests {
             "World::check_unique / durably_conflicts accepted a Unique refusal on Table::update \
              whose target row change was still undurable"
         );
+    }
+
+    /// A stray write in the page file excuses a refusal only if it names a
+    /// slot that the copy hit, and no wrong answer (broad review A2).
+    #[test]
+    fn a_stray_write_excuses_only_its_own_slots() {
+        let world = test_world(12);
+        world.env.sim_disk().set_faults(DiskFaults {
+            stray_write_ppm: 1_000_000,
+            stray_into: PAGE_FILE,
+            ..DiskFaults::default()
+        });
+        let e = world.env.clone();
+        world
+            .env
+            .block_on(async move {
+                use columnite_sys::Disk;
+                use columnite_sys::buf::AlignedBuf;
+                let f = e.disk().open(PAGE_FILE).await.unwrap();
+                while e.sim_disk().injected().is_empty() {
+                    let (res, _) = e
+                        .disk()
+                        .write_at(f, (2 * PAGE_SIZE) as u64, AlignedBuf::zeroed(SECTOR))
+                        .await;
+                    res.unwrap();
+                }
+                e.disk().close(f).await.unwrap();
+            })
+            .unwrap();
+        world.env.sim_disk().set_faults(DiskFaults::default());
+        let faults = world.env.sim_disk().injected();
+        let stray = &faults[0];
+        assert_eq!(stray.kind, FaultKind::StrayWrite);
+        let per_slot = (PAGE_SIZE / SECTOR) as u64;
+        let hit = stray.landed.unwrap() / per_slot;
+        let error = |slot: u64| match slot {
+            0 => format!("{PAGE_FILE}: the file header is damaged"),
+            _ => format!("page 9 in slot {slot} of {PAGE_FILE}: checksum mismatch"),
+        };
+        // Not hit: no excuse; slot 1000 is far beyond the test file.
+        let refused = world.explain(Trouble::Corrupt(error(1000)), false);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!world.corrupt.get());
+        let wrong = world.explain(Trouble::Wrong("a row changed".into()), false);
+        assert!(wrong.is_err(), "{wrong:?}");
+        let excused = world.explain(Trouble::Corrupt(error(hit)), false);
+        assert_eq!(excused, Ok(()));
+        assert!(world.corrupt.get());
     }
 }

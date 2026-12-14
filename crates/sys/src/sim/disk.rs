@@ -95,6 +95,13 @@ pub struct DiskFaults {
     /// The two ranges may overlap, as with a write that is off by a sector:
     /// requested sectors inside the other range then hold shifted data.
     pub misdirected_write_ppm: u32,
+    /// Probability that a completed write also lands, as a copy, at a
+    /// randomly chosen sector range inside the file [`Self::stray_into`]:
+    /// the target half of a misdirected write without its lost source.
+    /// Durable when the file written to is synced.
+    pub stray_write_ppm: u32,
+    /// The file that stray copies land in. Empty: none.
+    pub stray_into: &'static str,
     /// Probability, per file and crash, that one bit of one durable sector
     /// flips.
     pub bit_rot_ppm: u32,
@@ -130,6 +137,8 @@ pub enum FaultKind {
     DroppedWrite,
     /// A write that landed at another sector, or in another file.
     MisdirectedWrite,
+    /// A write that landed where it was meant to, and as a copy elsewhere.
+    StrayWrite,
     /// A bit flipped in durable data at a crash.
     BitRot,
     /// A write, `allocate` or `set_len` refused for lack of space.
@@ -320,7 +329,8 @@ impl State {
         });
     }
 
-    /// Puts the sectors of a write of `ino` into the file `to`.
+    /// Puts the sectors of a write of `ino` into the file `to`, from the
+    /// sector `first` on.
     fn land_elsewhere(&mut self, ino: usize, to: usize, first: u64, data: Vec<Sector>) {
         let end = self.inodes[to].current_len.div_ceil(SECTOR_U64);
         for (s, sec) in (first..end).zip(data) {
@@ -851,6 +861,42 @@ impl SimDisk {
         self.core.trace.record(Tag::Crash, st.io_count, kept);
     }
 
+    /// Draws whether a completed write of `ino` also lands, as a copy, in
+    /// the file [`DiskFaults::stray_into`], and puts it there.
+    fn stray(&self, st: &mut State, ino: usize, first: u64, data: &[Sector]) {
+        let sectors = data.len() as u64;
+        let path = st.faults.stray_into;
+        if sectors == 0 || path.is_empty() || !roll(&self.core.faults, st.faults.stray_write_ppm) {
+            return;
+        }
+        let Some(&Entry::File(to)) = st.names.get(path) else {
+            return;
+        };
+        // Inside the file as it is, never where the write itself went.
+        let span = st.inodes[to].current_len / SECTOR_U64;
+        if span < sectors {
+            return;
+        }
+        let at = self.core.faults.below(span - sectors + 1);
+        if to == ino && at == first {
+            return;
+        }
+        st.record(FaultKind::StrayWrite, ino, first, sectors, Some(at));
+        if let Some(fault) = st.injected.last_mut() {
+            fault.landed_in = Some(path.to_owned());
+        }
+        self.core.trace.record(Tag::Fault, 12, at);
+        if to == ino {
+            let inode = &mut st.inodes[ino];
+            for (s, sec) in (at..).zip(data) {
+                inode.current.insert(s, Rc::clone(sec));
+                inode.pending.entry(s).or_default().push(Rc::clone(sec));
+            }
+        } else {
+            st.land_elsewhere(ino, to, at, data.to_vec());
+        }
+    }
+
     /// Draws whether a completed write of `ino` lands elsewhere in the file.
     ///
     /// # Returns
@@ -1219,6 +1265,11 @@ impl Disk for SimDisk {
         }
         let target = self.misdirect_within(st, ino, first, sectors);
         let lost = lost && target == first; // one fault per write
+        // Copied only when strays are on: most runs never draw one.
+        let copies = match (&done.data, st.faults.stray_write_ppm) {
+            (Some(data), 1..) => data.clone(),
+            _ => Vec::new(),
+        };
         if lost {
             st.record(FaultKind::LostWrite, ino, first, sectors, None);
             self.core.trace.record(Tag::Fault, 6, first);
@@ -1233,6 +1284,9 @@ impl Disk for SimDisk {
         }
         // The file system records the intended length wherever the data went.
         inode.current_len = inode.current_len.max((first + sectors) * SECTOR_U64);
+        if !lost && target == first {
+            self.stray(st, ino, first, &copies);
+        }
         self.core.trace.record(Tag::DiskDone, op::WRITE, sectors);
         (Ok(n * SECTOR), buf)
     }

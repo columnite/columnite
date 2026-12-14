@@ -3136,3 +3136,273 @@ fn an_allocation_refuses_a_slot_in_use() {
         close(pool, wal).await;
     });
 }
+
+/// One crafted page record for [`replay_forged`]: page, slot, image (`None`
+/// for empty), resource manager, kind and body.
+type Forged = (PageId, Slot, Option<Vec<u8>>, u8, u8, Vec<u8>);
+
+/// What [`replay_forged`] tells the forger: the two pages, the first one's
+/// slot and image, and a slot inside the file that no page has.
+struct Made {
+    one: PageId,
+    two: PageId,
+    slot: Slot,
+    image: Vec<u8>,
+    free: Slot,
+}
+
+/// Makes a database with two pages and a checkpoint, then replays forged
+/// records after its redo LSN, each in a recovery of its own, and ends the
+/// recovery with [`Pool::check_slots`].
+///
+/// # Returns
+/// Per record, how its recovery ended; and the two pages with the slot and
+/// image of the first.
+fn replay_forged(
+    forge: impl FnOnce(Made) -> Vec<Forged> + 'static,
+    check: Check,
+) -> Vec<Result<(), SqlState>> {
+    use columnite_wal::record::{Record, Seed, stamp};
+    let found = Rc::new(RefCell::new(Vec::new()));
+    let out = Rc::clone(&found);
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        let first = grow(&pool, 2).await.unwrap();
+        let (one, two) = (PageId::new(first), PageId::new(first + 1));
+        let (slot, image, next_slot) = {
+            let permit = pool.permit(1).await.unwrap();
+            let slot = permit.mapped(one).await.unwrap().unwrap();
+            let (_, next_slot) = permit.counters().await.unwrap();
+            let pin = permit.page(one).await.unwrap();
+            (
+                slot,
+                pin.read(|p| p.bytes()[..IMAGE].to_vec()).unwrap(),
+                next_slot,
+            )
+        };
+        let redo = pool.begin_checkpoint();
+        pool.flush_before(redo).await.unwrap();
+        close(pool, wal).await;
+        let file = e.disk().open(FILE).await.unwrap();
+        let slots = e.disk().len(file).await.unwrap() / PAGE_SIZE as u64;
+        e.disk().close(file).await.unwrap();
+        assert!(next_slot < slots, "the file has room beyond the pages");
+        let free = Slot::new(next_slot).unwrap();
+
+        let log = LogId {
+            cluster_id: [3; 16],
+            timeline: 1,
+            geometry: Geometry::new(128 << 10).unwrap(),
+        };
+        let seed = Seed::new(&log);
+        let made = Made {
+            one,
+            two,
+            slot,
+            image,
+            free,
+        };
+        for (id, at, image, rm, kind, body) in forge(made) {
+            let file = e.disk().open(FILE).await.unwrap();
+            let config = Config {
+                file,
+                codec: PageCodec::new([3; 16]),
+                budget: unlimited(),
+                max_frames: 8,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+                check,
+            };
+            let end = Lsn::new(redo.get() + (1 << 20));
+            let pool = Pool::start(&e, config, redo, end, Geometry::new(128 << 10).unwrap());
+            let permit = pool.permit(1).await.unwrap();
+            let base = image.as_deref().map_or(Base::Empty, Base::Image);
+            let body = encode(id, at, base, &body);
+            let mut bytes = Vec::new();
+            header(rm, kind, true).append_to(&body, &mut bytes).unwrap();
+            stamp(seed, &mut bytes, redo, 0, redo);
+            let record = Record::decode(seed, &bytes, redo).unwrap();
+            let done = match pool.redo(&permit, &record).await {
+                Ok(()) => pool.check_slots(&permit).await,
+                refused => refused,
+            };
+            out.borrow_mut().push(done.map_err(|e| e.sqlstate()));
+            drop(permit);
+            let _ = pool.close().await;
+            e.disk().close(file).await.unwrap();
+        }
+    });
+    found.take()
+}
+
+/// Redo keeps the space page and the mapping's pages to the mapping's
+/// records, each at its own slot, and a type to the IDs it belongs to
+/// (broad review A2).
+#[test]
+fn redo_keeps_pages_in_their_domain() {
+    use crate::mapping::{SPACE, node, space_slot};
+    let stamped = |image: &[u8], id: PageId| {
+        let mut image = image.to_vec();
+        image[16..24].copy_from_slice(&id.get().to_le_bytes());
+        image
+    };
+    let root = node(ROOT_LEVEL, 0);
+    let found = replay_forged(
+        move |Made {
+                  one,
+                  two,
+                  slot,
+                  image,
+                  ..
+              }| {
+            let mut mapping_type = image.clone();
+            mapping_type[4] = PageType::Mapping as u8;
+            let root_image = stamped(&mapping_type, root);
+            vec![
+                // The page as it is: accepted.
+                (one, slot, Some(image.clone()), 9, 3, vec![]),
+                // Another RM on the space page and on the mapping's root.
+                (
+                    SPACE,
+                    space_slot(),
+                    Some(stamped(&image, SPACE)),
+                    9,
+                    3,
+                    vec![],
+                ),
+                (
+                    root,
+                    Slot::new(2).unwrap(),
+                    Some(stamped(&image, root)),
+                    9,
+                    3,
+                    vec![],
+                ),
+                // Another RM on the root, with the mapping's type.
+                (root, Slot::new(2).unwrap(), Some(root_image), 9, 3, vec![]),
+                // A page of rows at the slot of the space page or the root.
+                (two, space_slot(), Some(stamped(&image, two)), 9, 3, vec![]),
+                (
+                    two,
+                    Slot::new(2).unwrap(),
+                    Some(stamped(&image, two)),
+                    9,
+                    3,
+                    vec![],
+                ),
+                // The mapping's records on a page of rows.
+                (one, slot, Some(image.clone()), RM_MAPPING, INIT, vec![]),
+                // The mapping's type on a page of rows.
+                (one, slot, Some(mapping_type), 9, 3, vec![]),
+                // ID 0, and an ID beyond the mapping.
+                (
+                    PageId::new(0),
+                    slot,
+                    Some(stamped(&image, PageId::new(0))),
+                    9,
+                    3,
+                    vec![],
+                ),
+            ]
+        },
+        |_| None,
+    );
+    let refused = Err(SqlState::DATA_CORRUPTED);
+    assert_eq!(found[0], Ok(()));
+    for (i, done) in found.iter().enumerate().skip(1) {
+        assert_eq!(*done, refused, "record {i}");
+    }
+}
+
+/// A page that redo put at a slot the mapping does not give it is refused
+/// when redo ends (broad review A2).
+#[test]
+fn redo_checks_the_slots_at_its_end() {
+    let found = replay_forged(
+        |Made {
+             one,
+             two,
+             slot,
+             image,
+             free,
+         }| {
+            let mut other = image.clone();
+            other[16..24].copy_from_slice(&two.get().to_le_bytes());
+            vec![
+                (one, slot, Some(image), 9, 3, vec![]),
+                // Page two at a free slot: the record passes, the end not.
+                (two, free, Some(other), 9, 3, vec![]),
+            ]
+        },
+        |_| None,
+    );
+    assert_eq!(found, [Ok(()), Err(SqlState::DATA_CORRUPTED)]);
+}
+
+/// A record that gives a page its type is checked as a read is: here the
+/// `init` of an allocation, before its page gets a value (broad review A2).
+#[test]
+fn redo_checks_a_page_that_gets_its_type() {
+    use columnite_wal::record::RM_LOG;
+    let found = Rc::new(RefCell::new(Vec::new()));
+    let out = Rc::clone(&found);
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        grow(&pool, 2).await.unwrap();
+        close(pool, wal).await;
+        let geometry = Geometry::new(128 << 10).unwrap();
+        let checks: [Check; 2] = [
+            |_| None,
+            |page| {
+                (page.page_type() == Some(PageType::HotRow) && page.u64_at(32) == 0)
+                    .then_some("no value yet")
+            },
+        ];
+        for check in checks {
+            let log = LogId {
+                cluster_id: [3; 16],
+                timeline: 1,
+                geometry,
+            };
+            let anchor = Anchor::new_log(geometry.segment_start(1).unwrap());
+            let wal_cfg = open::Config {
+                log,
+                buffer_limit: 256 << 10,
+                budget: MemoryBudget::root("log2", Limit::Unlimited),
+            };
+            let opening = Opening::start(e.clone(), wal_cfg, anchor, anchor.redo, &mut |_| {})
+                .await
+                .unwrap();
+            let file = e.disk().open(FILE).await.unwrap();
+            let config = Config {
+                file,
+                codec: PageCodec::new([3; 16]),
+                budget: unlimited(),
+                max_frames: 8,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+                check,
+            };
+            let recovered = Pool::start(&e, config, anchor.redo, opening.end(), geometry);
+            let permit = recovered.permit(1).await.unwrap();
+            let mut replay = opening.replay().unwrap();
+            let mut done = Ok(());
+            while let Some(groups) = replay.next().await.unwrap() {
+                for rec in groups.records() {
+                    if rec.header().rm != RM_LOG && done.is_ok() {
+                        done = recovered.redo(&permit, &rec).await;
+                    }
+                }
+            }
+            if done.is_ok() {
+                done = recovered.check_slots(&permit).await;
+            }
+            out.borrow_mut().push(done.map_err(|e| e.sqlstate()));
+            drop((replay, permit));
+            let _ = recovered.close().await;
+            opening.close().await;
+            e.disk().close(file).await.unwrap();
+        }
+    });
+    assert_eq!(*found.borrow(), [Ok(()), Err(SqlState::DATA_CORRUPTED)]);
+}

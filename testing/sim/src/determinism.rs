@@ -33,6 +33,8 @@ pub fn trace(seed: u64) -> (u64, u64) {
         lost_write_ppm: 20_000,
         dropped_write_ppm: 20_000,
         misdirected_write_ppm: 5_000,
+        stray_write_ppm: 20_000,
+        stray_into: "d/1",
         bit_rot_ppm: 100_000,
         bit_rot_in: "",
         // Four files of six sectors do not fit: some writes are refused.
@@ -155,8 +157,9 @@ mod tests {
     // Updated when the workload gained the Phase 1 faults, and again after
     // review 1A: a full disk, a misdirection and a kill joined the workload,
     // and the device changed (tears on a failed fsync, strays, rot only of
-    // named files). The regression list replays by rounds and still passes.
-    const GOLDEN_SEED_1: (u64, u64) = (14_726_081_433_914_704_556, 186);
+    // named files), and after broad review A2, when the stray write joined
+    // the workload. The regression list replays by rounds and still passes.
+    const GOLDEN_SEED_1: (u64, u64) = (12_928_720_947_535_619_695, 184);
 
     /// Seeds 0..1000 folded into one value. Every CI runner (x86-64 and
     /// aarch64 Linux) and every developer machine checks it, which turns
@@ -173,6 +176,7 @@ mod tests {
     // Updated when a crash began to decide the fate of name changes in
     // flight, with the dropped write, after review 1A (see above), and after
     // review 4A, when a crash under strict syncs began to keep any closed set
-    // of name changes instead of a prefix (seed 1 has no pending one).
-    const GOLDEN_DIGEST_1000: u64 = 13_096_765_562_332_448_850;
+    // of name changes instead of a prefix (seed 1 has no pending one), and
+    // after broad review A2 (the stray write).
+    const GOLDEN_DIGEST_1000: u64 = 16_702_147_889_330_687_019;
 }

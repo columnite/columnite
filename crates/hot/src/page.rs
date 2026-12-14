@@ -209,7 +209,7 @@ impl<'a> HotPage<'a> {
         let ids = base >= 1 && base.checked_add(this.capacity as u64).is_some();
         (page.page_type() == Some(PageType::HotRow)
             && ids
-            && this.columns <= MAX_COLUMNS
+            && (1..=MAX_COLUMNS).contains(&this.columns)
             && this.count <= this.capacity
             && states <= this.heap
             && this.heap <= END

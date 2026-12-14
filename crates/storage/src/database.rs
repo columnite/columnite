@@ -54,7 +54,12 @@ fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
 /// # Complexity
 /// O(n log n) for n entries or values of the page.
 fn check(page: Page<'_>) -> Option<&'static str> {
-    match page.page_type()? {
+    let kind = page.page_type()?;
+    // The system root is one page (broad review A2).
+    if (kind == PageType::SystemRoot) != (page.page_id() == SYSTEM_ROOT) {
+        return Some("only the system root has its type");
+    }
+    match kind {
         PageType::BtreeInner | PageType::BtreeLeaf => match node::Node::open(page) {
             Some(node) => node.problem(),
             None => Some("not a node of a B+tree"),
