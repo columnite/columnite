@@ -532,3 +532,37 @@ fn slots_not_used_yet_and_padding_are_zero() {
     let hot = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
     assert_eq!(hot.problem(), Some("unused bytes are not zero"));
 }
+
+#[test]
+fn floats_keep_their_bits() {
+    let columns = [col(DataType::Float4, false), col(DataType::Float8, false)];
+    let mut twin = Twin::new(&columns, 4);
+    let floats = [
+        (-0.0_f32, -0.0_f64),
+        (
+            f32::from_bits(0x7FC0_1234),
+            f64::from_bits(0xFFF8_0000_0000_4321),
+        ),
+    ];
+    for (slot, &(a, b)) in floats.iter().enumerate() {
+        let body = insert_body(slot, &[Datum::Float4(a), Datum::Float8(b)]);
+        assert!(twin.apply(INSERT, &body));
+    }
+    let page = twin.page();
+    for (slot, &(a, b)) in floats.iter().enumerate() {
+        // `==` would take -0.0 for 0.0 and no NaN for itself.
+        let bits = match page.row(slot).unwrap()[..] {
+            [Datum::Float4(x), Datum::Float8(y)] => (x.to_bits(), y.to_bits()),
+            ref other => panic!("{other:?}"),
+        };
+        assert_eq!(bits, (a.to_bits(), b.to_bits()));
+    }
+}
+
+#[test]
+fn any_sizes_give_a_capacity() {
+    let text = [col(DataType::Text, false)];
+    assert_eq!(capacity(&text, usize::MAX, usize::MAX), None);
+    assert_eq!(capacity(&text, usize::MAX, 10), Some(1));
+    assert!(capacity(&text, 0, 0).is_some_and(|rows| rows > 100));
+}

@@ -48,9 +48,10 @@ use columnite_storage::verify::verify;
 use columnite_sys::Env;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimConfig, SimEnv};
-use columnite_types::key::{KeyColumn, encode, encode_row_id};
+use columnite_types::key::{KeyColumn, decode_row_id, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
+use columnite_wal::writer::Wal;
 
 use crate::Failure;
 use crate::oracle::{FileClass, StateCheck, expect, file_class};
@@ -443,12 +444,17 @@ impl World {
         &self,
         id: Option<RowId>,
         row: &Row,
-        refused: Option<usize>,
+        refused: Option<(usize, Lsn)>,
         before: usize,
         conflicted: &[bool],
     ) -> Result<(), Trouble> {
         let now = self.now.borrow();
-        if let Some(index) = refused {
+        if let Some((index, durable)) = refused {
+            if !self.durably_conflicts(index, id, row, before, durable) {
+                return wrong(format!(
+                    "a key of index {index} was refused before it was durable"
+                ));
+            }
             let since = self.since.borrow();
             let written = since[before..].iter().flat_map(|c| &c.rows);
             let written = written.filter_map(|(id, row)| Some((id, row.as_ref()?)));
@@ -469,8 +475,38 @@ impl World {
         }
     }
 
+    /// Whether a refusal rests on a row that was durable when it was made.
+    ///
+    /// The refusal saw a row with the key, written by some change `i` and
+    /// still there when the operation began, after change `before`; and it
+    /// waited until change `i` was durable. So if `durable` covers the first
+    /// `d` changes, then `i <= d`, and the row is in the state after `j`
+    /// changes for some `j` between `before.min(d)` and `d`.
+    ///
+    /// # Arguments
+    /// * `durable` - the durable end of the log after the refusal.
+    fn durably_conflicts(
+        &self,
+        index: usize,
+        id: Option<RowId>,
+        row: &Row,
+        before: usize,
+        durable: Lsn,
+    ) -> bool {
+        let since = self.since.borrow();
+        let d = since.iter().take_while(|c| c.end <= durable).count();
+        let mut rows = self.base.borrow().clone();
+        for (j, done) in since[..d].iter().enumerate() {
+            if j >= before.min(d) && self.conflicts(index, id, row, rows.iter()) {
+                return true;
+            }
+            change(&mut rows, done);
+        }
+        self.conflicts(index, id, row, rows.iter())
+    }
+
     /// One operation: most change the table.
-    async fn operate(&self, table: &Table<SimEnv>) -> Result<(), Trouble> {
+    async fn operate(&self, table: &Table<SimEnv>, wal: &Wal<SimEnv>) -> Result<(), Trouble> {
         let env = &self.env;
         let columns = self.schema.columns.len();
         // Mostly a row that is there.
@@ -494,12 +530,13 @@ impl World {
                         self.changed(table, &answer, vec![(id, Some(row))]).await
                     }
                     Err(TableError::Unique { index }) => {
-                        self.check_unique(None, &row, Some(index), before, &conflicted)
+                        let refused = Some((index, wal.durable()));
+                        self.check_unique(None, &row, refused, before, &conflicted)
                     }
                     Err(e) => Err(e.into()),
                 }
             }
-            5..=7 => self.update(table, id, old, before).await,
+            5..=7 => self.update(table, wal, id, old, before).await,
             8 => {
                 let answer = table.delete(id).await?;
                 let found = self.now.borrow().contains_key(&id);
@@ -549,6 +586,7 @@ impl World {
     async fn update(
         &self,
         table: &Table<SimEnv>,
+        wal: &Wal<SimEnv>,
         id: RowId,
         old: Option<Row>,
         before: usize,
@@ -595,7 +633,8 @@ impl World {
                 match (was, found == old, found) {
                     (Some(was), true, Some(found)) => {
                         let new = updated(&found);
-                        self.check_unique(Some(id), &new, Some(index), before, &was)
+                        let refused = Some((index, wal.durable()));
+                        self.check_unique(Some(id), &new, refused, before, &was)
                     }
                     _ => Ok(()),
                 }
@@ -625,6 +664,46 @@ impl World {
         let start = last.checked_sub(1).map_or(Lsn::ZERO, |n| since[n].end);
         if lsn <= start {
             return wrong(format!("an answer about row {id} may be lost"));
+        }
+        Ok(())
+    }
+
+    /// Checks that an answer with an index entry waits for the change that
+    /// made the entry.
+    ///
+    /// Later changes of the row that keep its key leave the entry as it is,
+    /// so its leaf may rightly be older than the row's last change.
+    fn check_entry_lsn(
+        &self,
+        index: usize,
+        id: RowId,
+        key: &[u8],
+        lsn: Lsn,
+    ) -> Result<(), Trouble> {
+        let since = self.since.borrow();
+        let keeps = |row: &Option<Row>| row.as_ref().is_some_and(|r| self.key(index, r).0 == key);
+        // The earliest of the last changes of the row that all have the key.
+        let mut made = None;
+        let mut earlier = None;
+        for (n, done) in since.iter().enumerate().rev() {
+            match done.rows.iter().find(|(other, _)| *other == id) {
+                None => {}
+                Some((_, row)) if keeps(row) => made = Some(n),
+                Some(_) => {
+                    earlier = Some(n);
+                    break;
+                }
+            }
+        }
+        // If no change before it touched the row, the entry may be older.
+        let base = self.base.borrow();
+        let older = earlier.is_none() && base.get(&id).is_some_and(|r| self.key(index, r).0 == key);
+        let Some(made) = made.filter(|_| !older) else {
+            return Ok(());
+        };
+        let start = made.checked_sub(1).map_or(Lsn::ZERO, |n| since[n].end);
+        if lsn <= start {
+            return wrong(format!("an answer with an entry of row {id} may be lost"));
         }
         Ok(())
     }
@@ -676,6 +755,15 @@ impl World {
             let expected = expected.take_while(|k| found.next.as_ref().is_none_or(|n| *k < n));
             if !expected.eq(found.entries.iter().map(|(key, _)| key)) {
                 return wrong(format!("the entries of index {index} differ"));
+            }
+            for (entry, value) in &found.entries {
+                if !value.is_empty() {
+                    return wrong(format!("an entry of index {index} has a value"));
+                }
+                // Equal to an expected entry, so it ends with a row ID.
+                let (key, id) = entry.split_at(entry.len() - 8);
+                let id = decode_row_id(id).unwrap_or(RowId::ZERO);
+                self.check_entry_lsn(index, id, key, answer.lsn())?;
             }
             from.clone_from(&found.next);
         }
@@ -827,10 +915,11 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let mut tasks = Vec::new();
     for _ in 0..p.tasks {
         let (world, table) = (Rc::clone(&world), table.clone());
+        let wal = db.store().wal().clone();
         let ops = world.env.below(u64::from(p.ops) + 1);
         tasks.push(env.spawn(async move {
             for _ in 0..ops {
-                let done = match world.operate(&table).await {
+                let done = match world.operate(&table, &wal).await {
                     Err(Trouble::Full) if may_fail => world.read_when_full(&table).await,
                     done => done,
                 };

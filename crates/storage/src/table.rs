@@ -28,8 +28,8 @@ use columnite_hot::page::{
     State, UPDATE,
 };
 use columnite_sys::Env;
-use columnite_types::Datum;
 use columnite_types::key::{KeyColumn, encode, encode_row_id};
+use columnite_types::{DataType, Datum};
 use columnite_wal::writer::Wal;
 
 use crate::store::StoreError;
@@ -41,6 +41,13 @@ pub const FIRST_ROW: RowId = RowId::new(1);
 /// Pins of the largest operation: two pages of rows, two leaves for each
 /// index, and a split of one of them.
 pub const MAX_PINS: usize = pins(MAX_INDEXES);
+// The hints of `TableError` name these numbers.
+const _: () = assert!(
+    MAX_PINS == 43
+        && columnite_buffer::page::PAGE_SIZE == 16 * 1024
+        && MAX_VALUE == 2048
+        && MAX_KEY - 8 == 2032
+);
 /// Bytes of a value of the row ID tree.
 const TARGET: usize = 16;
 /// What a value of the row ID tree points to: a page of rows.
@@ -80,7 +87,10 @@ impl Schema {
             && self.indexes.len() <= MAX_INDEXES
             && self.indexes.iter().all(index)
             && hot::capacity(&self.columns, 0, 0).is_some();
-        if valid {
+        // Even the shortest key of each index fits into a tree (review 10B).
+        let shortest: Vec<_> = self.columns.iter().copied().map(shortest).collect();
+        let fit = |index| self.key(index, &shortest).is_ok();
+        if valid && (0..self.indexes.len()).all(fit) {
             Ok(())
         } else {
             Err(TableError::Schema)
@@ -124,6 +134,27 @@ impl Schema {
     fn fits(&self, variable: usize) -> Result<(), TableError> {
         let capacity = hot::capacity(&self.columns, variable, variable);
         capacity.map(|_| ()).ok_or(TableError::TooLong)
+    }
+}
+
+/// The value of a column with the shortest key.
+fn shortest(column: Column) -> Datum<'static> {
+    if column.nullable {
+        return Datum::Null;
+    }
+    match column.data_type {
+        DataType::Bool => Datum::Bool(false),
+        DataType::Int2 => Datum::Int2(0),
+        DataType::Int4 => Datum::Int4(0),
+        DataType::Int8 => Datum::Int8(0),
+        DataType::Float4 => Datum::Float4(0.0),
+        DataType::Float8 => Datum::Float8(0.0),
+        DataType::Text => Datum::Text("".into()),
+        DataType::Bytea => Datum::Bytea(Vec::new().into()),
+        DataType::Date => Datum::Date(0),
+        DataType::Timestamp => Datum::Timestamp(0),
+        DataType::TimestampTz => Datum::TimestampTz(0),
+        DataType::Uuid => Datum::Uuid([0; 16]),
     }
 }
 
@@ -207,8 +238,11 @@ impl SqlError for TableError {
             Self::Damaged(_) => Some(
                 "run columnitectl check on the stopped database; restore from a backup if it finds damage",
             ),
+            Self::TooLong => Some(
+                "a value has at most 2048 bytes, an index key at most 2032, and a row fits into a page of 16 KiB",
+            ),
             Self::Limits => Some(
-                "log_buffer needs 1 MiB at least, and memory_limit room for the pages that a change pins",
+                "log_buffer needs 1 MiB at least, and memory_limit room for the 43 pages of 16 KiB that a change may pin",
             ),
             _ => None,
         }

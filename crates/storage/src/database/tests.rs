@@ -1230,3 +1230,39 @@ fn pages_of_another_schema_version_are_refused() {
         .unwrap();
     }
 }
+
+#[test]
+fn an_index_whose_shortest_key_is_too_long_is_refused() {
+    run(|e| async move {
+        let db = start(&e).await;
+        // A number has a key of 9 bytes, a null one of 1; a key with its row
+        // ID has at most 2040.
+        let wide = |columns: usize, nullable: bool| Schema {
+            version: 1,
+            columns: vec![column(DataType::Int8, nullable); columns],
+            indexes: vec![index(
+                &(0..columns).map(|c| (c, false)).collect::<Vec<_>>(),
+                false,
+            )],
+        };
+        let refused = db.create_table(wide(226, false)).await.err();
+        assert_eq!(refused, Some(TableError::Schema));
+        assert!(db.create_table(wide(226, true)).await.is_ok());
+        let table = db.create_table(wide(225, false)).await.unwrap();
+        let values = vec![Datum::Int8(-1); 225];
+        assert_eq!(insert(&table, &values).await, Ok(FIRST_ROW));
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
+fn hints_name_the_limits() {
+    let hint = TableError::TooLong.hint().unwrap();
+    assert!(hint.contains("2048") && hint.contains("2032"), "{hint}");
+    let hint = TableError::Limits.hint().unwrap();
+    assert!(
+        hint.contains("1 MiB") && hint.contains("43 pages"),
+        "{hint}"
+    );
+}
