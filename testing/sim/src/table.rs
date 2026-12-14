@@ -1575,6 +1575,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn explain_rejects_invariant_violations_after_misdirected_page_write() {
+        let world = test_world(11);
+        // Inject one misdirected write on `pages/main.db` in an earlier round, followed
+        // by a crash and a successful opening (`opened = 1`).
+        // Adapted: a stray write, the target half of a misdirected write; its
+        // source half is a lost write, out of scope (P1-A7), and excused.
+        world.env.sim_disk().set_faults(DiskFaults {
+            stray_write_ppm: 1_000_000,
+            stray_into: PAGE_FILE,
+            ..DiskFaults::default()
+        });
+        let e = world.env.clone();
+        world
+            .env
+            .block_on(async move {
+                use columnite_sys::Disk;
+                use columnite_sys::buf::AlignedBuf;
+                let f = e.disk().open(PAGE_FILE).await.unwrap();
+                while e.sim_disk().injected().is_empty() {
+                    let (res, _) = e
+                        .disk()
+                        .write_at(f, (2 * PAGE_SIZE) as u64, AlignedBuf::zeroed(SECTOR))
+                        .await;
+                    res.unwrap();
+                }
+                e.disk().close(f).await.unwrap();
+            })
+            .unwrap();
+        world.env.crash();
+        world.env.sim_disk().set_faults(DiskFaults::default());
+        let faults_len = world.env.sim_disk().injected().len();
+        assert_eq!(faults_len, 1);
+        world.crashed.set(faults_len);
+        world.opened.set(faults_len);
+
+        // Even in a subsequent fault-free round (`may_fail = false`), `StateCheck::Skip`
+        // persists across `opened` and excuses non-corruption violations (`Trouble::Wrong`),
+        // including duplicate unique keys, reused RowIds, and fabricated data returned as `Ok`
+        // (contrary to P1-D12: misdirected writes are "detected (XX001) or repaired by redo;
+        // never returned as data").
+        let res = world.explain(Trouble::Wrong("index 0 has a key twice".into()), false);
+        assert!(
+            res.is_err(),
+            "World::explain excused duplicate unique key / corrupted data returned as Ok in a fault-free round: {res:?}"
+        );
+    }
+
     /// A stray write in the page file excuses a refusal only if it names a
     /// slot that the copy hit, and no wrong answer (broad review A2).
     #[test]

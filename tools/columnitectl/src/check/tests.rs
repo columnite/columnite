@@ -1052,6 +1052,204 @@ fn review_unmapped_high_slot_wal_record_must_not_pass_check() {
     );
 }
 
+fn copy_sim_to_dir(env: &SimEnv) -> Directory {
+    let directory = Directory::new();
+    let (sim, root) = (env.clone(), directory.0.clone());
+    env.block_on(async move {
+        let disk = sim.disk();
+        for part in ["", "wal", "pages"] {
+            for name in disk.list(part).await.unwrap() {
+                let path = [part, &name].join("/");
+                let path = path.trim_start_matches('/');
+                if matches!(path, "wal" | "pages") {
+                    std::fs::create_dir(root.join(path)).unwrap();
+                    continue;
+                }
+                let file = disk.open(path).await.unwrap();
+                let len = usize::try_from(disk.len(file).await.unwrap()).unwrap();
+                let (mut io, mut bytes) = (AlignedBuf::zeroed(1 << 16), Vec::new());
+                read_all(disk, file, 0, len, &mut io, &mut bytes)
+                    .await
+                    .unwrap();
+                std::fs::write(root.join(path), bytes).unwrap();
+            }
+        }
+    })
+    .unwrap();
+    directory
+}
+
+fn zero_column_hot_directory() -> Directory {
+    use columnite_base::id::Slot;
+    use columnite_storage::table::FIRST_ROW;
+
+    let env = SimEnv::new(19, SimConfig::default());
+    let sim = env.clone();
+    env.block_on(async move {
+        let cfg = config();
+        create(sim.clone(), cfg.geometry, &cfg.budget)
+            .await
+            .unwrap();
+        let db = Database::open(sim, cfg).await.unwrap();
+        let one = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![],
+        };
+        let table = db.create_table(one).await.unwrap();
+        let ins = table.insert(&[Datum::Int8(7)]).await.unwrap();
+        table.confirm(ins).await.unwrap();
+        let del = table.delete(FIRST_ROW).await.unwrap();
+        table.confirm(del).await.unwrap();
+        db.checkpoint().await.unwrap();
+        db.close().await.unwrap();
+    })
+    .unwrap();
+    let dir = copy_sim_to_dir(&env);
+    let m0 = Manifest::decode(&std::fs::read(dir.0.join(FILES[0])).unwrap()).unwrap();
+    let codec0 = PageCodec::new(m0.log.cluster_id);
+    dir.edit(PAGE_FILE, |bytes| {
+        for (raw_slot, page) in (0u64..).zip(bytes.chunks_mut(PAGE_SIZE)).skip(3) {
+            if page[4] == 5 {
+                page[28..30].copy_from_slice(&0u16.to_le_bytes());
+                page[30..32].copy_from_slice(&16_320u16.to_le_bytes());
+                page[44..46].copy_from_slice(&1u16.to_le_bytes());
+                page[46..48].copy_from_slice(&0u16.to_le_bytes());
+                page[48..16_320].fill(0);
+                codec0.seal(Slot::new(raw_slot).unwrap(), page);
+            }
+        }
+    });
+    dir
+}
+
+#[test]
+fn check_rejects_zero_column_and_mixed_schema_hot_pages_that_server_refuses() {
+    use columnite_base::error::{SqlError, SqlState};
+    use columnite_base::id::{Slot, TableId};
+    use columnite_storage::table::{FIRST_ROW, TableError};
+
+    // Case 1: Mixed `schema_version` across two `HotRow` pages of the same table.
+    let mixed = database(false);
+    let manifest = Manifest::decode(&std::fs::read(mixed.0.join(FILES[0])).unwrap()).unwrap();
+    let codec = PageCodec::new(manifest.log.cluster_id);
+    let mut tampered = false;
+    mixed.edit(PAGE_FILE, |bytes| {
+        for (raw_slot, page) in (0u64..).zip(bytes.chunks_mut(PAGE_SIZE)).skip(3) {
+            if page[4] == 5 && page[32..40] == 1u64.to_le_bytes() {
+                page[40..44].copy_from_slice(&2u32.to_le_bytes());
+                codec.seal(Slot::new(raw_slot).unwrap(), page);
+                tampered = true;
+                break;
+            }
+        }
+    });
+    assert!(tampered, "expected first HotRow page");
+
+    let overlay = OverlayEnv::new(&mixed.0, 1 << 30).unwrap();
+    let ov_env = overlay.clone();
+    overlay
+        .run(async move {
+            let db = Database::open(ov_env, config()).await.unwrap();
+            let v1 = Schema {
+                version: 1,
+                columns: vec![Column {
+                    data_type: DataType::Int8,
+                    nullable: false,
+                }],
+                indexes: vec![IndexSchema {
+                    columns: vec![(0, false)],
+                    unique: true,
+                }],
+            };
+            let v2 = Schema {
+                version: 2,
+                ..v1.clone()
+            };
+            // Damage since broad review B1: the first page agrees with v2.
+            let refused = db.table(TableId::new(1), &v2).await.err().unwrap();
+            assert!(
+                matches!(refused, TableError::Schema | TableError::Damaged(_)),
+                "{refused:?}"
+            );
+            let table = db.table(TableId::new(1), &v1).await.unwrap();
+            let scan_err = table.scan(FIRST_ROW).await.err().unwrap();
+            assert_eq!(scan_err.sqlstate(), SqlState::DATA_CORRUPTED);
+            drop(table);
+            db.close().await.unwrap();
+        })
+        .unwrap();
+    let (mixed_out, mixed_code) = mixed.check();
+
+    // Case 2: A `HotRow` page with `columns == 0` (`hot.md:55` requires >= 1 column).
+    let zero_cols = zero_column_hot_directory();
+    let overlay0 = OverlayEnv::new(&zero_cols.0, 1 << 30).unwrap();
+    let ov0 = overlay0.clone();
+    overlay0
+        .run(async move {
+            let db = Database::open(ov0, config()).await.unwrap();
+            for cols in [
+                vec![],
+                vec![Column {
+                    data_type: DataType::Int8,
+                    nullable: false,
+                }],
+            ] {
+                let candidate = Schema {
+                    version: 1,
+                    columns: cols,
+                    indexes: vec![],
+                };
+                // Damage since broad review A2: no page has 0 columns.
+                let refused = db.table(TableId::new(1), &candidate).await.err().unwrap();
+                assert!(
+                    refused == TableError::Schema || refused.sqlstate() == SqlState::DATA_CORRUPTED,
+                    "{refused:?}"
+                );
+            }
+            db.close().await.unwrap();
+        })
+        .unwrap();
+    let (zero_out, zero_code) = zero_cols.check();
+
+    assert_eq!(
+        (mixed_code, zero_code),
+        (ExitCode::from(3), ExitCode::from(3)),
+        "columnitectl check reported ok on tables the server refuses:\nmixed:\n{mixed_out}\nzero_cols:\n{zero_out}"
+    );
+}
+
+#[test]
+fn check_rejects_non_default_wal_segment_size_that_server_refuses() {
+    use columnite_base::error::{SqlError, SqlState};
+
+    // Real server deployments fix `Geometry::DEFAULT` (64 MiB; P1-A15, `manifest.md:92`),
+    // so opening a 1 MiB-segment directory with the server's geometry fails with `0A000`.
+    let dir = database(false);
+    let overlay = OverlayEnv::new(&dir.0, 1 << 30).unwrap();
+    let o = overlay.clone();
+    overlay
+        .run(async move {
+            let server_cfg = Config {
+                geometry: Geometry::DEFAULT,
+                ..config()
+            };
+            let err = Database::open(o, server_cfg).await.err().unwrap();
+            assert_eq!(err.sqlstate(), SqlState::FEATURE_NOT_SUPPORTED);
+        })
+        .unwrap();
+
+    let (out, code) = dir.check_as_server();
+    assert_ne!(
+        code,
+        ExitCode::SUCCESS,
+        "columnitectl check reported status: ok on a 1 MiB segment database that the server refuses with 0A000:\n{out}"
+    );
+}
+
 /// The manifest copies are judged in the server's order: a refused copy a
 /// with damage and a copy b of a newer format is damage (exit 3), as the
 /// server refuses it, not "cannot be checked" (broad review A2).
