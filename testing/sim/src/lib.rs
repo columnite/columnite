@@ -2,6 +2,7 @@
 
 //! Deterministic simulation runner.
 //!
+//! * [`anomaly`] — the isolation anomaly checker of Phase 2 (P2-D14).
 //! * [`durability`] — the "write, fsync, crash, read" scenario and checker.
 //! * [`wal`] — the write-ahead log under crashes, kills and disk errors.
 //! * [`manifest`] — the two files of the manifest, also with one silent fault.
@@ -19,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod anomaly;
 pub mod cli;
 pub mod determinism;
 pub mod durability;
