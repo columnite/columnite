@@ -307,7 +307,7 @@ A transaction is **active**, **committing(ts)** or **durable** (I 1).
 ## P2-D14. Verification
 
 - **Anomaly checker** (first item of 2A): transactions record reads and writes; the checker builds the dependency
-  graph and finds the anomalies each level forbids, plus "nothing acknowledged reads an undurable write" (P2-D5).
+  graph and finds the anomalies each level forbids, plus "nothing returned reads an undurable write" (P2-D5).
 - **Simulation**: bank transfers, a TPC-C-like mix, long transactions with GC, several tables, DDL; on the
   `storage` fault model; crashes at every I/O point.
 - **`check` and `verify`** accept stale index entries: an entry must point to an existing row, and every live row
