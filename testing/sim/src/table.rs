@@ -1296,4 +1296,112 @@ mod tests {
             "explain accepted refusal of the database when only one manifest copy had bit rot"
         );
     }
+
+    #[test]
+    fn checker_rejects_reused_deleted_row_id_after_crash() {
+        let env = SimEnv::new(7, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let world = Rc::new(World {
+            env: env.clone(),
+            config: Config {
+                geometry,
+                log_buffer: MIN_LOG_BUFFER,
+                budget: MemoryBudget::root("test", Limit::Unlimited),
+                max_frames: MAX_PINS + 8,
+                grow_by: 16 * PAGE_SIZE as u64,
+                apply: |_, _| false,
+                checkpoints: crate::checkpoints(&env),
+            },
+            schema: schema(&env),
+            now: RefCell::default(),
+            base: RefCell::default(),
+            since: RefCell::default(),
+            acked: Cell::new(Lsn::ZERO),
+            opened: Cell::new(0),
+            crashed: Cell::new(0),
+            highest: Cell::new(RowId::ZERO),
+            kept: Cell::new(RowId::ZERO),
+            silent: false,
+            corrupt: Cell::new(false),
+            coverage: Cell::default(),
+        });
+        env.block_on({
+            let (env, world) = (env.clone(), Rc::clone(&world));
+            async move {
+                create(env.clone(), geometry, &world.config.budget)
+                    .await
+                    .unwrap();
+                let db = Database::open(env.clone(), world.config.clone())
+                    .await
+                    .unwrap();
+                let table = world.compare(&db).await.ok().unwrap();
+                let r1: Row = (0..world.schema.columns.len())
+                    .map(|c| world.value(c))
+                    .collect();
+                let a1 = table.insert(&r1).await.unwrap();
+                let id1 = *a1.peek();
+                world.new_id(id1).ok().unwrap();
+                world
+                    .changed(&table, &a1, vec![(id1, Some(r1))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                let r2: Row = (0..world.schema.columns.len())
+                    .map(|c| world.value(c))
+                    .collect();
+                // Clear unique conflicts by deleting only after inserting if needed, or retry until distinct.
+                let mut r2 = r2;
+                let a2 = loop {
+                    match table.insert(&r2).await {
+                        Ok(a) => break a,
+                        Err(TableError::Unique { .. }) => {
+                            r2 = (0..world.schema.columns.len())
+                                .map(|c| world.value(c))
+                                .collect();
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                let id2 = *a2.peek();
+                assert_eq!(id2, RowId::new(2));
+                world.new_id(id2).ok().unwrap();
+                world
+                    .changed(&table, &a2, vec![(id2, Some(r2))])
+                    .await
+                    .ok()
+                    .unwrap();
+
+                // Durably delete RowId(2), then crash and reopen.
+                let del = table.delete(id2).await.unwrap();
+                assert!(*del.peek());
+                world
+                    .changed(&table, &del, vec![(id2, None)])
+                    .await
+                    .ok()
+                    .unwrap();
+            }
+        })
+        .unwrap();
+
+        env.crash();
+
+        env.block_on({
+            let (env, world) = (env.clone(), Rc::clone(&world));
+            async move {
+                let db = Database::open(env.clone(), world.config.clone())
+                    .await
+                    .unwrap();
+                let _table = world.compare(&db).await.ok().unwrap();
+                // RowId(2) was durably acknowledged to a client before the crash;
+                // handing it out again after recovery must be rejected by new_id!
+                assert!(
+                    world.new_id(RowId::new(2)).is_err(),
+                    "checker accepted RowId(2) being handed out twice across a crash"
+                );
+                db.close().await.unwrap();
+            }
+        })
+        .unwrap();
+    }
 }
