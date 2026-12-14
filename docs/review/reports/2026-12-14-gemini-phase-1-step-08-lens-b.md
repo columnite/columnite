@@ -924,7 +924,7 @@ simulation test of F7.1). The removal went through an EGM review (`egm-design`,
 | F5 a damaged early slot in an ascending split | Fixed before: a split checks the node with `problem` first (lens A F5). | `2334926` |
 | F6 MAX_KEY, MAX_ENTRY, flags | Fixed before in records, `problem` and `check` (lens A F5, F6). Through `place` and `write` a long key panicked inside the pool; `write` now asserts both lengths first. | `2334926`, `03414b6` |
 | F7.1 reads not tied to durability | Fixed before (lens A F7.1): each get, scan batch and empty delete is checked against the changes it may have seen. The reviewer's test calls `get` without that check, so it is changed to show it. A read is certain only once the log is durable up to the position it returns; a loss that nobody waited for is allowed. | `f5ca1f2` |
-| F7.2 no check after the last round | Fixed: the tree, table, pages and wal scenarios open the database once more after the last crash and compare it. | `03414b6` |
+| F7.2 no check after the last round | Fixed: the tree, table, pages and wal scenarios open the database once more after the last crash and compare it. The wal scenario then stops the log, which otherwise held each seed's disk (2.2 GB for 2,000 seeds; the Linux CI container killed the run). | `03414b6`, `84372e4` |
 | F7.3 mutations not caught | The reviewer's tests catch both: `split_point_uses_middle_when_node_has_sibling` and the skipped sibling. | `0e114e7` |
 | F8 REBUILD over a non-root page | Fixed before (lens A F5). | `2334926` |
 | F9 messages | Fixed before (lens A F7.2): `TooLong` names both limits; the hint of `Damaged` points to `columnitectl check`. Which check failed is not carried: `columnitectl check` reports it. | `2334926` |
