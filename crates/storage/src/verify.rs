@@ -213,7 +213,8 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
     }
     let (mut io, mut header) = (AlignedBuf::zeroed(PAGE_SIZE), Vec::new());
     read_all(reader.disk, reader.file, 0, PAGE_SIZE, &mut io, &mut header).await?;
-    let header = FileHeader::decode(&header).map_err(|e| file_fault(e.to_string()))?;
+    let header = FileHeader::decode(&header)
+        .map_err(|e| file_fault(format!("the file header (slot 0): {e}")))?;
     if header.cluster_id != reader.codec.cluster_id() {
         return Err(file_fault("it belongs to another database"));
     }
