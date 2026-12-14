@@ -566,3 +566,100 @@ fn any_sizes_give_a_capacity() {
     assert_eq!(capacity(&text, usize::MAX, 10), Some(1));
     assert!(capacity(&text, 0, 0).is_some_and(|rows| rows > 100));
 }
+
+#[test]
+fn hot_init_refuses_non_hot_page_zero_columns_and_base_overflow() {
+    let cols = [col(DataType::Int4, false)];
+    let mut bytes = vec![0; PAGE_SIZE];
+    let mut sys = PageMut::empty(&mut bytes, PageId::new(1)).unwrap();
+    sys.set_kind(PageType::SystemRoot, Owner::SYSTEM);
+    sys.set_free(64);
+    assert!(
+        !apply(
+            change(INIT, &init_body(OWNER, 1, RowId::new(1), 4, &cols)),
+            &mut sys
+        ),
+        "hot::INIT overwrote an empty SystemRoot page"
+    );
+
+    let mut empty = vec![0; PAGE_SIZE];
+    let mut page = PageMut::empty(&mut empty, PageId::new(9)).unwrap();
+    assert!(
+        !apply(
+            change(INIT, &init_body(OWNER, 1, RowId::new(1), 4, &[])),
+            &mut page
+        ),
+        "hot::INIT accepted zero columns"
+    );
+    assert!(
+        !apply(
+            change(INIT, &init_body(OWNER, 1, RowId::MAX, 2, &cols)),
+            &mut page
+        ),
+        "hot::INIT accepted base + capacity overflowing u64"
+    );
+}
+
+#[test]
+fn hot_apply_refuses_duplicate_update_columns_and_unused_null_bits() {
+    let mut twin = Twin::new(&[col(DataType::Int4, false)], 4);
+    assert!(twin.apply(INSERT, &insert_body(0, &[Datum::Int4(10)])));
+    assert!(
+        !twin.apply(
+            UPDATE,
+            &update_body(0, &[(0, Datum::Int4(1)), (0, Datum::Int4(2))])
+        ),
+        "hot::UPDATE accepted the same column twice"
+    );
+    // Slot 1, unused null-bitmap bits 1..8 set to 1 (0xFE), Int4 = 3.
+    assert!(
+        !twin.apply(INSERT, &[1, 0, 0xFE, 3, 0, 0, 0]),
+        "hot::INSERT accepted non-zero unused bits in null bitmap"
+    );
+}
+
+#[test]
+fn problem_rejects_overlapping_references_and_base_overflow() {
+    let cols = [col(DataType::Text, false), col(DataType::Bytea, false)];
+    let mut twin = Twin::new(&cols, 2);
+    assert!(twin.apply(
+        INSERT,
+        &insert_body(
+            0,
+            &[
+                Datum::Text("hello".into()),
+                Datum::Bytea(b"".as_slice().into())
+            ]
+        )
+    ));
+    assert!(twin.apply(
+        INSERT,
+        &insert_body(
+            1,
+            &[
+                Datum::Text("".into()),
+                Datum::Bytea(b"world".as_slice().into())
+            ]
+        )
+    ));
+    let mut bytes = twin.0[0].clone();
+    // Directory: col 0 values at 88, col 1 values at 96. Point slot 1's Bytea
+    // reference (offset 96 + 4 = 100) to slot 0's Text slice (16315, 5).
+    bytes[100..102].copy_from_slice(&16_315_u16.to_le_bytes());
+    bytes[102..104].copy_from_slice(&5_u16.to_le_bytes());
+    let page = HotPage::open(Page::from_bytes(&bytes).unwrap()).unwrap();
+    assert!(
+        page.problem().is_some(),
+        "HotPage::problem missed overlapping live variable references"
+    );
+}
+
+#[test]
+fn capacity_does_not_overflow_on_large_inputs() {
+    // The average is only expected: a first row that fits has a page of its own.
+    assert_eq!(
+        capacity(&[col(DataType::Text, true)], usize::MAX / 2, 0),
+        Some(1)
+    );
+    assert_eq!(capacity(&[col(DataType::Int4, false)], 0, usize::MAX), None);
+}

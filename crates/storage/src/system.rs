@@ -381,4 +381,39 @@ mod tests {
         page.put_u64(TABLES + 16 + 8, 100_001);
         assert_eq!(System::read(page.as_page()), None);
     }
+
+    #[test]
+    fn init_over_non_empty_untyped_page_leaves_openable_root_or_refuses() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        // As in redo with Base::Image where byte 4 is 0 (no valid PageType) and count is 1.
+        page.set_count(1);
+        let accepted = apply(change(INIT, &[]), &mut page);
+        assert!(
+            !accepted || System::read(page.as_page()).is_some(),
+            "system::INIT accepted a non-empty page and left one that System::read refuses"
+        );
+    }
+
+    #[test]
+    fn system_read_and_add_refuse_reserved_bytes_and_zero_root() {
+        let mut clean = vec![0; PAGE_SIZE];
+        let mut sys = PageMut::empty(&mut clean, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut sys));
+        let zero_root = Roots {
+            table: TableId::new(1),
+            rows: PageId::ZERO,
+            indexes: vec![(IndexId::new(1), PageId::ZERO)],
+        };
+        assert!(
+            !apply(change(ADD, &zero_root.encode()), &mut sys),
+            "system::ADD accepted root PageId(0)"
+        );
+        sys.put(45, &[0xFF]);
+        assert_eq!(
+            System::read(sys.as_page()),
+            None,
+            "System::read accepted non-zero reserved bytes in 40..64"
+        );
+    }
 }
