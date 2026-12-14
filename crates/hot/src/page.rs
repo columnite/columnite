@@ -155,7 +155,10 @@ pub fn capacity(columns: &[Column], average: usize, first: usize) -> Option<u16>
     } else {
         0
     };
-    let fits = |rows: usize| Layout::new(columns, rows).end + first.max(rows * average) <= END;
+    // Saturating, so that any sizes give an answer instead of an overflow.
+    let need =
+        |rows: usize, variable: usize| Layout::new(columns, rows).end.saturating_add(variable);
+    let fits = |rows: usize| need(rows, first.max(rows.saturating_mul(average))) <= END;
     let (mut low, mut high) = (0, END);
     while low < high {
         let middle = (low + high).div_ceil(2);
@@ -166,7 +169,7 @@ pub fn capacity(columns: &[Column], average: usize, first: usize) -> Option<u16>
         }
     }
     // A row that is longer than the average has a page of its own.
-    if low == 0 && Layout::new(columns, 1).end + first <= END {
+    if low == 0 && need(1, first) <= END {
         low = 1;
     }
     u16::try_from(low).ok().filter(|&rows| rows > 0)

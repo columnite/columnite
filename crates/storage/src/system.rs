@@ -9,6 +9,7 @@
 use columnite_base::id::{IndexId, PageId, TableId};
 use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::Change;
+use columnite_buffer::mapping;
 use columnite_buffer::page::{BODY, Owner, PageType};
 
 /// The page.
@@ -58,6 +59,15 @@ impl Roots {
         out
     }
 
+    /// The roots of the table's trees.
+    fn roots(&self) -> impl Iterator<Item = PageId> {
+        Self::roots_of(self.rows, &self.indexes)
+    }
+
+    fn roots_of(rows: PageId, indexes: &[(IndexId, PageId)]) -> impl Iterator<Item = PageId> {
+        std::iter::once(rows).chain(indexes.iter().map(|&(_, root)| root))
+    }
+
     fn decode(bytes: &[u8]) -> Option<Self> {
         let number = |at: usize, len: usize| {
             let bytes = bytes.get(at..at + len)?;
@@ -74,9 +84,9 @@ impl Roots {
         });
         let indexes: Vec<_> = indexes.collect::<Option<_>>()?;
         let rows = PageId::new(number(8, 8)?);
-        // Every root is a page after the system root.
-        let roots = std::iter::once(rows).chain(indexes.iter().map(|&(_, root)| root));
-        if !roots.into_iter().all(|root: PageId| root > SYSTEM_ROOT) {
+        // Every root is a page after the system root that can be mapped.
+        let pages = SYSTEM_ROOT.get() + 1..mapping::END;
+        if !Self::roots_of(rows, &indexes).all(|root| pages.contains(&root.get())) {
             return None;
         }
         Some(Self {
@@ -142,9 +152,28 @@ impl System {
         (at == end && next == (this.next_table, this.next_index)).then_some(this)
     }
 
-    /// Adds a table. The IDs rise without gaps.
+    /// Adds a table. The IDs rise without gaps, and no two trees have one
+    /// root.
+    ///
+    /// # Complexity
+    /// O(r) for r roots of all tables; reading a page is O(r²), at most
+    /// about 500² comparisons, and done only when tables are listed or added.
     fn add(&mut self, roots: Roots) -> Option<()> {
         if roots.table.get() != self.next_table {
+            return None;
+        }
+        let new: Vec<_> = roots.roots().collect();
+        let shared = |root: &PageId| {
+            self.tables
+                .iter()
+                .flat_map(Roots::roots)
+                .any(|o| o == *root)
+        };
+        let twice = new
+            .iter()
+            .enumerate()
+            .any(|(n, root)| new[..n].contains(root));
+        if twice || new.iter().any(shared) {
             return None;
         }
         Owner::table(roots.table)?;
@@ -227,7 +256,7 @@ mod tests {
     fn roots(table: u32, first_index: u32, indexes: u32) -> Roots {
         Roots {
             table: TableId::new(table),
-            rows: PageId::new(u64::from(table) + 100),
+            rows: PageId::new(u64::from(table) + 100_000),
             indexes: (first_index..first_index + indexes)
                 .map(|n| (IndexId::new(n), PageId::new(u64::from(n) + 200)))
                 .collect(),
@@ -327,5 +356,29 @@ mod tests {
                 "system::apply accepted INIT and left an unreadable SystemRoot"
             );
         }
+    }
+
+    #[test]
+    fn no_two_trees_share_a_root_and_every_root_can_be_mapped() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut page));
+        assert!(apply(change(ADD, &roots(1, 1, 2).encode()), &mut page));
+        let mut twice = roots(2, 3, 2);
+        twice.indexes[1].1 = twice.indexes[0].1;
+        let mut old = roots(2, 3, 1);
+        old.rows = PageId::new(201);
+        let mut far = roots(2, 3, 1);
+        far.indexes[0].1 = PageId::new(mapping::END);
+        for wrong in [twice, old, far] {
+            assert!(!apply(change(ADD, &wrong.encode()), &mut page), "{wrong:?}");
+        }
+        let mut last = roots(2, 3, 1);
+        last.rows = PageId::new(mapping::END - 1);
+        assert!(apply(change(ADD, &last.encode()), &mut page));
+        assert_eq!(System::read(page.as_page()).unwrap().tables.len(), 2);
+        // The same on a page that says so already.
+        page.put_u64(TABLES + 16 + 8, 100_001);
+        assert_eq!(System::read(page.as_page()), None);
     }
 }
