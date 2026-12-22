@@ -7,17 +7,18 @@
 //! takes items from its end until a goal is reached: for an error, a call
 //! that is dropped, a rollback, and a transaction that is dropped. It runs in
 //! a task of its own, so nobody can stop it by going away. Whoever wants the
-//! result only waits for it.
+//! result only waits for it. On a full disk the database itself may roll back
+//! the transaction that is in the way of all others.
 //!
 //! After a commit the list has another use: it names the versions that nobody
 //! needs once every snapshot sees the commit.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
 use std::ops::Deref;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ use columnite_hot::page::{
 use columnite_sys::{Env, SysError};
 use columnite_txn::manager::{COMMIT_LEN, Committed, Manager, Snapshot, Txn, TxnError, Writer};
 use columnite_wal::error::WalError;
-use columnite_wal::writer::{Placed, UndoSpace, Wal};
+use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal};
 
 use crate::store::undo::{Step, reverse_one};
 use crate::store::{Store, StoreError, yield_now};
@@ -72,6 +73,9 @@ pub enum TransactionError {
     /// The statement has seen changes that a rollback to a savepoint has
     /// undone.
     Closed,
+    /// The database has rolled it back: the disk was full, and it kept old
+    /// log or had reserved the space that others need.
+    Evicted,
 }
 
 impl fmt::Display for TransactionError {
@@ -82,6 +86,9 @@ impl fmt::Display for TransactionError {
             Self::Failed => f.write_str("the transaction has failed and has to be rolled back"),
             Self::NoSavepoint => f.write_str("there is no such savepoint"),
             Self::Closed => f.write_str("a rollback to a savepoint has closed the statement"),
+            Self::Evicted => f.write_str(
+                "the transaction was rolled back because the disk is full and it held log space",
+            ),
         }
     }
 }
@@ -91,7 +98,7 @@ impl std::error::Error for TransactionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Txn(e) => Some(e),
-            Self::Failed | Self::NoSavepoint | Self::Closed => None,
+            Self::Failed | Self::NoSavepoint | Self::Closed | Self::Evicted => None,
         }
     }
 }
@@ -104,6 +111,7 @@ impl SqlError for TransactionError {
             Self::Failed => SqlState::IN_FAILED_SQL_TRANSACTION,
             Self::NoSavepoint => SqlState::INVALID_SAVEPOINT_SPECIFICATION,
             Self::Closed => SqlState::INVALID_CURSOR_STATE,
+            Self::Evicted => SqlState::DISK_FULL,
         }
     }
 
@@ -111,7 +119,7 @@ impl SqlError for TransactionError {
         match self {
             Self::Store(e) => e.hint(),
             Self::Txn(e) => e.hint(),
-            Self::Failed | Self::NoSavepoint | Self::Closed => None,
+            Self::Failed | Self::NoSavepoint | Self::Closed | Self::Evicted => None,
         }
     }
 }
@@ -159,6 +167,8 @@ struct Inner<E: Env> {
     ended: RefCell<VecDeque<Ended>>,
     /// The task that takes them runs.
     freeing: Cell<bool>,
+    /// Those that keep log, by the group of their first change.
+    keepers: RefCell<BTreeMap<Lsn, Weak<Core<E>>>>,
 }
 
 struct Ended {
@@ -251,6 +261,12 @@ struct Core<E: Env> {
     /// Of the last item that there ever was.
     serial: Cell<u64>,
     state: Cell<State>,
+    /// Its place in [`Inner::keepers`].
+    first: Cell<Option<Lsn>>,
+    /// It waits for the space of its commit record.
+    committing: Cell<bool>,
+    /// See [`TransactionError::Evicted`].
+    evicted: Cell<bool>,
 }
 
 impl<E: Env + Clone + 'static> Transactions<E> {
@@ -280,6 +296,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             waiting: RefCell::default(),
             ended: RefCell::default(),
             freeing: Cell::new(false),
+            keepers: RefCell::default(),
         })))
     }
 
@@ -293,6 +310,9 @@ impl<E: Env + Clone + 'static> Transactions<E> {
                 items: RefCell::default(),
                 serial: Cell::new(0),
                 state: Cell::new(State::Open),
+                first: Cell::new(None),
+                committing: Cell::new(false),
+                evicted: Cell::new(false),
             }),
             level,
             snapshot: None,
@@ -341,6 +361,34 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             Poll::Pending
         })
         .await;
+    }
+
+    /// Has to be called when a request was refused because the disk is full.
+    /// If transactions keep everybody from writing, one of them is rolled
+    /// back, whatever its client does (P2-A3, "Log space"): the one that
+    /// keeps the oldest log, or the one that has reserved most.
+    ///
+    /// Only one at a time: while that one is being undone, or commits, this
+    /// does nothing. If another one is in the way then, somebody is refused
+    /// again.
+    pub(crate) fn make_room(&self) {
+        let keeper = match self.0.wal.blocked() {
+            None => return,
+            Some(Blocked::Log(first)) => self.0.keepers.borrow().get(&first).cloned(),
+            Some(Blocked::Reserved) => {
+                let keepers = self.0.keepers.borrow();
+                let all = || keepers.values().filter_map(Weak::upgrade);
+                // What is given back already may be enough.
+                if all().any(|core| core.gives_back()) {
+                    return;
+                }
+                let most = all().max_by_key(|core| core.space.reserved());
+                most.as_ref().map(Rc::downgrade)
+            }
+        };
+        if let Some(keeper) = keeper.and_then(|keeper| keeper.upgrade()) {
+            keeper.evict();
+        }
     }
 
     /// Whether nobody needs the versions of the first list any more.
@@ -421,6 +469,31 @@ impl<E: Env + Clone + 'static> Core<E> {
         }
     }
 
+    /// Whether it commits, or an undo is under way.
+    fn gives_back(&self) -> bool {
+        self.committing.get() || matches!(self.state.get(), State::Undoing(_))
+    }
+
+    /// Rolls it back though its client has not asked for that.
+    fn evict(self: &Rc<Self>) {
+        // The space of a commit is there already, on a full disk too.
+        let commits = self.committing.get();
+        let ends = matches!(self.state.get(), State::Undoing(Goal { ends: true, .. }));
+        if commits || ends || self.state.get() == State::Ended {
+            return;
+        }
+        self.evicted.set(true);
+        self.undo_to(WHOLE);
+        self.txn.stop_waiting(&WalError::DiskFull);
+    }
+
+    /// It keeps no log any more.
+    fn forget(&self) {
+        if let Some(first) = self.first.take() {
+            self.all.0.keepers.borrow_mut().remove(&first);
+        }
+    }
+
     /// The routine that undoes.
     async fn undo(self: Rc<Self>) {
         let (mut failed, mut handled) = (0, 0);
@@ -479,6 +552,7 @@ impl<E: Env + Clone + 'static> Core<E> {
         if goal.ends {
             self.txn.end();
             self.space.end();
+            self.forget();
             self.state.set(State::Ended);
         } else {
             self.txn.released();
@@ -549,7 +623,16 @@ impl<E: Env + Clone + 'static> Core<E> {
         if self.state.get() == State::Open {
             Ok(())
         } else {
-            Err(TransactionError::Failed)
+            Err(self.failure())
+        }
+    }
+
+    /// Why it takes no changes.
+    fn failure(&self) -> TransactionError {
+        if self.evicted.get() {
+            TransactionError::Evicted
+        } else {
+            TransactionError::Failed
         }
     }
 
@@ -650,6 +733,13 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         self.core.items.borrow().len()
     }
 
+    /// Lets a test roll it back as [`Transactions::make_room`] does.
+    #[cfg(test)]
+    pub(crate) fn evictor(&self) -> impl FnOnce() + use<E> {
+        let core = Rc::clone(&self.core);
+        move || core.evict()
+    }
+
     /// Whether only a rollback is possible.
     #[must_use]
     pub fn has_failed(&self) -> bool {
@@ -728,7 +818,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
     ///
     /// # Errors
     /// [`TransactionError::NoSavepoint`], which fails the transaction;
-    /// [`TransactionError::Store`] if the database has stopped.
+    /// [`TransactionError::Evicted`]; [`TransactionError::Store`] if the database has stopped.
     pub async fn rollback_to(&mut self, savepoint: Savepoint) -> Result<(), TransactionError> {
         let Some(at) = self.find(savepoint) else {
             self.fail();
@@ -741,6 +831,10 @@ impl<E: Env + Clone + 'static> Transaction<E> {
             ends: false,
         });
         self.core.settled().await?;
+        // It may have been evicted, before or in the meantime.
+        if self.core.state.get() == State::Ended {
+            return Err(self.core.failure());
+        }
         self.core.state.set(State::Open);
         Ok(())
     }
@@ -780,6 +874,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         let credit = if core.txn.undo_position() == Lsn::ZERO {
             None
         } else {
+            core.committing.set(true);
             let credit = core.space.commit(COMMIT_LEN).await;
             Some(credit.map_err(StoreError::Log)?)
         };
@@ -787,6 +882,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         core.check()?;
         let done = core.txn.commit(&core.all.0.wal, credit)?;
         core.space.end();
+        core.forget();
         core.state.set(State::Ended);
         let items = core.items.take();
         if !items.is_empty() {
@@ -924,6 +1020,11 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         }
         if prev > core.txn.undo_position() {
             core.txn.logged(placed.start(), prev);
+            if core.first.get().is_none() {
+                let mut keepers = core.all.0.keepers.borrow_mut();
+                keepers.insert(placed.start(), Rc::downgrade(core));
+                core.first.set(Some(placed.start()));
+            }
         }
     }
 

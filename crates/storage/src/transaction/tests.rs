@@ -279,6 +279,98 @@ async fn cut<T>(polls: u64, future: impl Future<Output = T>) -> Option<T> {
     .await
 }
 
+/// Polls a future to its end, and does something after so many polls.
+///
+/// # Returns
+/// Whether it did that before the end.
+async fn meanwhile<T>(
+    polls: u64,
+    future: impl Future<Output = T>,
+    act: impl FnOnce(),
+) -> (T, bool) {
+    let mut future = pin!(future);
+    let (mut left, mut act) = (polls, Some(act));
+    let result = poll_fn(|cx| {
+        let done = future.as_mut().poll(cx);
+        left = left.saturating_sub(1);
+        if done.is_pending()
+            && left == 0
+            && let Some(act) = act.take()
+        {
+            act();
+        }
+        done
+    });
+    (result.await, act.is_none())
+}
+
+/// The database may roll a transaction back at every wait of a change.
+/// Nothing is left of it, and the client is told.
+#[test]
+fn evicted_at_any_wait() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let world = World::new(&e).await;
+        let mut a = world.db.begin(Level::ReadCommitted);
+        world.change(&mut a, 1, Some(row(1, "one"))).await.unwrap();
+        world.commit(a).await;
+        let before = world.rows().await;
+        // An inserted row's slot is not used again, also when it is undone.
+        let (mut evicted, mut id) = (0, 2);
+        for polls in 1..20 {
+            let mut a = world.db.begin(Level::ReadCommitted);
+            world.change(&mut a, 1, Some(row(2, "two"))).await.unwrap();
+            let core = Rc::clone(&a.core);
+            let change = world.change(&mut a, id, Some(row(2, "")));
+            let (done, acted) = meanwhile(polls, change, || core.evict()).await;
+            if acted {
+                evicted += 1;
+                assert_eq!(done, Err(TransactionError::Evicted));
+            } else {
+                assert_eq!(done, Ok(()));
+                id += 1;
+                core.evict();
+            }
+            assert!(a.has_failed());
+            let error = a.commit().await.unwrap_err();
+            assert_eq!(error, TransactionError::Evicted);
+            world.check_empty().await;
+            assert!(world.all().keepers.borrow().is_empty());
+            assert_eq!(world.rows().await, before);
+        }
+        assert!(evicted >= 2, "{evicted}");
+        world.db.close().await.unwrap();
+    })
+    .unwrap();
+}
+
+/// A commit that waits for the log buffer is not rolled back any more.
+#[test]
+fn a_commit_under_way_is_left_alone() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let world = World::new(&e).await;
+        let mut a = world.db.begin(Level::ReadCommitted);
+        world.change(&mut a, 1, Some(row(1, "one"))).await.unwrap();
+        let core = Rc::clone(&a.core);
+        let limit = usize::try_from(MIN_LOG_BUFFER).unwrap();
+        let all = world.db.store().wal().credit(limit - 5000).await.unwrap();
+        let act = move || {
+            core.evict();
+            drop(all);
+        };
+        let (done, acted) = meanwhile(1, a.commit(), act).await;
+        assert!(acted, "it has not waited");
+        done.unwrap();
+        assert_eq!(world.rows().await.len(), 1);
+        world.check_empty().await;
+        world.db.close().await.unwrap();
+    })
+    .unwrap();
+}
+
 /// Something that a client did.
 struct Work {
     row: u64,

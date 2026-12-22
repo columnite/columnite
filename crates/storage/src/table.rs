@@ -30,6 +30,7 @@ use columnite_sys::Env;
 use columnite_txn::manager::TxnError;
 use columnite_types::key::{KeyColumn, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
+use columnite_wal::error::WalError;
 use columnite_wal::writer::Wal;
 
 use crate::store::StoreError;
@@ -200,6 +201,19 @@ pub enum TableError {
     Transaction(TransactionError),
     /// Somebody else has changed the row since the transaction's snapshot.
     Serialization,
+}
+
+impl TableError {
+    /// Whether the log had no space for a request.
+    pub(crate) const fn is_disk_full(&self) -> bool {
+        matches!(
+            self,
+            Self::Store(
+                StoreError::Log(WalError::DiskFull)
+                    | StoreError::Pages(PoolError::Log(WalError::DiskFull))
+            )
+        )
+    }
 }
 
 impl fmt::Display for TableError {

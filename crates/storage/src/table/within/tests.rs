@@ -11,7 +11,7 @@ use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::Column;
 use columnite_sys::rng::Rng;
-use columnite_sys::sim::{SimConfig, SimEnv};
+use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_sys::{Env, SysError};
 use columnite_types::DataType;
 use columnite_wal::segment::Geometry;
@@ -400,6 +400,292 @@ fn a_stopped_log_ends_the_waits() {
         })
         .unwrap();
     }
+}
+
+fn full(e: &TableError) -> bool {
+    e.sqlstate() == SqlState::DISK_FULL
+}
+
+/// Works on a small disk.
+fn run_small<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv, Rc<Db>, T) -> F + 'static) {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Rc::new(Database::open(e.clone(), c).await.unwrap());
+        let table = db.create_table(schema()).await.unwrap();
+        for n in 1..=10 {
+            let _ = table.insert(&row(n, 0, 1000)).await.unwrap();
+        }
+        e.sim_disk().set_faults(DiskFaults {
+            capacity: Some(10 << 20),
+            ..DiskFaults::default()
+        });
+        f(e.clone(), Rc::clone(&db), table.clone()).await;
+        look(&db).await;
+        drop(table);
+        Rc::into_inner(db).unwrap().close().await.unwrap();
+    })
+    .unwrap();
+}
+
+/// Changes a row again and again until the disk is full.
+async fn fill(table: &T, id: u64) {
+    for n in 0..20_000 {
+        let long = [(2, row(0, 0, 900 + n % 100).remove(2))];
+        match table.update(id.into(), &long).await {
+            Ok(_) => {}
+            Err(e) if full(&e) => return,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("the disk is never full");
+}
+
+/// Writes when the disk has room again, which has to be soon.
+async fn write_soon(e: &SimEnv, table: &T, id: u64) {
+    for _ in 0..100 {
+        match table.update(id.into(), &number(7)).await {
+            Ok(done) => {
+                assert_eq!(*done.peek(), Some(id.into()));
+                return;
+            }
+            Err(error) => assert!(full(&error), "{error}"),
+        }
+        e.sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the disk stays full");
+}
+
+/// One client that does nothing cannot keep the others from writing. Only
+/// the transaction that is in the way is rolled back, and it is told so.
+#[test]
+fn a_forgotten_transaction_makes_room() {
+    run_small(|e, db, table| async move {
+        let mut old = db.begin(RC);
+        let savepoint = old.savepoint().unwrap();
+        let s = old.statement().unwrap();
+        let done = table.update_in(&mut old, &s, 1.into(), &number(1)).await;
+        assert_eq!(done, Ok(Outcome::Done(1.into())));
+        // It keeps no log, whatever it has locked.
+        let mut locks = db.begin(RC);
+        let s2 = locks.statement().unwrap();
+        table.lock_in(&mut locks, &s2, 3.into()).await.unwrap();
+        fill(&table, 2).await;
+        // Its first change is late.
+        write_soon(&e, &table, 2).await;
+        let mut young = db.begin(RC);
+        let s3 = young.statement().unwrap();
+        let done = table.update_in(&mut young, &s3, 4.into(), &number(4)).await;
+        assert_eq!(done, Ok(Outcome::Done(4.into())));
+        for error in [
+            old.statement().err().unwrap(),
+            old.savepoint().unwrap_err(),
+            s.view().err().unwrap(),
+            old.rollback_to(savepoint).await.unwrap_err(),
+            old.rollback_to(savepoint).await.unwrap_err(),
+            old.statement().err().unwrap(),
+        ] {
+            assert_eq!(error, TransactionError::Evicted);
+            assert_eq!(error.sqlstate(), SqlState::DISK_FULL);
+        }
+        old.rollback().await.unwrap();
+        let first = table.get(1.into()).await.unwrap();
+        assert_eq!(*first.peek(), Some(row(1, 0, 1000)));
+        locks.commit().await.unwrap();
+        young.commit().await.unwrap();
+        let fourth = table.get(4.into()).await.unwrap();
+        assert_eq!(*fourth.peek(), Some(row(4, 4, 1000)));
+    });
+}
+
+/// A call that waits for somebody's lock ends when its transaction is rolled
+/// back, and a commit is told of it.
+#[test]
+fn a_waiting_call_ends_with_its_transaction() {
+    run_small(|e, db, table| async move {
+        let mut lock = db.begin(RC);
+        let s = lock.statement().unwrap();
+        table.lock_in(&mut lock, &s, 3.into()).await.unwrap();
+        let waits = {
+            let (db, table) = (Rc::clone(&db), table.clone());
+            e.spawn(async move {
+                let mut old = db.begin(RC);
+                let s = old.statement().unwrap();
+                table.delete_in(&mut old, &s, 1.into()).await.unwrap();
+                let error = table.delete_in(&mut old, &s, 3.into()).await;
+                (error, old.commit().await)
+            })
+        };
+        fill(&table, 2).await;
+        write_soon(&e, &table, 1).await;
+        let (error, commit) = waits.await;
+        let evicted = TransactionError::Evicted;
+        assert_eq!(error, Err(TableError::Transaction(evicted.clone())));
+        assert_eq!(commit.unwrap_err(), evicted);
+        lock.commit().await.unwrap();
+    });
+}
+
+/// The same when the timing is rare: a page had to be read meanwhile.
+#[test]
+fn overtaken_says_why() {
+    run(|_, db, table| async move {
+        let _ = table.insert(&row(1, 0, 10)).await.unwrap();
+        let mut lock = db.begin(RC);
+        let s = lock.statement().unwrap();
+        table.lock_in(&mut lock, &s, 1.into()).await.unwrap();
+        let mut a = db.begin(RC);
+        let evict = a.evictor();
+        let call = a.call().unwrap();
+        let other = lock.txn().writer().unwrap();
+        let unique = || Err::<(), _>(TableError::Unique { index: 0 });
+        assert_eq!(table.heed(unique(), &call), unique());
+        evict();
+        let evicted = Err(TableError::Transaction(TransactionError::Evicted));
+        assert_eq!(table.heed(unique(), &call), evicted);
+        // It does not begin to wait.
+        assert_eq!(cut(1, T::wait(&call, &other)).await, Some(evicted));
+        drop(call);
+        lock.commit().await.unwrap();
+    });
+}
+
+/// Rolled back at any wait, a call ends at once and says why, also if it has
+/// seen its own changes undone or was about to wait for somebody.
+#[test]
+fn overtaken_at_any_wait() {
+    run(|_, db, table| async move {
+        for n in 1..=2 {
+            let _ = table.insert(&row(n, 0, 10)).await.unwrap();
+        }
+        let mut lock = db.begin(RC);
+        let s = lock.statement().unwrap();
+        table.lock_in(&mut lock, &s, 2.into()).await.unwrap();
+        for inserts in [true, false] {
+            for polls in 1..40 {
+                let mut a = db.begin(RC);
+                let s = a.statement().unwrap();
+                table.delete_in(&mut a, &s, 1.into()).await.unwrap();
+                let mut evict = Some(a.evictor());
+                let mut call = Box::pin(async {
+                    if inserts {
+                        table.insert_in(&mut a, &row(1, 1, 10)).await.map(|_| ())
+                    } else {
+                        table.delete_in(&mut a, &s, 2.into()).await.map(|_| ())
+                    }
+                });
+                let mut left = polls;
+                let done = std::future::poll_fn(|cx| {
+                    let done = call.as_mut().poll(cx);
+                    left -= i32::from(left > 0);
+                    if left == 0
+                        && let Some(evict) = evict.take()
+                    {
+                        evict();
+                    }
+                    // It is polled again also while it waits for a lock.
+                    cx.waker().wake_by_ref();
+                    done
+                });
+                let done = done.await;
+                drop(call);
+                if evict.is_none() && done.is_err() {
+                    let evicted = TableError::Transaction(TransactionError::Evicted);
+                    assert_eq!(done, Err(evicted), "after {polls}");
+                } else {
+                    assert_eq!(done, Ok(()));
+                }
+                a.rollback().await.unwrap();
+            }
+        }
+        lock.commit().await.unwrap();
+        let rows = table.scan(1.into()).await.unwrap();
+        assert_eq!(rows.peek().rows.len(), 2);
+    });
+}
+
+/// The transaction that fills the disk alone is the one that has to go, and
+/// one that commits in time does not.
+#[test]
+fn who_fills_the_disk_goes() {
+    run_small(|e, db, table| async move {
+        for commits in [true, false] {
+            let mut large = db.begin(RC);
+            let mut changes = 0;
+            let error = loop {
+                let s = large.statement().unwrap();
+                let id = 1 + changes % 10;
+                let savepoint = large.savepoint().unwrap();
+                match table.update_in(&mut large, &s, id.into(), &number(1)).await {
+                    Ok(_) => large.release(savepoint).unwrap(),
+                    Err(error) => break error,
+                }
+                changes += 1;
+                assert!(changes < 20_000, "the disk is never full");
+                if commits && changes == 20 {
+                    break TableError::Limits;
+                }
+            };
+            if commits {
+                large.commit().await.unwrap();
+            } else {
+                assert!(full(&error), "{error}");
+                let after = large.commit().await.unwrap_err();
+                assert_eq!(after, TransactionError::Evicted);
+            }
+            write_soon(&e, &table, 2).await;
+            let first = table.get(1.into()).await.unwrap();
+            assert_eq!(*first.peek(), Some(row(1, 1, 1000)));
+        }
+    });
+}
+
+/// If one transaction has reserved all the space, small ones that began
+/// before it stay, also when many are refused while it is undone.
+#[test]
+fn a_small_one_does_not_go_for_a_large_one() {
+    run_small(|e, db, table| async move {
+        let mut small = Vec::new();
+        for id in 1..=3 {
+            let mut t = db.begin(RC);
+            let s = t.statement().unwrap();
+            let done = table.update_in(&mut t, &s, id.into(), &number(5)).await;
+            assert_eq!(done, Ok(Outcome::Done(id.into())));
+            small.push(t);
+        }
+        let mut large = db.begin(RC);
+        for changes in 0.. {
+            let s = large.statement().unwrap();
+            // A savepoint: its own failure gives nearly nothing back.
+            let savepoint = large.savepoint().unwrap();
+            match table
+                .update_in(&mut large, &s, 9.into(), &number(changes))
+                .await
+            {
+                Ok(_) => large.release(savepoint).unwrap(),
+                Err(error) => {
+                    assert!(full(&error), "{error}");
+                    break;
+                }
+            }
+        }
+        let writers: Vec<_> = (4..=8)
+            .map(|id| {
+                let (e, table) = (e.clone(), table.clone());
+                e.clone()
+                    .spawn(async move { write_soon(&e, &table, id).await })
+            })
+            .collect();
+        for writer in writers {
+            writer.await;
+        }
+        assert_eq!(large.commit().await.unwrap_err(), TransactionError::Evicted);
+        for t in small {
+            t.commit().await.unwrap();
+        }
+    });
 }
 
 /// Room that a rollback needs is not given to others, whatever its page looks

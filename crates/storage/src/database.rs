@@ -192,6 +192,14 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// [`TableError::Schema`]; [`TableError::TooManyTables`];
     /// [`TableError::Store`].
     pub async fn create_table(&self, schema: Schema) -> Result<Table<E>, TableError> {
+        let done = self.try_create_table(schema).await;
+        if done.as_ref().is_err_and(TableError::is_disk_full) {
+            self.transactions.make_room();
+        }
+        done
+    }
+
+    async fn try_create_table(&self, schema: Schema) -> Result<Table<E>, TableError> {
         schema.check()?;
         let _turn = self.turns.take().await;
         let pool = self.store.pool();

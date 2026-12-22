@@ -247,7 +247,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         let keys = (0..self.0.indexes.len()).map(|index| schema.key(index, row));
         let keys = keys.collect::<Result<Vec<_>, _>>()?;
         loop {
-            match self.try_insert(&mut call, row, &keys).await? {
+            match self.heed(self.try_insert(&mut call, row, &keys).await, &call)? {
                 Attempt::Done(id) => {
                     call.done();
                     return Ok(id);
@@ -310,7 +310,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         let mut id = id;
         loop {
-            match self.try_update(&mut call, statement, id, values).await? {
+            match self.heed(
+                self.try_update(&mut call, statement, id, values).await,
+                &call,
+            )? {
                 Attempt::Done(outcome) => {
                     call.done();
                     return Ok(outcome);
@@ -436,7 +439,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         assert!(call.has(statement), "a statement of another transaction");
         let mut id = id;
         loop {
-            match self.try_on_row(&mut call, statement, id, deletes).await? {
+            match self.heed(
+                self.try_on_row(&mut call, statement, id, deletes).await,
+                &call,
+            )? {
                 Attempt::Done(outcome) => {
                     call.done();
                     return Ok(outcome);
@@ -492,10 +498,27 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
     }
 
+    /// Passes on what became of a change. If the disk was full, somebody may
+    /// have to make room for the next one.
+    fn heed<T>(&self, done: Result<T, TableError>, call: &Call<'_, E>) -> Result<T, TableError> {
+        done.or_else(|e| {
+            // Rolled back in the meantime, it may have seen anything.
+            call.check()?;
+            if e.is_disk_full() {
+                self.0.transactions.make_room();
+            }
+            Err(e)
+        })
+    }
+
     /// Waits until another transaction has ended, or gives up locks. The
     /// caller has neither the turn nor a permit.
     async fn wait(call: &Call<'_, E>, other: &Writer) -> Result<(), TableError> {
-        call.txn().wait(other).await?;
+        // One that was rolled back in the meantime must not begin to wait.
+        call.check()?;
+        let waited = call.txn().wait(other).await;
+        call.check()?;
+        waited?;
         // What it finds now may rest on that one's commit.
         call.txn().met_commits();
         Ok(())

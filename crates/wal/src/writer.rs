@@ -20,6 +20,7 @@ use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
 
 pub use crate::buffer::CheckpointEnd;
 use crate::buffer::{Batch, Group, LogBuffer, PIECE, Placement};
+pub use crate::credit::Blocked;
 use crate::credit::{CHECKPOINT_BYTES, Credit, Space, Ticket, charge, headroom};
 use crate::error::WalError;
 use crate::files::{create_segment, failed, path, remove_segments};
@@ -302,6 +303,19 @@ impl<E: Env> Wal<E> {
     pub fn undo_from(&self, redo: Lsn) -> Lsn {
         let first = self.with(|state| state.firsts.first().map(|&(first, _)| first));
         first.map_or(redo, |first| first.min(redo))
+    }
+
+    /// What of open transactions is in the way on a full disk, if no
+    /// checkpoint can help and the end of one of them can. To be asked when a
+    /// request was refused with [`WalError::DiskFull`].
+    #[must_use]
+    pub fn blocked(&self) -> Option<Blocked> {
+        self.with(|state| {
+            let &(first, _) = state.firsts.first()?;
+            let cut_end = state.buffer.cut_end();
+            let (oldest, ready) = (state.oldest(), state.ready());
+            state.credit.blocked(cut_end, first, oldest, ready)
+        })
     }
 
     /// Starts an atomic group of records. There must be no `.await` between

@@ -535,6 +535,17 @@ impl Txn {
         self.manager.release(&self.shared);
     }
 
+    /// Ends its wait for another transaction, if it waits, with an error:
+    /// it is being rolled back though its client has not asked for that.
+    ///
+    /// # Arguments
+    /// * `error` - why.
+    pub fn stop_waiting(&self, error: &WalError) {
+        if self.shared.waits_for().is_some() {
+            self.shared.stop_waiting(Waiting::Stopped(error.clone()));
+        }
+    }
+
     /// Draws the commit timestamp and puts the commit record into the log,
     /// in one step: commits are in the log in the order of their timestamps.
     /// From then on others see the changes, and the locks are gone.

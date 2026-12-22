@@ -107,6 +107,16 @@ pub(crate) struct Space {
     pub(crate) pinned: bool,
 }
 
+/// What of open transactions is in the way of all others on a full disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    /// The log from this group on, the first change of all of them. Without
+    /// it a checkpoint could remove segments.
+    Log(Lsn),
+    /// The space that they have reserved for their undo.
+    Reserved,
+}
+
 /// Names a request until [`Credit::poll`] returns its outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Ticket(u64);
@@ -144,6 +154,8 @@ pub(crate) struct Credit {
     /// As `full`, but a new request does not reset it: only a new segment or
     /// a removal does.
     tight: bool,
+    /// What the last ordinary request that was refused would have reserved.
+    refused: u64,
     /// The last request made before that attempt failed. Later ones are
     /// not refused before another attempt.
     failed_at: Ticket,
@@ -169,6 +181,7 @@ impl Credit {
             next: 0,
             full: false,
             tight: false,
+            refused: 0,
             failed_at: Ticket(0),
         }
     }
@@ -338,6 +351,7 @@ impl Credit {
             let outcome = if fits {
                 self.grant(&head, reserve)
             } else {
+                self.refused = head.undo;
                 Err(WalError::DiskFull)
             };
             self.decide(head, outcome, &mut wake);
@@ -540,6 +554,40 @@ impl Credit {
             && self.can_free(cut_end, undo_from, oldest, ready)
             && headroom(self.geometry, cut_end, ready) >= self.held + charge(CHECKPOINT_BYTES)
     }
+
+    /// Why ordinary requests are refused, if no checkpoint can change that
+    /// and the end of an open transaction can.
+    ///
+    /// A new request makes the log try again to create a segment, and until
+    /// that has failed the disk does not count as full. The answer stays the
+    /// same then.
+    ///
+    /// # Arguments
+    /// * `first` - the first change of all open transactions.
+    pub(crate) fn blocked(
+        &self,
+        cut_end: Lsn,
+        first: Lsn,
+        oldest: u64,
+        ready: u64,
+    ) -> Option<Blocked> {
+        let headroom = headroom(self.geometry, cut_end, ready);
+        let need = self.floor() + self.refused;
+        // The space may have come back since the refusal.
+        if !self.tight || headroom >= need + self.held {
+            return None;
+        }
+        let could_free = self.can_free(cut_end, cut_end, oldest, ready);
+        if could_free && !self.can_free(cut_end, first, oldest, ready) {
+            return Some(Blocked::Log(first));
+        }
+        let reserved = if could_free {
+            headroom < self.held + charge(CHECKPOINT_BYTES)
+        } else {
+            headroom >= need
+        };
+        reserved.then_some(Blocked::Reserved)
+    }
 }
 
 #[cfg(test)]
@@ -663,6 +711,49 @@ mod tests {
         assert!(!c.space_short(later, later, 1, 1));
         c.space_freed();
         assert!(c.wants_segment(end, 1) && !c.space_short(later, later, 1, 2));
+    }
+
+    /// A transaction has to go only if that helps, and nothing else does.
+    #[test]
+    fn who_is_in_the_way() {
+        let mut c = credit();
+        let start = TestLog::start();
+        let later = SMALL.segment_start(2).unwrap();
+        let far = SMALL.segment_start(3).unwrap();
+        let log = Some(Blocked::Log(start));
+        assert_eq!(c.blocked(later, start, 1, 2), None, "there is room");
+        c.creation_failed();
+        assert_eq!(c.blocked(later, start, 1, 2), log);
+        assert_eq!(c.blocked(later, later, 1, 2), None, "a checkpoint helps");
+        assert_eq!(c.blocked(later, later, 2, 2), None, "nothing helps");
+        // Also while the log tries again.
+        let t = c.request(100, 77).unwrap();
+        settle(&mut c, SHORT);
+        assert!(!c.is_full());
+        assert_eq!(c.blocked(later, start, 1, 2), log);
+        c.creation_failed();
+        settle(&mut c, SHORT);
+        assert_eq!((poll(&mut c, t), c.refused), (FULL, 77));
+        c.refused = 0;
+        // What is reserved is in the way, of others or of a checkpoint.
+        let ready = 3 + c.floor().div_ceil(usable(SMALL));
+        let room = headroom(SMALL, far, ready);
+        assert_eq!(c.blocked(far, start, 1, ready), None, "it came back");
+        let all = Some(Blocked::Reserved);
+        c.hold(room);
+        assert_eq!(c.blocked(far, far, 3, ready), all);
+        assert_eq!(c.blocked(far, far, 1, ready), all, "no checkpoint fits");
+        // The request was too large, whatever they do.
+        c.refused = room;
+        assert_eq!(c.blocked(far, far, 3, ready), None);
+        // It was refused only for what it would have reserved itself.
+        c.unhold(room - 1);
+        c.refused = room - c.floor();
+        assert_eq!(c.blocked(far, far, 3, ready), all);
+        c.refused -= 1;
+        assert_eq!(c.blocked(far, far, 3, ready), None);
+        c.segment_created();
+        assert_eq!(c.blocked(later, start, 1, 2), None);
     }
 
     #[test]

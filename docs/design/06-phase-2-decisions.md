@@ -729,6 +729,14 @@ depends on.
 - If ordinary requests are refused for want of log space and no checkpoint can free any, the transaction with the
   first change (`undo_from`) is failed with `53100` and undone whole, one at a time. Its client gets the error with its next call; a call under way
   ends with it. Otherwise one idle client could keep the disk full for ever.
+  Reservations can be in the way too: a transaction that fills the disk alone has all its changes in the present
+  segment, so no old log is the reason. Then the one that has reserved most is failed, not the first, and nobody as long
+  as any undo or commit is giving space back. If the request would not fit without transactions either, or would fit by
+  now, nobody is failed. Whoever is refused looks for it, in the step in which it learns of the refusal, so no task is
+  needed. A transaction that waits for the space of its commit record is left alone, since its end is near and is paid for.
+- Two limits of this. Without automatic checkpoints nobody is failed while a checkpoint could free a segment: it has to
+  be asked for. And it is about the log: if the page file cannot grow, that alone ends no transaction, though old log
+  that one keeps may be what fills the disk. That belongs to the work on the cost of the reservation, before 2A closes.
 - One object owns the transaction and its handle, and passes both to the undo task if it is dropped unfinished: a
   handle that goes alone gives up space that undo still needs.
 - **The cost.** The worst case is far too much for large transactions: a million small rows would need 19 GiB of
@@ -788,5 +796,9 @@ seen the row or was told of it, since a lock of a later statement let an earlier
 commit that it had not seen; the checkpoint task watches the log also without automatic checkpoints, and ends all waits
 for locks when the log stops; the room noted for committed transactions is given back when their versions are freed,
 not only when the page changes again; a key that is free because of somebody's commit counts as something the
-transaction rests on. Still to be built, before 2A closes: the end of the transaction that holds a full disk (`53100`,
-"Log space"). Until then such a transaction keeps others from writing for as long as its client leaves it open.
+transaction rests on.
+
+**Review of the end of a blocking transaction** (`egm-design`): no blocker; a rollback that begins during a call of the transaction held
+at every wait. Taken: whom to fail when reservations are the reason, since the first one could go for a large one that
+came later, and more after it; the check whether the request would still be refused; the error of a call that was
+overtaken by the rollback. Written down as limits: no automatic checkpoints, and a page file that cannot grow.
