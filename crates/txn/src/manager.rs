@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Transactions: who runs, who has committed when, and who waits for whom
-//! (P2-D1, P2-D4, P2-D5, P2-A1).
+//! (P2-A3, P2-A1).
 //!
 //! A version of a row names its [`Writer`]. Whether that one is active,
 //! committed or gone is one look at the writer, so a commit touches no
@@ -84,11 +84,23 @@ pub enum Status {
     Committed {
         /// Snapshots from here on see what it wrote.
         ts: Ts,
-        /// Nobody may be told of it before the log is durable up to here.
-        end: Lsn,
     },
     /// It was rolled back or has changed nothing.
     Gone,
+}
+
+/// Whether a transaction waits. It has at most one edge in the graph.
+#[derive(Clone)]
+enum Waiting {
+    No,
+    For(Rc<Shared>),
+    /// The reason for the wait is gone. Set when that happens, not when the
+    /// one that waits runs: an old edge could close a circle that is none.
+    LookAgain,
+    /// Chosen to give way.
+    Deadlock,
+    /// Nobody ends transactions any more.
+    Stopped(WalError),
 }
 
 struct Shared {
@@ -100,11 +112,11 @@ struct Shared {
     first: Cell<Option<Lsn>>,
     /// Where undo would go on; 0 for nowhere.
     undo: Cell<Lsn>,
-    /// Those it waits for. Empty if it does not wait.
-    waits_for: RefCell<Vec<Rc<Self>>>,
+    waiting: RefCell<Waiting>,
     waker: RefCell<Option<Waker>>,
-    /// Chosen to give way in a deadlock, and not told yet.
-    doomed: Cell<bool>,
+    /// The log has to be durable up to here before anybody is told what it
+    /// has seen.
+    depends_on: Cell<Lsn>,
 }
 
 impl Shared {
@@ -112,7 +124,17 @@ impl Shared {
         self.status.get() == Status::Active
     }
 
-    fn wake(&self) {
+    /// The one that it waits for.
+    fn waits_for(&self) -> Option<Rc<Self>> {
+        match &*self.waiting.borrow() {
+            Waiting::For(other) => Some(Rc::clone(other)),
+            _ => None,
+        }
+    }
+
+    /// Ends its wait, and wakes it to see why.
+    fn stop_waiting(&self, why: Waiting) {
+        *self.waiting.borrow_mut() = why;
         if let Some(waker) = self.waker.take() {
             waker.wake();
         }
@@ -126,8 +148,12 @@ struct State {
     order: u64,
     /// By [`Shared::order`].
     active: BTreeMap<u64, Rc<Shared>>,
+    /// How many hold a snapshot of this timestamp.
+    snapshots: BTreeMap<Ts, usize>,
     /// End of the last commit record.
     committed: Lsn,
+    /// Why nobody can wait any more.
+    stopped: Option<WalError>,
 }
 
 impl State {
@@ -157,7 +183,9 @@ impl Manager {
             next: next.max(1),
             order: 0,
             active: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
             committed: end,
+            stopped: None,
         })))
     }
 
@@ -168,20 +196,35 @@ impl Manager {
     }
 
     /// Begins a transaction. It gets an ID with its first write or lock.
-    #[must_use]
     pub fn begin(&self) -> Txn {
+        self.add(None, None, Lsn::ZERO)
+    }
+
+    /// Registers a transaction that recovery has to undo.
+    ///
+    /// # Arguments
+    /// * `id` - its ID.
+    /// * `first` - the start of its first group.
+    /// * `undo` - the start of the record that undo reverses first, never
+    ///   that of a compensation.
+    pub fn recovered(&self, id: TxnId, first: Lsn, undo: Lsn) -> Txn {
+        debug_assert!(first <= undo && id.get() < self.next());
+        self.add(Some(id), Some(first), undo)
+    }
+
+    fn add(&self, id: Option<TxnId>, first: Option<Lsn>, undo: Lsn) -> Txn {
         let mut state = self.0.borrow_mut();
         let order = state.order;
         state.order += 1;
         let shared = Rc::new(Shared {
             order,
-            id: Cell::new(None),
+            id: Cell::new(id),
             status: Cell::new(Status::Active),
-            first: Cell::new(None),
-            undo: Cell::new(Lsn::ZERO),
-            waits_for: RefCell::default(),
+            first: Cell::new(first),
+            undo: Cell::new(undo),
+            waiting: RefCell::new(Waiting::No),
             waker: RefCell::default(),
-            doomed: Cell::new(false),
+            depends_on: Cell::new(Lsn::ZERO),
         });
         state.active.insert(order, Rc::clone(&shared));
         Txn {
@@ -190,14 +233,27 @@ impl Manager {
         }
     }
 
-    /// Everything that is committed now.
+    /// The last value of the counter that was drawn, 0 for none. Everything
+    /// that is committed has at most this timestamp.
     #[must_use]
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn last(&self) -> Ts {
+        Ts::new(self.0.borrow().next - 1)
+    }
+
+    /// Up to where versions are needed by nobody.
+    ///
+    /// # Returns
+    /// The timestamp of the oldest snapshot that is held, else
+    /// [`Manager::last`]. A version that was replaced by a commit up to here
+    /// can be freed.
+    ///
+    /// # Complexity
+    /// O(log n) for n different snapshots.
+    #[must_use]
+    pub fn horizon(&self) -> Ts {
         let state = self.0.borrow();
-        Snapshot {
-            ts: Ts::new(state.next - 1),
-            depends_on: state.committed,
-        }
+        let oldest = state.snapshots.keys().next();
+        oldest.copied().unwrap_or(Ts::new(state.next - 1))
     }
 
     /// Where recovery has to begin to read, if a checkpoint begins now. Has
@@ -216,35 +272,72 @@ impl Manager {
         firsts.fold(redo, Lsn::min)
     }
 
-    /// Ends a transaction and wakes those that wait for it.
+    /// Ends all waits, now and from now on: the log or the pool has stopped,
+    /// or the database closes, and those they wait for may never end. The
+    /// first error counts.
+    ///
+    /// # Complexity
+    /// O(active transactions).
+    pub fn stop(&self, error: &WalError) {
+        let mut state = self.0.borrow_mut();
+        let error = state.stopped.get_or_insert_with(|| error.clone()).clone();
+        let active: Vec<_> = state.active.values().cloned().collect();
+        drop(state);
+        for txn in active {
+            if txn.waits_for().is_some() {
+                txn.stop_waiting(Waiting::Stopped(error.clone()));
+            }
+        }
+    }
+
+    /// Ends a transaction, and the wait of those that wait for it.
     fn end(&self, txn: &Rc<Shared>, status: Status) {
         txn.status.set(status);
-        let mut state = self.0.borrow_mut();
-        state.active.remove(&txn.order);
-        let waiting: Vec<_> = state
-            .active
-            .values()
-            .filter(|other| {
-                other
-                    .waits_for
-                    .borrow()
-                    .iter()
-                    .any(|on| Rc::ptr_eq(on, txn))
-            })
-            .cloned()
-            .collect();
+        self.0.borrow_mut().active.remove(&txn.order);
+        self.release(txn);
+    }
+
+    /// Lets everybody who waits for a transaction look again.
+    ///
+    /// # Complexity
+    /// O(active transactions).
+    fn release(&self, txn: &Rc<Shared>) {
+        let state = self.0.borrow();
+        let waiting = state.active.values().filter(|other| {
+            let on = other.waits_for();
+            on.is_some_and(|on| Rc::ptr_eq(&on, txn))
+        });
+        let waiting: Vec<_> = waiting.cloned().collect();
         drop(state);
         for other in waiting {
-            other.wake();
+            other.stop_waiting(Waiting::LookAgain);
         }
     }
 }
 
-/// What a statement or a transaction sees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a statement or a transaction sees. Versions that it needs are kept
+/// until it is dropped.
 pub struct Snapshot {
     ts: Ts,
-    depends_on: Lsn,
+    manager: Manager,
+}
+
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Snapshot({})", self.ts)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let mut state = self.manager.0.borrow_mut();
+        if let Some(held) = state.snapshots.get_mut(&self.ts) {
+            *held -= 1;
+            if *held == 0 {
+                state.snapshots.remove(&self.ts);
+            }
+        }
+    }
 }
 
 impl Snapshot {
@@ -254,18 +347,11 @@ impl Snapshot {
         self.ts
     }
 
-    /// The log has to be durable up to here before anybody is told what this
-    /// snapshot shows, or that something is not in it (P2-D5).
-    #[must_use]
-    pub const fn depends_on(&self) -> Lsn {
-        self.depends_on
-    }
-
     /// Whether it shows what a transaction wrote. A transaction sees its own
     /// changes besides, see [`Txn::is`].
     #[must_use]
     pub fn sees(&self, writer: &Writer) -> bool {
-        matches!(writer.status(), Status::Committed { ts, .. } if ts <= self.ts)
+        matches!(writer.status(), Status::Committed { ts } if ts <= self.ts)
     }
 }
 
@@ -290,17 +376,20 @@ impl fmt::Debug for Writer {
 /// How a commit ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Committed {
-    /// Its timestamp.
-    pub ts: Ts,
-    /// It may be acknowledged when the log is durable up to here.
+    /// Its timestamp. `None` if it had nothing in the log that was not
+    /// undone: nobody could see anything of it, and it has no record.
+    pub ts: Option<Ts>,
+    /// It may be acknowledged when the log is durable up to here. Without a
+    /// record that is what it has seen.
     pub end: Lsn,
 }
 
 /// A running transaction.
 ///
-/// One that is dropped has ended if it has nothing in the log to undo.
-/// Otherwise it stays active, with its locks: its changes are still on the
-/// pages, and only undo may take them away.
+/// Whoever holds it has to commit or to end it. If it is only dropped it stays
+/// active, with its locks: its changes are still on the pages, and only undo
+/// may take them away.
+#[must_use = "it stays active until it is committed or ended"]
 pub struct Txn {
     shared: Rc<Shared>,
     manager: Manager,
@@ -395,17 +484,49 @@ impl Txn {
         self.shared.undo.set(prev);
     }
 
-    /// The start of the record that undo would reverse next, 0 for none. A
-    /// savepoint is this position.
+    /// The start of the record that undo would reverse next, 0 for none. Row
+    /// locks have no position, so this is not enough for a savepoint.
     #[must_use]
     pub fn undo_position(&self) -> Lsn {
         self.shared.undo.get()
     }
 
-    /// Whether it has anything in the log, so that it needs a commit record.
+    /// Everything that is committed now, for a statement or for all of the
+    /// transaction. What it depends on is noted.
     #[must_use]
-    pub fn has_logged(&self) -> bool {
-        self.shared.first.get().is_some()
+    pub fn snapshot(&self) -> Snapshot {
+        self.met_commits();
+        let mut state = self.manager.0.borrow_mut();
+        let ts = Ts::new(state.next - 1);
+        *state.snapshots.entry(ts).or_default() += 1;
+        drop(state);
+        Snapshot {
+            ts,
+            manager: self.manager.clone(),
+        }
+    }
+
+    /// Notes that it has met a commit that need not be in its snapshot: of
+    /// one it has waited for, of a unique key, or one that makes it fail.
+    pub fn met_commits(&self) {
+        // Commits are in the log in their order, so the last covers all.
+        let committed = self.manager.0.borrow().committed;
+        let before = self.shared.depends_on.get();
+        self.shared.depends_on.set(before.max(committed));
+    }
+
+    /// The log has to be durable up to here before anybody is told a result
+    /// or an error of this transaction.
+    #[must_use]
+    pub fn depends_on(&self) -> Lsn {
+        self.shared.depends_on.get()
+    }
+
+    /// Lets those who wait for it look again, after an undo that has given
+    /// up some of its locks. Has to happen in the step in which the last of
+    /// them goes.
+    pub fn released(&self) {
+        self.manager.release(&self.shared);
     }
 
     /// Draws the commit timestamp and puts the commit record into the log,
@@ -413,20 +534,32 @@ impl Txn {
     /// From then on others see the changes, and the locks are gone.
     ///
     /// # Arguments
-    /// * `credit` - for [`COMMIT_LEN`] bytes.
+    /// * `credit` - for [`COMMIT_LEN`] bytes. Not needed if
+    ///   [`Txn::undo_position`] is 0.
     ///
     /// # Returns
-    /// When it was, and up to where the log has to be durable before it is
-    /// acknowledged.
+    /// When it was, and what to wait for.
     ///
     /// # Errors
     /// [`TxnError::Log`] or [`TxnError::Exhausted`], with the transaction,
     /// which is still active and can only be rolled back.
+    ///
+    /// # Panics
+    /// If it needs a credit and has none.
     pub fn commit<E: Env>(
         self,
         wal: &Wal<E>,
-        credit: WalCredit<E>,
+        credit: Option<WalCredit<E>>,
     ) -> Result<Committed, (Self, TxnError)> {
+        if self.shared.undo.get() == Lsn::ZERO {
+            return Ok(Committed {
+                ts: None,
+                end: self.end(),
+            });
+        }
+        let Some(credit) = credit else {
+            panic!("a transaction with changes commits without credit");
+        };
         let txn = match self.forward() {
             Ok(txn) => txn,
             Err(e) => return Err((self, e)),
@@ -453,52 +586,55 @@ impl Txn {
         }
         let (ts, end) = (Ts::new(ts), group.finish().end());
         self.manager.0.borrow_mut().committed = end;
-        self.manager
-            .end(&self.shared, Status::Committed { ts, end });
-        Ok(Committed { ts, end })
+        self.manager.end(&self.shared, Status::Committed { ts });
+        Ok(Committed { ts: Some(ts), end })
     }
 
     /// Ends it without a record: it has changed nothing, or everything has
     /// been undone.
     ///
+    /// # Returns
+    /// [`Txn::depends_on`], for the answer to the client.
+    ///
     /// # Panics
     /// If there is something left to undo.
-    pub fn end(self) {
+    pub fn end(self) -> Lsn {
         assert_eq!(
             self.shared.undo.get(),
             Lsn::ZERO,
             "a transaction ends with changes that are neither committed nor undone"
         );
         self.manager.end(&self.shared, Status::Gone);
+        self.depends_on()
     }
 
-    /// Waits until one of some transactions has ended. The caller looks at
-    /// the row again then. Dropping the future ends the wait, for a timeout.
+    /// Waits until another transaction has ended or has given up locks. The
+    /// caller looks at the row again then. Dropping the future ends the
+    /// wait, for a timeout.
+    ///
+    /// Whoever waits must hold nothing that the other may need to end: no
+    /// turn, pin, permit or credit.
     ///
     /// # Arguments
-    /// * `on` - at least one, and never this transaction itself.
+    /// * `on` - another transaction.
     ///
     /// # Errors
-    /// [`TxnError::Deadlock`] if it would wait for ever and is the youngest
-    /// in the circle.
+    /// [`TxnError::Deadlock`] if it waits in a circle and is the youngest in
+    /// it. It has to be undone then: others may wait for it.
+    /// [`TxnError::Log`] after [`Manager::stop`].
+    ///
+    /// # Panics
+    /// The future, if the transaction waits already.
     ///
     /// # Complexity
-    /// Beginning to wait looks at all that wait, directly or not, for this
-    /// one's owners.
-    pub fn wait<'a>(&'a self, on: &[Writer]) -> Wait<'a> {
-        debug_assert!(!on.is_empty() && !on.iter().any(|writer| self.is(writer)));
+    /// Beginning to wait follows the waits from `on`, at most one for each
+    /// active transaction.
+    pub fn wait(&self, on: &Writer) -> Wait<'_> {
+        debug_assert!(!self.is(on), "a transaction waits for itself");
         Wait {
             txn: self,
-            on: on.iter().map(|writer| Rc::clone(&writer.0)).collect(),
+            on: Rc::clone(&on.0),
             begun: false,
-        }
-    }
-}
-
-impl Drop for Txn {
-    fn drop(&mut self) {
-        if self.shared.is_active() && self.shared.undo.get() == Lsn::ZERO {
-            self.manager.end(&self.shared, Status::Gone);
         }
     }
 }
@@ -507,7 +643,7 @@ impl Drop for Txn {
 #[must_use = "it waits only when it is polled"]
 pub struct Wait<'a> {
     txn: &'a Txn,
-    on: Vec<Rc<Shared>>,
+    on: Rc<Shared>,
     begun: bool,
 }
 
@@ -517,72 +653,59 @@ impl Future for Wait<'_> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let txn = self.txn;
         let me = &txn.shared;
-        if !me.doomed.get() {
-            if self.on.iter().any(|other| !other.is_active()) {
+        if !self.begun {
+            if !self.on.is_active() {
                 return Poll::Ready(Ok(()));
             }
-            if !self.begun {
-                me.waits_for.borrow_mut().clone_from(&self.on);
-                break_circles(me);
+            if let Some(e) = &txn.manager.0.borrow().stopped {
+                return Poll::Ready(Err(TxnError::Log(e.clone())));
+            }
+            let before = me.waiting.replace(Waiting::For(Rc::clone(&self.on)));
+            // Another wait would lose its edge and its waker.
+            assert!(matches!(before, Waiting::No), "it waits already");
+            self.begun = true;
+            if let Some(youngest) = youngest_in_circle(me) {
+                youngest.stop_waiting(Waiting::Deadlock);
             }
         }
-        if me.doomed.take() {
-            // The circle is broken: this one waits no more.
-            me.waits_for.borrow_mut().clear();
-            return Poll::Ready(Err(TxnError::Deadlock));
+        let waiting = me.waiting.borrow().clone();
+        match waiting {
+            Waiting::For(_) => {
+                *me.waker.borrow_mut() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            Waiting::Deadlock => Poll::Ready(Err(TxnError::Deadlock)),
+            Waiting::Stopped(e) => Poll::Ready(Err(TxnError::Log(e))),
+            Waiting::LookAgain | Waiting::No => Poll::Ready(Ok(())),
         }
-        *me.waker.borrow_mut() = Some(cx.waker().clone());
-        self.begun = true;
-        Poll::Pending
     }
 }
 
 impl Drop for Wait<'_> {
     fn drop(&mut self) {
-        let me = &self.txn.shared;
-        me.waits_for.borrow_mut().clear();
-        me.waker.take();
-        me.doomed.set(false);
-    }
-}
-
-/// Finds the circles that `start` closes by waiting, and chooses the
-/// youngest in each to give way. Every one in a circle waits, so none of them
-/// is committing.
-fn break_circles(start: &Rc<Shared>) {
-    while let Some(circle) = circle(start) {
-        let Some(youngest) = circle.iter().max_by_key(|txn| txn.order) else {
-            return;
-        };
-        youngest.doomed.set(true);
-        youngest.wake();
-        if Rc::ptr_eq(youngest, start) {
-            return;
+        if self.begun {
+            let me = &self.txn.shared;
+            *me.waiting.borrow_mut() = Waiting::No;
+            me.waker.take();
         }
     }
 }
 
-/// A circle through `start` of transactions that are not doomed yet.
-fn circle(start: &Rc<Shared>) -> Option<Vec<Rc<Shared>>> {
-    // Paths from `start`, depth first, without recursion.
-    let mut seen = vec![start.order];
-    let mut path = vec![(Rc::clone(start), 0)];
-    while let Some((txn, at)) = path.last_mut() {
-        let next = txn.waits_for.borrow().get(*at).cloned();
-        *at += 1;
-        let Some(next) = next else {
-            path.pop();
-            continue;
-        };
-        if Rc::ptr_eq(&next, start) {
-            return Some(path.into_iter().map(|(txn, _)| txn).collect());
+/// Looks whether the new edge of `start` has closed a circle.
+///
+/// Every circle is broken in the step that closes it, so there is no other
+/// one in which this could go round for ever. All in a circle wait, so none
+/// of them is committing.
+fn youngest_in_circle(start: &Rc<Shared>) -> Option<Rc<Shared>> {
+    let mut youngest = Rc::clone(start);
+    let mut at = start.waits_for()?;
+    while !Rc::ptr_eq(&at, start) {
+        if at.order > youngest.order {
+            youngest = Rc::clone(&at);
         }
-        if !next.doomed.get() && !seen.contains(&next.order) {
-            seen.push(next.order);
-            path.push((next, 0));
-        }
+        at = at.waits_for()?;
     }
-    None
+    Some(youngest)
 }
 
 #[cfg(test)]
