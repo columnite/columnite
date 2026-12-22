@@ -761,6 +761,34 @@ depends on.
   holds `undo_from`). Held ≤ room is asserted after every change and when recovery begins to undo.
 - A few hundred seeds with each step; the millions belong to the milestone.
 
+**How the simulator does it.** The scenario `table` runs clients with transactions of several statements beside the
+single operations. The scenario `lists` runs the list-append workload on real tables and gives what the clients were
+told to the anomaly checker; it shares no model with `table`. Built in on purpose, 150 seeds each:
+
+| Defect | `table` | `lists` |
+| --- | --- | --- |
+| an answer does not wait for the commits it rests on | found | found |
+| a refused key does not count as something seen | found | |
+| an index entry is not compared with the row | found | |
+| own changes visible within a statement | found | |
+| the room that undo needs is ignored | assertion | |
+| a snapshot is not registered | assertion | assertion |
+| part of a statement can be committed | found | |
+| a lock of another statement counts | found | |
+| a rollback to a savepoint keeps one change | found | |
+| a change after the snapshot is overwritten | found | found |
+| a snapshot shows newer commits | found | found |
+| a snapshot shows uncommitted changes | found | found |
+
+- "Assertion": the engine stops itself before a client could see anything wrong.
+- Part of a statement: one row changes in one step, so an interrupted call leaves nothing. The defect is a commit of
+  the statement's earlier rows. The client therefore tries to commit after an interrupted change, and must be refused.
+- Held ≤ room is not asserted when recovery begins to undo, since holds are only in memory and not rebuilt. Instead
+  every reversal is tried on a copy of the page first, and one that does not fit refuses the opening, which the
+  simulator reports.
+- The end of an idle transaction on a full disk is rare in the scenario (a few in 150 seeds); the tests of the storage
+  crate cover it directly. The 25 openings are a test there too, and all 25 are cut off.
+
 **First round, what was done with it.** `egm-design` (D), `egm-inventive-catalyst` (I), `egm-zoom-out` (Z),
 `egm-codebase-details` (C). All agreed on the model of versions and on undo before the table. Blockers: a full disk left a
 transaction that could neither commit nor roll back (D 1, Z 2, C 7); the counter was taken too early, and redo failed on

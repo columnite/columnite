@@ -16,6 +16,8 @@
 //!    `columnite_storage::check` finds no fault;
 //! 4. on a full disk changes are refused, and rows can still be read.
 //!
+//! Some of the tasks run transactions of several statements (`table/clients.rs`).
+//!
 //! # Silent faults
 //!
 //! The scenario `storage` is the same one on a disk that also flips bits,
@@ -46,7 +48,7 @@ use columnite_storage::store::Config;
 use columnite_storage::table::{
     FIRST_ROW, IndexSchema, MAX_PINS, Row, Schema, Table, TableError, Unconfirmed,
 };
-use columnite_storage::transaction::Level;
+use columnite_storage::transaction::{Level, Statement, TransactionError};
 use columnite_storage::verify::verify;
 use columnite_sys::Env;
 use columnite_sys::rng::Rng;
@@ -55,6 +57,8 @@ use columnite_types::key::{KeyColumn, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
 use columnite_wal::writer::Wal;
+
+mod clients;
 
 use crate::Failure;
 use crate::oracle::{FileClass, StateCheck, expect, file_class};
@@ -131,6 +135,30 @@ pub struct Coverage {
     pub rotten: u32,
     /// Openings with the right rows although a fault had hit the page file.
     pub survived: u32,
+    /// Transactions of several statements that were committed.
+    pub committed: u32,
+    /// Those that were rolled back.
+    pub undone: u32,
+    /// Those of them that had undone everything before, and gone on.
+    pub restarted: u32,
+    /// Calls that found their transaction rolled back for a full disk.
+    pub evicted: u32,
+    /// Rollbacks to a savepoint.
+    pub back: u32,
+    /// Statements and commits that were dropped in the middle.
+    pub cut: u32,
+    /// Statements that were dropped during a change.
+    pub half: u32,
+    /// Older statements that went on after newer ones.
+    pub older: u32,
+    /// Rows that a statement met again after its transaction changed them.
+    pub passed: u32,
+    /// Rows that somebody else had changed, in READ COMMITTED.
+    pub told: u32,
+    /// The same in REPEATABLE READ.
+    pub serialization: u32,
+    /// Deadlocks.
+    pub deadlocks: u32,
 }
 
 /// One operation: rows that were written or removed.
@@ -155,8 +183,9 @@ struct World {
     highest: Cell<RowId>,
     /// Row IDs that were given out since the last opening.
     given: RefCell<BTreeSet<RowId>>,
-    /// Where rows went that an update has moved, since the last opening.
-    moved: RefCell<BTreeMap<RowId, RowId>>,
+    /// Where rows went that an update has moved, since the last opening, and
+    /// the number of the commit.
+    moved: RefCell<BTreeMap<RowId, (RowId, usize)>>,
     /// Highest ID of a row that the database has had for certain, also if
     /// the row was deleted: it is never given out again, also after a crash.
     kept: Cell<RowId>,
@@ -172,6 +201,10 @@ enum Trouble {
     Fault,
     /// The disk is full. Nothing has happened.
     Full,
+    /// The disk is full, and the transaction was rolled back for it.
+    Evicted,
+    /// A single operation gave way to a transaction. Nothing has happened.
+    Deadlock,
     /// The database is refused as damaged.
     Corrupt(String),
     /// A violation.
@@ -180,10 +213,14 @@ enum Trouble {
 
 impl From<TableError> for Trouble {
     fn from(e: TableError) -> Self {
+        if e == TableError::Transaction(TransactionError::Evicted) {
+            return Self::Evicted;
+        }
         match e.sqlstate() {
             SqlState::IO_ERROR => Self::Fault,
             SqlState::DISK_FULL => Self::Full,
             SqlState::DATA_CORRUPTED => Self::Corrupt(e.to_string()),
+            SqlState::DEADLOCK_DETECTED => Self::Deadlock,
             _ => Self::Wrong(e.to_string()),
         }
     }
@@ -429,9 +466,10 @@ impl World {
         let (faults, opened) = self.injected();
         let expected = expect(&faults, opened);
         match trouble {
-            Trouble::Fault | Trouble::Full if may_fail => Ok(()),
+            Trouble::Fault | Trouble::Full | Trouble::Evicted if may_fail => Ok(()),
             Trouble::Fault => Err("an I/O error without faults".into()),
-            Trouble::Full => Err("a full disk without faults".into()),
+            Trouble::Full | Trouble::Evicted => Err("a full disk without faults".into()),
+            Trouble::Deadlock => Err("a deadlock of nobody".into()),
             Trouble::Wrong(_) if expected.state == StateCheck::Skip => {
                 self.corrupt.set(true);
                 Ok(())
@@ -599,7 +637,7 @@ impl World {
             5..=7 => self.update(table, wal, id, old, before).await,
             8 => {
                 let answer = table.delete(id).await?;
-                let id = self.trail(id, old.as_ref()).pop().unwrap_or(id);
+                let id = self.trail(id, before).pop().unwrap_or(id);
                 let found = self.now.borrow().contains_key(&id);
                 if *answer.peek() != found {
                     return wrong(format!("delete of {id}: {}", answer.peek()));
@@ -607,7 +645,7 @@ impl World {
                 if found {
                     return self.changed(table, &answer, vec![(id, None)]).await;
                 }
-                self.check_lsn(id, answer.lsn())?;
+                self.check_lsn(id, answer.lsn(), self.since.borrow().len())?;
                 Ok(table.confirm(answer).await.map(|_| ())?)
             }
             9 => {
@@ -617,9 +655,7 @@ impl World {
                     return wrong(format!("get of {id}: {found:?}"));
                 }
                 // Also "none" waits for the change that deleted the row.
-                if found.as_ref() == self.now.borrow().get(&id) {
-                    self.check_lsn(id, answer.lsn())?;
-                }
+                self.check_lsn(id, answer.lsn(), before)?;
                 Ok(table.confirm(answer).await.map(|_| ())?)
             }
             10 => self.scan(table, id).await,
@@ -670,13 +706,13 @@ impl World {
             .map(|old| self.conflicted(Some(id), &updated(old)));
         let answer = table.update(id, &values).await;
         // Others may have changed it while this one waited, or moved it.
-        let trail = self.trail(id, old.as_ref());
+        let trail = self.trail(id, before);
         let id = *trail.last().unwrap_or(&id);
         let found = self.now.borrow().get(&id).cloned();
         match answer {
             Ok(answer) => match (*answer.peek(), found) {
                 (None, None) => {
-                    self.check_lsn(id, answer.lsn())?;
+                    self.check_lsn(id, answer.lsn(), self.since.borrow().len())?;
                     Ok(table.confirm(answer).await.map(|_| ())?)
                 }
                 (Some(new_id), Some(found)) => {
@@ -685,7 +721,8 @@ impl World {
                     let mut rows = vec![(new_id, Some(new))];
                     if new_id != id {
                         self.new_id(new_id)?;
-                        self.moved.borrow_mut().insert(id, new_id);
+                        let at = self.since.borrow().len();
+                        self.moved.borrow_mut().insert(id, (new_id, at));
                         self.count(|c| c.moved += 1);
                         rows.insert(0, (id, None));
                     } else if change_len(hot::update_body(0, &values, &found).len()).is_none() {
@@ -717,16 +754,16 @@ impl World {
         }
     }
 
-    /// The IDs that a row has had since an operation began, the last one now.
-    /// A change that has to wait for the one that moves the row follows it.
+    /// The IDs that a row has had since a snapshot, the last one now. A
+    /// change that has to wait for the one that moves the row follows it.
     ///
     /// # Arguments
-    /// * `old` - the row when the operation began: only then can it move.
-    fn trail(&self, id: RowId, old: Option<&Row>) -> Vec<RowId> {
+    /// * `before` - the number of commits in the snapshot.
+    fn trail(&self, id: RowId, before: usize) -> Vec<RowId> {
         let moved = self.moved.borrow();
         let mut trail = vec![id];
         let mut now = id;
-        while let Some(&to) = moved.get(&now).filter(|_| old.is_some()) {
+        while let Some(&(to, _)) = moved.get(&now).filter(|(_, at)| *at >= before) {
             trail.push(to);
             now = to;
         }
@@ -745,14 +782,19 @@ impl World {
         Ok(())
     }
 
-    /// Checks that an answer about a row waits for the row's last change.
+    /// Checks that an answer about a row waits for the last change of the row
+    /// that it has seen.
     ///
     /// The log becomes durable group by group, so any position inside a group
     /// stands for all of it.
-    fn check_lsn(&self, id: RowId, lsn: Lsn) -> Result<(), Trouble> {
+    ///
+    /// # Arguments
+    /// * `commits` - the number of commits that it has seen. The values do not
+    ///   tell: a later commit may have written the same ones again.
+    fn check_lsn(&self, id: RowId, lsn: Lsn, commits: usize) -> Result<(), Trouble> {
         let since = self.since.borrow();
         let touches = |c: &Change| c.rows.iter().any(|(other, _)| *other == id);
-        let Some(last) = since.iter().rposition(touches) else {
+        let Some(last) = since[..commits].iter().rposition(touches) else {
             return Ok(());
         };
         let start = last.checked_sub(1).map_or(Lsn::ZERO, |n| since[n].end);
@@ -785,6 +827,7 @@ impl World {
         while let Some(first) = from {
             // The snapshot is taken in this step.
             let before = self.now.borrow().clone();
+            let commits = self.since.borrow().len();
             let answer = table.scan(first).await?;
             let found = answer.peek();
             let expected = before.range(first..);
@@ -792,14 +835,42 @@ impl World {
             if !expected.eq(found.rows.iter().map(|(id, row)| (id, row))) {
                 return wrong(format!("a scan from {first} differs"));
             }
-            for (id, row) in &found.rows {
-                if self.now.borrow().get(id) == Some(row) {
-                    self.check_lsn(*id, answer.lsn())?;
-                }
+            for (id, _) in &found.rows {
+                self.check_lsn(*id, answer.lsn(), commits)?;
             }
             from = found.next;
         }
         Ok(())
+    }
+
+    /// Reads all rows by an index, in one statement.
+    ///
+    /// # Returns
+    /// The rows and their entries.
+    async fn by_index(
+        &self,
+        table: &Table<SimEnv>,
+        statement: &Statement<SimEnv>,
+        index: usize,
+    ) -> Result<(Rows, Vec<Vec<u8>>), Trouble> {
+        let (mut keys, mut rows) = (Vec::new(), Rows::new());
+        let mut from = Some(Vec::new());
+        while let Some(first) = from.take() {
+            let found = table.scan_index_in(statement, index, &first, None).await?;
+            for (id, row) in found.rows {
+                let (mut key, _) = self.key(index, &row);
+                encode_row_id(id, &mut key);
+                keys.push(key);
+                if rows.insert(id, row).is_some() {
+                    return wrong(format!("index {index} leads to row {id} twice"));
+                }
+            }
+            from = found.next;
+        }
+        if !keys.is_sorted() {
+            return wrong(format!("the rows of index {index} are not in order"));
+        }
+        Ok((rows, keys))
     }
 
     /// Reads all rows by an index, in one statement, and the entries as they
@@ -813,21 +884,8 @@ impl World {
         let mut transaction = db.begin(Level::ReadCommitted);
         let statement = transaction.statement().map_err(TableError::from)?;
         let before = self.now.borrow().clone();
-        let (mut keys, mut rows) = (Vec::new(), Rows::new());
-        let mut from = Some(Vec::new());
-        while let Some(first) = from.take() {
-            let found = table.scan_index_in(&statement, index, &first, None).await?;
-            for (id, row) in found.rows {
-                let (mut key, _) = self.key(index, &row);
-                encode_row_id(id, &mut key);
-                keys.push(key);
-                if rows.insert(id, row).is_some() {
-                    return wrong(format!("index {index} leads to row {id} twice"));
-                }
-            }
-            from = found.next;
-        }
-        if rows != before || !keys.is_sorted() {
+        let (rows, keys) = self.by_index(table, &statement, index).await?;
+        if rows != before {
             return wrong(format!("the rows of index {index} differ"));
         }
         let (mut entries, mut from) = (BTreeSet::new(), Some(Vec::new()));
@@ -952,7 +1010,11 @@ impl World {
             fsync_error_ppm: chance(20_000),
             short_io_ppm: chance(100_000),
             slow_io_ppm: chance(20_000),
-            capacity: (env.below(5) == 0).then(|| env.sim_disk().used() + (env.below(40) << 14)),
+            capacity: (env.below(4) == 0).then(|| {
+                // Often enough for a few segments of the log.
+                let more = if env.below(2) == 0 { 40 } else { 240 };
+                env.sim_disk().used() + (env.below(more) << 14)
+            }),
             strict_dir_sync: env.below(2) == 0,
             ..DiskFaults::default()
         };
@@ -1011,8 +1073,19 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
         let ops = world.env.below(u64::from(p.ops) + 1);
         tasks.push(env.spawn(async move {
             for _ in 0..ops {
-                let done = match world.operate(&db, &table).await {
-                    Err(Trouble::Full) if may_fail => world.read_when_full(&table).await,
+                let done = if world.env.below(6) == 0 {
+                    clients::transaction(&world, &db, &table).await
+                } else {
+                    world.operate(&db, &table).await
+                };
+                let done = match done {
+                    Err(Trouble::Deadlock) => {
+                        world.count(|c| c.deadlocks += 1);
+                        Ok(())
+                    }
+                    Err(Trouble::Full | Trouble::Evicted) if may_fail => {
+                        world.read_when_full(&table).await
+                    }
                     done => done,
                 };
                 if let Err(e) = done {
@@ -1042,7 +1115,16 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
             Ok(()) => Ok(()),
         };
     }
-    // What `columnitectl check` does.
+    // The rollback of a transaction that was dropped may still go on. What it
+    // logs during a checkpoint need not be in the page file afterwards, so
+    // the one before the check is taken when nobody else does anything.
+    if let Err(e) = close(db).await {
+        return explain(e.into()).map_err(|e| format!("close: {e}"));
+    }
+    let db = match Database::open(env.clone(), world.config.clone()).await {
+        Ok(db) => Rc::new(db),
+        Err(e) => return explain(e.into()).map_err(|e| format!("opening again: {e}")),
+    };
     let done = db.checkpoint().await;
     let id = db.store().log().cluster_id;
     let end = db.store().wal().insert_position();
@@ -1170,6 +1252,18 @@ mod tests {
             sum.corrupt += c.corrupt;
             sum.rotten += c.rotten;
             sum.survived += c.survived;
+            sum.committed += c.committed;
+            sum.undone += c.undone;
+            sum.back += c.back;
+            sum.restarted += c.restarted;
+            sum.evicted += c.evicted;
+            sum.cut += c.cut;
+            sum.half += c.half;
+            sum.older += c.older;
+            sum.passed += c.passed;
+            sum.told += c.told;
+            sum.serialization += c.serialization;
+            sum.deadlocks += c.deadlocks;
         }
         println!("{sum:?}");
         sum
@@ -1191,6 +1285,15 @@ mod tests {
         assert!(sum.automatic > 300, "{sum:?}");
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");
         assert!(sum.long > 20, "{sum:?}");
+        // Transactions, and what they meet.
+        assert!(sum.committed > 2000 && sum.undone > 1000, "{sum:?}");
+        assert!(sum.back > 1000 && sum.restarted > 50, "{sum:?}");
+        assert!(sum.older > 1000 && sum.passed > 1000, "{sum:?}");
+        assert!(sum.told > 80 && sum.serialization > 200, "{sum:?}");
+        assert!(
+            sum.cut > 20 && sum.half > 20 && sum.deadlocks > 20,
+            "{sum:?}"
+        );
         // Two rounds of each seed have no faults: the last and the check after it.
         assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
     }

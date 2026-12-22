@@ -2140,7 +2140,7 @@ fn undo_after_a_crash_needs_no_new_space() {
             })
             .unwrap();
     }
-    assert!(cut > 0, "no opening was cut off");
+    assert!(cut == 25, "{cut} openings were cut off");
 }
 
 /// A record that cannot be reversed is told with its position. Everything is
