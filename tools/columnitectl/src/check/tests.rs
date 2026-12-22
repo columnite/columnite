@@ -772,7 +772,7 @@ fn newer_type_headers_truncated_slots_and_foreign_pages() {
     use columnite_base::id::{PageId, Slot};
     use columnite_buffer::page::{Owner, PageHeader, PageType};
 
-    // 3. dump-page on newer type format (format = 2) for types 3, 4, 5, 7,
+    // 3. dump-page on newer type format (format = 9) for types 3, 4, 5, 7,
     //    plus truncated slot and foreign database status lines.
     let codec = PageCodec::new([0x42; 16]);
     for (page_type, name) in [
@@ -784,7 +784,7 @@ fn newer_type_headers_truncated_slots_and_foreign_pages() {
         let mut page = vec![0u8; PAGE_SIZE];
         let mut h = PageHeader::new(page_type, PageId::new(17), Owner::SYSTEM);
         h.flags = 0x5a;
-        h.format = 2;
+        h.format = 9;
         h.page_lsn = Lsn::new(8192);
         h.count = 11;
         h.free = 900;
@@ -792,7 +792,7 @@ fn newer_type_headers_truncated_slots_and_foreign_pages() {
         codec.seal(Slot::MIN, &mut page);
         let rendered = crate::dump_page(Some(Slot::MIN), &page, &Ok(codec));
         assert!(
-            rendered.contains(&format!("header: unknown {name} page format 2\n")),
+            rendered.contains(&format!("header: unknown {name} page format 9\n")),
             "{rendered}"
         );
         for field in [
@@ -805,7 +805,7 @@ fn newer_type_headers_truncated_slots_and_foreign_pages() {
             assert!(rendered.contains(field), "missing {field} in {rendered}");
         }
         assert!(
-            rendered.ends_with(&format!("status: unknown {name} page format 2\n")),
+            rendered.ends_with(&format!("status: unknown {name} page format 9\n")),
             "{rendered}"
         );
         assert!(!rendered.contains("status: ok"), "{rendered}");
@@ -924,13 +924,13 @@ fn review_newer_page_format_must_exit_unable_not_damaged() {
     let manifest = super::manifest(&directory.0).unwrap().0.unwrap();
     let codec = PageCodec::new(manifest.log.cluster_id);
 
-    // Stamp a hot-row page (`type == 5`) with newer page format `2` (bytes 6..8)
+    // Stamp a hot-row page (`type == 5`) with newer page format `9` (bytes 6..8)
     // and reseal with a valid CRC32C.
     let mut patched = false;
     directory.edit(PAGE_FILE, |bytes| {
         for (slot, page) in (0u64..).zip(bytes.chunks_mut(PAGE_SIZE)).skip(3) {
             if page[4] == 5 && !patched {
-                page[6..8].copy_from_slice(&2_u16.to_le_bytes());
+                page[6..8].copy_from_slice(&9_u16.to_le_bytes());
                 codec.seal(Slot::new(slot).unwrap(), page);
                 patched = true;
             }

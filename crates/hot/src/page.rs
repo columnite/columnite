@@ -26,6 +26,13 @@ pub const DELETE: u8 = 3;
 pub const UPDATE: u8 = 4;
 /// Record: only the variable values of live rows stay.
 pub const COMPACT: u8 = 5;
+/// Record: gives columns of a row their old values back, see
+/// [`restore_body`].
+pub const RESTORE: u8 = 6;
+/// Record: makes a deleted row live again, see [`undelete_body`].
+pub const UNDELETE: u8 = 7;
+/// Record: takes an inserted row away, see [`remove_body`].
+pub const REMOVE: u8 = 8;
 
 /// The longest text or bytes value.
 pub const MAX_VALUE: usize = 2048;
@@ -257,6 +264,15 @@ impl<'a> HotPage<'a> {
         self.arrays(column).map(|(column, ..)| column)
     }
 
+    /// The ID of a column in the catalog.
+    ///
+    /// # Returns
+    /// `None` if there is no such column.
+    #[must_use]
+    pub fn column_id(&self, column: usize) -> Option<u16> {
+        (column < self.columns).then(|| self.page.u16_at(DIRECTORY + ENTRY * column + 2))
+    }
+
     /// A column with the offsets of its null bitmap and its values.
     fn arrays(&self, column: usize) -> Option<(Column, usize, usize)> {
         if column >= self.columns {
@@ -452,14 +468,42 @@ impl<'a> HotPage<'a> {
         (END - self.heap - self.garbage(), self.count)
     }
 
-    /// Room for variable bytes that an update needs.
+    /// By how much the variable bytes of a row grow in an update: the
+    /// [room](HotPage::room) that it needs. What a row shrinks by is what
+    /// undoing the update will need.
+    ///
+    /// # Arguments
+    /// * `values` - the columns that change, each once, with their new values.
+    ///
+    /// # Returns
+    /// `None` if the page is damaged or has no such column.
     #[must_use]
     pub fn update_space(&self, slot: usize, values: &[(usize, Datum<'_>)]) -> Option<usize> {
-        values.iter().try_fold(0, |sum, (column, value)| {
-            let new = variable_bytes(value);
-            let grows = new > self.variable_len(slot, *column)?;
-            Some(sum + if grows { new } else { 0 })
-        })
+        let (mut old, mut new) = (0, 0);
+        for (column, value) in values {
+            old += self.variable_len(slot, *column)?;
+            new += variable_bytes(value);
+        }
+        Some(new.saturating_sub(old))
+    }
+
+    /// Whether a value of a slot has exactly these bytes, `None` for null.
+    fn has(&self, slot: usize, column: usize, bytes: Option<&[u8]>) -> Option<bool> {
+        let (Column { data_type, .. }, nulls, values) = self.arrays(column)?;
+        if self.is_null(nulls, slot) {
+            return Some(bytes.is_none());
+        }
+        let Some(bytes) = bytes else {
+            return Some(false);
+        };
+        let (at, len) = if is_variable(data_type) {
+            self.reference(values, slot)?
+        } else {
+            (values + slot * width(data_type), width(data_type))
+        };
+        let mut found = Vec::with_capacity(len);
+        self.page.copy_to(at..at + len, &mut found);
+        Some(found == bytes)
     }
 
     /// Checks everything that concerns this page alone.
@@ -478,6 +522,9 @@ impl<'a> HotPage<'a> {
         let Some(columns) = columns else {
             return Some("a column lies outside of the page");
         };
+        if !rising((0..self.columns).filter_map(|c| self.column_id(c))) {
+            return Some("the column IDs do not rise");
+        }
         let layout = Layout::new(&columns, self.capacity);
         let offsets = |(column, &(nulls, values)): (usize, &(usize, usize))| {
             self.arrays(column)
@@ -548,10 +595,23 @@ impl<'a> HotPage<'a> {
         self.page.copy_to(layout.end..self.heap, &mut rest);
         for column in 0..self.columns {
             let at = DIRECTORY + ENTRY * column;
-            self.page.copy_to(at + 1..at + 4, &mut rest);
+            self.page.copy_to(at + 1..at + 2, &mut rest);
         }
         (rest.iter().any(|&b| b != 0)).then_some("unused bytes are not zero")
     }
+}
+
+/// Whether column IDs are at least 1 and each is above the one before.
+fn rising(ids: impl IntoIterator<Item = u16>) -> bool {
+    let mut last = 0;
+    ids.into_iter()
+        .all(|id| id > std::mem::replace(&mut last, id))
+}
+
+/// The ID of a column until the catalog assigns them: its position + 1.
+#[must_use]
+pub fn default_id(column: usize) -> u16 {
+    u16::try_from(column + 1).unwrap_or(u16::MAX)
 }
 
 /// Bytes of a value in the variable area.
@@ -586,7 +646,7 @@ fn push(out: &mut Vec<u8>, n: usize) {
     out.extend(u16::try_from(n).unwrap_or(u16::MAX).to_le_bytes());
 }
 
-/// The body of an [`INIT`] record.
+/// The body of an [`INIT`] record. The columns get their [`default_id`]s.
 #[must_use]
 pub fn init_body(
     owner: Owner,
@@ -600,8 +660,9 @@ pub fn init_body(
     out.extend(base.get().to_le_bytes());
     out.extend(capacity.to_le_bytes());
     push(&mut out, columns.len());
-    for column in columns {
+    for (at, column) in columns.iter().enumerate() {
         out.extend([code(column.data_type), u8::from(column.nullable)]);
+        out.extend(default_id(at).to_le_bytes());
     }
     out
 }
@@ -625,28 +686,74 @@ pub fn insert_body(slot: usize, row: &[Datum<'_>]) -> Vec<u8> {
 }
 
 /// The body of a [`DELETE`] record.
+///
+/// # Arguments
+/// * `row` - its values, which the page is checked for and undo takes back.
 #[must_use]
-pub fn delete_body(slot: usize) -> [u8; 8] {
-    (slot as u64).to_le_bytes()
+pub fn delete_body(slot: usize, row: &[Datum<'_>]) -> Vec<u8> {
+    insert_body(slot, row)
 }
 
-/// The body of an [`UPDATE`] record: each column at most once.
+/// The body of an [`UPDATE`] record.
+///
+/// # Arguments
+/// * `values` - the new values, each column at most once.
+/// * `row` - all values of the row before.
+///
+/// # Panics
+/// If `row` has no value for one of the columns.
 #[must_use]
-pub fn update_body(slot: usize, values: &[(usize, Datum<'_>)]) -> Vec<u8> {
+pub fn update_body(slot: usize, values: &[(usize, Datum<'_>)], row: &[Datum<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     push(&mut out, slot);
     push(&mut out, values.len());
     for (column, value) in values {
         push(&mut out, *column);
-        let at = out.len();
-        push(&mut out, NULL);
-        encode(value, &mut out);
-        if !value.is_null() {
-            let len = u16::try_from(out.len() - at - 2).unwrap_or(u16::MAX);
-            out[at..at + 2].copy_from_slice(&len.to_le_bytes());
-        }
+        push_value(&mut out, value);
+        push_value(&mut out, &row[*column]);
     }
     out
+}
+
+/// The body of a [`RESTORE`] record.
+///
+/// # Arguments
+/// * `values` - the values from before the update that is undone.
+#[must_use]
+pub fn restore_body(slot: usize, values: &[(usize, Datum<'_>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push(&mut out, slot);
+    push(&mut out, values.len());
+    for (column, value) in values {
+        push(&mut out, *column);
+        push_value(&mut out, value);
+    }
+    out
+}
+
+/// The body of an [`UNDELETE`] record: the row as it was deleted.
+#[must_use]
+pub fn undelete_body(slot: usize, row: &[Datum<'_>]) -> Vec<u8> {
+    insert_body(slot, row)
+}
+
+/// The body of a [`REMOVE`] record.
+#[must_use]
+pub fn remove_body(slot: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    push(&mut out, slot);
+    out
+}
+
+/// A value with its length, or [`NULL`].
+fn push_value(out: &mut Vec<u8>, value: &Datum<'_>) {
+    let at = out.len();
+    push(out, NULL);
+    encode(value, out);
+    if !value.is_null() {
+        let len = u16::try_from(out.len() - at - 2).unwrap_or(u16::MAX);
+        out[at..at + 2].copy_from_slice(&len.to_le_bytes());
+    }
 }
 
 const fn is_table(owner: Owner) -> bool {
@@ -670,6 +777,15 @@ impl<'a> Body<'a> {
 
     fn u16(&mut self) -> Option<usize> {
         Some(usize::try_from(self.number(2)?).unwrap_or(0))
+    }
+
+    /// What `push_value` wrote: `None` in it is null.
+    #[expect(clippy::option_option, reason = "a null is not a body that ends")]
+    fn value(&mut self) -> Option<Option<&'a [u8]>> {
+        match self.u16()? {
+            NULL => Some(None),
+            len => self.take(len).map(Some),
+        }
     }
 
     /// Only the padding of a record may be left.
@@ -756,11 +872,17 @@ enum Plan<'b> {
         base: u64,
         capacity: usize,
         columns: Vec<Column>,
+        ids: Vec<u16>,
         layout: Layout,
     },
-    Insert {
+    Write {
         slot: usize,
-        state: usize,
+        /// Where the state is, if the row becomes live.
+        state: Option<usize>,
+        /// The number of used slots, if it changes.
+        count: Option<usize>,
+        /// Done first, if the values do not fit into the gap.
+        compaction: Option<Compaction>,
         floor: usize,
         values: Vec<Value<'b>>,
     },
@@ -768,19 +890,17 @@ enum Plan<'b> {
         state: usize,
         bytes: usize,
     },
-    Update {
-        slot: usize,
-        floor: usize,
-        values: Vec<Value<'b>>,
-    },
-    Compact {
-        heap: usize,
-        floor: usize,
-        references: Vec<Reference>,
-    },
+    Compact(Compaction),
 }
 
-/// A column of an [`INSERT`] or [`UPDATE`].
+struct Compaction {
+    heap: usize,
+    floor: usize,
+    /// All variable values, and which of them stay.
+    references: Vec<Reference>,
+}
+
+/// A column that a record writes.
 struct Value<'b> {
     /// Its null bitmap, 0 if it has none.
     nulls: usize,
@@ -809,8 +929,11 @@ fn plan<'b>(change: Change<'b>, page: Page<'_>) -> Option<Plan<'b>> {
         INIT => plan_init(body, page),
         INSERT => plan_insert(body, page),
         DELETE => plan_delete(body, page),
-        UPDATE => plan_update(body, page),
+        UPDATE => plan_update(body, page, true),
         COMPACT => plan_compact(&body, page),
+        RESTORE => plan_update(body, page, false),
+        UNDELETE => plan_undelete(body, page),
+        REMOVE => plan_remove(body, page),
         _ => None,
     }
 }
@@ -831,11 +954,12 @@ fn plan_init<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
     let schema = u32::try_from(body.number(4)?).ok()?;
     let base = body.number(8)?;
     let (capacity, count) = (body.u16()?, body.u16()?);
-    let ids = base >= 1 && base.checked_add(capacity as u64).is_some();
-    if capacity == 0 || !(1..=MAX_COLUMNS).contains(&count) || !ids {
+    let rows = base >= 1 && base.checked_add(capacity as u64).is_some();
+    if capacity == 0 || !(1..=MAX_COLUMNS).contains(&count) || !rows {
         return None;
     }
     let mut columns = Vec::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
     for _ in 0..count {
         let [data_type, nullable @ (0 | 1)] = *body.take(2)? else {
             return None;
@@ -844,8 +968,12 @@ fn plan_init<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
             data_type: from_code(data_type)?,
             nullable: nullable == 1,
         });
+        ids.push(u16::try_from(body.u16()?).ok()?);
     }
     body.end()?;
+    if !rising(ids.iter().copied()) {
+        return None;
+    }
     let layout = Layout::new(&columns, capacity);
     (layout.end <= END).then_some(Plan::Init {
         owner,
@@ -853,7 +981,113 @@ fn plan_init<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
         base,
         capacity,
         columns,
+        ids,
         layout,
+    })
+}
+
+/// Takes the values of a whole row from a body to its end.
+///
+/// # Returns
+/// The values, `None` for null, each of its column's type.
+fn row_values<'b>(body: &mut Body<'b>, hot: &HotPage<'_>) -> Option<Vec<Option<&'b [u8]>>> {
+    let columns = hot.columns;
+    let null_bits = body.take(columns.div_ceil(8))?;
+    // Bits after the last column are zero.
+    let unused = columns % 8;
+    if unused != 0 && null_bits.last().is_some_and(|&bits| bits >> unused != 0) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(columns);
+    for column in 0..columns {
+        let (Column { data_type, .. }, nulls, _) = hot.arrays(column)?;
+        if null_bits[column / 8] >> (column % 8) & 1 == 1 {
+            if nulls == 0 {
+                return None;
+            }
+            values.push(None);
+            continue;
+        }
+        let len = if is_variable(data_type) {
+            body.u16()?
+        } else {
+            width(data_type)
+        };
+        let bytes = body.take(len)?;
+        if !valid(data_type, bytes) {
+            return None;
+        }
+        values.push(Some(bytes));
+    }
+    body.end()?;
+    Some(values)
+}
+
+/// The plan for a whole row in a slot without a live one.
+fn plan_row<'b>(
+    hot: &HotPage<'_>,
+    slot: usize,
+    count: Option<usize>,
+    row: Vec<Option<&'b [u8]>>,
+) -> Option<Plan<'b>> {
+    let mut values = Vec::with_capacity(row.len());
+    let mut heap = 0;
+    for (column, bytes) in row.into_iter().enumerate() {
+        let (Column { data_type, .. }, nulls, array) = hot.arrays(column)?;
+        let kind = if is_variable(data_type) {
+            heap += bytes.map_or(0, <[u8]>::len);
+            // What a deleted row refers to is garbage already.
+            Kind::Heap { old_len: 0 }
+        } else {
+            Kind::Fixed(width(data_type))
+        };
+        values.push(Value {
+            nulls,
+            at: array + slot * width(data_type),
+            bytes,
+            kind,
+        });
+    }
+    let floor = hot.arrays_end()?;
+    let compaction = if floor + heap <= hot.heap {
+        None
+    } else {
+        Some(plan_room(hot, heap, |_| false)?)
+    };
+    Some(Plan::Write {
+        slot,
+        state: Some(hot.state_at(slot)),
+        count,
+        compaction,
+        floor,
+        values,
+    })
+}
+
+/// A compaction that makes room for `heap` bytes.
+///
+/// # Arguments
+/// * `replaced` - whether the reference at an offset gets another value, so
+///   that the one it has goes.
+///
+/// # Returns
+/// `None` if there is not enough room, or the page is damaged.
+fn plan_room(
+    hot: &HotPage<'_>,
+    heap: usize,
+    replaced: impl Fn(usize) -> bool,
+) -> Option<Compaction> {
+    let floor = hot.arrays_end()?;
+    let mut references = hot.live()?;
+    let mut stay = 0;
+    for (at, (_, len), alive) in &mut references {
+        *alive &= !replaced(*at);
+        stay += if *alive { *len } else { 0 };
+    }
+    (floor + stay + heap <= END).then_some(Compaction {
+        heap: hot.heap,
+        floor,
+        references,
     })
 }
 
@@ -863,71 +1097,45 @@ fn plan_insert<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
     if slot != hot.count || slot >= hot.capacity {
         return None;
     }
-    let columns = hot.columns;
-    let null_bits = body.take(columns.div_ceil(8))?;
-    // Bits after the last column are zero.
-    let unused = columns % 8;
-    if unused != 0 && null_bits.last().is_some_and(|&bits| bits >> unused != 0) {
+    let row = row_values(&mut body, &hot)?;
+    plan_row(&hot, slot, Some(slot + 1), row)
+}
+
+fn plan_undelete<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+    let slot = body.u16()?;
+    let hot = HotPage::open(page)?;
+    if hot.state(slot)? != Some(State::Deleted) {
         return None;
     }
-    let mut values = Vec::with_capacity(columns);
-    let mut heap = 0;
-    for column in 0..columns {
-        let (Column { data_type, .. }, nulls, array) = hot.arrays(column)?;
-        let at = array + slot * width(data_type);
-        if null_bits[column / 8] >> (column % 8) & 1 == 1 {
-            if nulls == 0 {
-                return None;
-            }
-            let kind = Kind::Fixed(width(data_type));
-            values.push(Value {
-                nulls,
-                at,
-                bytes: None,
-                kind,
-            });
-            continue;
-        }
-        let variable = is_variable(data_type);
-        let len = if variable {
-            body.u16()?
-        } else {
-            width(data_type)
-        };
-        let bytes = body.take(len)?;
-        if !valid(data_type, bytes) || len > MAX_VALUE {
-            return None;
-        }
-        let kind = if variable {
-            heap += len;
-            Kind::Heap { old_len: 0 }
-        } else {
-            Kind::Fixed(width(data_type))
-        };
-        values.push(Value {
-            nulls,
-            at,
-            bytes: Some(bytes),
-            kind,
-        });
-    }
-    body.end()?;
-    let floor = hot.arrays_end()?;
-    (floor + heap <= hot.heap).then_some(Plan::Insert {
-        slot,
-        state: hot.state_at(slot),
-        floor,
-        values,
-    })
+    let row = row_values(&mut body, &hot)?;
+    plan_row(&hot, slot, None, row)
 }
 
 fn plan_delete<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
-    let slot = usize::try_from(body.number(8)?).ok()?;
+    let slot = body.u16()?;
+    let hot = HotPage::open(page)?;
+    if hot.state(slot)? != Some(State::Live) {
+        return None;
+    }
+    for (column, bytes) in row_values(&mut body, &hot)?.into_iter().enumerate() {
+        if !hot.has(slot, column, bytes)? {
+            return None;
+        }
+    }
+    plan_dead(&hot, slot)
+}
+
+fn plan_remove<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+    let slot = body.u16()?;
     body.end()?;
     let hot = HotPage::open(page)?;
     if hot.state(slot)? != Some(State::Live) {
         return None;
     }
+    plan_dead(&hot, slot)
+}
+
+fn plan_dead<'b>(hot: &HotPage<'_>, slot: usize) -> Option<Plan<'b>> {
     let bytes = hot.variable(slot)?;
     // More garbage than heap: values overlap.
     (hot.garbage() + bytes <= END - hot.heap).then_some(Plan::Delete {
@@ -936,7 +1144,8 @@ fn plan_delete<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
     })
 }
 
-fn plan_update<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
+/// An [`UPDATE`], or a [`RESTORE`], which has no `old` values.
+fn plan_update<'b>(mut body: Body<'b>, page: Page<'_>, old: bool) -> Option<Plan<'b>> {
     let (slot, changed) = (body.u16()?, body.u16()?);
     let hot = HotPage::open(page)?;
     if hot.state(slot)? != Some(State::Live) || changed > hot.columns {
@@ -944,48 +1153,68 @@ fn plan_update<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
     }
     let mut seen = [false; MAX_COLUMNS];
     let mut values = Vec::with_capacity(changed);
-    let (mut heap, mut wasted) = (0, 0);
+    // Bytes for the heap, if short values stay in place and if none does.
+    let (mut heap, mut all, mut wasted) = (0, 0, 0);
     for _ in 0..changed {
-        let (column, len) = (body.u16()?, body.u16()?);
+        let column = body.u16()?;
         let (Column { data_type, .. }, nulls, array) = hot.arrays(column)?;
         // Each column at most once.
         if std::mem::replace(&mut seen[column], true) {
             return None;
         }
-        let null = len == NULL;
-        let bytes = body.take(if null { 0 } else { len })?;
-        if (null && nulls == 0) || (!null && !valid(data_type, bytes)) {
+        let bytes = body.value()?;
+        if bytes.map_or(nulls == 0, |bytes| !valid(data_type, bytes)) {
             return None;
         }
-        let at = array + slot * width(data_type);
+        if old && !hot.has(slot, column, body.value()?)? {
+            return None;
+        }
         let kind = if is_variable(data_type) {
             let (old, old_len) = hot.reference(array, slot)?;
-            if bytes.len() > MAX_VALUE {
-                return None;
-            }
-            if !bytes.is_empty() && bytes.len() <= old_len {
-                wasted += old_len - bytes.len();
+            let len = bytes.map_or(0, <[u8]>::len);
+            all += len;
+            if len > 0 && len <= old_len {
+                wasted += old_len - len;
                 Kind::InPlace { old, old_len }
             } else {
-                (heap, wasted) = (heap + bytes.len(), wasted + old_len);
+                (heap, wasted) = (heap + len, wasted + old_len);
                 Kind::Heap { old_len }
             }
         } else {
             Kind::Fixed(width(data_type))
         };
-        let bytes = (!null).then_some(bytes);
         values.push(Value {
             nulls,
-            at,
+            at: array + slot * width(data_type),
             bytes,
             kind,
         });
     }
     body.end()?;
     let floor = hot.arrays_end()?;
-    let fits = floor + heap <= hot.heap && hot.garbage() + wasted <= END - hot.heap + heap;
-    fits.then_some(Plan::Update {
+    let compaction = if floor + heap <= hot.heap {
+        if hot.garbage() + wasted > END - hot.heap + heap {
+            return None;
+        }
+        None
+    } else {
+        let places: Vec<usize> = values
+            .iter()
+            .filter(|value| !matches!(value.kind, Kind::Fixed(_)))
+            .map(|value| value.at)
+            .collect();
+        for value in &mut values {
+            if !matches!(value.kind, Kind::Fixed(_)) {
+                value.kind = Kind::Heap { old_len: 0 };
+            }
+        }
+        Some(plan_room(&hot, all, |at| places.contains(&at))?)
+    };
+    Some(Plan::Write {
         slot,
+        state: None,
+        count: None,
+        compaction,
         floor,
         values,
     })
@@ -994,11 +1223,7 @@ fn plan_update<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
 fn plan_compact<'b>(body: &Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
     body.end()?;
     let hot = HotPage::open(page)?;
-    Some(Plan::Compact {
-        heap: hot.heap,
-        floor: hot.arrays_end()?,
-        references: hot.live()?,
-    })
+    plan_room(&hot, 0, |_| false).map(Plan::Compact)
 }
 
 impl Plan<'_> {
@@ -1012,6 +1237,7 @@ impl Plan<'_> {
                 base,
                 capacity,
                 columns,
+                ids,
                 layout,
             } => {
                 page.set_kind(PageType::HotRow, owner);
@@ -1023,58 +1249,65 @@ impl Plan<'_> {
                 page.put_u32(SCHEMA, schema);
                 page.put_u16(CAPACITY, u16::try_from(capacity).ok()?);
                 page.put_u16(COLUMNS, u16::try_from(columns.len()).ok()?);
-                let arrays = columns.iter().zip(&layout.columns).enumerate();
-                for (at, (column, (nulls, values))) in arrays {
+                let arrays = columns.iter().zip(&ids).zip(&layout.columns).enumerate();
+                for (at, ((column, id), (nulls, values))) in arrays {
                     let at = DIRECTORY + ENTRY * at;
                     page.put(at, &[code(column.data_type)]);
+                    page.put_u16(at + 2, *id);
                     page.put_u16(at + 4, u16::try_from(*nulls).ok()?);
                     page.put_u16(at + 6, u16::try_from(*values).ok()?);
                 }
             }
-            Self::Insert {
+            Self::Write {
                 slot,
                 state,
+                count,
+                compaction,
                 floor,
                 values,
             } => {
-                page.put(state, &[LIVE]);
-                page.set_count(u16::try_from(slot + 1).ok()?);
+                if let Some(compaction) = compaction {
+                    compaction.execute(page)?;
+                }
+                if let Some(state) = state {
+                    page.put(state, &[LIVE]);
+                }
+                if let Some(count) = count {
+                    page.set_count(u16::try_from(count).ok()?);
+                }
                 write(page, slot, floor, values)?;
             }
             Self::Delete { state, bytes } => {
                 page.put(state, &[DELETED]);
                 waste(page, bytes)?;
             }
-            Self::Update {
-                slot,
-                floor,
-                values,
-            } => write(page, slot, floor, values)?,
-            Self::Compact {
-                heap,
-                floor,
-                references,
-            } => {
-                let mut old = Vec::with_capacity(END - heap);
-                page.as_page().copy_to(heap..END, &mut old);
-                page.fill(heap..END, 0);
-                page.set_free(u16::try_from(END).ok()?);
-                page.put_u16(GARBAGE, 0);
-                for (reference, (at, len), live) in references {
-                    let bytes = if live && len > 0 {
-                        &old[at - heap..at - heap + len]
-                    } else {
-                        &[]
-                    };
-                    store(page, floor, reference, bytes)?;
-                }
-            }
+            Self::Compact(compaction) => compaction.execute(page)?,
         }
         Some(())
     }
 }
 
-/// Writes the values of an [`INSERT`] or [`UPDATE`].
+impl Compaction {
+    fn execute(self, page: &mut PageMut<'_>) -> Option<()> {
+        let heap = self.heap;
+        let mut old = Vec::with_capacity(END - heap);
+        page.as_page().copy_to(heap..END, &mut old);
+        page.fill(heap..END, 0);
+        page.set_free(u16::try_from(END).ok()?);
+        page.put_u16(GARBAGE, 0);
+        for (reference, (at, len), stays) in self.references {
+            let bytes = if stays && len > 0 {
+                &old[at - heap..at - heap + len]
+            } else {
+                &[]
+            };
+            store(page, self.floor, reference, bytes)?;
+        }
+        Some(())
+    }
+}
+
+/// Writes the values of a row or some of them.
 fn write(page: &mut PageMut<'_>, slot: usize, floor: usize, values: Vec<Value<'_>>) -> Option<()> {
     for value in values {
         set_null(page, value.nulls, slot, value.bytes.is_none())?;
@@ -1138,8 +1371,8 @@ fn set_null(page: &mut PageMut<'_>, nulls: usize, slot: usize, null: bool) -> Op
 fn valid(data_type: DataType, bytes: &[u8]) -> bool {
     match data_type {
         DataType::Bool => matches!(bytes, [0 | 1]),
-        DataType::Text => std::str::from_utf8(bytes).is_ok(),
-        DataType::Bytea => true,
+        DataType::Text => bytes.len() <= MAX_VALUE && std::str::from_utf8(bytes).is_ok(),
+        DataType::Bytea => bytes.len() <= MAX_VALUE,
         _ => bytes.len() == width(data_type),
     }
 }

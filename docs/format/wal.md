@@ -151,7 +151,8 @@ checksum in them is meaningless, and the remaining 64 bytes of the page are zero
 other. The rest is the change, defined by `rm` and `kind`; its length is a multiple of 8, or the padding
 is part of it.
 
-An empty page is all zero except for its page ID and the page format (1). After a record was applied, the
+An empty page is all zero except for its page ID and the page format 1; the record that gives it a type gives it
+the type's format. After a record was applied, the
 page's `page_lsn` is the record's end.
 
 **The first record of a page at or after any redo LSN has an image or starts from an empty page.** So recovery

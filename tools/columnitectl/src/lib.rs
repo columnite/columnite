@@ -1143,7 +1143,7 @@ mod dump_tests {
         let codec = Ok(PageCodec::new(ID));
         for bad_mutate in [
             |p: &mut [u8]| p[4] = 6, // reserved overflow type
-            |p: &mut [u8]| p[6..8].copy_from_slice(&2u16.to_le_bytes()), // future format 2
+            |p: &mut [u8]| p[6..8].copy_from_slice(&9u16.to_le_bytes()), // future format
             |p: &mut [u8]| p[24..28].copy_from_slice(&0x8000_0000u32.to_le_bytes()), // bad owner
         ] {
             let mut p = f[PAGE_SIZE..2 * PAGE_SIZE].to_vec();

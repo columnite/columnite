@@ -97,12 +97,10 @@ impl PageType {
     #[must_use]
     pub const fn format(self) -> u16 {
         match self {
-            Self::Mapping
-            | Self::Space
-            | Self::BtreeInner
-            | Self::BtreeLeaf
-            | Self::HotRow
-            | Self::SystemRoot => 1,
+            Self::Mapping | Self::Space | Self::BtreeInner | Self::BtreeLeaf | Self::SystemRoot => {
+                1
+            }
+            Self::HotRow => 2,
         }
     }
 
@@ -736,7 +734,7 @@ mod tests {
         let p = sealed(&sample());
         assert_eq!(p[4], 5);
         assert_eq!(p[5], 0xA5);
-        assert_eq!(&p[6..8], &[1, 0]);
+        assert_eq!(&p[6..8], &[2, 0]);
         assert_eq!(&p[8..16], &[8, 7, 6, 5, 4, 3, 2, 1]);
         assert_eq!(
             &p[16..24],
@@ -792,13 +790,13 @@ mod tests {
             );
         }
         let mut p = sealed(&sample());
-        p[6] = 2;
+        p[6] = 3;
         codec().seal(SLOT, &mut p);
         assert_eq!(
             codec().verify(SLOT, &p, sample().page_id),
             Err(PageError::UnknownFormat {
                 page_type: PageType::HotRow,
-                format: 2
+                format: 3
             })
         );
     }
@@ -1256,6 +1254,7 @@ mod tests {
         for t in 0u8..=255 {
             let mut p = sealed(&sample());
             p[4] = t;
+            p[6] = if t == 5 { 2 } else { 1 };
             codec().seal(SLOT, &mut p);
             let res = codec().verify(SLOT, &p, sample().page_id);
             if matches!(t, 1..=5 | 7) {
@@ -1311,7 +1310,7 @@ mod tests {
         // Also under a newer layout of the type, which may not use them.
         let mut p = good;
         p[16_320] = 1;
-        p[6] = 2;
+        p[6] = 3;
         force_seal(&mut p);
         let r = codec().verify(SLOT, &p, h.page_id);
         assert_eq!(r, Err(PageError::ReservedBytes));
@@ -1323,7 +1322,7 @@ mod tests {
         let mut p = sealed(&sample());
         for (format, state) in [
             (0u16, SqlState::DATA_CORRUPTED),
-            (2, SqlState::FEATURE_NOT_SUPPORTED),
+            (3, SqlState::FEATURE_NOT_SUPPORTED),
             (u16::MAX, SqlState::FEATURE_NOT_SUPPORTED),
         ] {
             p[6..8].copy_from_slice(&format.to_le_bytes());
@@ -1375,7 +1374,7 @@ mod tests {
                     page_type: PageType::HotRow,
                     format: 9,
                 },
-                |p| p[6] = 1,
+                |p| p[6] = 2,
             ),
             (
                 PageError::WrongPage {
@@ -1395,7 +1394,7 @@ mod tests {
 
         // 5. Future page formats and future file formats (v2 header with 64 KiB
         //    page size and extension bytes in 36..16384, keeping 0..36 frozen).
-        for fmt in [0u16, 2, 0x0100, u16::MAX] {
+        for fmt in [0u16, 1, 3, 0x0100, u16::MAX] {
             let mut p = sealed(&sample());
             p[6..8].copy_from_slice(&fmt.to_le_bytes());
             codec().seal(SLOT, &mut p);
@@ -1609,6 +1608,7 @@ mod tests {
             let c = PageCodec::new(cluster);
             let mut h = sample();
             h.page_type = PageType::BtreeLeaf;
+            h.format = 1;
             let mut p = sealed(&h);
             c.seal(slot(s), &mut p);
             // Bits 3..=34 of the page: a span of 32 bits.
@@ -1838,9 +1838,10 @@ mod tests {
         if u32::from_le_bytes([page[24], page[25], page[26], page[27]]) == 0x8000_0000 {
             return Err(("BadOwner", SqlState::DATA_CORRUPTED));
         }
-        match u16::from_le_bytes([page[6], page[7]]) {
-            0 => return Err(("UnknownFormat", SqlState::DATA_CORRUPTED)),
-            1 => {}
+        // Hot rows have format 2, every other type format 1.
+        match (page[4], u16::from_le_bytes([page[6], page[7]])) {
+            (_, 0) => return Err(("UnknownFormat", SqlState::DATA_CORRUPTED)),
+            (5, 2) | (1..=4 | 7, 1) => {}
             _ => return Err(("UnknownFormat", SqlState::FEATURE_NOT_SUPPORTED)),
         }
         let found_id = u64::from_le_bytes(page[16..24].try_into().unwrap());
@@ -1946,11 +1947,12 @@ mod tests {
         // 4. Clean-room oracle agreement on multi-fault pages.
         for (fmt, owner, reserved, req_id, expected_tag) in [
             (0u16, 42u32, 1, h.page_id.get(), "ReservedBytes"),
-            (2, INDEX_BIT, 1, 1, "ReservedBytes"),
-            (2, INDEX_BIT, 0, 1, "BadOwner"),
+            (3, INDEX_BIT, 1, 1, "ReservedBytes"),
+            (3, INDEX_BIT, 0, 1, "BadOwner"),
             (0, 42, 0, 1, "UnknownFormat"),
-            (2, 42, 0, 1, "UnknownFormat"),
-            (1, 42, 0, 1, "WrongPage"),
+            (3, 42, 0, 1, "UnknownFormat"),
+            (1, 42, 0, 1, "UnknownFormat"),
+            (2, 42, 0, 1, "WrongPage"),
         ] {
             let mut p = base.clone();
             p[6..8].copy_from_slice(&fmt.to_le_bytes());
@@ -1967,7 +1969,7 @@ mod tests {
     // ---- From the second S4 lens A follow-up review (order, format 0) ----
 
     /// Every format value under every combination of the file format's own
-    /// faults: a newer release is named only for an otherwise sound page, and
+    /// faults: another release is named only for an otherwise sound page, and
     /// format 0 never.
     #[test]
     fn only_a_sound_page_is_ever_called_newer() {
@@ -1975,7 +1977,7 @@ mod tests {
         for format in 0..=u16::MAX {
             for faults in 0u8..8 {
                 // Faults at the edges, every format without one.
-                if faults != 0 && !matches!(format, 0..=2 | 256 | u16::MAX) {
+                if faults != 0 && !matches!(format, 0..=3 | 256 | u16::MAX) {
                     continue;
                 }
                 let mut p = vec![0u8; PAGE_SIZE];
@@ -1995,7 +1997,7 @@ mod tests {
                     (0, _) => Err(PageError::ReservedBytes),
                     (1, _) => Err(PageError::BadType(6)),
                     (2, _) => Err(PageError::BadOwner(INDEX_BIT)),
-                    (_, 1) => Ok(h),
+                    (_, 2) => Ok(h),
                     _ => Err(PageError::UnknownFormat {
                         page_type: h.page_type,
                         format,
@@ -2004,7 +2006,7 @@ mod tests {
                 let got = codec().verify(SLOT, &p, h.page_id);
                 assert_eq!(got, want, "format {format}, faults {faults:#b}");
                 if let Err(e) = got {
-                    let newer = faults == 0 && format >= 2;
+                    let newer = faults == 0 && format != 0;
                     assert_eq!(e.is_unsupported(), newer, "{e}");
                     let state = if newer { "0A000" } else { "XX001" };
                     assert_eq!(e.sqlstate().to_string(), state);
@@ -2047,7 +2049,7 @@ mod tests {
                                 Some(("invalid owner", "XX001"))
                             } else if format == 0 {
                                 Some(("unknown", "XX001"))
-                            } else if format != 1 {
+                            } else if format != if t == 5 { 2 } else { 1 } {
                                 Some(("unknown", "0A000"))
                             } else if id != 77 {
                                 Some(("slot holds page 77", "XX001"))
@@ -2261,6 +2263,7 @@ mod tests {
             for s in [Slot::MIN, Slot::MAX] {
                 let mut h = sample();
                 h.page_type = pt;
+                h.format = pt.format();
                 let mut p = vec![0u8; PAGE_SIZE];
                 h.write_to(&mut p);
                 p[BODY.end - 1] = raw_type;
@@ -2338,7 +2341,7 @@ mod tests {
         let mut raw_page = vec![0u8; 16_384];
         raw_page[4] = raw_type;
         raw_page[5] = 0x5C;
-        raw_page[6..8].copy_from_slice(&1u16.to_le_bytes());
+        raw_page[6..8].copy_from_slice(&if raw_type == 5 { 2u16 } else { 1 }.to_le_bytes());
         raw_page[8..16].copy_from_slice(&0xFEDC_BA98_7654_3210u64.to_le_bytes());
         raw_page[16..24].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
         raw_page[24..28].copy_from_slice(&0x8000_0007u32.to_le_bytes());
@@ -2396,7 +2399,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     (decoded.page_type as u8, decoded.flags, decoded.format),
-                    (raw_type, 0x5C, 1)
+                    (raw_type, 0x5C, if raw_type == 5 { 2 } else { 1 })
                 );
                 assert_eq!(decoded.page_lsn.get(), 0xFEDC_BA98_7654_3210);
                 assert_eq!(decoded.owner.kind(), OwnerKind::Index(IndexId::new(7)));
@@ -2437,7 +2440,7 @@ mod tests {
             (
                 PageError::UnknownFormat {
                     page_type,
-                    format: 2,
+                    format: 3,
                 },
                 SqlState::FEATURE_NOT_SUPPORTED,
                 false,

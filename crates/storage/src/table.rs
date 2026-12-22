@@ -20,7 +20,7 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{Lsn, PageId, RowId, TableId};
 use columnite_btree::node::{MAX_KEY, entry_space};
 use columnite_btree::tree::{Batch, Refused, SPLIT_PINS, Tree, TreeError, write_log};
-use columnite_buffer::change::{Change, change_len};
+use columnite_buffer::change::{Change, change_len, later_change_len};
 use columnite_buffer::page::Owner;
 use columnite_buffer::pool::{Permit, Pin, Pool, PoolError};
 use columnite_hot::page::{
@@ -465,9 +465,9 @@ impl<E: Env + Clone + 'static> Table<E> {
         let columns = schema.columns.iter().enumerate();
         hot.schema_version() == schema.version
             && hot.columns() == schema.columns.len()
-            && columns
-                .into_iter()
-                .all(|(at, &column)| hot.column(at) == Some(column))
+            && columns.into_iter().all(|(at, &column)| {
+                hot.column(at) == Some(column) && hot.column_id(at) == Some(hot::default_id(at))
+            })
     }
 
     /// [`Table::read`] without the schema.
@@ -650,7 +650,7 @@ impl<E: Env + Clone + 'static> Table<E> {
                 return self.refuse(index, lsn).await;
             }
         }
-        let (id, change) = self.place(&permit, row).await?;
+        let (id, change) = self.place(&permit, row, None).await?;
         let edits = keys.into_iter().enumerate().map(|(index, key)| Edit {
             index,
             old: None,
@@ -714,21 +714,23 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         // The pool checked the whole page when it read it (broad review
         // B1), which an update in place needs (review 10B).
-        let (need, gap, room) = self.read(&pin, |hot, _| {
-            Some((hot.update_space(slot, values)?, hot.gap(), hot.room()))
+        let (fits, page) = self.read(&pin, |hot, page| {
+            Some((hot.update_space(slot, values)? <= hot.room(), page))
         })?;
         let mut records = Vec::new();
-        let (new_id, hot) = if need <= room {
-            if need > gap {
+        let (new_id, hot) = if fits {
+            let body = hot::update_body(slot, values, &old);
+            if change_len(body.len()).is_none() {
+                // Too long beside an image of the page, which a group's
+                // first record of a page carries: that is this one.
                 records.push((COMPACT, Vec::new()));
             }
-            records.push((UPDATE, hot::update_body(slot, values)));
+            records.push((UPDATE, body));
             (id, vec![HotChange { pin, records }])
         } else {
-            // It needs more in a page where it is not yet, so it cannot get
-            // into the same one again.
-            let (new_id, change) = self.place(&permit, &new).await?;
-            records.push((DELETE, hot::delete_body(slot).to_vec()));
+            // A group names each page once, so never the same page again.
+            let (new_id, change) = self.place(&permit, &new, Some(page)).await?;
+            records.push((DELETE, hot::delete_body(slot, &old)));
             (new_id, vec![HotChange { pin, records }, change])
         };
         let edits = keys.into_iter().enumerate();
@@ -770,7 +772,7 @@ impl<E: Env + Clone + 'static> Table<E> {
                 new: None,
             });
         }
-        let records = vec![(DELETE, hot::delete_body(slot).to_vec())];
+        let records = vec![(DELETE, hot::delete_body(slot, &row))];
         let hot = vec![HotChange { pin, records }];
         let lsn = self.commit(&permit, hot, edits).await?;
         Ok(Unconfirmed { value: true, lsn })
@@ -805,44 +807,39 @@ impl<E: Env + Clone + 'static> Table<E> {
     }
 
     /// Finds the slot for a new row, in a new page if necessary.
+    ///
+    /// # Arguments
+    /// * `from` - the page that the row moves away from, which is not taken.
     async fn place(
         &self,
         permit: &Permit<E>,
         row: &[Datum<'_>],
+        from: Option<PageId>,
     ) -> Result<(RowId, HotChange<E>), TableError> {
         let need = variable(row);
         let mut used = (0, 0);
         if let Some(last) = self.0.last.get() {
             let pin = permit.page(last.page).await?;
-            let (free, gap, room);
-            (free, gap, room, used) = self.read(&pin, |hot, _| {
+            let (free, room);
+            (free, room, used) = self.read(&pin, |hot, _| {
                 // The page that the table knows as its last one.
                 let known = (hot.base().get(), hot.count()) == (last.base, last.count);
                 let free = hot.count() < hot.capacity();
-                known.then(|| (free, hot.gap(), hot.room(), hot.used()))
+                known.then(|| (free, hot.room(), hot.used()))
             })?;
-            if free && need <= room {
-                return Ok(Self::insertion(last, pin, row, need > gap));
+            if free && need <= room && from != Some(last.page) {
+                return Ok(Self::insertion(last, pin, row));
             }
         }
         // As many bytes per row as there were in the last page.
         let average = (used.0 + need).div_ceil(used.1 + 1);
         let pin = self.add_page(permit, average, need).await?;
         let last = self.0.last.get().ok_or(TableError::Changed)?;
-        Ok(Self::insertion(last, pin, row, false))
+        Ok(Self::insertion(last, pin, row))
     }
 
-    fn insertion(
-        last: Last,
-        pin: Pin<E>,
-        row: &[Datum<'_>],
-        compact: bool,
-    ) -> (RowId, HotChange<E>) {
-        let mut records = Vec::new();
-        if compact {
-            records.push((COMPACT, Vec::new()));
-        }
-        records.push((INSERT, hot::insert_body(last.count, row)));
+    fn insertion(last: Last, pin: Pin<E>, row: &[Datum<'_>]) -> (RowId, HotChange<E>) {
+        let records = vec![(INSERT, hot::insert_body(last.count, row))];
         let id = RowId::new(last.base + last.count as u64);
         (id, HotChange { pin, records })
     }
@@ -935,8 +932,14 @@ impl<E: Env + Clone + 'static> Table<E> {
         let mut pins = Vec::new();
         let mut records = Vec::new();
         for change in hot {
-            for (_, body) in &change.records {
-                bytes += change_len(body.len()).ok_or(TableError::TooLong)?;
+            for (at, (_, body)) in change.records.iter().enumerate() {
+                // Only a page's first record can carry its image.
+                let len = if at == 0 {
+                    change_len(body.len())
+                } else {
+                    later_change_len(body.len())
+                };
+                bytes += len.ok_or(TableError::TooLong)?;
             }
             records.push(change.records);
             pins.push(change.pin);
