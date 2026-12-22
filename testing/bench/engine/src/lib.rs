@@ -186,6 +186,7 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
     let config = Config {
         geometry,
         log_buffer: 16 << 20,
+        versions: 64 << 20,
         budget,
         max_frames: usize::try_from(options.pool_mib * 64).unwrap_or(usize::MAX),
         grow_by: 64 << 20,

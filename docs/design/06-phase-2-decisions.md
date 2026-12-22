@@ -935,11 +935,11 @@ KiB), it is refused as a wrong limit.
 **The charge** is a number in the entry of the chain, for the entry and its item of the undo list together: a constant
 for the structures, the size of a value for each value that is kept, their text and bytes, and the replaced keys. The
 constant includes what the lists allocate in advance and the page's hold. A test computes the bytes from the
-capacities, for a lock, a narrow update, a wide deletion and many keys: the charge is at least that, and at most
-twice. Chains and undo lists shrink when they are mostly empty, and an undo list when a rollback to a savepoint is
-done. Known deviation: a list that is being freed keeps its buffer until its last item, and that is one list at a
-time. The queue of P2-A4 has its own bound, about 1 MiB for each table, and is not counted here; that is settled with
-the catalog, when the number of tables matters.
+capacities, for a lock, a narrow update, a wide deletion and many keys: the charge is at least that, and at most three
+times as much, which only the smallest entries reach. Chains and undo lists shrink when they are mostly empty, and an
+undo list when a rollback to a savepoint is done. Known deviation: a list that is being freed keeps its buffer until
+its last item, and that is one list at a time. The queue of P2-A4 has its own bound, about 1 MiB for each table, and
+is not counted here; that is settled with the catalog, when the number of tables matters.
 
 **Four sums**, which together are what is used:
 

@@ -509,6 +509,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         config: Config {
             geometry,
             log_buffer: 128 << 10,
+            versions: 0,
             budget: MemoryBudget::root("pages", Limit::Unlimited),
             max_frames: OPERATION_PINS + index_of(env.below(30)),
             grow_by: 4 * PAGE_SIZE as u64,
@@ -601,6 +602,7 @@ mod tests {
                 config: Config {
                     geometry,
                     log_buffer: 128 << 10,
+                    versions: 0,
                     budget: MemoryBudget::root("pages-faults", Limit::Unlimited),
                     max_frames: OPERATION_PINS + 8,
                     grow_by: 4 * PAGE_SIZE as u64,
@@ -841,6 +843,7 @@ mod tests {
                 config: Config {
                     geometry,
                     log_buffer: 128 << 10,
+                    versions: 0,
                     budget: MemoryBudget::root("pages-rot", Limit::Unlimited),
                     max_frames: OPERATION_PINS + 4,
                     grow_by: 4 * PAGE_SIZE as u64,
@@ -982,6 +985,7 @@ mod tests {
             config: Config {
                 geometry,
                 log_buffer: 128 << 10,
+                versions: 0,
                 budget: MemoryBudget::root("pages-close", Limit::Unlimited),
                 max_frames: OPERATION_PINS + 8,
                 grow_by: 4 * PAGE_SIZE as u64,
@@ -1058,6 +1062,7 @@ mod tests {
             config: Config {
                 geometry: Geometry::new(SEGMENT).unwrap(),
                 log_buffer: 128 << 10,
+                versions: 0,
                 budget: MemoryBudget::root("pages-model", Limit::Unlimited),
                 max_frames: OPERATION_PINS,
                 grow_by: 4 * PAGE_SIZE as u64,

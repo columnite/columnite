@@ -18,11 +18,33 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use columnite_base::id::{PageId, RowId};
+use columnite_btree::node::MAX_KEY;
+use columnite_buffer::page::PAGE_SIZE;
+use columnite_hot::page::{MAX_COLUMNS, variable_bytes};
 use columnite_txn::manager::{Snapshot, Status, Txn, Writer};
 use columnite_types::Datum;
 
 use crate::stale::{IndexKey, Stale};
+use crate::system::MAX_INDEXES;
 use crate::table::{Row, Schema};
+use crate::transaction::ITEM;
+
+/// What an entry takes beside its values: itself, its item in the undo list,
+/// a hold on a page, and their places in two maps. Lists and the nodes of
+/// maps can be half empty.
+const ENTRY: usize = 2
+    * (size_of::<Entry>()
+        + ITEM
+        + size_of::<Hold>()
+        + size_of::<(RowId, VecDeque<Entry>)>()
+        + size_of::<(PageId, Vec<Hold>)>());
+
+/// The most that one call can take: an update of all columns and all indexes,
+/// or one that moves the row, after a lock.
+pub(crate) const MAX_CHARGE: usize = 3 * ENTRY
+    + MAX_COLUMNS * size_of::<(usize, Datum<'_>)>()
+    + PAGE_SIZE
+    + MAX_INDEXES * 2 * (size_of::<IndexKey>() + MAX_KEY);
 
 /// What a transaction did to a row, and what was there before.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +71,26 @@ pub enum Change {
 }
 
 impl Change {
+    /// Bytes that it takes in memory, with its item in the undo list.
+    fn charge(&self) -> usize {
+        let kept = match self {
+            Self::Inserted | Self::Locked(_) => 0,
+            Self::Updated { old, keys } => {
+                let values: usize = old.iter().map(|(_, value)| variable_bytes(value)).sum();
+                let bytes: usize = keys.iter().map(|(_, key)| key.capacity()).sum();
+                old.capacity() * size_of::<(usize, Datum<'_>)>()
+                    + values
+                    + keys.capacity() * size_of::<IndexKey>()
+                    + bytes
+            }
+            Self::Deleted { row, .. } => {
+                let values: usize = row.iter().map(variable_bytes).sum();
+                row.capacity() * size_of::<Datum<'_>>() + values
+            }
+        };
+        ENTRY + kept
+    }
+
     /// Goes back to what was there before.
     fn reverse(&self, row: &mut Option<Row>) {
         match self {
@@ -74,6 +116,8 @@ struct Entry {
     /// Its place in the writer's undo list.
     number: usize,
     change: Change,
+    /// See [`Change::charge`]. It is given back when the entry goes.
+    charge: usize,
 }
 
 /// What a statement sees: what its snapshot has, and what its transaction
@@ -350,10 +394,15 @@ impl Versions {
     /// # Arguments
     /// * `number` - its place in the writer's undo list.
     ///
+    /// # Returns
+    /// The bytes that it takes. They are told again when it goes.
+    ///
     /// # Panics
     /// If somebody else has the row locked.
-    pub fn push(&mut self, id: RowId, writer: Writer, number: usize, change: Change) {
-        let chain = self.chains.entry(id).or_default();
+    pub fn push(&mut self, id: RowId, writer: Writer, number: usize, change: Change) -> usize {
+        // Most rows have one entry; the first one would make room for four.
+        let one = || VecDeque::with_capacity(1);
+        let chain = self.chains.entry(id).or_insert_with(one);
         if let Some(newest) = chain.front() {
             let own = newest.writer.is(&writer);
             assert!(
@@ -362,11 +411,14 @@ impl Versions {
                 newest.writer
             );
         }
+        let bytes = change.charge();
         chain.push_front(Entry {
             writer,
             number,
             change,
+            charge: bytes,
         });
+        bytes
     }
 
     /// What undo has to reverse next in a row.
@@ -382,48 +434,62 @@ impl Versions {
     /// Takes the newest entry of a row away, in the step in which its change
     /// was reversed.
     ///
+    /// # Returns
+    /// The bytes that it took.
+    ///
     /// # Panics
     /// If it is another one.
-    pub fn undone(&mut self, id: RowId, writer: &Writer, number: usize) {
+    pub fn undone(&mut self, id: RowId, writer: &Writer, number: usize) -> usize {
         assert!(
             self.last(id, writer, number).is_some(),
             "change {number} of row {id} is not the last one of {writer:?}"
         );
-        self.remove(id, VecDeque::pop_front);
+        let entry = self.remove(id, VecDeque::pop_front);
+        entry.map_or(0, |entry| entry.charge)
     }
 
     /// Takes the oldest entry of a row away, which nobody needs any more:
     /// its transaction has ended, and every snapshot sees that. The keys of
     /// the version before it are noted.
     ///
+    /// # Returns
+    /// The bytes that it took.
+    ///
     /// # Panics
     /// If it is another one.
-    pub fn free(&mut self, id: RowId, writer: &Writer, number: usize) {
+    pub fn free(&mut self, id: RowId, writer: &Writer, number: usize) -> usize {
         let oldest = self.chains.get(&id).and_then(|chain| chain.back());
         assert!(
             oldest.is_some_and(|e| e.writer.is(writer) && e.number == number)
                 && writer.status() != Status::Active,
             "row {id} has older versions than {number} of {writer:?}"
         );
-        match self.remove(id, VecDeque::pop_back) {
-            Some(Change::Updated { keys, .. }) => self.note(id, keys),
-            Some(Change::Deleted { row, .. }) => {
+        let Some(entry) = self.remove(id, VecDeque::pop_back) else {
+            return 0;
+        };
+        match entry.change {
+            Change::Updated { keys, .. } => self.note(id, keys),
+            Change::Deleted { row, .. } => {
                 let indexes = self.indexes.as_ref().map_or(0, |i| i.schema.indexes.len());
                 self.gone(id, &row, &(0..indexes).collect::<Vec<_>>());
             }
-            _ => {}
+            Change::Inserted | Change::Locked(_) => {}
         }
+        entry.charge
     }
 
     /// Takes a lock of a row away whose transaction has ended. No reader needs
     /// it, wherever it is in the chain.
+    ///
+    /// # Returns
+    /// The bytes that it took.
     ///
     /// # Panics
     /// If there is no such lock.
     ///
     /// # Complexity
     /// O(newer entries of the row).
-    pub fn unlocked(&mut self, id: RowId, writer: &Writer, number: usize) {
+    pub fn unlocked(&mut self, id: RowId, writer: &Writer, number: usize) -> usize {
         let lock = self.remove(id, |chain| {
             let at = chain
                 .iter()
@@ -431,22 +497,47 @@ impl Versions {
             chain.remove(at?)
         });
         assert!(
-            matches!(lock, Some(Change::Locked(_))) && writer.status() != Status::Active,
+            lock.as_ref()
+                .is_some_and(|e| matches!(e.change, Change::Locked(_)))
+                && writer.status() != Status::Active,
             "{number} of {writer:?} is not a lock of row {id} that has ended"
         );
+        lock.map_or(0, |lock| lock.charge)
     }
 
     fn remove(
         &mut self,
         id: RowId,
         end: impl FnOnce(&mut VecDeque<Entry>) -> Option<Entry>,
-    ) -> Option<Change> {
+    ) -> Option<Entry> {
         let chain = self.chains.get_mut(&id)?;
         let entry = end(chain);
         if chain.is_empty() {
             self.chains.remove(&id);
+        } else if chain.len() < chain.capacity() / 4 {
+            chain.shrink_to(2 * chain.len());
         }
-        Some(entry?.change)
+        entry
+    }
+
+    /// Counts the bytes of all entries again, for a check.
+    ///
+    /// # Returns
+    /// Those of active transactions, and those of the others.
+    ///
+    /// # Complexity
+    /// O(entries).
+    #[must_use]
+    pub fn charges(&self) -> (usize, usize) {
+        let entries = self.chains.values().flatten();
+        entries.fold((0, 0), |(active, ended), entry| {
+            let charge = entry.change.charge();
+            if entry.writer.status() == Status::Active {
+                (active + charge, ended)
+            } else {
+                (active, ended + charge)
+            }
+        })
     }
 
     /// Bytes on a page that undo of active transactions needs (P2-A2).

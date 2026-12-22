@@ -20,7 +20,7 @@ use columnite_wal::segment::Geometry;
 
 use super::*;
 use crate::create::create;
-use crate::database::{Database, MIN_LOG_BUFFER};
+use crate::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use crate::store::{Checkpoints, Config};
 use crate::table::{MAX_PINS, Row};
 use crate::versions::{Verdict, View};
@@ -33,6 +33,7 @@ fn config() -> Config {
     Config {
         geometry: Geometry::new(1 << 20).unwrap(),
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
@@ -49,6 +50,7 @@ struct World {
     db: Database<SimEnv>,
     first: PageId,
     versions: Rc<RefCell<Versions>>,
+    budget: MemoryBudget,
 }
 
 /// What is on the pages.
@@ -67,7 +69,8 @@ fn page_of(id: u64) -> (u64, usize) {
 impl World {
     async fn new(e: &SimEnv) -> Self {
         let c = config();
-        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let budget = c.budget.clone();
+        create(e.clone(), c.geometry, &budget).await.unwrap();
         let db = Database::open(e.clone(), c).await.unwrap();
         let first = Self::pages(&db, PAGES).await;
         Self {
@@ -75,6 +78,7 @@ impl World {
             db,
             first,
             versions: Rc::default(),
+            budget,
         }
     }
 
@@ -250,6 +254,7 @@ impl World {
         self.quiet().await;
         let versions = self.versions.borrow();
         assert!(versions.is_empty(), "{versions:?}");
+        assert_eq!(self.db.transactions().check_room((0, 0)), Ok(()));
         assert!(self.all().ended.borrow().is_empty());
         assert!(self.all().locks.borrow().is_empty());
         let redo = Lsn::new(1 << 40);
@@ -263,6 +268,7 @@ impl World {
             e,
             first,
             versions: Rc::default(),
+            budget: config().budget,
         };
         let rows = world.rows().await;
         world.db.close().await.unwrap();
@@ -845,6 +851,53 @@ fn versions_go_when_the_last_snapshot_does() {
         drop(new);
         world.check_empty().await;
         world.db.close().await.unwrap();
+    });
+}
+
+/// What versions take is counted from the change on until they go, and moves
+/// with their transaction. Closing gives back what is still there.
+#[test]
+fn versions_are_counted_until_they_go() {
+    run(|world| async move {
+        let sums = |world: &World| {
+            let room = &world.all().room;
+            (room.active.get(), room.undoing.get(), room.ended.get())
+        };
+        let check = |world: &World| {
+            let there = world.versions.borrow().charges();
+            assert_eq!(world.db.transactions().check_room(there), Ok(()));
+        };
+        let reader = world.db.begin(Level::ReadCommitted);
+        let old = reader.snapshot();
+        let mut a = world.db.begin(Level::ReadCommitted);
+        world.change(&mut a, 1, Some(row(1, "a"))).await.unwrap();
+        let (first, _, _) = sums(&world);
+        assert!(first > 0);
+        let savepoint = a.savepoint().unwrap();
+        world.change(&mut a, 2, Some(row(2, "a"))).await.unwrap();
+        world.lock(&mut a, 3);
+        check(&world);
+        let (all, _, _) = sums(&world);
+        assert!(all > first);
+        a.fail();
+        // The whole transaction, though some of it will stay.
+        assert_eq!(sums(&world), (0, all, 0));
+        a.rollback_to(savepoint).await.unwrap();
+        assert_eq!(sums(&world), (first, 0, 0));
+        check(&world);
+        world.commit(a).await;
+        world.quiet().await;
+        assert_eq!(sums(&world), (0, 0, first));
+        check(&world);
+        drop(old);
+        world.quiet().await;
+        assert_eq!(sums(&world), (0, 0, 0));
+        let mut b = world.db.begin(Level::ReadCommitted);
+        world.change(&mut b, 1, Some(row(1, "b"))).await.unwrap();
+        let budget = world.budget.clone();
+        world.db.close().await.unwrap();
+        assert_eq!(budget.used(), 0);
+        drop((b, reader));
     });
 }
 

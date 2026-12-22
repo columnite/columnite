@@ -1145,6 +1145,8 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
                     }
                     done => done,
                 };
+                // Others have transactions open.
+                db.check_versions()?;
                 if let Err(e) = done {
                     return world.explain(e, may_fail);
                 }
@@ -1241,6 +1243,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         config: Config {
             geometry,
             log_buffer: MIN_LOG_BUFFER,
+            versions: 16 << 20,
             budget: MemoryBudget::root("table", Limit::Unlimited),
             max_frames: MAX_PINS + pick(&env, 40),
             grow_by: 16 * PAGE_SIZE as u64,
@@ -1368,24 +1371,23 @@ mod tests {
         assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
     }
 
-    #[test]
-    fn deleted_row_id_reused_after_crash_is_rejected() {
-        let env = SimEnv::new(7, SimConfig::default());
-        let geometry = Geometry::new(1 << 20).unwrap();
-        let world = Rc::new(World {
+    /// A world for tests that say themselves what happens.
+    fn quiet_world(env: &SimEnv, geometry: Geometry, schema: Schema) -> Rc<World> {
+        Rc::new(World {
             env: env.clone(),
             config: Config {
                 geometry,
                 log_buffer: MIN_LOG_BUFFER,
+                versions: 16 << 20,
                 budget: MemoryBudget::root("table-test", Limit::Unlimited),
                 max_frames: MAX_PINS + 8,
                 grow_by: 16 * PAGE_SIZE as u64,
                 apply: |_, _| false,
                 check: |_| None,
                 undo: |_| None,
-                checkpoints: crate::checkpoints(&env),
+                checkpoints: crate::checkpoints(env),
             },
-            schema: schema(&env),
+            schema,
             now: RefCell::default(),
             base: RefCell::default(),
             since: RefCell::default(),
@@ -1399,7 +1401,14 @@ mod tests {
             silent: false,
             corrupt: Cell::new(false),
             coverage: Cell::default(),
-        });
+        })
+    }
+
+    #[test]
+    fn deleted_row_id_reused_after_crash_is_rejected() {
+        let env = SimEnv::new(7, SimConfig::default());
+        let geometry = Geometry::new(1 << 20).unwrap();
+        let world = quiet_world(&env, geometry, schema(&env));
         let (e, budget) = (env.clone(), world.config.budget.clone());
         env.block_on(async move { create(e, geometry, &budget).await.unwrap() })
             .unwrap();
@@ -1491,6 +1500,7 @@ mod tests {
             config: Config {
                 geometry,
                 log_buffer: MIN_LOG_BUFFER,
+                versions: 16 << 20,
                 budget,
                 max_frames: MAX_PINS + 8,
                 grow_by: 16 * PAGE_SIZE as u64,
@@ -1580,34 +1590,7 @@ mod tests {
     fn checker_rejects_reused_deleted_row_id_after_crash() {
         let env = SimEnv::new(7, SimConfig::default());
         let geometry = Geometry::new(1 << 20).unwrap();
-        let world = Rc::new(World {
-            env: env.clone(),
-            config: Config {
-                geometry,
-                log_buffer: MIN_LOG_BUFFER,
-                budget: MemoryBudget::root("test", Limit::Unlimited),
-                max_frames: MAX_PINS + 8,
-                grow_by: 16 * PAGE_SIZE as u64,
-                apply: |_, _| false,
-                check: |_| None,
-                undo: |_| None,
-                checkpoints: crate::checkpoints(&env),
-            },
-            schema: schema(&env),
-            now: RefCell::default(),
-            base: RefCell::default(),
-            since: RefCell::default(),
-            acked: Cell::new(Lsn::ZERO),
-            opened: Cell::new(0),
-            crashed: Cell::new(0),
-            highest: Cell::new(RowId::ZERO),
-            given: RefCell::default(),
-            moved: RefCell::default(),
-            kept: Cell::new(RowId::ZERO),
-            silent: false,
-            corrupt: Cell::new(false),
-            coverage: Cell::default(),
-        });
+        let world = quiet_world(&env, geometry, schema(&env));
         env.block_on({
             let (env, world) = (env.clone(), Rc::clone(&world));
             async move {
@@ -1712,34 +1695,7 @@ mod tests {
                 unique: true,
             }],
         };
-        let world = Rc::new(World {
-            env: env.clone(),
-            config: Config {
-                geometry,
-                log_buffer: MIN_LOG_BUFFER,
-                budget: MemoryBudget::root("table-oracle-test", Limit::Unlimited),
-                max_frames: MAX_PINS + 8,
-                grow_by: 16 * PAGE_SIZE as u64,
-                apply: |_, _| false,
-                check: |_| None,
-                undo: |_| None,
-                checkpoints: crate::checkpoints(&env),
-            },
-            schema: composite_schema,
-            now: RefCell::default(),
-            base: RefCell::default(),
-            since: RefCell::default(),
-            acked: Cell::new(Lsn::ZERO),
-            opened: Cell::new(0),
-            crashed: Cell::new(0),
-            highest: Cell::new(RowId::ZERO),
-            given: RefCell::default(),
-            moved: RefCell::default(),
-            kept: Cell::new(RowId::ZERO),
-            silent: false,
-            corrupt: Cell::new(false),
-            coverage: Cell::default(),
-        });
+        let world = quiet_world(&env, geometry, composite_schema);
 
         let key_of = |i: usize| format!("k{i:02}-{}", "x".repeat(1600));
         let checker_verdict = env

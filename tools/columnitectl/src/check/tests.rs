@@ -24,6 +24,7 @@ use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
 
 use super::*;
+use columnite_storage::database::MIN_VERSIONS;
 
 /// A directory that goes away with it.
 struct Directory(PathBuf);
@@ -93,6 +94,7 @@ fn config() -> Config {
     Config {
         geometry: Geometry::new(1 << 20).unwrap(),
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: 64,
         grow_by: 1 << 18,
@@ -551,6 +553,7 @@ fn page_ahead_of_log_refused_by_server_but_passed_by_check() {
     let probe_cfg = Config {
         geometry: manifest.log.geometry,
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("probe", Limit::Unlimited),
         max_frames: FRAMES,
         grow_by: 1 << 20,
@@ -590,6 +593,7 @@ fn page_ahead_of_log_refused_by_server_but_passed_by_check() {
     let srv_cfg = Config {
         geometry: manifest.log.geometry,
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("srv", Limit::Unlimited),
         max_frames: FRAMES,
         grow_by: 1 << 20,
@@ -653,6 +657,7 @@ fn both_manifests_corrupt_must_exit_damaged_like_engine() {
     let cfg = Config {
         geometry: manifest.log.geometry,
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("m", Limit::Unlimited),
         max_frames: FRAMES,
         grow_by: 1 << 20,
@@ -949,6 +954,7 @@ fn review_newer_page_format_must_exit_unable_not_damaged() {
     let srv_cfg = Config {
         geometry: manifest.log.geometry,
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("srv", Limit::Unlimited),
         max_frames: FRAMES,
         grow_by: 1 << 20,

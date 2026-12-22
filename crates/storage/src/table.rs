@@ -222,7 +222,9 @@ impl fmt::Display for TableError {
         match self {
             Self::Store(e) => e.fmt(f),
             Self::Damaged(id) => write!(f, "page {} is damaged", id.get()),
-            Self::Limits => f.write_str("the log buffer or memory.limit is too small"),
+            Self::Limits => f.write_str(
+                "the log buffer, the memory for old versions or memory.limit is too small",
+            ),
             Self::Schema => f.write_str("the schema is not possible for this table"),
             Self::NoTable(id) => write!(f, "there is no table {}", id.get()),
             Self::TooManyTables => f.write_str("there is no room for another table"),
@@ -277,7 +279,7 @@ impl SqlError for TableError {
                 "a value has at most 2048 bytes, an index key at most 2032, and a row fits into a page of 16 KiB",
             ),
             Self::Limits => Some(
-                "the log buffer needs 1 MiB at least, and memory.limit room for the 43 pages of 16 KiB that a change may pin",
+                "the log buffer needs 1 MiB at least, old versions 128 KiB, and memory.limit room for the 43 pages of 16 KiB that a change may pin",
             ),
             _ => None,
         }
@@ -461,6 +463,11 @@ impl<E: Env + Clone + 'static> Table<E> {
         }));
         table.watch();
         table
+    }
+
+    /// See [`Versions::charges`].
+    pub(crate) fn charges(&self) -> (usize, usize) {
+        self.0.versions.borrow().charges()
     }
 
     /// Finds the last page, when the table is opened.

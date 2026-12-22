@@ -473,6 +473,7 @@ pub fn history(p: &Params) -> Result<History, Failure> {
         config: Config {
             geometry,
             log_buffer: MIN_LOG_BUFFER,
+            versions: 16 << 20,
             budget: MemoryBudget::root("lists", Limit::Unlimited),
             max_frames: MAX_PINS + usize::try_from(env.below(40)).unwrap_or(0),
             grow_by: 16 * PAGE_SIZE as u64,

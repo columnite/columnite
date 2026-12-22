@@ -17,7 +17,7 @@ use std::path::Path;
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Lsn;
 use columnite_base::memory::{Limit, MemoryBudget};
-use columnite_storage::database::{Database, MIN_LOG_BUFFER};
+use columnite_storage::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use columnite_storage::manifest::{MANIFEST_SIZE, Manifest};
 use columnite_storage::manifests::FILES;
 use columnite_storage::store::{Checkpoints, Config};
@@ -110,6 +110,7 @@ fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
         // server refuses (broad review A2).
         geometry: geometry(),
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("check", Limit::Unlimited),
         max_frames: FRAMES,
         grow_by: 1 << 20,

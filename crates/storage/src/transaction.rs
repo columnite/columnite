@@ -42,6 +42,9 @@ use crate::store::undo::{Step, reverse_one};
 use crate::store::{Store, StoreError, yield_now};
 use crate::versions::{self, Versions, View};
 
+mod room;
+use room::Room;
+
 /// Items that are handled without letting others run, if none of them waits.
 const PORTION: usize = 256;
 /// How often undo tries to read a page before the database stops.
@@ -156,7 +159,7 @@ struct Inner<E: Env> {
     apply: Apply,
     /// Undo tries its changes on it, within one step.
     copy: RefCell<Vec<u8>>,
-    /// For `copy`, until the database closes.
+    /// For `copy` and the versions, until the database closes.
     memory: Cell<Option<MemoryReservation>>,
     /// Tasks that undo.
     undoing: Cell<usize>,
@@ -169,6 +172,8 @@ struct Inner<E: Env> {
     ended: RefCell<VecDeque<Ended>>,
     /// Lists with nothing but row locks, which no snapshot needs.
     locks: RefCell<VecDeque<Ended>>,
+    /// What all versions take.
+    room: Room,
     /// The task that takes them runs.
     freeing: Cell<bool>,
     /// Tasks that remove index entries.
@@ -178,6 +183,9 @@ struct Inner<E: Env> {
     /// Those that keep log, by the group of their first change.
     keepers: RefCell<BTreeMap<Lsn, Weak<Core<E>>>>,
 }
+
+/// Bytes of an item of an undo list.
+pub(crate) const ITEM: usize = size_of::<Item>();
 
 struct Ended {
     /// Nobody needs the versions when every snapshot has this timestamp.
@@ -285,40 +293,69 @@ struct Core<E: Env> {
     committing: Cell<bool>,
     /// See [`TransactionError::Evicted`].
     evicted: Cell<bool>,
+    /// What its versions take. It is part of one sum of [`Room`], as its
+    /// state says.
+    charged: Cell<usize>,
 }
 
 impl<E: Env + Clone + 'static> Transactions<E> {
     /// # Arguments
     /// * `apply` - how the pages are changed.
-    ///
-    /// # Errors
-    /// [`PoolError::OutOfMemory`] if there is no room for the page that undo
-    /// needs.
-    pub(crate) fn new(
-        env: E,
-        store: &Store<E>,
-        apply: Apply,
-        budget: &MemoryBudget,
-    ) -> Result<Self, StoreError> {
-        let memory = budget.try_reserve(PAGE_SIZE);
-        Ok(Self(Rc::new(Inner {
+    /// * `memory` - from [`Transactions::reserve`].
+    pub(crate) fn new(env: E, store: &Store<E>, apply: Apply, memory: MemoryReservation) -> Self {
+        Self(Rc::new(Inner {
             env,
             pool: store.pool().clone(),
             wal: store.wal().clone(),
             manager: store.transactions().clone(),
             apply,
             copy: RefCell::new(vec![0; PAGE_SIZE]),
-            memory: Cell::new(Some(memory.map_err(PoolError::OutOfMemory)?)),
+            memory: Cell::new(Some(memory)),
             undoing: Cell::new(0),
             broken: RefCell::default(),
             waiting: RefCell::default(),
             ended: RefCell::default(),
             locks: RefCell::default(),
+            room: Room::default(),
             freeing: Cell::new(false),
             cleaning: Cell::new(0),
             closing: Cell::new(false),
             keepers: RefCell::default(),
-        })))
+        }))
+    }
+
+    /// Reserves the memory for versions and for the page that undo needs. Has
+    /// to happen before the store is opened: the pool takes what it can get,
+    /// in recovery already.
+    ///
+    /// # Arguments
+    /// * `versions` - see `Config::versions`.
+    ///
+    /// # Errors
+    /// [`PoolError::OutOfMemory`].
+    pub(crate) fn reserve(
+        budget: &MemoryBudget,
+        versions: usize,
+    ) -> Result<MemoryReservation, StoreError> {
+        let memory = budget.try_reserve(versions.saturating_add(PAGE_SIZE));
+        Ok(memory.map_err(PoolError::OutOfMemory)?)
+    }
+
+    /// Compares what the versions are said to take with what is there.
+    ///
+    /// # Arguments
+    /// * `there` - [`Versions::charges`] of all tables together.
+    ///
+    /// # Returns
+    /// The difference, if there is one.
+    pub(crate) fn check_room(&self, (active, ended): (usize, usize)) -> Result<(), String> {
+        let room = &self.0.room;
+        if room.active.get() + room.undoing.get() == active && room.ended.get() == ended {
+            return Ok(());
+        }
+        Err(format!(
+            "{active} and {ended} bytes of versions, but {room:?}"
+        ))
     }
 
     pub(crate) fn env(&self) -> &E {
@@ -338,6 +375,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
                 first: Cell::new(None),
                 committing: Cell::new(false),
                 evicted: Cell::new(false),
+                charged: Cell::new(0),
             }),
             level,
             snapshot: None,
@@ -499,7 +537,8 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         };
         if let Some((number, item)) = first.next() {
             let mut versions = item.versions.borrow_mut();
-            versions.unlocked(item.row, &first.writer, number);
+            let bytes = versions.unlocked(item.row, &first.writer, number);
+            self.0.room.ended.sub(bytes);
         } else {
             locks.pop_front();
         }
@@ -530,7 +569,8 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             };
             if let Some((number, item)) = first.next() {
                 let mut versions = item.versions.borrow_mut();
-                versions.free(item.row, &first.writer, number);
+                let bytes = versions.free(item.row, &first.writer, number);
+                self.0.room.ended.sub(bytes);
                 if let Some(Logged { at, .. }) = item.logged {
                     versions.settle(at.page);
                 }
@@ -597,6 +637,8 @@ impl<E: Env + Clone + 'static> Core<E> {
             }
             State::Open | State::Failed => self.state.set(State::Undoing(goal)),
         }
+        let room = &self.all.0.room;
+        room.active.move_to(&room.undoing, self.charged.get());
         if self.items.borrow().len() <= goal.length {
             self.arrive(goal);
         } else if self.all.0.broken.borrow().is_none() {
@@ -687,7 +729,12 @@ impl<E: Env + Clone + 'static> Core<E> {
 
     /// The goal of an undo is reached.
     fn arrive(&self, goal: Goal) {
+        // Some may stay, if it goes back to a savepoint.
+        let room = &self.all.0.room;
+        room.undoing.move_to(&room.active, self.charged.get());
+        self.items.borrow_mut().shrink_to_fit();
         if goal.ends {
+            assert_eq!(self.charged.get(), 0, "versions of nobody");
             self.txn.end();
             self.space.end();
             self.forget();
@@ -749,7 +796,9 @@ impl<E: Env + Clone + 'static> Core<E> {
         }
         // No wait since the page has changed.
         let mut versions = versions.borrow_mut();
-        versions.undone(row, &writer, number);
+        let bytes = versions.undone(row, &writer, number);
+        self.all.0.room.undoing.sub(bytes);
+        self.charged.set(self.charged.get() - bytes);
         match gone {
             Some((Some(values), indexes)) => versions.gone(row, &values, &indexes),
             // The page could not be read at first.
@@ -759,8 +808,19 @@ impl<E: Env + Clone + 'static> Core<E> {
         if let Some(Logged { at, .. }) = logged {
             versions.unhold(at.page, &writer, at.hold);
         }
-        self.items.borrow_mut().pop();
+        let mut items = self.items.borrow_mut();
+        items.pop();
+        if items.len() < items.capacity() / 4 {
+            let length = 2 * items.len();
+            items.shrink_to(length);
+        }
         Ok(())
+    }
+
+    /// Notes what new versions take.
+    fn charge(&self, bytes: usize) {
+        self.charged.set(self.charged.get() + bytes);
+        self.all.0.room.active.add(bytes);
     }
 
     fn writer(&self) -> Result<Writer, StoreError> {
@@ -1039,6 +1099,8 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         core.space.end();
         core.forget();
         core.state.set(State::Ended);
+        let room = &core.all.0.room;
+        room.active.move_to(&room.ended, core.charged.take());
         let items = core.items.take();
         if !items.is_empty() {
             let writer = core.writer()?;
@@ -1164,7 +1226,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
             } = changed;
             {
                 let mut versions = versions.borrow_mut();
-                versions.push(row, self.writer.clone(), items.len(), change);
+                core.charge(versions.push(row, self.writer.clone(), items.len(), change));
                 versions.hold(at.page, &self.writer, at.hold);
             }
             let logged = Some(Logged { at, prev });
@@ -1206,7 +1268,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         let mut items = core.items.borrow_mut();
         let (writer, number) = (self.writer.clone(), items.len());
         let lock = versions::Change::Locked(statement.serial);
-        versions.borrow_mut().push(row, writer, number, lock);
+        core.charge(versions.borrow_mut().push(row, writer, number, lock));
         items.push(Item {
             serial: core.next_serial(),
             versions,

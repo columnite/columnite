@@ -509,7 +509,7 @@ fn a_lock_does_not_change_a_row() {
 /// A mistake of the caller is found at once, and not by a wrong answer later.
 #[test]
 fn mistakes_are_noticed() {
-    let wrong: [fn(&mut Versions, &Writer, &Writer); 8] = [
+    let wrong: [fn(&mut Versions, &Writer, &Writer) -> usize; 8] = [
         // A row that is locked by another one.
         |v, _, b| v.push(1.into(), b.clone(), 0, Change::Locked(0)),
         // The same number again.
@@ -520,9 +520,15 @@ fn mistakes_are_noticed() {
         |v, a, _| v.free(1.into(), a, 3),
         // Nor is it a lock.
         |v, a, _| v.unlocked(1.into(), a, 3),
-        |v, a, _| v.unhold(9.into(), a, 6),
+        |v, a, _| {
+            v.unhold(9.into(), a, 6);
+            0
+        },
         // Something is left.
-        |v, a, _| v.unhold(9.into(), a, 4),
+        |v, a, _| {
+            v.unhold(9.into(), a, 4);
+            0
+        },
     ];
     for (n, wrong) in wrong.into_iter().enumerate() {
         let done = std::panic::catch_unwind(|| {
@@ -535,5 +541,85 @@ fn mistakes_are_noticed() {
             wrong(&mut versions, &a, &b);
         });
         assert!(done.is_err(), "mistake {n}");
+    }
+}
+
+/// What the versions take, from the capacities of their lists. For the nodes
+/// of the maps and the undo lists it is assumed that they are half empty.
+fn allocated(versions: &Versions) -> usize {
+    let key = |(_, key): &IndexKey| key.capacity();
+    let entry = |entry: &Entry| match &entry.change {
+        Change::Inserted | Change::Locked(_) => 0,
+        Change::Updated { old, keys } => {
+            let texts: usize = old.iter().map(|(_, v)| variable_bytes(v)).sum();
+            let keys_there: usize = keys.iter().map(key).sum();
+            let lists = old.capacity() * size_of::<(usize, Datum<'_>)>();
+            texts + keys_there + lists + keys.capacity() * size_of::<IndexKey>()
+        }
+        Change::Deleted { row, .. } => {
+            let texts: usize = row.iter().map(variable_bytes).sum();
+            texts + row.capacity() * size_of::<Datum<'_>>()
+        }
+    };
+    let chain = |chain: &VecDeque<Entry>| {
+        let entries: usize = chain.iter().map(entry).sum();
+        entries
+            + chain.capacity() * size_of::<Entry>()
+            + chain.len() * 2 * ITEM
+            + 2 * size_of::<(RowId, VecDeque<Entry>)>()
+    };
+    let holds = |holds: &Vec<Hold>| {
+        holds.capacity() * size_of::<Hold>() + 2 * size_of::<(PageId, Vec<Hold>)>()
+    };
+    let chains: usize = versions.chains.values().map(chain).sum();
+    chains + versions.holds.values().map(holds).sum::<usize>()
+}
+
+/// A change, how often each row has it, and whether that is on a page.
+type Shape = (fn() -> Change, u64, bool);
+
+/// The charge covers what is allocated, and is not far above it.
+#[test]
+fn a_charge_covers_what_is_allocated() {
+    let update = || Change::Updated {
+        old: vec![(1, Datum::Int4(1))],
+        keys: vec![],
+    };
+    let deletion = || Change::Deleted {
+        row: vec![Datum::Int4(1); MAX_COLUMNS],
+        moved: None,
+    };
+    let keys = || Change::Updated {
+        old: vec![(0, Datum::Text("t".repeat(2000).into()))],
+        keys: (0..MAX_INDEXES).map(|n| (n, vec![0; 300])).collect(),
+    };
+    let shapes: [Shape; 6] = [
+        (|| Change::Locked(0), 1, false),
+        (update, 1, true),
+        (update, 5, true),
+        (update, 100, true),
+        (deletion, 1, true),
+        (keys, 1, true),
+    ];
+    for (n, (change, changes, holds)) in shapes.into_iter().enumerate() {
+        let all = Manager::new(1, Lsn::ZERO);
+        let writer = all.begin().writer().unwrap();
+        let mut versions = Versions::default();
+        let (mut charged, mut number) = (0, 0);
+        for row in 1..=20_u64 {
+            for _ in 0..changes {
+                charged += versions.push(row.into(), writer.clone(), number, change());
+                number += 1;
+                if holds {
+                    versions.hold(row.into(), &writer, 0);
+                }
+            }
+        }
+        assert_eq!(versions.charges(), (charged, 0));
+        let bytes = allocated(&versions);
+        assert!(
+            (bytes..=3 * bytes).contains(&charged),
+            "shape {n}: {charged} for {bytes} bytes"
+        );
     }
 }

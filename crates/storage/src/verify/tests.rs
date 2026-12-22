@@ -15,7 +15,7 @@ use columnite_wal::segment::Geometry;
 
 use super::*;
 use crate::create::create;
-use crate::database::{Database, MIN_LOG_BUFFER};
+use crate::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use crate::store::Config;
 use crate::table::{IndexSchema, MAX_PINS, Schema};
 
@@ -31,6 +31,7 @@ async fn closed(e: &SimEnv) -> ([u8; 16], Lsn) {
     let config = Config {
         geometry: Geometry::new(1 << 20).unwrap(),
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
@@ -217,6 +218,7 @@ fn empty_index_on_nonempty_table_is_rejected() {
         let config = Config {
             geometry: Geometry::new(1 << 20).unwrap(),
             log_buffer: MIN_LOG_BUFFER,
+            versions: MIN_VERSIONS,
             budget: MemoryBudget::root("test", Limit::Unlimited),
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
@@ -280,6 +282,7 @@ fn index_entry_with_nonempty_value_is_rejected() {
         let config = Config {
             geometry: Geometry::new(1 << 20).unwrap(),
             log_buffer: MIN_LOG_BUFFER,
+            versions: MIN_VERSIONS,
             budget: MemoryBudget::root("test", Limit::Unlimited),
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
@@ -341,6 +344,7 @@ fn overlapping_hot_row_variable_values_are_rejected() {
         let config = Config {
             geometry: Geometry::new(1 << 20).unwrap(),
             log_buffer: MIN_LOG_BUFFER,
+            versions: MIN_VERSIONS,
             budget: MemoryBudget::root("test", Limit::Unlimited),
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
@@ -422,6 +426,7 @@ fn index_keys_hold_more_than_the_row_id() {
         let config = Config {
             geometry: Geometry::new(1 << 20).unwrap(),
             log_buffer: MIN_LOG_BUFFER,
+            versions: MIN_VERSIONS,
             budget: MemoryBudget::root("test", Limit::Unlimited),
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
@@ -486,6 +491,7 @@ fn an_empty_index_with_live_rows_is_rejected() {
         let config = Config {
             geometry: Geometry::new(1 << 20).unwrap(),
             log_buffer: MIN_LOG_BUFFER,
+            versions: MIN_VERSIONS,
             budget: MemoryBudget::root("test", Limit::Unlimited),
             max_frames: MAX_PINS,
             grow_by: 1 << 18,
@@ -638,6 +644,7 @@ fn stale_entries_are_counted() {
         let config = Config {
             geometry: Geometry::new(1 << 20).unwrap(),
             log_buffer: MIN_LOG_BUFFER,
+            versions: MIN_VERSIONS,
             budget: MemoryBudget::root("test", Limit::Unlimited),
             max_frames: MAX_PINS,
             grow_by: 1 << 18,

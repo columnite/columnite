@@ -20,11 +20,17 @@ use crate::system::{self, RM_SYSTEM, Roots, SYSTEM_ROOT, System};
 use crate::table::{MAX_PINS, Schema, Table, TableError};
 use crate::transaction::{Level, Transaction, Transactions};
 use crate::turn::Turns;
+use crate::versions::MAX_CHARGE;
 
 /// Least `log_buffer`: the records of any operation fit into it. The largest
 /// is an update that moves a row of a table with 16 indexes, which changes 18
 /// pages (287 KiB of images).
 pub const MIN_LOG_BUFFER: u64 = 1 << 20;
+
+/// Least `versions`: what one call can need fits.
+pub const MIN_VERSIONS: usize = 128 << 10;
+// The hint of `TableError::Limits` names it.
+const _: () = assert!(MAX_CHARGE <= MIN_VERSIONS);
 
 /// An open database.
 ///
@@ -91,26 +97,26 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// * `config` - its `apply`, `undo` and `check` are replaced.
     ///
     /// # Errors
-    /// [`TableError::Limits`] if the log buffer or the pool is too small;
-    /// [`TableError::Store`]; [`TableError::Damaged`]. Everything is closed
+    /// [`TableError::Limits`] if the log buffer, the pool or the memory for
+    /// versions is too small; [`TableError::Store`], also if the budget has not
+    /// enough for all of them; [`TableError::Damaged`]. Everything is closed
     /// then.
     pub async fn open(env: E, mut config: Config) -> Result<Self, TableError> {
-        if config.log_buffer < MIN_LOG_BUFFER || config.max_frames < MAX_PINS {
+        if config.log_buffer < MIN_LOG_BUFFER
+            || config.max_frames < MAX_PINS
+            || config.versions < MIN_VERSIONS
+        {
             return Err(TableError::Limits);
         }
         config.apply = apply;
         config.check = check;
         config.undo = undo;
-        let budget = config.budget.clone();
+        let memory = Transactions::<E>::reserve(&config.budget, config.versions)?;
         let store = Store::open(env.clone(), config).await?;
-        let made = match Self::prepare(&store).await {
-            Ok(()) => Transactions::new(env, &store, apply, &budget).map_err(Into::into),
-            Err(e) => Err(e),
-        };
-        match made {
-            Ok(transactions) => Ok(Self {
+        match Self::prepare(&store).await {
+            Ok(()) => Ok(Self {
+                transactions: Transactions::new(env, &store, apply, memory),
                 store,
-                transactions,
                 tables: RefCell::default(),
                 turns: Turns::default(),
             }),
@@ -165,6 +171,21 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// on a full disk it may never return.
     pub async fn quiet(&self) {
         self.transactions.quiet().await;
+    }
+
+    /// Counts the memory of all versions again and compares it with what the
+    /// transactions know, for checks. It is so between any two steps.
+    ///
+    /// # Errors
+    /// The difference.
+    ///
+    /// # Complexity
+    /// O(versions of all tables).
+    pub fn check_versions(&self) -> Result<(), String> {
+        let tables = self.tables.borrow();
+        let there = tables.values().map(Table::charges);
+        let there = there.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+        self.transactions.check_room(there)
     }
 
     /// All transactions.

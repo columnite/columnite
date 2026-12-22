@@ -24,6 +24,7 @@ fn config() -> Config {
     Config {
         geometry: Geometry::new(128 << 10).unwrap(),
         log_buffer: 128 << 10,
+        versions: 0,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: 8,
         grow_by: 1 << 16,

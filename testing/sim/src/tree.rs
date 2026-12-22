@@ -439,6 +439,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         config: Config {
             geometry,
             log_buffer: 256 << 10,
+            versions: 0,
             budget: MemoryBudget::root("tree", Limit::Unlimited),
             max_frames: SPLIT_PINS + spare,
             grow_by: 16 * PAGE_SIZE as u64,
@@ -517,6 +518,7 @@ mod tests {
             config: Config {
                 geometry,
                 log_buffer: 256 << 10,
+                versions: 0,
                 budget: MemoryBudget::root("tree-test", Limit::Unlimited),
                 max_frames: 2 * SPLIT_PINS,
                 grow_by: 16 * PAGE_SIZE as u64,
@@ -608,6 +610,7 @@ mod tests {
         let config = Config {
             geometry,
             log_buffer: 256 << 10,
+            versions: 0,
             budget: MemoryBudget::root("tree-lsn", Limit::Unlimited),
             max_frames: 2 * SPLIT_PINS,
             grow_by: 16 * PAGE_SIZE as u64,

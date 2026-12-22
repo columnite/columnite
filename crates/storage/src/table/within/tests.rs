@@ -19,7 +19,7 @@ use columnite_wal::segment::Geometry;
 use super::*;
 use crate::check::check;
 use crate::create::create;
-use crate::database::{Database, MIN_LOG_BUFFER};
+use crate::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use crate::store::{Checkpoints, Config, yield_now};
 use crate::table::{IndexSchema, MAX_PINS, Schema};
 use crate::transaction::TransactionError;
@@ -28,6 +28,7 @@ fn config() -> Config {
     Config {
         geometry: Geometry::new(1 << 20).unwrap(),
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: MAX_PINS,
         grow_by: 1 << 18,

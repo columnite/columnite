@@ -25,6 +25,7 @@ fn config() -> Config {
     Config {
         geometry: Geometry::new(1 << 20).unwrap(),
         log_buffer: MIN_LOG_BUFFER,
+        versions: MIN_VERSIONS,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
@@ -307,6 +308,10 @@ fn what_is_refused() {
             },
             Config {
                 max_frames: MAX_PINS - 1,
+                ..c.clone()
+            },
+            Config {
+                versions: MIN_VERSIONS - 1,
                 ..c.clone()
             },
         ] {
@@ -2981,6 +2986,50 @@ fn a_full_budget_refuses_no_write_and_no_checkpoint() {
         db.close().await.unwrap();
         assert_eq!(budget.used(), 0);
     });
+}
+
+/// The memory for versions is reserved before recovery lets the pool grow, so
+/// a database that has opened with a budget opens with it after a crash too.
+#[test]
+fn recovery_leaves_the_memory_for_versions() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let small = |limit| Config {
+        versions: 8 << 20,
+        max_frames: 1024,
+        budget: MemoryBudget::root("tight", limit),
+        // So recovery needs more pages than the pool begins with.
+        checkpoints: crate::store::Checkpoints::OFF,
+        ..config()
+    };
+    let e = env.clone();
+    let limit = env.block_on(async move {
+        let c = small(Limit::Unlimited);
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c.clone()).await.unwrap();
+        // Recovery needs 3 MiB more for a while. Without the reservation the
+        // pool would take 4 MiB for its pages, and keep them.
+        let limit = c.budget.used() + (7 << 19);
+        let table = db.create_table(schema()).await.unwrap();
+        for n in 0..2500 {
+            let answer = insert(&table, &row(n, &"f".repeat(2000), None)).await;
+            answer.unwrap();
+        }
+        limit
+    });
+    let limit = limit.unwrap();
+    env.crash();
+    let e = env.clone();
+    let done = env.block_on(async move {
+        let c = small(Limit::Bytes(limit));
+        let budget = c.budget.clone();
+        let db = Database::open(e, c).await.unwrap();
+        let table = db.table(1.into(), &schema()).await.unwrap();
+        assert_eq!(rows(&table).await.len(), 2500);
+        drop(table);
+        db.close().await.unwrap();
+        assert_eq!(budget.used(), 0);
+    });
+    done.unwrap();
 }
 
 /// A table without indexes of texts that cannot be null.
