@@ -565,3 +565,197 @@ are not rare once old values need no room, and the row could be placed into its 
 
 **Second round** (design, on this text): no blocker and no major finding; the claims on room, stale checks, crashes, redo
 and the limits hold. Taken: who writes format 2, and that a move never takes the row's own page.
+
+### P2-A3. Transactions in memory and on tables
+
+Status: **accepted after two EGM rounds**; the change of the log's credit gets a targeted review with its code. Fixes how step 3 of 2A is built: the manager in `columnite-txn`
+(first committed as 014c0a6, before its review; corrected with this text), versions, statements, conflicts and
+rollback. No bytes change. Where it differs from P2-D2 to P2-D8, it replaces them.
+
+**Order.** The table must not write a flagged record before an opening can undo it, also with a full disk; otherwise
+`main` would hold databases that do not open after a crash. So, each part tested:
+
+1. **Logging.** The pool logs flagged records, counts their 16 bytes and returns the start of the group and of each
+   flagged record. Redo skips resource manager 5 as it skips the log's own. The checkpointer uses the manager:
+   `undo_from` in the step that takes *R*, the counter in the step that appends the record (P2-A1), not together.
+   The log space for undo comes here too, see "Log space" below.
+2. **Recovery's undo**, with reading one record of an open log, and the chain rules of P2-A1 in the analysis.
+3. **`check` and `verify` accept stale index entries** (P2-D14): an entry's row ID was used, and every live row has at
+   least one entry. Without a schema they cannot tell that a stale entry hides a missing one; the simulator can.
+4. **The table**, with the index rules of P2-D7, since a rollback cannot bring back an entry that a delete removed.
+
+The refusal with `0A000` that P2-A1 planned for the time between is not needed. Removal of index entries and the
+version budget stay in step 5.
+
+**The manager.**
+
+- A transaction is one shared object: ID, status, first group, undo position, whom it waits for. A version refers to
+  the object, not to a stamp, so a commit touches no version. Status: *active* (also while it is undone),
+  *committed (ts)*, *gone*.
+- **Durability of what was seen** is one log position per transaction, which only rises. Taking a snapshot, and meeting
+  anything beyond it (a writer waited for, a unique key, a serialization failure), raises it to the end of the last
+  commit record at that step; that covers every commit it can have met, since commits are in the log in the order of
+  their timestamps. The session waits for it before it returns results, an error, or the end of a transaction without
+  a commit record. This replaces `Unconfirmed`; the wait stays when the statement is gone.
+- The last value of the counter, 2^63 − 1, is never drawn, since a checkpoint body could not say that it is used up.
+- Snapshots are registered while they are held; the oldest is the horizon. A commit that is not yet durable need not
+  hold it back (P2-D8 said so): in memory it is never undone, and recovery uses the log.
+- **Waiting** is for one transaction at a time, so each has at most one edge. Its state is one cell: *not waiting*,
+  *waiting for X*, *look again*, *deadlock*. When X ends, or gives up locks by a partial undo, every *waiting for X*
+  becomes *look again* in that step, before the waiter runs. So no edge outlives its reason. A new edge closes at most
+  one circle, found by following the edges; its youngest, by the order of beginning, gets `40P01` and its edge is gone at
+  once. Everyone in a circle waits, so none is committing.
+- An exclusive table lock (step 6) waits for its holders one after another. A deadlock through a later one is found
+  only when it is that one's turn; accepted for DDL.
+- If the log or the pool stops, or the database closes, all waits end with that error and new ones are refused:
+  nobody will end the transactions they wait for.
+- Who waits holds no turn, no pin, **no permit** of the pool and no credit: others need them to end.
+
+**Versions.** Per table a map from row ID to a chain, newest first:
+
+| Entry | Keeps | An older reader sees |
+| --- | --- | --- |
+| inserted | – | no row |
+| updated | old values of the changed columns | the row with them |
+| deleted | the row, and the new ID if it moved | the row |
+| locked | – | the row as it is |
+
+- Each entry has its writer and its number in the writer's **undo list**. An item of that list names the table, row,
+  page, the `prev` of its record, and its hold; the old values are only in the chain. `prev` of the first flagged record
+  of a group is the undo position before it, of the next one the start of the one before. A move is two items.
+- **No set of pages with versions** (P2-D2): the rows of a page have consecutive IDs, so one range lookup tells whether
+  a page has any versions.
+- A page and its entries change in one step, and a reader looks at both in one step. It goes from the page back along
+  the chain, past locks and entries that it does not see, to the first that it sees: writers lock the row, so a chain
+  is in commit order.
+- **Holds** (P2-A2): per page a list of writers with the sum of their holds. Only active writers count, so a commit ends
+  all its holds by its status and touches no page. *Available* is the room less all holds, those of the transaction
+  itself included.
+- **Freeing.** A commit moves its whole undo list, as one object with its timestamp, to a queue. One that has only
+  locked rows has no timestamp; its list goes in with the last value drawn. While the front is at or below the horizon,
+  its items are taken in order: the entry is always the last of its chain. A task of the database does it, woken when a
+  transaction or a snapshot ends, in portions with a yield between them, until the front is above the horizon. So the
+  end of a long reader stops nobody, and the queue cannot grow faster than it is emptied. Step 5 needs more: rolled back changes and crashes leave stale
+  index entries too, which never pass this queue.
+
+**Reading.** A statement is a snapshot (its own in READ COMMITTED, the transaction's in REPEATABLE READ) and the length
+of the undo list when it began. It sees an entry of its own transaction only below that length; else an update that
+moves rows to the end would meet them again. Three reads, all return row IDs with rows that it sees: `get`, `scan`, and
+`scan_index` over a range. The last compares the entry with the key of the version it sees, within the table, so
+that a row whose key has changed comes once. Raw entries are for `check` and step 5.
+
+**Changing a row.** The executor computes from the row that its statement saw, outside the turn, and passes plain values:
+`update(id, values)`, `delete(id)`, `lock(id)`. Under the turn:
+
+1. If the row's newest entry, a lock included, is of another active transaction: give up everything, wait, begin again.
+2. If the statement itself has changed the row, it is passed over.
+3. If the newest change is not in the snapshot: REPEATABLE READ fails with `40001`. In READ COMMITTED, if the row moved,
+   begin again at 1 with its new ID, for every move: the row there may be locked, or changed by this statement. A
+   deleted row gives *gone*. Else the newest row gets a lock entry, and the answer is *changed*, with its ID and
+   values. The executor checks its condition again, with any reads it needs, and calls again or leaves it. The row is its
+   own now, so this happens once. What it leaves stays locked.
+4. A change that finds less room available than it needs moves the row.
+5. In one step: the group is logged and applied, the entry goes to the front of the chain, the item into the undo
+   list, the hold is counted, the transaction notes the group.
+
+A row that is locked by the same statement's *changed* counts as seen in 3. A unique key is probed as in P2-D7 before 5: all
+entries with the key, not only the first; an entry's row counts if it is live and has this key. If its newest change is
+of another active transaction, the probe waits as in 1. A lock alone is not waited for. An index entry that is there
+already is not written again; none is removed.
+
+**Undo.** Any error of a statement, and a call dropped before its end that changes or locks (a cancel, a timeout), **fails
+the transaction**, as in PostgreSQL: it is undone to its last savepoint, or whole, and until then accepts only ROLLBACK or
+ROLLBACK TO. So half a statement can never be committed, and the victim of a deadlock frees what it locked since its
+last savepoint without waiting for its client; for what it locked before, others wait on, as in PostgreSQL. A statement
+that only reads can be closed at any time, for example a cursor, and fails nothing.
+
+- **One call at a time** changes, locks or waits in a transaction; the interface takes the transaction by `&mut` for it. Open
+  cursors may be read in between. The transaction is marked as failed in the step of the error or the drop, not
+  when the task first runs, and step 5 above checks the mark again. A ROLLBACK during an undo lowers its target; a
+  ROLLBACK TO waits for the undo and then goes further if its savepoint is older.
+
+- There is one routine. It has a target length and takes items from the end of the undo list until it is reached, for
+  an error, a drop, ROLLBACK, ROLLBACK TO and a transaction dropped unfinished. For each change: one group with one
+  compensation (6, 7 or 8); in the same step the entry leaves the chain, the hold ends and the undo position goes
+  back. A lock only leaves its chain. At the target the waiters look again, or the transaction ends.
+- It runs in a task that the database spawns; callers only wait for it. So dropping a caller never stops it.
+- It does not need the table's turn (P2-A2), but takes a permit.
+- A savepoint is a length of the undo list, since a lock has no position in the log. A rollback to it ends every
+  statement begun after it, since the numbers are used again.
+- **The undo step is shared with recovery**: it takes the forward record's kind and old values and its `prev`. Recovery
+  gets them from the log, the task from the chain. It lies below the table, since recovery has no schema.
+- Its log space was reserved with the forward change, so a full disk does not stop it. Without memory for a page it
+  tries again. If a page cannot be read after a few tries, the database stops with that error: the next opening
+  repeats the undo or reports the damage. If the log or the pool has stopped, the transaction stays active.
+- Closing the database waits for undo under way, unless the log has stopped. A transaction that is still held
+  is left to the next opening, as after a crash; everything is closed in any case.
+
+**Recovery's undo.** Analysis keeps for each unfinished transaction its ID, the start of its first group and its undo
+position (P2-A1). After redo the pool gets its log and the transactions are registered with the manager. They are undone
+one after the other, and only then the checkpointer starts (P2-D6 had it before): so nothing else takes log space, and
+none has to be reserved again. Their rows do not overlap, and holds made room independent of the order. Each record is
+read from the log by its position; only its own checksum can be checked there, the chain was checked by the analysis,
+and what P2-A1 says of undo is checked. Its buffer of 36 KiB comes from the budget. A second crash repeats it.
+
+**Commit.** Credit first, then in one step: timestamp, record, status, the undo list joins the queue. If the undo position
+is 0 there is nothing in the log that anyone could see, no record is written and no credit is needed. In any case the
+caller gets the position that has to be durable before it is acknowledged; without a record that is what the transaction
+depends on.
+
+**Log space.** Replaces the bullet "Log space for undo" of P2-D6.
+
+- A forward record reserves what its undo step can take at most: min(32,768, its length without an image + 16,320 for
+  one) + 4,112 of padding; for a small row about 20.5 KB. A compensation is never longer than its forward record,
+  so the pool can tell without knowing rows. The undo item keeps the figure; the step uses it up. Unflagged
+  records reserve nothing. A forward request is granted only if its own need fits too.
+- *held* is the sum over all transactions. Always: headroom ≥ outstanding + held + what the reserve still owes. A
+  checkpoint, too, is granted only beside *held*; otherwise it could use up what undo was promised.
+- Undo steps and **commits** have a lane of their own, paid from what their transaction holds. So a transaction can
+  commit on a full disk. While the lane waits for the buffer, no ordinary request is granted.
+- Each waiting request is tested by itself, and its need counts when the log decides to add a segment; else one whose
+  need does not fit would wait for ever.
+- **Space is short** if the disk is full, a segment lies below both the present one and that of `undo_from`, and a
+  checkpoint fits beside *held*. The log learns `undo_from` from the handles by which transactions hold space, so the
+  end of one wakes the checkpointer in that step.
+- If instead `undo_from` is what holds the log, and ordinary requests cannot be granted, the transaction that holds it
+  is failed with `53100` and undone whole, one at a time. Its client gets the error with its next call; a call under way
+  ends with it. Otherwise one idle client could keep the disk full for ever.
+- **The cost.** The worst case is far too much for large transactions: a million small rows would need 19 GiB of
+  segments in advance. The first version takes it, in one function. **Before 2A closes** it has to be bounded by the
+  distinct pages of the transaction, one image for each, which makes that case a few hundred MB. The difficulty is a
+  checkpoint that begins before or during the undo, since every page then needs an image again: it needs a rule and a
+  review of its own.
+
+**Done when**, besides the usual tests:
+
+- The `table` scenario of the simulator has a map of versions by commit timestamp as its model. Every `get`, `scan` and
+  `scan_index` equals it at the statement's snapshot with its own earlier changes; index entries are those expected
+  and stale ones. It crashes, fills the disk, rolls back to savepoints, drops statements at any wait, and runs with
+  the smallest pool. An update that meets one row twice, and one that follows a move to a locked row, are in it.
+- On a full disk: a commit succeeds; an idle old transaction is ended and the others go on; 25 openings, each cut
+  off during undo, and then undo finishes.
+- The anomaly checker, as an independent oracle, runs on real tables under both levels.
+- Each of these defects, built in on purpose, is found: no wait for durability; no comparison of an index entry with
+  the row; own changes visible within a statement; holds that end before the commit; a snapshot that is not registered;
+  a statement half committed.
+- The simulator runs the sequence of P2-A1 (rollback to the start, new work, full rollback, while another transaction
+  holds `undo_from`). Held ≤ room is asserted after every change and when recovery begins to undo.
+- A few hundred seeds with each step; the millions belong to the milestone.
+
+**First round, what was done with it.** `egm-design` (D), `egm-inventive-catalyst` (I), `egm-zoom-out` (Z),
+`egm-codebase-details` (C). All agreed on the model of versions and on undo before the table. Blockers: a full disk left a
+transaction that could neither commit nor roll back (D 1, Z 2, C 7); the counter was taken too early, and redo failed on
+the first commit (C 1, C 2). Taken as well: failing the transaction on every error (D 3, D 4, Z 5), one undo routine
+with a target and one undo step (I 1, I 5), one edge and *look again* (I 3, D 2, C 6), no permit while waiting (D 5), the
+undo list as the queue (I 4, D 6, C 11), plain values instead of closures (Z 1, D 8), the three reads (Z 3), the
+position on the transaction (Z 7, I 6), no record without changes (I 7), `check` first (Z 4, C 8), and what an item keeps
+(C 5). Changed: holds are not computed from the chains (I 2), which costs a search per insert, but listed per page by
+writer, which also leaves a commit nothing to do.
+
+**Second round** (`egm-design`, `egm-codebase-details`). The model of versions, holds, freeing order and the single wait edge
+held. Two blockers, both in the reservation: checkpoints could use it up, and requests were not tested with their own
+need → "Log space", which follows the numbers of the second reviewer. Taken: the end of the transaction that holds a
+full disk, waits that end with the engine, moves that begin again at 1, cursors that close without failing the
+transaction, one call at a time with the mark set at once, pages that cannot be read, freeing by a task, the
+checkpointer after recovery's undo, commits paid from the reservation, and a commit that always tells what to wait for.
+Postponed with a duty: the cost of the reservation.
