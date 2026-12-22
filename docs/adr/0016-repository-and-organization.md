@@ -91,7 +91,9 @@ Rulesets are stored as JSON in `.github/rulesets/` and applied with `gh api`, so
 them is reviewed like code; `GOVERNANCE.md` has the commands. A drift check that compares the
 live settings with these files is a Phase 1 item.
 
-- **`main`:** pull request required (no required approvals while there is one maintainer),
+- **`main`** (changed on 2026-12-22 by the maintainer's decision: only linear history, no force
+  pushes and no deletion remain, and the maintainer pushes directly; the rest is history): pull
+  request required (no required approvals while there is one maintainer),
   required checks `required` and `cla` from the GitHub Actions app only (a commit status with the
   same name cannot satisfy them), merge queue (squash, check timeout 120 minutes), linear
   history, no force pushes, no deletion, no bypass actors.

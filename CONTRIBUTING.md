@@ -23,7 +23,7 @@ design of later phases may already be decided in `docs/design/`.
    the commit body.
 3. Decisions that are hard to reverse (persistent formats, durability, `unsafe`, security,
    performance trade-offs) get an ADR in `docs/adr/` (start from `0000-template.md`).
-4. Pull requests land through the merge queue once the `required` and `cla` checks pass.
+4. The maintainer merges a pull request once the `required` and `cla` checks pass.
 
 ## AI-assisted contributions
 

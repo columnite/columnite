@@ -9,7 +9,8 @@
 # including the 1000-seed golden trace digest that every machine must
 # reproduce (D4).
 #
-# The branch ruleset requires the `required` and `cla` checks (ADR 0014).
+# No ruleset requires these checks since 2026-12-22 (ADR 0016); on `main` they
+# run after the push.
 # Actions are pinned to commit SHAs; the comment names the release.
 
 name: pr

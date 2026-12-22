@@ -30,8 +30,11 @@ through the same pipeline and rules. Contributors who use AI tools say so in the
 
 ## Repository rules
 
-`main` accepts changes only through pull requests and the merge queue, with the `required` and
-`cla` checks; nobody bypasses them, the maintainer included. The rulesets are stored in
+The maintainer pushes to `main` directly. `main` keeps a linear history and cannot be deleted or
+force-pushed; nobody bypasses that, the maintainer included. The `pr` workflow runs after each push,
+so a failure shows on `main` and is fixed there. Changes of others come as pull requests, which the
+maintainer merges once the `required` and `cla` checks pass; GitHub does not enforce that. The
+rulesets are stored in
 [`.github/rulesets/`](.github/rulesets/) and applied with:
 
 ```sh
