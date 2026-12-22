@@ -611,7 +611,11 @@ impl<E: Env + Clone + 'static> Table<E> {
             Err(e) => {
                 // The first error counts. This one would come again.
                 let seen = transaction.rollback().await;
-                if let (Ok(lsn), TableError::Unique { .. }) = (seen, &e) {
+                let tells = matches!(
+                    e,
+                    TableError::Unique { .. } | TableError::Transaction(TransactionError::TooOld)
+                );
+                if let (Ok(lsn), true) = (seen, tells) {
                     self.confirm(Unconfirmed { value: (), lsn }).await?;
                 }
                 Err(e)
@@ -626,7 +630,8 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// another one.
     ///
     /// # Errors
-    /// [`TableError::Store`], [`TableError::Damaged`].
+    /// [`TableError::Store`], [`TableError::Damaged`];
+    /// [`TransactionError::TooOld`] if others needed the memory meanwhile.
     pub async fn get(&self, id: RowId) -> Result<Unconfirmed<Option<Row>>, TableError> {
         let read = async |t: &mut Transaction<E>| self.get_in(&t.statement()?, id).await;
         self.alone(read).await

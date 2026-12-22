@@ -39,6 +39,9 @@ const ENTRY: usize = 2
         + size_of::<(RowId, VecDeque<Entry>)>()
         + size_of::<(PageId, Vec<Hold>)>());
 
+/// What a lock takes.
+pub(crate) const LOCK_CHARGE: usize = ENTRY;
+
 /// The most that one call can take: an update of all columns and all indexes,
 /// or one that moves the row, after a lock.
 pub(crate) const MAX_CHARGE: usize = 3 * ENTRY
@@ -72,7 +75,7 @@ pub enum Change {
 
 impl Change {
     /// Bytes that it takes in memory, with its item in the undo list.
-    fn charge(&self) -> usize {
+    pub(crate) fn charge(&self) -> usize {
         let kept = match self {
             Self::Inserted | Self::Locked(_) => 0,
             Self::Updated { old, keys } => {

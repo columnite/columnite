@@ -29,7 +29,7 @@ fn config() -> Config {
     Config {
         geometry: Geometry::new(1 << 20).unwrap(),
         log_buffer: MIN_LOG_BUFFER,
-        versions: MIN_VERSIONS,
+        versions: 64 << 20,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
@@ -77,10 +77,16 @@ const RC: Level = Level::ReadCommitted;
 const RR: Level = Level::RepeatableRead;
 
 fn run<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv, Rc<Db>, T) -> F + 'static) {
+    run_with(config(), f);
+}
+
+fn run_with<F: Future<Output = ()> + 'static>(
+    c: Config,
+    f: impl FnOnce(SimEnv, Rc<Db>, T) -> F + 'static,
+) {
     let env = SimEnv::new(1, SimConfig::default());
     let e = env.clone();
     env.block_on(async move {
-        let c = config();
         create(e.clone(), c.geometry, &c.budget).await.unwrap();
         let db = Rc::new(Database::open(e.clone(), c).await.unwrap());
         let table = db.create_table(schema()).await.unwrap();
@@ -90,6 +96,7 @@ fn run<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv, Rc<Db>, T) -> F 
         e.sleep(Duration::from_secs(1)).await;
         let left = format!("{:?}", table.0.versions.borrow());
         assert!(table.0.versions.borrow().is_empty(), "{left}");
+        assert_eq!(db.version_counts().used, 0);
         Rc::into_inner(db).unwrap().close().await.unwrap();
     })
     .unwrap();
@@ -540,7 +547,7 @@ fn overtaken_says_why() {
         table.lock_in(&mut lock, &s, 1.into()).await.unwrap();
         let mut a = db.begin(RC);
         let evict = a.evictor();
-        let call = a.call().unwrap();
+        let mut call = a.call().unwrap();
         let other = lock.txn().writer().unwrap();
         let unique = || Err::<(), _>(TableError::Unique { index: 0 });
         assert_eq!(table.heed(unique(), &call), unique());
@@ -548,7 +555,7 @@ fn overtaken_says_why() {
         let evicted = Err(TableError::Transaction(TransactionError::Evicted));
         assert_eq!(table.heed(unique(), &call), evicted);
         // It does not begin to wait.
-        assert_eq!(cut(1, T::wait(&call, &other)).await, Some(evicted));
+        assert_eq!(cut(1, T::wait(&mut call, &other)).await, Some(evicted));
         drop(call);
         lock.commit().await.unwrap();
     });
@@ -1733,4 +1740,435 @@ fn a_dead_cursor_keeps_nothing() {
         db.quiet().await;
         assert!(table.0.versions.borrow().is_empty());
     });
+}
+
+/// Works with the least memory for versions, on ten rows.
+fn run_tight<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv, Rc<Db>, T) -> F + 'static) {
+    let c = Config {
+        versions: MIN_VERSIONS,
+        ..config()
+    };
+    run_with(c, |e, db, table| async move {
+        for key in 1..=10 {
+            let _ = table.insert(&row(key, 0, 1000)).await.unwrap();
+        }
+        db.quiet().await;
+        f(e, db, table).await;
+    });
+}
+
+fn text(len: usize) -> [(usize, Datum<'static>); 1] {
+    [(2, row(0, 0, len).remove(2))]
+}
+
+/// Changes texts of a row until so much of the memory is used.
+async fn use_memory(db: &Db, table: &T, id: u64, until: usize) {
+    for n in 0.. {
+        if db.version_counts().used >= until {
+            break;
+        }
+        let _ = table.update(id.into(), &text(900 + n % 100)).await.unwrap();
+    }
+}
+
+fn is_out_of_memory(e: &TableError) -> bool {
+    matches!(
+        e,
+        TableError::Transaction(TransactionError::VersionMemory { .. })
+    )
+}
+
+/// An idle reader with an old snapshot: the writers go on, and it is told.
+/// Those with newer snapshots are left alone.
+#[test]
+fn an_idle_reader_does_not_stop_the_writers() {
+    run_tight(|_, db, table| async move {
+        let mut old = db.begin(RR);
+        let s = old.statement().unwrap();
+        use_memory(&db, &table, 1, MIN_VERSIONS / 2).await;
+        let mut newer = db.begin(RR);
+        let s2 = newer.statement().unwrap();
+        while db.version_counts().unprotected == 0 {
+            let _ = table.update(1.into(), &text(900)).await.unwrap();
+        }
+        let _ = table.update(1.into(), &text(900)).await.unwrap();
+        let counts = db.version_counts();
+        assert!(counts.waited > 0 && counts.used <= MIN_VERSIONS);
+        assert_eq!((counts.refused, counts.own), (0, 0));
+        assert!(table.get_in(&s2, 1.into()).await.unwrap().is_some());
+        assert_eq!(table.get_in(&s, 1.into()).await, Err(TOO_OLD));
+        for _ in 0..200 {
+            let _ = table.update(1.into(), &text(900)).await.unwrap();
+        }
+        assert_eq!(table.get_in(&s2, 1.into()).await, Err(TOO_OLD));
+        db.quiet().await;
+    });
+}
+
+/// If open transactions need all of it, the one that asks fails, and no
+/// reader is touched. Going back to a savepoint is enough to go on.
+#[test]
+fn a_large_transaction_fails_alone() {
+    run_tight(|_, db, table| async move {
+        let mut reader = db.begin(RR);
+        let s = reader.statement().unwrap();
+        let _ = table.update(1.into(), &text(900)).await.unwrap();
+        let mut large = db.begin(RC);
+        let own = large.statement().unwrap();
+        let done = table
+            .update_in(&mut large, &own, 2.into(), &number(5))
+            .await;
+        done.unwrap();
+        let savepoint = large.savepoint().unwrap();
+        // The reader's versions would not be enough.
+        let mut call = large.call().unwrap();
+        assert!(!call.has_memory(MIN_VERSIONS));
+        let error = call.wait_for_memory(MIN_VERSIONS).await.unwrap_err();
+        assert_eq!(error.sqlstate(), SqlState::OUT_OF_MEMORY);
+        drop(call);
+        let counts = db.version_counts();
+        assert_eq!((counts.refused, counts.unprotected), (1, 0));
+        assert!(table.get_in(&s, 1.into()).await.unwrap().is_some());
+        large.rollback_to(savepoint).await.unwrap();
+        let error = loop {
+            let s = large.statement().unwrap();
+            let done = table.update_in(&mut large, &s, 2.into(), &text(900)).await;
+            if let Err(e) = done {
+                break e;
+            }
+        };
+        assert!(is_out_of_memory(&error), "{error}");
+        assert_eq!(error.sqlstate(), SqlState::OUT_OF_MEMORY);
+        assert!(error.hint().is_some() && error.to_string().contains("131072"));
+        assert_eq!(db.version_counts().refused, 2);
+        large.rollback_to(savepoint).await.unwrap();
+        let s = large.statement().unwrap();
+        table
+            .update_in(&mut large, &s, 2.into(), &text(900))
+            .await
+            .unwrap();
+        large.commit().await.unwrap();
+        let now = table.get(2.into()).await.unwrap();
+        assert_eq!(now.peek().as_ref().unwrap()[1], Datum::Int4(5));
+    });
+}
+
+/// Memory that a rollback is about to give back is waited for: nobody else
+/// fails or loses a snapshot because of it.
+#[test]
+fn a_rollback_under_way_is_waited_for() {
+    run_tight(|_, db, table| async move {
+        let mut reader = db.begin(RR);
+        let s = reader.statement().unwrap();
+        let _ = table.update(1.into(), &text(900)).await.unwrap();
+        let mut large = db.begin(RC);
+        while db.version_counts().used < MIN_VERSIONS - 1000 {
+            let s = large.statement().unwrap();
+            table
+                .update_in(&mut large, &s, 2.into(), &text(900))
+                .await
+                .unwrap();
+        }
+        large.fail();
+        // In the same step, so all of it is still there.
+        let mut next = db.begin(RC);
+        let mut call = next.call().unwrap();
+        assert!(!call.has_memory(20_000));
+        call.wait_for_memory(20_000).await.unwrap();
+        call.done();
+        let counts = db.version_counts();
+        assert_eq!((counts.refused, counts.unprotected), (0, 0));
+        assert!(counts.waited > 0);
+        assert!(table.get_in(&s, 1.into()).await.unwrap().is_some());
+    });
+}
+
+/// Whose own snapshot is in the way fails alone. Others with old snapshots
+/// keep them.
+#[test]
+fn who_is_in_the_way_itself_fails() {
+    run_tight(|_, db, table| async move {
+        let mut a = db.begin(RR);
+        drop(a.statement().unwrap());
+        let mut other = db.begin(RR);
+        let s2 = other.statement().unwrap();
+        use_memory(&db, &table, 1, MIN_VERSIONS - 4000).await;
+        assert_eq!(db.version_counts().unprotected, 0);
+        let error = loop {
+            // The snapshot is that of the first one.
+            let s = a.statement().unwrap();
+            let done = table.update_in(&mut a, &s, 2.into(), &text(900)).await;
+            match done {
+                Ok(_) => {}
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(error, TOO_OLD);
+        let counts = db.version_counts();
+        assert_eq!((counts.own, counts.unprotected), (1, 0));
+        assert!(a.has_failed());
+        assert!(table.get_in(&s2, 1.into()).await.unwrap().is_some());
+    });
+}
+
+/// Who waits first gets its memory first, though smaller ones could go on,
+/// and keeps it until its change.
+#[test]
+fn small_changes_do_not_overtake_a_large_one() {
+    run_tight(|e, db, _| async move {
+        let mut a = db.begin(RC);
+        let mut holder = a.call().unwrap();
+        let most = MIN_VERSIONS - 8000;
+        assert!(holder.has_memory(most));
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for n in 0..6_u64 {
+            let (db, order) = (Rc::clone(&db), Rc::clone(&order));
+            tasks.push(e.spawn(async move {
+                let mut t = db.begin(RC);
+                let mut call = t.call().unwrap();
+                let bytes = if n == 0 { 100_000 } else { 1000 };
+                if !call.has_memory(bytes) {
+                    call.wait_for_memory(bytes).await.unwrap();
+                }
+                order.borrow_mut().push(n);
+                assert!(call.has_memory(bytes));
+                call.done();
+            }));
+            e.sleep(Duration::from_millis(1)).await;
+        }
+        // There is room for the small ones.
+        assert!(order.borrow().is_empty());
+        holder.done();
+        for task in tasks {
+            task.await;
+        }
+        assert_eq!(*order.borrow(), [0, 1, 2, 3, 4, 5]);
+        a.commit().await.unwrap();
+    });
+}
+
+/// A wait for memory ends when it is dropped, when the transaction is rolled
+/// back, when a cursor fails it, and when the log stops. Nothing stays
+/// granted.
+#[test]
+fn a_wait_for_memory_ends() {
+    for way in 0..4 {
+        let env = SimEnv::new(1, SimConfig::default());
+        let e = env.clone();
+        env.block_on(async move {
+            let c = Config {
+                versions: MIN_VERSIONS,
+                ..config()
+            };
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let db = Rc::new(Database::open(e.clone(), c).await.unwrap());
+            let table = db.create_table(schema()).await.unwrap();
+            let _ = table.insert(&row(1, 0, 10)).await.unwrap();
+            let mut holder = db.begin(RC);
+            let mut granted = holder.call().unwrap();
+            let mut a = db.begin(RC);
+            let cursor = a.statement().unwrap();
+            let evict = a.evictor();
+            let _ = table.update(1.into(), &number(1)).await.unwrap();
+            db.transactions().unprotect();
+            db.quiet().await;
+            assert!(granted.has_memory(MIN_VERSIONS));
+            let mut waits = Box::pin(async {
+                let done = table.insert_in(&mut a, &row(2, 0, 10)).await;
+                done.unwrap_err()
+            });
+            // It is not woken, so it has to be polled again.
+            for _ in 0..100 {
+                assert_eq!(cut(1, waits.as_mut()).await, None);
+                e.sleep(Duration::from_micros(100)).await;
+            }
+            let expected = match way {
+                0 => None,
+                1 => {
+                    evict();
+                    Some(SqlState::DISK_FULL)
+                }
+                2 => {
+                    assert_eq!(table.get_in(&cursor, 1.into()).await, Err(TOO_OLD));
+                    Some(SqlState::IN_FAILED_SQL_TRANSACTION)
+                }
+                _ => {
+                    db.store().wal().stop("test", "wal", SysError::Io);
+                    Some(SqlState::IO_ERROR)
+                }
+            };
+            if let Some(expected) = expected {
+                assert_eq!(waits.await.sqlstate(), expected, "way {way}");
+            } else {
+                drop(waits);
+            }
+            assert_eq!(db.version_counts().used, MIN_VERSIONS);
+            granted.done();
+            assert_eq!(db.version_counts().used, 0);
+            drop((a, holder, cursor, table));
+            let closed = Rc::into_inner(db).unwrap().close().await;
+            assert_eq!(closed.is_err(), way == 3);
+        })
+        .unwrap();
+    }
+}
+
+/// Whether a new transaction gets so many bytes, which has to be soon.
+async fn gets(db: &Rc<Db>, e: &SimEnv, bytes: usize) -> Result<(), TransactionError> {
+    let db = Rc::clone(db);
+    let task = e.spawn(async move {
+        let mut t = db.begin(RC);
+        let mut call = t.call().unwrap();
+        call.wait_for_memory(bytes).await?;
+        call.done();
+        Ok(())
+    });
+    task.await
+}
+
+/// A client can stop to go on with a call. When its transaction has to go,
+/// neither its grant nor its place in the queue is in the way of others.
+#[test]
+fn a_silent_client_does_not_keep_memory() {
+    run_tight(|e, db, table| async move {
+        let mut a = db.begin(RC);
+        let evict = a.evictor();
+        let mut granted = a.call().unwrap();
+        assert!(granted.has_memory(MIN_VERSIONS));
+        let mut b = db.begin(RC);
+        let evict_b = b.evictor();
+        let new = row(100, 0, 10);
+        let mut first = Box::pin(table.insert_in(&mut b, &new));
+        while db.transactions().nobody_waits() {
+            assert!(cut(1, first.as_mut()).await.is_none());
+            e.sleep(Duration::from_micros(100)).await;
+        }
+        evict();
+        evict_b();
+        assert_eq!(db.version_counts().used, 0);
+        gets(&db, &e, MIN_VERSIONS).await.unwrap();
+        // It cannot get anything any more.
+        assert!(!granted.has_memory(10));
+        let error = first.await.unwrap_err();
+        assert_eq!(error, TransactionError::Evicted.into());
+        drop(granted);
+    });
+}
+
+/// Who waits for a row keeps no memory: the one that has the row may need
+/// it.
+#[test]
+fn who_waits_for_a_row_returns_its_memory() {
+    run_tight(|e, db, table| async move {
+        let mut holder = db.begin(RC);
+        let s = holder.statement().unwrap();
+        table.lock_in(&mut holder, &s, 1.into()).await.unwrap();
+        let used = db.version_counts().used;
+        let waits = {
+            let table = table.clone();
+            e.spawn(async move { table.update(1.into(), &number(2)).await.map(|_| ()) })
+        };
+        e.sleep(Duration::from_millis(5)).await;
+        assert_eq!(db.version_counts().used, used);
+        gets(&db, &e, MIN_VERSIONS - used).await.unwrap();
+        holder.commit().await.unwrap();
+        waits.await.unwrap();
+    });
+}
+
+/// If the versions that its own snapshot keeps are too many anyway, older
+/// snapshots of others are left alone.
+#[test]
+fn nobody_loses_a_snapshot_in_vain() {
+    run_tight(|_, db, table| async move {
+        let mut old = db.begin(RR);
+        let s = old.statement().unwrap();
+        use_memory(&db, &table, 1, MIN_VERSIONS / 6).await;
+        let mut a = db.begin(RR);
+        drop(a.statement().unwrap());
+        use_memory(&db, &table, 1, MIN_VERSIONS * 2 / 3).await;
+        let before = a.txn().depends_on();
+        let mut call = a.call().unwrap();
+        // More than is left, also without the versions of the first part.
+        let error = call.wait_for_memory(MIN_VERSIONS * 5 / 8).await;
+        assert_eq!(error, Err(TransactionError::TooOld));
+        // It tells of commits that its snapshot does not have.
+        assert!(call.txn().depends_on() > before);
+        drop(call);
+        let counts = db.version_counts();
+        assert_eq!((counts.own, counts.unprotected), (1, 0));
+        assert!(table.get_in(&s, 1.into()).await.unwrap().is_some());
+        // Less is there when only the oldest one gives way.
+        let mut b = db.begin(RR);
+        let mut call = b.call().unwrap();
+        call.wait_for_memory(MIN_VERSIONS * 5 / 8).await.unwrap();
+        call.done();
+        assert_eq!(table.get_in(&s, 1.into()).await, Err(TOO_OLD));
+    });
+}
+
+/// A single operation that fails for its old snapshot waits until the commit
+/// is durable of which that tells.
+#[test]
+fn too_old_is_told_when_the_commit_is_durable() {
+    run(|e, db, table| async move {
+        for key in 1..=2 {
+            let _ = table.insert(&row(key, 0, 10)).await.unwrap();
+        }
+        let mut holder = db.begin(RC);
+        let s = holder.statement().unwrap();
+        table.lock_in(&mut holder, &s, 1.into()).await.unwrap();
+        let waits = {
+            let (db, table) = (Rc::clone(&db), table.clone());
+            e.spawn(async move {
+                let done = table.update(1.into(), &number(2)).await.map(|_| ());
+                (done, db.store().wal().durable())
+            })
+        };
+        e.sleep(Duration::from_millis(5)).await;
+        let mut other = db.begin(RC);
+        let s = other.statement().unwrap();
+        table
+            .update_in(&mut other, &s, 2.into(), &number(3))
+            .await
+            .unwrap();
+        drop(s);
+        let end = other.commit().await.unwrap().end;
+        db.transactions().unprotect();
+        while table.0.versions.borrow().freed() == Ts::ZERO {
+            yield_now().await;
+        }
+        assert!(db.store().wal().durable() < end);
+        holder.commit().await.unwrap();
+        let (done, durable) = waits.await;
+        assert_eq!(done, Err(TOO_OLD));
+        assert!(durable >= end);
+    });
+}
+
+/// Closing ends a wait for memory too.
+#[test]
+fn closing_ends_a_wait_for_memory() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let c = config();
+        let (budget, limit) = (c.budget.clone(), c.versions);
+        create(e.clone(), c.geometry, &budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let (mut a, mut b) = (db.begin(RC), db.begin(RC));
+        let mut granted = a.call().unwrap();
+        assert!(granted.has_memory(limit));
+        let waits = e.spawn(async move {
+            let mut call = b.call().unwrap();
+            call.wait_for_memory(10).await
+        });
+        yield_now().await;
+        db.close().await.unwrap();
+        assert!(waits.await.is_err());
+        assert_eq!(budget.used(), 0);
+        granted.done();
+    })
+    .unwrap();
 }

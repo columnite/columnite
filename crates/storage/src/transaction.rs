@@ -20,7 +20,7 @@ use std::future::poll_fn;
 use std::ops::Deref;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use columnite_base::error::{SqlError, SqlState};
@@ -44,6 +44,7 @@ use crate::versions::{self, Versions, View};
 
 mod room;
 use room::Room;
+pub use room::VersionCounts;
 
 /// Items that are handled without letting others run, if none of them waits.
 const PORTION: usize = 256;
@@ -84,6 +85,14 @@ pub enum TransactionError {
     /// The versions that the statement needs are gone: others needed their
     /// memory. The transaction has failed.
     TooOld,
+    /// Open transactions need all of the memory for old versions. The
+    /// transaction has failed.
+    VersionMemory {
+        /// What a change needed.
+        requested: usize,
+        /// `Config::versions`.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for TransactionError {
@@ -97,6 +106,10 @@ impl fmt::Display for TransactionError {
             Self::TooOld => f.write_str(
                 "snapshot too old: rows were changed since and the old versions are gone",
             ),
+            Self::VersionMemory { requested, limit } => write!(
+                f,
+                "open transactions need all {limit} bytes for old row versions, and {requested} more"
+            ),
             Self::Evicted => f.write_str(
                 "the transaction was rolled back because the disk is full and it held log space",
             ),
@@ -109,7 +122,12 @@ impl std::error::Error for TransactionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Txn(e) => Some(e),
-            Self::Failed | Self::NoSavepoint | Self::Closed | Self::Evicted | Self::TooOld => None,
+            Self::Failed
+            | Self::NoSavepoint
+            | Self::Closed
+            | Self::Evicted
+            | Self::TooOld
+            | Self::VersionMemory { .. } => None,
         }
     }
 }
@@ -124,6 +142,7 @@ impl SqlError for TransactionError {
             Self::Closed => SqlState::INVALID_CURSOR_STATE,
             Self::Evicted => SqlState::DISK_FULL,
             Self::TooOld => SqlState::SNAPSHOT_TOO_OLD,
+            Self::VersionMemory { .. } => SqlState::OUT_OF_MEMORY,
         }
     }
 
@@ -132,6 +151,9 @@ impl SqlError for TransactionError {
             Self::Store(e) => e.hint(),
             Self::Txn(e) => e.hint(),
             Self::TooOld => Some("run the transaction again, or read in shorter transactions"),
+            Self::VersionMemory { .. } => Some(
+                "change fewer rows in a transaction, end those that are idle, or raise memory.limit",
+            ),
             Self::Failed | Self::NoSavepoint | Self::Closed | Self::Evicted => None,
         }
     }
@@ -200,6 +222,8 @@ struct Ended {
     ts: Ts,
     writer: Writer,
     items: std::vec::IntoIter<Item>,
+    /// What all of its versions took at the commit.
+    bytes: usize,
     /// Number of the next item in the list.
     number: usize,
 }
@@ -307,6 +331,11 @@ struct Core<E: Env> {
     /// Those that there are, and the length of the undo list at each. Row
     /// locks have no place in the log, so that would not be enough.
     savepoints: RefCell<Vec<(Savepoint, usize)>>,
+    /// Bytes that its call may use for versions.
+    grant: Cell<usize>,
+    /// The place of its call in the queue for memory. Both end with the call,
+    /// or before it if the transaction has to go: nobody may poll it.
+    ticket: Cell<Option<u64>>,
 }
 
 impl<E: Env + Clone + 'static> Transactions<E> {
@@ -314,6 +343,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     /// * `apply` - how the pages are changed.
     /// * `memory` - from [`Transactions::reserve`].
     pub(crate) fn new(env: E, store: &Store<E>, apply: Apply, memory: MemoryReservation) -> Self {
+        let room = Room::new(memory.size().saturating_sub(PAGE_SIZE));
         Self(Rc::new(Inner {
             env,
             pool: store.pool().clone(),
@@ -327,7 +357,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             waiting: RefCell::default(),
             ended: RefCell::default(),
             locks: RefCell::default(),
-            room: Room::default(),
+            room,
             freeing: Cell::new(false),
             cleaning: Cell::new(0),
             closing: Cell::new(false),
@@ -388,6 +418,8 @@ impl<E: Env + Clone + 'static> Transactions<E> {
                 evicted: Cell::new(false),
                 charged: Cell::new(0),
                 savepoints: RefCell::default(),
+                grant: Cell::new(0),
+                ticket: Cell::new(None),
             }),
             level,
             snapshot: None,
@@ -442,6 +474,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     fn give_up(&self, error: StoreError) {
         self.0.broken.borrow_mut().get_or_insert(error);
         self.wake();
+        self.0.room.wake();
     }
 
     /// Lets those look again who wait for an undo.
@@ -498,6 +531,81 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         self.free();
     }
 
+    /// What the bounded memory for versions has led to.
+    pub(crate) fn version_counts(&self) -> VersionCounts {
+        self.0.room.counts()
+    }
+
+    /// Makes room for new versions, for the first of those who wait (P2-A5,
+    /// "Making room").
+    ///
+    /// # Returns
+    /// Ready when so many bytes are granted.
+    ///
+    /// # Errors
+    /// [`TransactionError::VersionMemory`] or [`TransactionError::TooOld`] if
+    /// the one that asks has to give way itself; why it has failed, or why
+    /// undo was not possible.
+    fn room_for(&self, core: &Core<E>, bytes: usize) -> Poll<Result<(), TransactionError>> {
+        core.check()?;
+        let room = &self.0.room;
+        if room.grant(bytes) {
+            room.count(|c| c.waited += 1);
+            return Poll::Ready(Ok(()));
+        }
+        // No reader is touched if that cannot help.
+        if room.active.get() + bytes > room.limit() {
+            room.count(|c| c.refused += 1);
+            return Poll::Ready(Err(TransactionError::VersionMemory {
+                requested: bytes,
+                limit: room.limit(),
+            }));
+        }
+        if let Some(error) = self.0.broken.borrow().clone() {
+            return Poll::Ready(Err(error.into()));
+        }
+        let soon = room.granted.get() + room.undoing.get() > 0;
+        if soon || self.has_locks() || self.can_free() {
+            self.free();
+            return Poll::Pending;
+        }
+        // The rest is of transactions that have ended, and they are freed in
+        // this order.
+        let first = self.0.ended.borrow().front().map(|first| first.ts);
+        assert!(first.is_some(), "{room:?} without a list");
+        let first = first.unwrap_or_default();
+        // What its own snapshot keeps can be too much, now or when the older
+        // ones are gone. Then those would lose their protection for nothing.
+        if let Some(own) = core.txn.oldest_protected()
+            && room.active.get() + self.kept_since(own) + bytes > room.limit()
+        {
+            room.count(|c| c.own += 1);
+            core.txn.met_commits();
+            return Poll::Ready(Err(TransactionError::TooOld));
+        }
+        room.count(|c| c.unprotected += 1);
+        self.0.manager.unprotect(first);
+        // It is worth it.
+        assert!(self.can_free(), "a snapshot is still in the way");
+        self.free();
+        Poll::Pending
+    }
+
+    /// Bytes of versions that a snapshot keeps. None of them is freed yet.
+    ///
+    /// # Complexity
+    /// O(transactions that have ended since).
+    fn kept_since(&self, ts: Ts) -> usize {
+        let ended = self.0.ended.borrow();
+        let since = ended.iter().rev().take_while(|list| list.ts > ts);
+        since.map(|list| list.bytes).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nobody_waits(&self) -> bool {
+        self.0.room.is_quiet()
+    }
+
     /// Whether nobody needs the versions of the first list any more.
     fn can_free(&self) -> bool {
         let ended = self.0.ended.borrow();
@@ -527,10 +635,12 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         // Dropped, the handle leaves the task alone.
         drop(self.0.env.spawn(async move {
             while all.free_some() {
+                all.0.room.wake();
                 yield_now().await;
                 all.until(|| all.has_locks() || all.can_note()).await;
             }
             all.wake();
+            all.0.room.wake();
         }));
     }
 
@@ -660,6 +770,7 @@ impl<E: Env + Clone + 'static> Core<E> {
         }
         let room = &self.all.0.room;
         room.active.move_to(&room.undoing, self.charged.get());
+        self.return_memory();
         if self.items.borrow().len() <= goal.length {
             self.arrive(goal);
         } else if self.all.0.broken.borrow().is_none() {
@@ -691,6 +802,19 @@ impl<E: Env + Clone + 'static> Core<E> {
         }));
         // Whoever waits asks the transaction before it looks at this error.
         self.txn.stop_waiting(&WalError::Closed);
+    }
+
+    /// Gives back what was granted and not used, and the place in the queue.
+    fn return_memory(&self) {
+        let room = &self.all.0.room;
+        let grant = self.grant.take();
+        if grant > 0 {
+            room.granted.sub(grant);
+            room.wake();
+        }
+        if let Some(ticket) = self.ticket.take() {
+            room.leave(ticket);
+        }
     }
 
     /// Whether it commits, or an undo is under way.
@@ -739,6 +863,7 @@ impl<E: Env + Clone + 'static> Core<E> {
             }
             handled += 1;
             if handled % PORTION == 0 {
+                self.all.0.room.wake();
                 yield_now().await;
             }
         }
@@ -776,6 +901,7 @@ impl<E: Env + Clone + 'static> Core<E> {
         // Some may stay, if it goes back to a savepoint.
         let room = &self.all.0.room;
         room.undoing.move_to(&room.active, self.charged.get());
+        room.wake();
         self.items.borrow_mut().shrink_to_fit();
         if goal.ends {
             assert_eq!(self.charged.get(), 0, "versions of nobody");
@@ -859,12 +985,6 @@ impl<E: Env + Clone + 'static> Core<E> {
             items.shrink_to(length);
         }
         Ok(())
-    }
-
-    /// Notes what new versions take.
-    fn charge(&self, bytes: usize) {
-        self.charged.set(self.charged.get() + bytes);
-        self.all.0.room.active.add(bytes);
     }
 
     fn writer(&self) -> Result<Writer, StoreError> {
@@ -1145,7 +1265,9 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         core.state.set(State::Ended);
         core.txn.give_up_snapshots();
         let room = &core.all.0.room;
-        room.active.move_to(&room.ended, core.charged.take());
+        let bytes = core.charged.take();
+        room.active.move_to(&room.ended, bytes);
+        room.wake();
         let items = core.items.take();
         if !items.is_empty() {
             let writer = core.writer()?;
@@ -1158,6 +1280,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
                 ts,
                 writer,
                 items: items.into_iter(),
+                bytes,
                 number: 0,
             });
         }
@@ -1214,7 +1337,11 @@ impl<E: Env + Clone + 'static> Statement<E> {
             // The error tells of a commit.
             self.core.txn.met_commits();
             self.core.fail();
+            self.core.all.0.room.count(|c| c.too_old += 1);
             return Err(TransactionError::TooOld);
+        }
+        if !self.seen.is_protected() {
+            self.core.all.0.room.count(|c| c.read_on += 1);
         }
         Ok(View {
             snapshot: &self.seen,
@@ -1265,6 +1392,82 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         self.transaction.core.check()
     }
 
+    /// Sees that it has memory for new versions, if it can have it at once.
+    ///
+    /// # Returns
+    /// If not, it has none at all any more, and has to give up what others
+    /// may need before it waits for it.
+    pub(crate) fn has_memory(&mut self, bytes: usize) -> bool {
+        let core = &self.transaction.core;
+        let room = &core.all.0.room;
+        let more = bytes.saturating_sub(core.grant.get());
+        if more == 0 {
+            return true;
+        }
+        // Not before those who wait.
+        let open = core.state.get() == State::Open;
+        if open && room.is_quiet() && room.grant(more) {
+            core.grant.set(bytes);
+            return true;
+        }
+        self.return_memory();
+        false
+    }
+
+    /// Waits until it has memory for new versions. The caller has no turn,
+    /// permit or log space.
+    ///
+    /// # Errors
+    /// Those of [`Transactions::room_for`].
+    pub(crate) async fn wait_for_memory(&mut self, bytes: usize) -> Result<(), TransactionError> {
+        self.return_memory();
+        let core = &self.transaction.core;
+        core.check()?;
+        let room = &core.all.0.room;
+        let ticket = room.queue();
+        core.ticket.set(Some(ticket));
+        let ask = |cx: &mut Context<'_>| {
+            if !room.is_first(ticket, cx.waker()) {
+                return Poll::Pending;
+            }
+            let done = core.all.room_for(core, bytes);
+            if matches!(done, Poll::Ready(Ok(()))) {
+                core.grant.set(bytes);
+            }
+            done
+        };
+        // If this is dropped, the call has to be dropped too.
+        let done = core.txn.wait_for(ask).await;
+        if let Some(ticket) = core.ticket.take() {
+            room.leave(ticket);
+        }
+        match done {
+            Ok(granted) => granted?,
+            Err(e) => {
+                core.check()?;
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives back what it has not used.
+    pub(crate) fn return_memory(&self) {
+        self.transaction.core.return_memory();
+    }
+
+    /// Notes what new versions take, out of its grant.
+    fn charge(&self, bytes: usize) {
+        let core = &self.transaction.core;
+        let rest = core.grant.get().checked_sub(bytes);
+        assert!(rest.is_some(), "versions without memory");
+        core.grant.set(rest.unwrap_or(0));
+        core.charged.set(core.charged.get() + bytes);
+        let room = &core.all.0.room;
+        room.granted.move_to(&room.active, bytes);
+        room.wake();
+    }
+
     /// Notes changes, in the step in which their group was placed.
     ///
     /// # Arguments
@@ -1273,12 +1476,14 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     ///   their records.
     ///
     /// # Panics
-    /// If the transaction has failed, or a row is locked by another one.
+    /// If the transaction has failed, a row is locked by another one, or
+    /// there is no memory for the versions.
     pub fn changed(&mut self, placed: &Placed, changes: Vec<Changed>) {
         let core = &self.transaction.core;
         assert_eq!(core.state.get(), State::Open, "a change after the end");
         let mut prev = core.txn.undo_position();
         let mut items = core.items.borrow_mut();
+        let mut bytes = 0;
         for changed in changes {
             let Changed {
                 versions,
@@ -1288,7 +1493,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
             } = changed;
             {
                 let mut versions = versions.borrow_mut();
-                core.charge(versions.push(row, self.writer.clone(), items.len(), change));
+                bytes += versions.push(row, self.writer.clone(), items.len(), change);
                 versions.hold(at.page, &self.writer, at.hold);
             }
             let logged = Some(Logged { at, prev });
@@ -1308,6 +1513,8 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
                 core.first.set(Some(placed.start()));
             }
         }
+        drop(items);
+        self.charge(bytes);
     }
 
     /// Locks a row until the end of the transaction, or until it goes back
@@ -1318,7 +1525,8 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     ///   of it in this step.
     ///
     /// # Panics
-    /// If the transaction has failed, or another one has locked the row.
+    /// If the transaction has failed, another one has locked the row, or
+    /// there is no memory for the lock.
     pub fn locked(
         &mut self,
         statement: &Statement<E>,
@@ -1330,13 +1538,15 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         let mut items = core.items.borrow_mut();
         let (writer, number) = (self.writer.clone(), items.len());
         let lock = versions::Change::Locked(statement.serial);
-        core.charge(versions.borrow_mut().push(row, writer, number, lock));
+        let bytes = versions.borrow_mut().push(row, writer, number, lock);
         items.push(Item {
             serial: core.next_serial(),
             versions,
             row,
             logged: None,
         });
+        drop(items);
+        self.charge(bytes);
     }
 
     /// The call has succeeded.
@@ -1347,6 +1557,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
 
 impl<E: Env + Clone + 'static> Drop for Call<'_, E> {
     fn drop(&mut self) {
+        self.return_memory();
         if !self.done {
             self.transaction.fail();
         }

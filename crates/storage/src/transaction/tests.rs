@@ -20,7 +20,7 @@ use columnite_wal::segment::Geometry;
 
 use super::*;
 use crate::create::create;
-use crate::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
+use crate::database::{Database, MIN_LOG_BUFFER};
 use crate::store::{Checkpoints, Config};
 use crate::table::{MAX_PINS, Row};
 use crate::versions::{Verdict, View};
@@ -33,7 +33,8 @@ fn config() -> Config {
     Config {
         geometry: Geometry::new(1 << 20).unwrap(),
         log_buffer: MIN_LOG_BUFFER,
-        versions: MIN_VERSIONS,
+        // As much as any test here needs.
+        versions: 64 << 20,
         budget: MemoryBudget::root("test", Limit::Unlimited),
         max_frames: MAX_PINS,
         grow_by: 1 << 18,
@@ -198,6 +199,10 @@ impl World {
             }
             (None, None) => panic!("there is no row {id}"),
         };
+        let memory = call.has_memory(change.charge());
+        // Who is evicted gets none any more.
+        call.check()?;
+        assert!(memory);
         let reserved = change_len(body.len()).unwrap();
         let undo = undo_len(reserved);
         let credit = pool.credit_in(call.space(), reserved + TXN_LEN, 1, undo);
@@ -233,6 +238,7 @@ impl World {
     fn lock(&self, transaction: &mut Transaction<SimEnv>, id: u64) {
         let statement = transaction.statement().unwrap();
         let mut call = transaction.call().unwrap();
+        assert!(call.has_memory(versions::LOCK_CHARGE));
         call.locked(&statement, Rc::clone(&self.versions), id.into());
         call.done();
     }
@@ -898,6 +904,84 @@ fn versions_are_counted_until_they_go() {
         world.db.close().await.unwrap();
         assert_eq!(budget.used(), 0);
         drop((b, reader));
+    });
+}
+
+/// Who waits for memory gets it as soon as there is enough, not when the last
+/// of many old versions is freed.
+#[test]
+fn memory_comes_with_each_portion() {
+    run(|world| async move {
+        let limit = config().versions;
+        let mut a = world.db.begin(Level::ReadCommitted);
+        for id in 0..20_000 {
+            world.lock(&mut a, 1000 + id);
+        }
+        let mut b = world.db.begin(Level::ReadCommitted);
+        let mut call = b.call().unwrap();
+        // All but what one portion frees.
+        let bytes = limit - world.all().room.counts().used + versions::LOCK_CHARGE;
+        a.commit().await.unwrap();
+        assert!(!call.has_memory(bytes));
+        call.wait_for_memory(bytes).await.unwrap();
+        assert!(!world.all().locks.borrow().is_empty());
+        call.done();
+        b.commit().await.unwrap();
+        world.check_empty().await;
+        world.db.close().await.unwrap();
+    });
+}
+
+/// A change that uses up its grant can leave too little for the first of
+/// those who wait. That one is told at once, and the next one gets its turn.
+#[test]
+fn a_used_grant_is_no_reason_to_wait() {
+    run(|world| async move {
+        let limit = config().versions;
+        let world = Rc::new(world);
+        let mut a = world.db.begin(Level::ReadCommitted);
+        let statement = a.statement().unwrap();
+        let mut call = a.call().unwrap();
+        assert!(call.has_memory(versions::LOCK_CHARGE));
+        let mut tasks = Vec::new();
+        let waiting = Rc::new(Cell::new(0));
+        for (n, bytes) in [limit, 1000].into_iter().enumerate() {
+            let (world, asks) = (Rc::clone(&world), Rc::clone(&waiting));
+            tasks.push(world.e.clone().spawn(async move {
+                let mut t = world.db.begin(Level::ReadCommitted);
+                let mut call = t.call().unwrap();
+                assert!(!call.has_memory(bytes));
+                asks.set(asks.get() + 1);
+                let done = call.wait_for_memory(bytes).await;
+                call.done();
+                // It stays open: its end would wake the next one too.
+                (done, t)
+            }));
+            // Both wait, in this order.
+            while waiting.get() == n {
+                yield_now().await;
+            }
+        }
+        assert!(!world.all().room.is_quiet());
+        call.locked(&statement, Rc::clone(&world.versions), 1.into());
+        let (mut done, mut open) = (Vec::new(), Vec::new());
+        for task in tasks {
+            let (result, transaction) = task.await;
+            done.push(result);
+            open.push(transaction);
+        }
+        drop(open);
+        let requested = limit;
+        assert_eq!(
+            done,
+            [
+                Err(TransactionError::VersionMemory { requested, limit }),
+                Ok(())
+            ]
+        );
+        call.done();
+        a.commit().await.unwrap();
+        world.check_empty().await;
     });
 }
 

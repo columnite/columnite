@@ -18,7 +18,7 @@ use columnite_sys::Env;
 use crate::store::{Config, Store};
 use crate::system::{self, RM_SYSTEM, Roots, SYSTEM_ROOT, System};
 use crate::table::{MAX_PINS, Schema, Table, TableError};
-use crate::transaction::{Level, Transaction, Transactions};
+use crate::transaction::{Level, Transaction, Transactions, VersionCounts};
 use crate::turn::Turns;
 use crate::versions::MAX_CHARGE;
 
@@ -186,6 +186,11 @@ impl<E: Env + Clone + 'static> Database<E> {
         let there = tables.values().map(Table::charges);
         let there = there.fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         self.transactions.check_room(there)
+    }
+
+    /// What the bounded memory for old versions has led to since the opening.
+    pub fn version_counts(&self) -> VersionCounts {
+        self.transactions.version_counts()
     }
 
     /// All transactions.

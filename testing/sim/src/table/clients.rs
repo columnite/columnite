@@ -141,6 +141,30 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
         }
         env.sleep(Duration::from_millis(env.below(400))).await;
     }
+    if world.tight && env.below(4) == 0 {
+        // A client that looks at the table and comes back later. It may find
+        // its snapshot too old then, but never something wrong.
+        let seen = client.begin()?;
+        env.sleep(Duration::from_millis(env.below(400))).await;
+        let done = client.read(&seen).await;
+        if client.has_no_versions(done)? {
+            return refused(client.t).await;
+        }
+        client.old = Some(seen);
+    }
+    if world.tight && env.below(4) == 0 {
+        // One that changes much, and may need all memory.
+        let made = client.t.savepoint().map_err(failed)?;
+        let point = (made, client.writes.len(), client.steps);
+        savepoint = Some(point);
+        let done = client.many(20 + env.below(80)).await;
+        if client.has_no_versions(done)? && env.below(2) == 0 {
+            return refused(client.t).await;
+        }
+        if client.t.has_failed() {
+            client.back(point).await?;
+        }
+    }
     for n in 0..=env.below(6) {
         // Often at the start: a rollback to there, new work and a full
         // rollback is the sequence of P2-A1.
@@ -148,27 +172,26 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
             let made = client.t.savepoint().map_err(failed)?;
             savepoint = Some((made, client.writes.len(), client.steps));
         }
-        if env.below(4) == 0 {
+        let done = if env.below(4) == 0 {
             // The client goes away in the middle.
             let done = cut(1 + env.below(12), client.statement()).await;
             if done.is_none() {
                 world.count(|c| c.cut += 1);
             }
-            done.unwrap_or(Ok(()))?;
             if client.changing {
                 client.changing = false;
                 world.count(|c| c.half += 1);
                 if env.below(2) == 0 {
                     // Part of a statement must not be committed.
-                    return match client.t.commit().await {
-                        Err(TransactionError::Failed) => Ok(()),
-                        Err(e) => Err(failed(e)),
-                        Ok(_) => wrong("half a statement was committed"),
-                    };
+                    return refused(client.t).await;
                 }
             }
+            done.unwrap_or(Ok(()))
         } else {
-            client.statement().await?;
+            client.statement().await
+        };
+        if client.has_no_versions(done)? && env.below(2) == 0 {
+            return refused(client.t).await;
         }
         if env.below(6) == 0 {
             env.sleep(Duration::from_micros(env.below(3000))).await;
@@ -195,7 +218,32 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
     client.commit(db).await
 }
 
+/// Tries to commit a transaction that has failed.
+async fn refused(t: Transaction<SimEnv>) -> Result<(), Trouble> {
+    match t.commit().await {
+        Err(TransactionError::Failed) => Ok(()),
+        Err(e) => Err(failed(e)),
+        Ok(_) => wrong("half a statement was committed"),
+    }
+}
+
 impl Client<'_> {
+    /// Whether the last call has failed because versions were gone or had no
+    /// memory. The transaction can only go back then.
+    fn has_no_versions(&self, done: Result<(), Trouble>) -> Result<bool, Trouble> {
+        let world = self.world;
+        match done {
+            Err(Trouble::TooOld) if world.tight => world.count(|c| c.too_old += 1),
+            Err(Trouble::Crowded) if world.tight => world.count(|c| c.crowded += 1),
+            done => return done.map(|()| false),
+        }
+        if self.t.has_failed() {
+            Ok(true)
+        } else {
+            wrong("it goes on without versions")
+        }
+    }
+
     fn begin(&mut self) -> Result<Seen, Trouble> {
         let statement = self.t.statement().map_err(failed)?;
         // The snapshot was taken in this step.
@@ -280,6 +328,22 @@ impl Client<'_> {
         }
         if env.below(2) == 0 {
             self.old = Some(seen);
+        }
+        Ok(())
+    }
+
+    /// Statements that insert or change a row each.
+    async fn many(&mut self, count: u64) -> Result<(), Trouble> {
+        let env = &self.world.env;
+        for _ in 0..count {
+            let mut seen = self.begin()?;
+            match self.pick(&seen).filter(|_| env.below(4) != 0) {
+                Some(id) => self.change(&mut seen, id, env.below(LOCK + 1)).await?,
+                None => self.insert().await?,
+            }
+            if self.t.has_failed() {
+                break;
+            }
         }
         Ok(())
     }

@@ -26,7 +26,7 @@ use columnite_types::key::decode_row_id;
 
 use super::{FIRST_ROW, HotChange, Row, Rows, Table, TableError, pins, variable, with_row_id};
 use crate::transaction::{Call, Changed, Level, Place, Statement, Transaction, TransactionError};
-use crate::versions::{self, Verdict};
+use crate::versions::{self, LOCK_CHARGE, Verdict};
 
 /// What has become of a change or a lock of a row.
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +74,8 @@ enum Attempt<T> {
     Done(T),
     Wait(Writer),
     At(RowId),
+    /// It needs so many bytes for versions.
+    Memory(usize),
 }
 
 impl<E: Env + Clone + 'static> Table<E> {
@@ -256,7 +258,8 @@ impl<E: Env + Clone + 'static> Table<E> {
                     call.done();
                     return Ok(id);
                 }
-                Attempt::Wait(other) => Self::wait(&call, &other).await?,
+                Attempt::Wait(other) => Self::wait(&mut call, &other).await?,
+                Attempt::Memory(bytes) => call.wait_for_memory(bytes).await?,
                 Attempt::At(_) => {}
             }
         }
@@ -279,8 +282,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         let (id, change) = self.place(&permit, row, None).await?;
         let entries = keys.iter().cloned().enumerate();
         let entries = entries.map(|(index, key)| (index, with_row_id(key, id)));
-        self.write(call, &permit, vec![change], entries.collect())
-            .await?;
+        let done = self.write(call, &permit, vec![change], entries.collect());
+        if let Attempt::Memory(bytes) = done.await? {
+            return Ok(Attempt::Memory(bytes));
+        }
         self.used_slot();
         Ok(Attempt::Done(id))
     }
@@ -322,7 +327,8 @@ impl<E: Env + Clone + 'static> Table<E> {
                     call.done();
                     return Ok(outcome);
                 }
-                Attempt::Wait(other) => Self::wait(&call, &other).await?,
+                Attempt::Wait(other) => Self::wait(&mut call, &other).await?,
+                Attempt::Memory(bytes) => call.wait_for_memory(bytes).await?,
                 Attempt::At(now) => id = now,
             }
         }
@@ -335,6 +341,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         id: RowId,
         values: &[(usize, Datum<'_>)],
     ) -> Result<Attempt<Outcome>, TableError> {
+        // What it meets may be a lock at once.
+        if !call.has_memory(LOCK_CHARGE) {
+            return Ok(Attempt::Memory(LOCK_CHARGE));
+        }
         let t = &*self.0;
         let _turn = t.turns.take().await;
         let permit = t.pool.permit(pins(t.indexes.len())).await?;
@@ -397,8 +407,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         let entries = keys.into_iter().enumerate();
         let entries = entries.filter(|(_, (changes, _))| new_id != id || *changes);
         let entries = entries.map(|(index, (_, key))| (index, with_row_id(key, new_id)));
-        self.write(call, &permit, changes, entries.collect())
-            .await?;
+        let done = self.write(call, &permit, changes, entries.collect());
+        if let Attempt::Memory(bytes) = done.await? {
+            return Ok(Attempt::Memory(bytes));
+        }
         if new_id != id {
             self.used_slot();
         }
@@ -457,7 +469,8 @@ impl<E: Env + Clone + 'static> Table<E> {
                     call.done();
                     return Ok(outcome);
                 }
-                Attempt::Wait(other) => Self::wait(&call, &other).await?,
+                Attempt::Wait(other) => Self::wait(&mut call, &other).await?,
+                Attempt::Memory(bytes) => call.wait_for_memory(bytes).await?,
                 Attempt::At(now) => id = now,
             }
         }
@@ -470,6 +483,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         id: RowId,
         deletes: bool,
     ) -> Result<Attempt<Outcome>, TableError> {
+        // What it meets may be a lock at once.
+        if !call.has_memory(LOCK_CHARGE) {
+            return Ok(Attempt::Memory(LOCK_CHARGE));
+        }
         let t = &*self.0;
         let _turn = t.turns.take().await;
         let permit = t.pool.permit(1).await?;
@@ -481,8 +498,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         };
         if deletes {
             let deletion = Self::deletion(pin, id, slot, row, None);
-            self.write(call, &permit, vec![deletion], Vec::new())
-                .await?;
+            let done = self.write(call, &permit, vec![deletion], Vec::new());
+            if let Attempt::Memory(bytes) = done.await? {
+                return Ok(Attempt::Memory(bytes));
+            }
         } else if !t.versions.borrow().is_locked_by(id, call.txn()) {
             call.locked(statement, Rc::clone(&t.versions), id);
         }
@@ -527,7 +546,9 @@ impl<E: Env + Clone + 'static> Table<E> {
 
     /// Waits until another transaction has ended, or gives up locks. The
     /// caller has neither the turn nor a permit.
-    async fn wait(call: &Call<'_, E>, other: &Writer) -> Result<(), TableError> {
+    async fn wait(call: &mut Call<'_, E>, other: &Writer) -> Result<(), TableError> {
+        // That may last, and others can use it.
+        call.return_memory();
         // One that was rolled back in the meantime must not begin to wait.
         call.check()?;
         let waited = call.txn().wait(other).await;
@@ -644,14 +665,21 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// * `changes` - of different pages.
     /// * `entries` - for the indexes, by their numbers, all of one row. One
     ///   that is there already stays, unless the row is new: then it is damage.
+    ///
+    /// # Returns
+    /// Nothing has happened if it says that memory is missing.
     async fn write(
         &self,
         call: &mut Call<'_, E>,
         permit: &Permit<E>,
         changes: Vec<HotChange<E>>,
         entries: Vec<(usize, Vec<u8>)>,
-    ) -> Result<(), TableError> {
+    ) -> Result<Attempt<()>, TableError> {
         let t = &*self.0;
+        let versions = changes.iter().map(|change| change.change.charge()).sum();
+        if !call.has_memory(versions) {
+            return Ok(Attempt::Memory(versions));
+        }
         let (mut bytes, mut undo) = (0, 0);
         let mut needs = Vec::new();
         for change in &changes {
@@ -722,7 +750,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             Ok(records)
         })?;
         let (records, Some(placed)) = done? else {
-            return Ok(());
+            return Ok(Attempt::Done(()));
         };
         // Nothing may fail before the transaction knows of them.
         let mut noted = Vec::new();
@@ -750,7 +778,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             // Else a rollback could fail, also after a crash.
             assert!(held <= room, "undo needs {held} bytes of {room}");
         }
-        Ok(())
+        Ok(Attempt::Done(()))
     }
 }
 

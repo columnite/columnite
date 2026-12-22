@@ -12,7 +12,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -94,6 +94,8 @@ pub enum Status {
 enum Waiting {
     No,
     For(Rc<Shared>),
+    /// For something that is no transaction, see [`Txn::wait_for`].
+    Other,
     /// The reason for the wait is gone. Set when that happens, not when the
     /// one that waits runs: an old edge could close a circle that is none.
     LookAgain,
@@ -132,6 +134,10 @@ impl Shared {
             Waiting::For(other) => Some(Rc::clone(other)),
             _ => None,
         }
+    }
+
+    fn is_waiting(&self) -> bool {
+        matches!(&*self.waiting.borrow(), Waiting::For(_) | Waiting::Other)
     }
 
     /// Ends its wait, and wakes it to see why.
@@ -307,7 +313,7 @@ impl Manager {
         let active: Vec<_> = state.active.values().cloned().collect();
         drop(state);
         for txn in active {
-            if txn.waits_for().is_some() {
+            if txn.is_waiting() {
                 txn.stop_waiting(Waiting::Stopped(error.clone()));
             }
         }
@@ -560,6 +566,17 @@ impl Txn {
         }
     }
 
+    /// The timestamp of its oldest snapshot that is protected.
+    ///
+    /// # Complexity
+    /// O(log n) for n different ones that it holds.
+    #[must_use]
+    pub fn oldest_protected(&self) -> Option<Ts> {
+        let from = self.manager.0.borrow().unprotected;
+        let own = self.shared.snapshots.borrow();
+        own.range(from..).next().map(|(&ts, _)| ts)
+    }
+
     /// Lets go of all its snapshots, whoever still holds one: the
     /// transaction has ended or is being undone as a whole, so nothing is
     /// read with them any more, and it takes no new ones.
@@ -597,13 +614,13 @@ impl Txn {
         self.manager.release(&self.shared);
     }
 
-    /// Ends its wait for another transaction, if it waits, with an error:
-    /// it is being rolled back though its client has not asked for that.
+    /// Ends its wait, if it waits, with an error: it is being rolled back
+    /// though its client has not asked for that.
     ///
     /// # Arguments
     /// * `error` - why.
     pub fn stop_waiting(&self, error: &WalError) {
-        if self.shared.waits_for().is_some() {
+        if self.shared.is_waiting() {
             self.shared.stop_waiting(Waiting::Stopped(error.clone()));
         }
     }
@@ -707,6 +724,50 @@ impl Txn {
             begun: false,
         }
     }
+
+    /// Waits for something that is no transaction, and that never depends on
+    /// a lock: it is no part of any circle. The wait ends like the others
+    /// when the log stops, the database closes or the transaction has to go.
+    ///
+    /// # Arguments
+    /// * `poll` - whether it is there. It has to keep the waker.
+    ///
+    /// # Errors
+    /// [`TxnError::Log`] after [`Manager::stop`] or [`Txn::stop_waiting`].
+    ///
+    /// # Panics
+    /// The future, if the transaction waits already.
+    pub async fn wait_for<T>(
+        &self,
+        mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>,
+    ) -> Result<T, TxnError> {
+        let stopped = self.manager.0.borrow().stopped.clone();
+        if let Some(e) = stopped {
+            return Err(TxnError::Log(e));
+        }
+        let me = &self.shared;
+        let before = me.waiting.replace(Waiting::Other);
+        assert!(matches!(before, Waiting::No), "it waits already");
+        let _end = EndOfWait(me);
+        poll_fn(|cx| {
+            if let Waiting::Stopped(e) = &*me.waiting.borrow() {
+                return Poll::Ready(Err(TxnError::Log(e.clone())));
+            }
+            *me.waker.borrow_mut() = Some(cx.waker().clone());
+            poll(cx).map(Ok)
+        })
+        .await
+    }
+}
+
+/// Forgets a wait when it is over or dropped.
+struct EndOfWait<'a>(&'a Shared);
+
+impl Drop for EndOfWait<'_> {
+    fn drop(&mut self) {
+        *self.0.waiting.borrow_mut() = Waiting::No;
+        self.0.waker.take();
+    }
 }
 
 /// The future of [`Txn::wait`].
@@ -746,7 +807,7 @@ impl Future for Wait<'_> {
             }
             Waiting::Deadlock => Poll::Ready(Err(TxnError::Deadlock)),
             Waiting::Stopped(e) => Poll::Ready(Err(TxnError::Log(e))),
-            Waiting::LookAgain | Waiting::No => Poll::Ready(Ok(())),
+            Waiting::LookAgain | Waiting::Other | Waiting::No => Poll::Ready(Ok(())),
         }
     }
 }
@@ -754,9 +815,7 @@ impl Future for Wait<'_> {
 impl Drop for Wait<'_> {
     fn drop(&mut self) {
         if self.begun {
-            let me = &self.txn.shared;
-            *me.waiting.borrow_mut() = Waiting::No;
-            me.waker.take();
+            drop(EndOfWait(&self.txn.shared));
         }
     }
 }

@@ -960,29 +960,32 @@ writer and number, searched from the old end for a change and from the new end f
 of locks before each item of the other one, so nothing but locks can be older than a change that is freed, and that is
 asserted.
 
-**Asking.** `write` asks at its start, when the sizes are known, before it takes log space or splits a leaf. A row
-lock has a constant size and is asked for before the turn is taken; what is not used is returned. A call that is
-refused gives up turn, permit and pins, as when it waits for a transaction, and queues for the memory. Who asks while
-others queue goes behind them. The first of the queue gets its bytes as a grant that the call keeps when it begins
-again, so nobody can take them from it. If it then needs more and that does not fit at once, it returns the grant and
-queues again. It also returns it before it waits for a transaction. Undo asks for nothing.
+**Asking.** `write` asks at its start, when the sizes are known, before it takes log space or splits a leaf of an
+index. Only a page for new rows may have been added before; the next attempt uses it. A row lock has a constant size
+and is asked for before the turn is taken; what is not used is returned. A call that is refused gives up turn, permit
+and pins, as when it waits for a transaction, and queues for the memory. Who asks while others queue goes behind them.
+The first of the queue gets its bytes as a grant that the call keeps when it begins again, so nobody can take them
+from it. If it then needs more and that does not fit at once, it returns the grant and queues again. It also returns
+it before it waits for a transaction. Undo asks for nothing.
 
 **Making room** is done only for the first of the queue, for its *n* bytes:
 
 1. They fit: granted.
 2. *active* + *n* is over the limit: `53200`, and the transaction fails as after any error. No reader is touched.
 3. *granted* or *undoing* is not zero, or a list can be freed: wait.
-4. Else the first ended list is above the horizon. If the asking transaction holds a protected snapshot below that
-   list, it alone fails, with `72000`. Otherwise all snapshots below it lose their protection, the freeing task is
-   started in the same step, and it goes on with 3.
+4. Else the first ended list is above the horizon. If the versions that a protected snapshot of the asking transaction
+   keeps are too many, even when all older snapshots give way, it alone fails, with `72000`. Otherwise all snapshots
+   below the first list lose their protection, the freeing task is started in the same step, and it goes on with 3.
 
 There is no fifth case: after 2 and 3, something is *ended*. Lists are freed in order of their commits, so every
 snapshot below the first list has to give way before one byte is free; no choice among readers would spare one.
 
 The first of the queue looks again after: a grant that is used or returned, a portion that is freed or undone, an undo
-that has reached its goal, a commit, the end of a snapshot, and when the one before it has left. The wait is one of
-the transaction manager, without an edge for deadlocks, so that a stopped log and closing end it too. It also ends, in
-the same step, if the transaction is evicted or has failed, and if undo has given up.
+that has reached its goal, a commit, the end of a snapshot, and when the one before it has left. The place in the
+queue and the grant belong to the transaction, not to the call: when it is evicted or fails, both go in that step,
+also if its client does not go on with the call. The wait is one of the transaction manager, without an edge for
+deadlocks, so that a stopped log and closing end it too. It also ends, in the same step, if the transaction is evicted
+or has failed, and if undo has given up.
 
 **Snapshots without protection.** The manager keeps one rising timestamp, *unprotected below*, and drops the snapshots
 under it from the horizon in the same step. No new snapshot can be under it: it is the timestamp of a commit. Such a
@@ -1016,6 +1019,8 @@ ends the wait for memory too.
   disk the largest transaction is evicted in this case. Not here yet: the log space that each change reserves stops a
   large transaction long before. The work that bounds this space, before 2A closes, removes that protection and has to
   decide this. The price of evicting is a load of hours lost to one small insert.
+- A client that holds a grant or is the first of the queue, and does not go on with its call, lets all others wait, as
+  it does with the turn of a table. So the server has to run each change in a task of its own, or drop it.
 - Versions in the middle of a chain that no snapshot needs stay until the lists before them are freed.
 - Trees of a dropped table (step 6) must wait for reads that are under way, not only for the horizon: an unprotected
   reader does not hold it.
@@ -1026,10 +1031,11 @@ accepted only there, and every read that succeeds equals the model.
 
 - After every operation, with transactions open, the sums equal a new count over all chains; when no transaction is
   open they are zero.
-- Asserted in the engine: at each `53200`, that rule 2 holds; when protection is taken, that nothing is granted or
-  undoing, that nothing can be freed, and that the asker holds no protected snapshot below the first list.
+- Asserted in the engine: a change has a grant for its versions; when protection is taken, there is a list, and it can
+  be freed afterwards. The rest follows from the order of the rules, which are one function.
 - After `72000` a client tries to commit and must be refused, or goes back to its savepoint and reads again.
-- Counts show snapshots that lost protection, reads that went on without it, and writers that went on after waiting.
+- Counts show snapshots that lost protection, readers and writers that failed for it, and writers that went on after
+  waiting. Reads that go on without protection need a second table, which only a direct test has.
 - Tests: the pool has filled the budget; opening after a crash with a tight budget; a grant is kept while others ask;
   an idle cursor; a rollback under way; a lock below a freed change; a cursor that fails while a change waits for a
   row, with and without a savepoint; the asker holds the oldest snapshot; eviction, a stopped log and closing during
@@ -1043,4 +1049,6 @@ queue with grants, *undoing* and *granted*, locks without horizon, one timestamp
 place of cancelling, the charge from allocated bytes. From the second: locks before changes, the end of a wait by a
 failing read, snapshots by transaction, shrinking lists, the reservation before recovery, waiting for grants. Not
 taken: eviction of the largest transaction (see Limits); freeing by the writer itself; dropping values in the middle
-of a chain, for which the charge is kept in the entry.
+of a chain, for which the charge is kept in the entry. The review of the code found that a transaction that has to go
+kept its grant and its place until its client went on, that rule 4 could take protection in vain, and that single
+operations told of a commit before it was durable.

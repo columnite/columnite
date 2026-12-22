@@ -42,7 +42,7 @@ use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::{self as hot, Column};
 use columnite_storage::check::check;
 use columnite_storage::create::create;
-use columnite_storage::database::{Database, MIN_LOG_BUFFER};
+use columnite_storage::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use columnite_storage::manifest::Manifest;
 use columnite_storage::manifests::{FILES, PAGE_FILE};
 use columnite_storage::store::Config;
@@ -162,6 +162,15 @@ pub struct Coverage {
     pub deadlocks: u32,
     /// Times that the indexes had exactly the entries of the rows.
     pub exact: u32,
+    /// Changes that waited for memory for versions, and went on.
+    pub waited: u32,
+    /// Changes refused because open transactions needed all of it.
+    pub crowded: u32,
+    /// Calls that found their snapshot too old, or in the way of their own
+    /// change.
+    pub too_old: u32,
+    /// Times that old snapshots have lost their protection.
+    pub unprotected: u32,
 }
 
 /// One operation: rows that were written or removed.
@@ -195,6 +204,8 @@ struct World {
     silent: bool,
     /// The database is damaged, and rightly refused.
     corrupt: Cell<bool>,
+    /// There is little memory for versions.
+    tight: bool,
     coverage: Cell<Coverage>,
 }
 
@@ -208,6 +219,10 @@ enum Trouble {
     Evicted,
     /// A single operation gave way to a transaction. Nothing has happened.
     Deadlock,
+    /// The versions that it needs are gone, or are in its own way.
+    TooOld,
+    /// Open transactions need all memory for versions.
+    Crowded,
     /// The database is refused as damaged.
     Corrupt(String),
     /// A violation.
@@ -219,11 +234,18 @@ impl From<TableError> for Trouble {
         if e == TableError::Transaction(TransactionError::Evicted) {
             return Self::Evicted;
         }
+        if matches!(
+            e,
+            TableError::Transaction(TransactionError::VersionMemory { .. })
+        ) {
+            return Self::Crowded;
+        }
         match e.sqlstate() {
             SqlState::IO_ERROR => Self::Fault,
             SqlState::DISK_FULL => Self::Full,
             SqlState::DATA_CORRUPTED => Self::Corrupt(e.to_string()),
             SqlState::DEADLOCK_DETECTED => Self::Deadlock,
+            SqlState::SNAPSHOT_TOO_OLD => Self::TooOld,
             _ => Self::Wrong(e.to_string()),
         }
     }
@@ -337,7 +359,13 @@ impl World {
     /// Counts what a database did by itself before it is closed.
     fn closing(&self, db: &Database<SimEnv>) {
         let automatic = db.store().automatic_checkpoints();
-        self.count(|c| c.automatic += u32::try_from(automatic).unwrap_or(u32::MAX));
+        let small = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        let versions = db.version_counts();
+        self.count(|c| {
+            c.automatic += small(automatic);
+            c.waited += small(versions.waited);
+            c.unprotected += small(versions.unprotected);
+        });
     }
 
     fn count(&self, f: impl FnOnce(&mut Coverage)) {
@@ -473,6 +501,8 @@ impl World {
             Trouble::Fault => Err("an I/O error without faults".into()),
             Trouble::Full | Trouble::Evicted => Err("a full disk without faults".into()),
             Trouble::Deadlock => Err("a deadlock of nobody".into()),
+            Trouble::TooOld => Err("a snapshot is too old without need".into()),
+            Trouble::Crowded => Err("there is no memory for versions".into()),
             Trouble::Wrong(_) if expected.state == StateCheck::Skip => {
                 self.corrupt.set(true);
                 Ok(())
@@ -682,6 +712,9 @@ impl World {
         reads: bool,
     ) -> Result<(), Trouble> {
         db.quiet().await;
+        if db.version_counts().used > 0 {
+            return wrong("versions are left that nobody needs");
+        }
         let indexes = 0..self.schema.indexes.len();
         if reads {
             for index in indexes.clone() {
@@ -950,7 +983,8 @@ impl World {
             from.clone_from(&answer.peek().next);
         }
         // Those of others may have come since. None of these can go as long as
-        // the statement is there.
+        // the statement is there and protected.
+        table.get_in(&statement, FIRST_ROW).await?;
         if keys.iter().any(|key| !entries.contains(key)) {
             return wrong(format!("index {index} lacks an entry"));
         }
@@ -1140,6 +1174,13 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
                         world.count(|c| c.deadlocks += 1);
                         Ok(())
                     }
+                    Err(e @ (Trouble::TooOld | Trouble::Crowded)) if world.tight => {
+                        world.count(|c| match e {
+                            Trouble::TooOld => c.too_old += 1,
+                            _ => c.crowded += 1,
+                        });
+                        Ok(())
+                    }
                     Err(Trouble::Full | Trouble::Evicted) if may_fail => {
                         world.read_when_full(&table).await
                     }
@@ -1238,12 +1279,13 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
     };
     let stuck = |e| fail(format!("the simulator stopped: {e:?}"));
     let geometry = Geometry::new(1 << 20).ok_or_else(|| fail("bad segment size".into()))?;
+    let tight = !p.silent && env.below(3) == 0;
     let world = Rc::new(World {
         env: env.clone(),
         config: Config {
             geometry,
             log_buffer: MIN_LOG_BUFFER,
-            versions: 16 << 20,
+            versions: if tight { MIN_VERSIONS } else { 16 << 20 },
             budget: MemoryBudget::root("table", Limit::Unlimited),
             max_frames: MAX_PINS + pick(&env, 40),
             grow_by: 16 * PAGE_SIZE as u64,
@@ -1265,6 +1307,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         kept: Cell::new(RowId::ZERO),
         silent: p.silent,
         corrupt: Cell::new(false),
+        tight,
         coverage: Cell::default(),
     });
     let (e, budget) = (env.clone(), world.config.budget.clone());
@@ -1337,6 +1380,10 @@ mod tests {
             sum.serialization += c.serialization;
             sum.deadlocks += c.deadlocks;
             sum.exact += c.exact;
+            sum.waited += c.waited;
+            sum.crowded += c.crowded;
+            sum.too_old += c.too_old;
+            sum.unprotected += c.unprotected;
         }
         println!("{sum:?}");
         sum
@@ -1367,6 +1414,9 @@ mod tests {
             sum.exact == 2 * sum.verified && sum.cut > 20 && sum.half > 20 && sum.deadlocks > 20,
             "{sum:?}"
         );
+        // A third of the seeds have little memory for versions.
+        assert!(sum.waited > 50 && sum.crowded > 25, "{sum:?}");
+        assert!(sum.too_old > 40 && sum.unprotected > 40, "{sum:?}");
         // Two rounds of each seed have no faults: the last and the check after it.
         assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
     }
@@ -1400,6 +1450,7 @@ mod tests {
             kept: Cell::new(RowId::ZERO),
             silent: false,
             corrupt: Cell::new(false),
+            tight: false,
             coverage: Cell::default(),
         })
     }
@@ -1522,6 +1573,7 @@ mod tests {
             kept: Cell::new(RowId::ZERO),
             silent: true,
             corrupt: Cell::new(false),
+            tight: false,
             coverage: Cell::default(),
         }
     }
