@@ -33,8 +33,9 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{Lsn, RowId};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
+use columnite_buffer::change::change_len;
 use columnite_buffer::page::PAGE_SIZE;
-use columnite_hot::page::Column;
+use columnite_hot::page::{self as hot, Column};
 use columnite_storage::check::check;
 use columnite_storage::create::create;
 use columnite_storage::database::{Database, MIN_LOG_BUFFER};
@@ -110,6 +111,8 @@ pub struct Coverage {
     pub refused: u32,
     /// Rows that an update has moved.
     pub moved: u32,
+    /// Updates in place that were too long beside an image of their page.
+    pub long: u32,
     /// Checkpoints completed.
     pub checkpoints: u32,
     /// Checkpoints that the database took by itself, counted when it closed.
@@ -258,10 +261,13 @@ fn pick(env: &SimEnv, n: usize) -> usize {
 
 /// Columns and indexes.
 fn schema(env: &SimEnv) -> Schema {
-    let columns = 2 + pick(env, 5);
+    // Some with nothing but text, so that rows have long updates.
+    let texts = env.below(4) == 0;
+    let columns = if texts { 6 } else { 2 + pick(env, 5) };
     let columns = (0..columns).map(|_| Column {
         // Half of them text, because only that makes pages full.
         data_type: match env.below(2) {
+            _ if texts => DataType::Text,
             0 => DataType::Text,
             _ => DataType::ALL[pick(env, DataType::ALL.len())],
         },
@@ -328,6 +334,35 @@ impl World {
             DataType::TimestampTz => Datum::TimestampTz(small.into()),
             DataType::Uuid => Datum::Uuid([small; 16]),
         }
+    }
+
+    /// Values for some columns of a row.
+    ///
+    /// # Arguments
+    /// * `wide` - every text that no index has is as long as it can be. Twice
+    ///   for a row, and its update is too long beside an image (P2-A2).
+    fn values(
+        &self,
+        columns: impl Iterator<Item = usize>,
+        wide: bool,
+    ) -> Vec<(usize, Datum<'static>)> {
+        columns
+            .map(|c| {
+                let indexes = &self.schema.indexes;
+                let keyed = indexes
+                    .iter()
+                    .any(|i| i.columns.iter().any(|&(at, _)| at == c));
+                let long = || "w".repeat(hot::MAX_VALUE);
+                let value = match self.schema.columns[c].data_type {
+                    DataType::Text if wide && !keyed => Datum::Text(Cow::Owned(long())),
+                    DataType::Bytea if wide && !keyed => {
+                        Datum::Bytea(Cow::Owned(long().into_bytes()))
+                    }
+                    _ => self.value(c),
+                };
+                (c, value)
+            })
+            .collect()
     }
 
     /// The key of a row in an index, and whether it may be there only once.
@@ -548,7 +583,8 @@ impl World {
         let old = self.now.borrow().get(&id).cloned();
         match env.below(12) {
             0..=4 => {
-                let row: Row = (0..columns).map(|c| self.value(c)).collect();
+                let row = self.values(0..columns, env.below(5) == 0).into_iter();
+                let row: Row = row.map(|(_, value)| value).collect();
                 let conflicted = self.conflicted(None, &row);
                 match table.insert(&row).await {
                     Ok(answer) => {
@@ -620,10 +656,12 @@ impl World {
         old: Option<Row>,
         before: usize,
     ) -> Result<(), Trouble> {
-        let values: Vec<_> = (0..self.schema.columns.len())
-            .filter(|_| self.env.below(2) == 0)
-            .map(|c| (c, self.value(c)))
-            .collect();
+        // Mostly half of them; often all of a row that has long texts.
+        let long = |value: &Datum<'_>| hot::variable_bytes(value) == hot::MAX_VALUE;
+        let long = old.as_ref().is_some_and(|old| old.iter().any(long));
+        let all = self.env.below(if long { 2 } else { 6 }) == 0;
+        let columns = (0..self.schema.columns.len()).filter(|_| all || self.env.below(2) == 0);
+        let values = self.values(columns.collect::<Vec<_>>().into_iter(), all);
         let updated = |old: &Row| {
             let mut new = old.clone();
             for (column, value) in &values {
@@ -651,6 +689,8 @@ impl World {
                         self.new_id(new_id)?;
                         self.count(|c| c.moved += 1);
                         rows.insert(0, (id, None));
+                    } else if change_len(hot::update_body(0, &values, &found).len()).is_none() {
+                        self.count(|c| c.long += 1);
                     }
                     self.changed(table, &answer, rows).await
                 }
@@ -1107,6 +1147,7 @@ mod tests {
             sum.lost += c.lost;
             sum.refused += c.refused;
             sum.moved += c.moved;
+            sum.long += c.long;
             sum.checkpoints += c.checkpoints;
             sum.automatic += c.automatic;
             sum.pages += c.pages;
@@ -1135,6 +1176,7 @@ mod tests {
         assert!(sum.lost > 30 && sum.checkpoints > 100, "{sum:?}");
         assert!(sum.automatic > 300, "{sum:?}");
         assert!(sum.refused > 1000 && sum.moved > 150, "{sum:?}");
+        assert!(sum.long > 20, "{sum:?}");
         // Two rounds of each seed have no faults: the last and the check after it.
         assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
     }

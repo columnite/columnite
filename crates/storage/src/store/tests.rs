@@ -293,14 +293,14 @@ fn redo_corrupt_page_image_header_must_be_xx001() {
             }
         };
 
-        // Record 1: Page 1 in Slot 3 with a full-page image whose page format is 2.
+        // Record 1: Page 1 in Slot 3 with a full-page image whose page format is 3.
         let mut bad_body = Vec::with_capacity(16 + IMAGE + 8);
         bad_body.extend_from_slice(&1u64.to_le_bytes());
         bad_body.extend_from_slice(&3u32.to_le_bytes());
         bad_body.extend_from_slice(&0u32.to_le_bytes());
         let mut image = vec![0u8; IMAGE];
         image[4] = PageType::HotRow as u8;
-        image[6..8].copy_from_slice(&2u16.to_le_bytes()); // corrupt format = 2
+        image[6..8].copy_from_slice(&3u16.to_le_bytes()); // corrupt format = 3
         image[16..24].copy_from_slice(&1u64.to_le_bytes());
         bad_body.extend_from_slice(&image);
         bad_body.extend_from_slice(&42u64.to_le_bytes());
@@ -1042,7 +1042,7 @@ fn corrupt_image_header_in_redo_returns_xx001() {
 
         let mut bad_image = vec![0u8; columnite_buffer::change::IMAGE];
         bad_image[4] = PageType::HotRow as u8;
-        bad_image[6..8].copy_from_slice(&2u16.to_le_bytes()); // format 2 in format-1 WAL
+        bad_image[6..8].copy_from_slice(&3u16.to_le_bytes()); // a format of no release yet
         bad_image[16..24].copy_from_slice(&1u64.to_le_bytes()); // page_id = 1
 
         let b1 = raw_page_body(1, 3, 0, Some(&bad_image), &77u64.to_le_bytes());

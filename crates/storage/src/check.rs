@@ -127,7 +127,9 @@ pub async fn check<X>(
             if hot.base() != base || base != next {
                 return Err(fault(id, "it has the wrong row IDs"));
             }
-            let columns = (0..hot.columns()).map(|c| hot.column(c)).collect();
+            let columns = (0..hot.columns())
+                .map(|c| (hot.column(c), hot.column_id(c)))
+                .collect();
             let this = (hot.schema_version(), columns);
             if schema.get_or_insert_with(|| this.clone()) != &this {
                 return Err(fault(id, "its schema differs from the table's first page"));

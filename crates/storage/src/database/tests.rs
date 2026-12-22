@@ -2978,3 +2978,108 @@ fn a_full_budget_refuses_no_write_and_no_checkpoint() {
         assert_eq!(budget.used(), 0);
     });
 }
+
+/// A table without indexes of texts that cannot be null.
+fn texts(columns: usize) -> Schema {
+    Schema {
+        version: 1,
+        columns: vec![column(DataType::Text, false); columns],
+        indexes: Vec::new(),
+    }
+}
+
+/// An update whose old and new values do not fit beside an image of the page
+/// is preceded by a compaction, and the row stays where it is (P2-A2).
+#[test]
+fn a_long_update_stays_in_its_page() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(texts(7)).await.unwrap();
+        let text = |letter: &str| Datum::Text(letter.repeat(hot::MAX_VALUE).into());
+        let mut row = vec![text("a"); 7];
+        let id = insert(&table, &row).await.unwrap();
+        for letter in ["b", "c"] {
+            let values: Vec<_> = (0..7).map(|c| (c, text(letter))).collect();
+            let body = hot::update_body(0, &values, &row);
+            assert_eq!(change_len(body.len()), None);
+            // Right after a checkpoint the page needs an image.
+            db.store().checkpoint().await.unwrap();
+            assert_eq!(update(&table, id, &values).await, Ok(Some(id)));
+            row = vec![text(letter); 7];
+            assert_eq!(get(&table, id).await.as_ref(), Some(&row));
+        }
+        assert_eq!(update(&table, id, &[]).await, Ok(Some(id)));
+        drop(table);
+        db.close().await.unwrap();
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let roots = db.tables().await.unwrap().remove(0);
+        let table = db.table(roots.table, &texts(7)).await.unwrap();
+        assert_eq!(rows(&table).await, [(id, row)]);
+        assert_eq!(checked(&db).await.unwrap().rows, 1);
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+/// On a full page a text of the same length or a shorter one stays, and one
+/// that grows moves its row to another page.
+#[test]
+fn only_growth_moves_a_row_from_a_full_page() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(texts(1)).await.unwrap();
+        let text = |letter: &str, len| Datum::Text(letter.repeat(len).into());
+        for _ in 0..12 {
+            insert(&table, &[text("a", 2000)]).await.unwrap();
+        }
+        let first = FIRST_ROW;
+        for (letter, len) in [("b", 2000), ("c", 1990), ("d", 2000)] {
+            let new = [(0, text(letter, len))];
+            assert_eq!(update(&table, first, &new).await, Ok(Some(first)));
+        }
+        let new = [(0, text("e", hot::MAX_VALUE))];
+        let mut moved = 0;
+        for (id, _) in rows(&table).await {
+            let now = update(&table, id, &new).await.unwrap().unwrap();
+            moved += u32::from(now != id);
+            assert_eq!(get(&table, now).await.unwrap(), [new[0].1.clone()]);
+        }
+        assert!(moved > 0);
+        assert_eq!(rows(&table).await.len(), 12);
+        checked(&db).await.unwrap();
+        drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+/// A page of rows of format 1 is one of another release, not damage.
+#[test]
+fn hot_rows_of_format_1_are_not_supported() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let cluster = db.store().log().cluster_id;
+        let table = db.create_table(texts(1)).await.unwrap();
+        let row = [Datum::Text("a".into())];
+        insert(&table, &row).await.unwrap();
+        drop(table);
+        db.close().await.unwrap();
+        let hot_row = columnite_buffer::page::PageType::HotRow;
+        tamper_page_where(
+            &e,
+            cluster,
+            |h, _| h.page_type == hot_row,
+            |page| {
+                assert_eq!(page[6..8], [2, 0]);
+                page[6] = 1;
+            },
+        )
+        .await;
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let roots = db.tables().await.unwrap().remove(0);
+        let error = match db.table(roots.table, &texts(1)).await {
+            Ok(table) => table.get(FIRST_ROW).await.err().unwrap().sqlstate(),
+            Err(error) => error.sqlstate(),
+        };
+        assert_eq!(error, SqlState::FEATURE_NOT_SUPPORTED);
+    });
+}

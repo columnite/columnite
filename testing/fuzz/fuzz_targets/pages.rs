@@ -144,10 +144,19 @@ fn prelude(choice: u8) -> Vec<(u8, u8, Vec<u8>)> {
             let nulls: Vec<_> = (0..24)
                 .map(|n| if n >= 12 { Datum::Null } else { value(n) })
                 .collect();
+            let short = [
+                (6, Datum::Text("s".into())),
+                (7, Datum::Bytea(b"s".as_slice().into())),
+            ];
+            let longs = [(6, value(6)), (7, value(7))];
             vec![
                 (hot::RM_HOT, hot::INIT, init),
                 (hot::RM_HOT, hot::INSERT, hot::insert_body(0, &full)),
                 (hot::RM_HOT, hot::INSERT, hot::insert_body(1, &nulls)),
+                (hot::RM_HOT, hot::UPDATE, hot::update_body(0, &short, &full)),
+                (hot::RM_HOT, hot::RESTORE, hot::restore_body(0, &longs)),
+                (hot::RM_HOT, hot::DELETE, hot::delete_body(1, &nulls)),
+                (hot::RM_HOT, hot::UNDELETE, hot::undelete_body(1, &nulls)),
             ]
         }
         3 => {

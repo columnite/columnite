@@ -62,7 +62,7 @@ valid by itself.
 | 0 | 4 | checksum | see [Checksum](#checksum) |
 | 4 | 1 | type | see below |
 | 5 | 1 | flags | type-specific |
-| 6 | 2 | format | format version of this page type; 1 for every type in this version |
+| 6 | 2 | format | format version of this page type: 2 for hot rows, 1 for every other type |
 | 8 | 8 | `page_lsn` | **end** LSN of the last WAL record applied to the page |
 | 16 | 8 | `page_id` | logical page ID |
 | 24 | 4 | owner | 0: system; bit 31 clear: table ID; bit 31 set: index ID in bits 0..30 (index ID 0, the value `0x8000_0000`, is invalid) |
@@ -165,7 +165,7 @@ A page read for logical page *p* is accepted only if, in this order:
 2. its [reserved bytes](#reserved-bytes) are zero;
 3. its type is one of 1 to 5 and 7;
 4. its owner is not the invalid value `0x8000_0000`;
-5. its format is the one of its type that this release reads (1 for every type);
+5. its format is the one of its type that this release reads (2 for hot rows, 1 for the others);
 6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
 Checks 2 to 4 are rules of the file format, so they hold for pages of every type format and come
@@ -176,7 +176,7 @@ to page ID 1, and the other types to the other IDs. A page of another type at an
 however it came to be, from the file, from an image in the log or by a record that gave it its
 type (broad review A2).
 
-A failure of check 5 with a format above 0 means the page is intact but written by another
+A failure of check 5 with a format other than 0 means the page is intact but written by another
 release, newer or older: SQLSTATE `0A000`, with the advice to use a release that supports the
 format. The same holds for a file format above 1 in slot 0. The page size is versioned only through the file
 format: format 1 has 16384-byte pages, and a release that changes the size raises the format, so
