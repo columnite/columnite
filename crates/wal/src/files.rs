@@ -428,7 +428,7 @@ mod tests {
             .await;
             r.unwrap();
             assert_eq!(read(&e, 1).await, corrupt(SegmentError::WrongLength(8192)));
-            header[8] = 2;
+            header[8] = 3;
             let crc = columnite_base::crc32c::crc32c(&header[..56]);
             header[56..60].copy_from_slice(&crc.to_le_bytes());
             let (r, _) = write_all(
@@ -440,7 +440,7 @@ mod tests {
             )
             .await;
             r.unwrap();
-            assert_eq!(read(&e, 1).await, corrupt(SegmentError::UnknownFormat(2)));
+            assert_eq!(read(&e, 1).await, corrupt(SegmentError::UnknownFormat(3)));
         });
     }
 

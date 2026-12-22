@@ -95,7 +95,7 @@ impl Sim {
         while self.disk.len() < n {
             let k = self.disk.len() as u64 + 1;
             let mut f = b"CLMNWLOG".to_vec();
-            f.extend(1u32.to_le_bytes());
+            f.extend(2u32.to_le_bytes());
             f.extend((SEG as u32).to_le_bytes());
             f.extend(LOG.cluster_id);
             for v in [k, k * DATA, 1] {
