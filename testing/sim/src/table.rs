@@ -34,7 +34,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use columnite_base::error::{SqlError, SqlState};
-use columnite_base::id::{Lsn, PageId, RowId, TableId};
+use columnite_base::id::{IndexId, Lsn, PageId, RowId, TableId};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
 use columnite_buffer::change::change_len;
@@ -180,6 +180,16 @@ pub struct Coverage {
     pub no_table: u32,
     /// Changes in REPEATABLE READ of a table that somebody else had dropped.
     pub table_changed: u32,
+    /// Indexes that a transaction has created on these tables.
+    pub indexed: u32,
+    /// Indexes that a transaction has dropped.
+    pub index_dropped: u32,
+    /// Reads by an index of these tables.
+    pub by_index: u32,
+    /// Indexes that a snapshot has, but a statement could not use.
+    pub not_usable: u32,
+    /// Drops that found that somebody else had dropped the index.
+    pub no_index: u32,
 }
 
 /// One commit: rows of the main table that were written or removed, or what
@@ -266,6 +276,18 @@ impl From<TableError> for Trouble {
 
 fn wrong<T>(message: impl Into<String>) -> Result<T, Trouble> {
     Err(Trouble::Wrong(message.into()))
+}
+
+/// The ID of an index of the main table by its place in the schema.
+fn id_of(table: &Table<SimEnv>, place: usize) -> IndexId {
+    table.current_indexes()[place].0
+}
+
+/// The place of an index of the main table in the schema.
+fn place_of(table: &Table<SimEnv>, id: IndexId) -> Result<usize, Trouble> {
+    let indexes = table.current_indexes();
+    let place = indexes.iter().position(|index| index.0 == id);
+    place.map_or_else(|| wrong(format!("there is no index {}", id.get())), Ok)
 }
 
 fn change(rows: &mut Rows, change: &Change) {
@@ -673,6 +695,7 @@ impl World {
                         self.changed(table, &answer, vec![(id, Some(row))]).await
                     }
                     Err(TableError::Unique { index }) => {
+                        let index = place_of(table, index)?;
                         let same = |_: &Rows| Some(row.clone());
                         self.check_durable_refusal(index, None, same, before, wal.durable())?;
                         self.check_unique(None, &row, Some(index), before, &conflicted)
@@ -744,7 +767,7 @@ impl World {
             let needed: BTreeSet<_> = self.now.borrow().iter().map(entry).collect();
             let (mut found, mut from) = (BTreeSet::new(), Some(Vec::new()));
             while let Some(first) = from.take() {
-                let answer = table.index_entries(index, &first).await?;
+                let answer = table.index_entries(id_of(table, index), &first).await?;
                 found.extend(answer.peek().entries.iter().map(|(key, _)| key.clone()));
                 from.clone_from(&answer.peek().next);
             }
@@ -830,6 +853,7 @@ impl World {
                 (answer, _) => wrong(format!("update of {id}: {answer:?}")),
             },
             Err(TableError::Unique { index }) => {
+                let index = place_of(table, index)?;
                 // The row as it was read, if that changes the key.
                 let candidate = |rows: &Rows| {
                     let old = trail.iter().find_map(|id| rows.get(id))?;
@@ -957,7 +981,9 @@ impl World {
         let (mut keys, mut rows) = (Vec::new(), Rows::new());
         let mut from = Some(Vec::new());
         while let Some(first) = from.take() {
-            let found = table.scan_index_in(statement, index, &first, None).await?;
+            let found = table
+                .scan_index_in(statement, id_of(table, index), &first, None)
+                .await?;
             for (id, row) in found.rows {
                 let (mut key, _) = self.key(index, &row);
                 encode_row_id(id, &mut key);
@@ -991,7 +1017,7 @@ impl World {
         }
         let (mut entries, mut from) = (BTreeSet::new(), Some(Vec::new()));
         while let Some(first) = from.take() {
-            let answer = table.index_entries(index, &first).await?;
+            let answer = table.index_entries(id_of(table, index), &first).await?;
             for (entry, value) in &answer.peek().entries {
                 if !value.is_empty() || !entries.insert(entry.clone()) {
                     return wrong(format!("an entry of index {index} is wrong"));
@@ -1046,7 +1072,10 @@ impl World {
         let there = db.tables().await?;
         // The main one was created before all others.
         let table = match there.first() {
-            Some(roots) => db.table(roots.table, &self.schema).await?,
+            Some(roots) => {
+                db.table(roots.table, &self.schema, &roots.index_ids())
+                    .await?
+            }
             None => db.create_table(self.schema.clone()).await?,
         };
         let (summary, pages) = Self::check_pages(db).await?;
@@ -1057,8 +1086,7 @@ impl World {
             found.extend(part.rows);
             from = part.next;
         }
-        let others = there.iter().skip(1).map(|roots| roots.table);
-        let others = tables::read_all(db, others).await?;
+        let others = tables::read_all(self, db, &there[there.len().min(1)..]).await?;
         if summary.rows != found.len() as u64 + tables::count_rows(&others) {
             return wrong("a scan misses rows");
         }
@@ -1435,6 +1463,11 @@ mod tests {
             sum.dropped += c.dropped;
             sum.no_table += c.no_table;
             sum.table_changed += c.table_changed;
+            sum.indexed += c.indexed;
+            sum.index_dropped += c.index_dropped;
+            sum.by_index += c.by_index;
+            sum.not_usable += c.not_usable;
+            sum.no_index += c.no_index;
         }
         println!("{sum:?}");
         sum
@@ -1469,6 +1502,9 @@ mod tests {
         assert!(sum.waited > 50 && sum.crowded > 25, "{sum:?}");
         assert!(sum.created > 500 && sum.dropped > 200, "{sum:?}");
         assert!(sum.no_table > 100 && sum.table_changed > 5, "{sum:?}");
+        assert!(sum.indexed > 200 && sum.index_dropped > 100, "{sum:?}");
+        assert!(sum.by_index > 500 && sum.no_index > 10, "{sum:?}");
+        assert!(sum.not_usable > 5, "{sum:?}");
         assert!(sum.too_old > 40 && sum.unprotected > 40, "{sum:?}");
         // Two rounds of each seed have no faults: the last and the check after it.
         assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
@@ -1853,7 +1889,7 @@ mod tests {
                     let res = table
                         .update(r_low, &[(0, Datum::Text(key_of(11).into()))])
                         .await;
-                    assert_eq!(res, Err(TableError::Unique { index: 0 }));
+                    assert_eq!(res, Err(TableError::Unique { index: 1.into() }));
                     // Since the review the refusal waits for u1.
                     let durable = wal.durable();
                     assert!(durable >= u1.lsn());

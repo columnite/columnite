@@ -130,6 +130,21 @@ pub struct IndexRoot {
     pub dropped: bool,
 }
 
+impl IndexRoot {
+    /// The body of an [`ADD`] record for one more index of a table.
+    pub(crate) fn encode(&self, table: TableId) -> Vec<u8> {
+        let entry = Entry {
+            id: TreeId {
+                table,
+                index: Some(self.id),
+            },
+            root: self.root,
+            dropped: self.dropped,
+        };
+        entry.encode()
+    }
+}
+
 /// Where the trees of a table are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Roots {
@@ -153,16 +168,14 @@ impl Roots {
             root: self.rows,
             dropped,
         };
-        let indexes = self.indexes.iter().map(|index| Entry {
-            id: TreeId {
-                table,
-                index: Some(index.id),
-            },
-            root: index.root,
-            dropped: index.dropped,
-        });
-        let trees = std::iter::once(rows).chain(indexes);
-        trees.flat_map(Entry::encode).collect()
+        let indexes = self.indexes.iter().flat_map(|index| index.encode(table));
+        rows.encode().into_iter().chain(indexes).collect()
+    }
+
+    /// The IDs of its indexes.
+    #[must_use]
+    pub fn index_ids(&self) -> Vec<IndexId> {
+        self.indexes.iter().map(|index| index.id).collect()
     }
 
     /// Whether nobody can use an index: it or the table is dropped.

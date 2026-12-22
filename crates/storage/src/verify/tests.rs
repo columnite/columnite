@@ -252,7 +252,12 @@ fn empty_index_on_nonempty_table_is_rejected() {
         table.confirm(ins).await.unwrap();
 
         // Remove the sole entry from the index tree so `found.entries == 0` while `live.len == 1`.
-        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[0]
+        let key = table
+            .index_entries(table.nth(0), &[])
+            .await
+            .unwrap()
+            .peek()
+            .entries[0]
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
@@ -316,7 +321,12 @@ fn index_entry_with_nonempty_value_is_rejected() {
         table.confirm(ins).await.unwrap();
 
         // Replace the index entry's empty value with non-empty bytes (violating `docs/format/hot.md`).
-        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[0]
+        let key = table
+            .index_entries(table.nth(0), &[])
+            .await
+            .unwrap()
+            .peek()
+            .entries[0]
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
@@ -460,7 +470,12 @@ fn index_keys_hold_more_than_the_row_id() {
         table.confirm(ins).await.unwrap();
 
         // Only the row ID is left of the key.
-        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[0]
+        let key = table
+            .index_entries(table.nth(0), &[])
+            .await
+            .unwrap()
+            .peek()
+            .entries[0]
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
@@ -684,7 +699,7 @@ fn stale_entries_are_counted() {
         drop(reader.statement().unwrap());
         let _ = table.delete(3.into()).await.unwrap();
         let entries = table
-            .index_entries(0, &[])
+            .index_entries(table.nth(0), &[])
             .await
             .unwrap()
             .peek()

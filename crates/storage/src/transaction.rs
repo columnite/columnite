@@ -24,7 +24,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use columnite_base::error::{SqlError, SqlState};
-use columnite_base::id::{Lsn, PageId, RowId, Ts};
+use columnite_base::id::{IndexId, Lsn, PageId, RowId, Ts};
 use columnite_base::memory::{MemoryBudget, MemoryReservation};
 use columnite_buffer::access::Page;
 use columnite_buffer::change::{Apply, Change};
@@ -1301,6 +1301,16 @@ impl<E: Env + Clone + 'static> Drop for Transaction<E> {
     }
 }
 
+/// Whether a row of a table was changed by one of the items.
+fn has_changed<'a>(
+    mut items: impl Iterator<Item = &'a Item>,
+    versions: &Rc<RefCell<Versions>>,
+) -> bool {
+    items.any(|item| {
+        Rc::ptr_eq(&item.versions, versions) && item.logged.is_some() && item.row != versions::TABLE
+    })
+}
+
 /// A statement of a transaction: what it sees, and which changes are its own.
 pub struct Statement<E: Env + Clone + 'static> {
     core: Rc<Core<E>>,
@@ -1361,6 +1371,18 @@ impl<E: Env + Clone + 'static> Statement<E> {
     #[must_use]
     pub const fn level(&self) -> Level {
         self.level
+    }
+
+    /// Whether it sees a change of a row by its own transaction.
+    ///
+    /// # Arguments
+    /// * `versions` - those of the table.
+    ///
+    /// # Complexity
+    /// O(changes of the transaction before the statement).
+    pub(crate) fn has_changed(&self, versions: &Rc<RefCell<Versions>>) -> bool {
+        let items = self.core.items.borrow();
+        has_changed(items.iter().take(self.before), versions)
     }
 }
 
@@ -1566,6 +1588,20 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     /// its next statement would find it again. If the versions are gone that
     /// could tell, it may.
     pub(crate) fn keeps_table(&self, versions: &Versions) -> bool {
+        self.keeps(versions, |view| versions.has_table(view))
+    }
+
+    /// [`Call::keeps_table`] for an index that a statement could use.
+    pub(crate) fn keeps_index(&self, versions: &Rc<RefCell<Versions>>, id: IndexId) -> bool {
+        let there = versions.borrow();
+        self.keeps(&there, |view| {
+            let items = self.transaction.core.items.borrow();
+            let changes = || has_changed(items.iter(), versions);
+            there.has_table(view) && there.index_for(view, id, changes).is_some()
+        })
+    }
+
+    fn keeps(&self, versions: &Versions, has: impl FnOnce(View<'_>) -> bool) -> bool {
         let transaction = &self.transaction;
         // There is one only in REPEATABLE READ, from the first statement on.
         let Some(seen) = &transaction.snapshot else {
@@ -1578,7 +1614,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
             // No statement has this number.
             statement: 0,
         };
-        versions.freed() > seen.ts() || versions.has_table(view)
+        versions.freed() > seen.ts() || has(view)
     }
 
     fn lock(&mut self, statement: u64, versions: Rc<RefCell<Versions>>, row: RowId) {

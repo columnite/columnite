@@ -11,15 +11,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use columnite_base::id::RowId;
+use columnite_base::id::{IndexId, RowId};
 
 /// Bytes of a table's queue. Above it nothing more is taken.
 const LIMIT: usize = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 /// What an entry takes beside its key, roughly.
 const OVERHEAD: usize = 96;
 
-/// The number of an index in the schema, and a key without the row ID.
-pub type IndexKey = (usize, Vec<u8>);
+/// An index, and a key without the row ID.
+pub type IndexKey = (IndexId, Vec<u8>);
 
 /// The queue of one table. Each entry is in it only once.
 #[derive(Debug, Default)]
@@ -103,7 +103,7 @@ mod tests {
     #[test]
     fn entries_are_there_once_and_the_queue_is_bounded() {
         let mut stale = Stale::default();
-        let key = |n: usize| (n % 3, n.to_be_bytes().to_vec());
+        let key = |n: u32| (IndexId::new(n % 3), n.to_be_bytes().to_vec());
         for _ in 0..2 {
             stale.add(RowId::new(7), vec![key(1), key(2)]);
         }
@@ -116,13 +116,13 @@ mod tests {
         let mut n = 0;
         while stale.takes() {
             n += 1;
-            stale.add(RowId::new(n), vec![(0, vec![1; 1000])]);
+            stale.add(RowId::new(n), vec![(IndexId::new(1), vec![1; 1000])]);
         }
         assert_eq!(stale.missed(), 0);
         stale.add(RowId::new(n + 1), vec![key(1), key(2)]);
         assert_eq!(stale.missed(), 2);
         // It is in the queue.
-        stale.add(RowId::new(n), vec![(0, vec![1; 1000])]);
+        stale.add(RowId::new(n), vec![(IndexId::new(1), vec![1; 1000])]);
         assert_eq!(stale.missed(), 2);
         stale.set_stuck(true);
         assert!(stale.takes());

@@ -1268,7 +1268,8 @@ index comes to the end like a new table, its undo sets a bit, and no entry of an
    it, not flagged. For a unique index each key is looked up first as in an insert (`probe`). Before each entry is
    written, and before anything is concluded from `probe`, it asks in the same step whether its transaction can still
    go on: if it was rolled back meanwhile, others may change the rows. Only if it can go on, somebody to wait for is a
-   broken assertion. Every 32 rows it yields, and takes its permit anew. It holds no turn and no grant.
+   broken assertion. Every 32 rows it yields, and takes its permit anew; a page counts like a row, since it can have
+   none. It holds no turn and no grant.
 4. *There.* Without permit, turn or credit it asks for the memory of the entry; if it has to queue for it, the lock
    stays, and `53200` is possible also here. Then in one step: it asks again whether it can go on, logs `restore`,
    flagged, and puts the *created* entry of the index on row 0 and the index into the table's list.
@@ -1323,10 +1324,11 @@ take all that are not *dropped* now, whatever their snapshot sees. An insert com
 
 **What a create or a drop finds.** With the turn, in this order: row 0; whether the table is there; whether the index
 is there, or whether there are already 16 that are not *dropped*; only then the *locked* entry, unless its own is
-there. So *no such index* and *too many indexes* have done nothing and do not fail the transaction. If the snapshot
-that it keeps still has the index, it is `40001`, as for a table. The definition is checked before anything else. A
-single operation waits for the commits that it has seen before it returns an error that depends on rows or on the list:
-a key that is there twice or too long, *no such index*, *too many indexes*.
+there. So *no such index* and *too many indexes* have done nothing and do not fail the transaction. If the next
+statement of the transaction could still use the index, it is `40001`, as for a table. The definition is checked before
+anything else. A single operation waits for the commits that it has seen before it returns an error that depends on
+rows or on the list: a key that is there twice or too long, *no such index*, *too many indexes*. An insert or update
+notes the commits when it takes the list, since a key can be too long for an index that has just come.
 
 **Undo.** Savepoints go back in the order of the undo list. So when a change of a row is undone that is older than a
 new index, the index is *dropped* already; and when a drop is undone, all changes of rows after it have been undone,

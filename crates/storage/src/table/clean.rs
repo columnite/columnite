@@ -10,6 +10,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use columnite_base::id::IndexId;
 use columnite_btree::tree::{Refused, write_log};
 use columnite_buffer::pool::Pin;
 use columnite_sys::Env;
@@ -26,9 +27,6 @@ const PORTION: usize = 32;
 impl<E: Env + Clone + 'static> Table<E> {
     /// Lets the task run when there is something to do.
     pub(super) fn watch(&self) {
-        if self.0.indexes.is_empty() {
-            return;
-        }
         let table = Rc::downgrade(&self.0);
         let wake = move || {
             if let Some(table) = table.upgrade() {
@@ -110,10 +108,14 @@ impl<E: Env + Clone + 'static> Table<E> {
     async fn remove_entry(
         &self,
         id: super::RowId,
-        index: usize,
+        index: IndexId,
         key: &[u8],
     ) -> Result<(), TableError> {
-        let (pool, tree) = (&self.0.pool, &self.0.indexes[index]);
+        let pool = &self.0.pool;
+        // Of one that is gone nothing is needed.
+        let Ok(tree) = self.tree(index) else {
+            return Ok(());
+        };
         let entry = with_row_id(key.to_vec(), id);
         let permit = pool.permit(2).await?;
         let Some((base, pin)) = self.page_of(&permit, id).await? else {
@@ -144,16 +146,22 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
     }
 
-    /// Whether a version of a row has a key.
+    /// Whether a version of a row has a key, or the index is gone: then
+    /// nobody has to look at it.
     fn is_needed(
         &self,
         pin: &Pin<E>,
         base: super::RowId,
         id: super::RowId,
-        (index, key): (usize, &[u8]),
+        (index, key): (IndexId, &[u8]),
     ) -> Result<bool, TableError> {
         let (_, row) = self.newest(pin, base, id)?;
-        let has = |row: &super::Row| self.0.schema.key(index, row).is_ok_and(|k| k == key);
-        Ok(self.0.versions.borrow().has_version(id, row, has))
+        let versions = self.0.versions.borrow();
+        let Some(index) = versions.index(index) else {
+            return Ok(true);
+        };
+        let schema = &self.0.schema;
+        let key_of = |row: &super::Row| schema.index_key(&index.schema, row);
+        Ok(versions.has_version(id, row, |row| key_of(row).is_ok_and(|k| k == key)))
     }
 }

@@ -22,7 +22,7 @@ use columnite_storage::transaction::{Savepoint, Statement, Transaction, Transact
 
 use super::{
     BTreeMap, Change, Database, Duration, Env, FIRST_ROW, Level, Rng, Row, RowId, Rows, SimEnv,
-    SqlError, SqlState, Table, TableError, Trouble, World, pick, wrong,
+    SqlError, SqlState, Table, TableError, Trouble, World, pick, place_of, wrong,
 };
 
 const LOCK: u64 = 7;
@@ -453,7 +453,10 @@ impl Client<'_> {
                 self.writes.push((id, Some(row)));
                 Ok(())
             }
-            Err(TableError::Unique { index }) => self.check_keys(None, &row, Some(index)),
+            Err(TableError::Unique { index }) => {
+                let index = place_of(self.table, index)?;
+                self.check_keys(None, &row, Some(index))
+            }
             Err(e) => self.may_fail(e),
         }
     }
@@ -547,6 +550,7 @@ impl Client<'_> {
                     return Ok(());
                 }
                 Err(TableError::Unique { index }) if !mine && !unseen && what < 5 => {
+                    let index = place_of(self.table, index)?;
                     return self.check_keys(Some(id), &new, Some(index));
                 }
                 Err(e) if !matches!(e, TableError::Serialization | TableError::Unique { .. }) => {

@@ -101,7 +101,9 @@ async fn count(table: &T, t: &mut Transaction<SimEnv>) -> Result<usize, TableErr
 async fn count_by(table: &T, statement: &Statement<SimEnv>) -> Result<usize, TableError> {
     let rows = table.scan_in(statement, FIRST_ROW).await;
     let one = table.get_in(statement, FIRST_ROW).await;
-    let found = table.scan_index_in(statement, 0, &[], None).await;
+    let found = table
+        .scan_index_in(statement, table.nth(0), &[], None)
+        .await;
     match (rows, one, found) {
         (Ok(rows), Ok(_), Ok(found)) => {
             assert_eq!(rows.rows.len(), found.rows.len());
@@ -142,7 +144,7 @@ fn a_new_table_is_there_for_others_after_the_commit() {
                 assert_eq!(count(&table, &mut b).await, Ok(2));
                 b.commit().await.unwrap();
                 assert_eq!(there(&db).await, [1]);
-                assert!(db.table(id.into(), &schema()).await.is_ok());
+                assert!(db.reopen(id.into(), &schema()).await.is_ok());
             } else {
                 a.rollback().await.unwrap();
                 assert_eq!(insert.await, gone(id));
@@ -152,7 +154,7 @@ fn a_new_table_is_there_for_others_after_the_commit() {
                 b.commit().await.unwrap();
                 assert_eq!(there(&db).await, [1]);
                 assert_eq!(db.drop_table(&table).await, gone(id));
-                let opened = db.table(id.into(), &schema()).await;
+                let opened = db.reopen(id.into(), &schema()).await;
                 assert_eq!(opened.map(|_| ()), gone(id));
             }
             // The table is younger than the snapshot.
@@ -433,7 +435,7 @@ fn the_list_waits_for_the_commit() {
             yield_now().await;
         }
         assert!(wal.durable() < end);
-        let opened = db.table(2.into(), &schema()).await;
+        let opened = db.reopen(2.into(), &schema()).await;
         assert_eq!(opened.map(|_| ()), gone(2));
         assert!(wal.durable() >= end);
 
@@ -505,7 +507,7 @@ fn a_crash_after_each_record() {
             assert_eq!(there(&db).await, expected, "after {steps} steps");
             for id in 1..=4 {
                 let there = expected.contains(&id);
-                match db.table(id.into(), &schema()).await {
+                match db.reopen(id.into(), &schema()).await {
                     Ok(table) => {
                         assert!(there);
                         let rows = usize::from(id != 4);
@@ -618,7 +620,7 @@ fn open_tables_are_found_without_the_turn() {
         let limit = Duration::from_secs(1);
         let schema = schema();
         for (id, expected) in [(table.id(), Ok(())), (old.id(), gone(2))] {
-            let mut find = Box::pin(db.table(id, &schema));
+            let mut find = Box::pin(db.reopen(id, &schema));
             let mut late = Box::pin(e.sleep(limit));
             let found = poll_fn(|cx| match find.as_mut().poll(cx) {
                 Poll::Ready(found) => Poll::Ready(Some(found.map(|_| ()))),

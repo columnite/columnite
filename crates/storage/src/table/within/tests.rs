@@ -128,7 +128,9 @@ async fn all(table: &T, statement: &Statement<SimEnv>) -> Result<BTreeMap<u64, R
     for index in 0..table.schema().indexes.len() {
         let (mut found, mut from) = (Vec::new(), Some(Vec::new()));
         while let Some(first) = from {
-            let part = table.scan_index_in(statement, index, &first, None).await?;
+            let part = table
+                .scan_index_in(statement, table.nth(index), &first, None)
+                .await?;
             found.extend(part.rows);
             from = part.next;
         }
@@ -195,7 +197,9 @@ fn a_statement_sees_its_snapshot() {
         let key = |n| schema().key(0, &row(n, 0, 0)).unwrap();
         let statement = rc.statement().unwrap();
         let (from, to) = (key(2), key(3));
-        let part = table.scan_index_in(&statement, 0, &from, Some(&to)).await;
+        let part = table
+            .scan_index_in(&statement, table.nth(0), &from, Some(&to))
+            .await;
         let part = part.unwrap();
         assert_eq!((part.rows.len(), part.next), (1, None));
         assert_eq!(part.rows[0].0, RowId::new(4));
@@ -549,7 +553,7 @@ fn overtaken_says_why() {
         let evict = a.evictor();
         let mut call = a.call().unwrap();
         let other = lock.txn().writer().unwrap();
-        let unique = || Err::<(), _>(TableError::Unique { index: 0 });
+        let unique = || Err::<(), _>(TableError::Unique { index: 1.into() });
         assert_eq!(table.heed(unique(), &call), unique());
         evict();
         let evicted = Err(TableError::Transaction(TransactionError::Evicted));
@@ -741,7 +745,7 @@ fn a_unique_key_waits_for_who_may_have_it() {
             let (mut a, mut b) = (db.begin(RC), db.begin(RC));
             let id = table.insert_in(&mut a, &one).await.unwrap();
             let call = waits!(table.insert_in(&mut b, &one));
-            let refused = Err(TableError::Unique { index: 0 });
+            let refused = Err(TableError::Unique { index: 1.into() });
             if commits {
                 a.commit().await.unwrap();
                 assert_eq!(call.await, refused);
@@ -774,7 +778,7 @@ fn a_unique_key_waits_for_who_may_have_it() {
         let ids = rows(&table).await;
         let key = |n| [(0, Datum::Int4(n))];
         let refused = table.update(ids[1], &key(1)).await;
-        assert_eq!(refused.unwrap_err(), TableError::Unique { index: 0 });
+        assert_eq!(refused.unwrap_err(), TableError::Unique { index: 1.into() });
         for (id, n) in [(0, 3), (1, 1), (0, 2), (1, 3), (0, 1)] {
             let done = table.update(ids[id], &key(n)).await.unwrap();
             assert_eq!(*done.peek(), Some(ids[id]));
@@ -844,7 +848,7 @@ fn back_to_a_savepoint() {
             .unwrap();
         // An error undoes it too.
         let twice = table.insert_in(&mut a, &row(3, 0, 0)).await;
-        assert_eq!(twice, Err(TableError::Unique { index: 0 }));
+        assert_eq!(twice, Err(TableError::Unique { index: 1.into() }));
         let failed = Err(TableError::Transaction(TransactionError::Failed));
         assert_eq!(table.get_in(&new, 1.into()).await, failed);
         assert_eq!(
@@ -1169,7 +1173,7 @@ fn every_statement_sees_one_state() {
         env.block_on(async move {
             let db = Database::open(e.clone(), config()).await.unwrap();
             let roots = db.tables().await.unwrap().remove(0);
-            let table = db.table(roots.table, &schema()).await.unwrap();
+            let table = db.reopen(roots.table, &schema()).await.unwrap();
             let mut t = db.begin(RC);
             let s = t.statement().unwrap();
             assert_eq!(all(&table, &s).await.unwrap(), expected, "seed {seed}");
@@ -1190,7 +1194,7 @@ async fn entries(db: &Db, table: &T) -> Vec<Vec<Vec<u8>>> {
     for index in 0..table.schema().indexes.len() {
         let (mut found, mut from) = (Vec::new(), Some(Vec::new()));
         while let Some(first) = from {
-            let part = table.index_entries(index, &first).await.unwrap();
+            let part = table.index_entries(table.nth(index), &first).await.unwrap();
             let part = part.peek().clone();
             found.extend(part.entries.into_iter().map(|(key, _)| key));
             from = part.next;
@@ -1355,10 +1359,8 @@ fn readers_find_stale_entries() {
             let permit = table.0.pool.permit(columnite_btree::tree::SPLIT_PINS);
             let permit = permit.await.unwrap();
             let entry = with_row_id(key, 2.into());
-            table.0.indexes[index]
-                .put(&permit, &entry, b"")
-                .await
-                .unwrap();
+            let tree = table.tree(table.nth(index)).unwrap();
+            tree.put(&permit, &entry, b"").await.unwrap();
         };
         stale(0, 40).await;
         stale(1, 41).await;
@@ -1499,7 +1501,11 @@ fn closing_does_not_wait_for_a_removal() {
         let db = Database::open(e.clone(), c).await.unwrap();
         let table = db.create_table(schema()).await.unwrap();
         let permit = table.0.pool.permit(MAX_PINS).await.unwrap();
-        table.0.versions.borrow_mut().met(1.into(), 0, b"key");
+        table
+            .0
+            .versions
+            .borrow_mut()
+            .met(1.into(), 1.into(), b"key");
         e.sleep(Duration::from_millis(1)).await;
         assert!(table.0.cleaning.get());
         db.transactions().close().await.unwrap();
@@ -1579,7 +1585,7 @@ fn a_key_that_comes_back_keeps_its_entry() {
             drop(old);
             writer.await;
             db.quiet().await;
-            let first = table.index_entries(1, &[]).await.unwrap();
+            let first = table.index_entries(table.nth(1), &[]).await.unwrap();
             let entry = with_row_id(table.schema().key(1, &row(0, 0, 0)).unwrap(), id);
             assert_eq!(first.peek().entries[0].0, entry, "after {delay}");
         }
@@ -1601,7 +1607,10 @@ async fn look_by(
     match way {
         0 => table.get_in(s, id).await.map(drop),
         1 => table.scan_in(s, FIRST_ROW).await.map(drop),
-        2 => table.scan_index_in(s, 0, &[], None).await.map(drop),
+        2 => table
+            .scan_index_in(s, table.nth(0), &[], None)
+            .await
+            .map(drop),
         3 => table.lock_in(a, s, id).await.map(drop),
         4 => table.update_in(a, s, id, &number(7)).await.map(drop),
         _ => table.delete_in(a, s, id).await.map(drop),

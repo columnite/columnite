@@ -591,7 +591,10 @@ fn a_charge_covers_what_is_allocated() {
     };
     let keys = || Change::Updated {
         old: vec![(0, Datum::Text("t".repeat(2000).into()))],
-        keys: (0..MAX_INDEXES).map(|n| (n, vec![0; 300])).collect(),
+        keys: (1..)
+            .take(MAX_INDEXES)
+            .map(|n| (IndexId::new(n), vec![0; 300]))
+            .collect(),
     };
     let shapes: [Shape; 6] = [
         (|| Change::Locked(0), 1, false),

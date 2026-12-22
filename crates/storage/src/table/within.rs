@@ -16,7 +16,7 @@
 
 use std::rc::Rc;
 
-use columnite_base::id::{PageId, RowId};
+use columnite_base::id::{IndexId, PageId, RowId};
 use columnite_btree::node::entry_space;
 use columnite_btree::tree::write_log;
 use columnite_buffer::change::{Change, TXN_LEN, change_len, later_change_len, undo_len};
@@ -30,7 +30,7 @@ use columnite_types::key::decode_row_id;
 use super::whole::Entry;
 use super::{FIRST_ROW, HotChange, Row, Rows, Table, TableError, pins, variable, with_row_id};
 use crate::transaction::{Call, Changed, Level, Place, Statement, Transaction, TransactionError};
-use crate::versions::{self, LOCK_CHARGE, Verdict};
+use crate::versions::{self, Index, LOCK_CHARGE, Verdict};
 
 /// What has become of a change or a lock of a row.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +82,20 @@ pub(super) enum Attempt<T> {
     Memory(usize),
     /// The table was dropped.
     NoTable,
+}
+
+impl<T> Attempt<T> {
+    /// For a caller that does more after this: what it has, or what it has to
+    /// return because this is not done.
+    pub(super) fn or_return<U>(self) -> Result<T, Attempt<U>> {
+        Err(match self {
+            Self::Done(done) => return Ok(done),
+            Self::Wait(other) => Attempt::Wait(other),
+            Self::Memory(bytes) => Attempt::Memory(bytes),
+            Self::NoTable => Attempt::NoTable,
+            Self::At(id) => Attempt::At(id),
+        })
+    }
 }
 
 impl<E: Env + Clone + 'static> Table<E> {
@@ -181,7 +195,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// that the statement sees comes once, by the key that it sees.
     ///
     /// # Arguments
-    /// * `index` - its number in the schema.
+    /// * `index` - one of [`Table::indexes`] for this statement.
     /// * `from` - the first key of `docs/format/key.md`, or [`Found::next`]
     ///   of the last call.
     /// * `to` - the first key that is not wanted any more; `None` for all.
@@ -191,18 +205,17 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// [`Found::next`] tells the end.
     ///
     /// # Errors
-    /// Those of [`Table::get_in`].
-    ///
-    /// # Panics
-    /// If there is no such index.
+    /// Those of [`Table::get_in`]; [`TableError::NoIndex`], which does not
+    /// fail the transaction.
     pub async fn scan_index_in(
         &self,
         statement: &Statement<E>,
-        index: usize,
+        id: IndexId,
         from: &[u8],
         to: Option<&[u8]>,
     ) -> Result<Found, TableError> {
-        let tree = &self.0.indexes[index];
+        let index = self.index_for(statement, id)?;
+        let tree = self.tree(id)?;
         let permit = self.0.pool.permit(1).await?;
         let batch = tree.scan(&permit, from).await?;
         let wanted = |key: &[u8]| to.is_none_or(|to| key < to);
@@ -217,14 +230,15 @@ impl<E: Env + Clone + 'static> Table<E> {
             }
             let split = entry.split_last_chunk::<8>();
             let split = split.and_then(|(key, id)| Some((key, decode_row_id(id)?)));
-            let Some((key, id)) = split else {
+            let Some((key, row_id)) = split else {
                 return Err(TableError::Damaged(tree.root()));
             };
-            let row = self.see(&permit, statement, id).await?;
+            let row = self.see(&permit, statement, row_id).await?;
+            let is_same = |row: &Row| self.0.schema.index_key(&index, row).is_ok_and(|k| k == key);
             match row {
-                Some(row) if self.0.schema.key(index, &row)? == key => found.rows.push((id, row)),
+                Some(row) if is_same(&row) => found.rows.push((row_id, row)),
                 // In the step in which it was seen.
-                _ => self.0.versions.borrow_mut().met(id, index, key),
+                _ => self.0.versions.borrow_mut().met(row_id, id, key),
             }
         }
         // Also if there was nothing to look at, and if an entry was removed
@@ -262,10 +276,8 @@ impl<E: Env + Clone + 'static> Table<E> {
             schema.value(column, value)?;
         }
         schema.fits(variable(row))?;
-        let keys = (0..self.0.indexes.len()).map(|index| schema.key(index, row));
-        let keys = keys.collect::<Result<Vec<_>, _>>()?;
         loop {
-            match self.heed(self.try_insert(&mut call, row, &keys).await, &call)? {
+            match self.heed(self.try_insert(&mut call, row).await, &call)? {
                 Attempt::Done(id) => {
                     call.done();
                     return Ok(id);
@@ -282,7 +294,6 @@ impl<E: Env + Clone + 'static> Table<E> {
         &self,
         call: &mut Call<'_, E>,
         row: &[Datum<'_>],
-        keys: &[Vec<u8>],
     ) -> Result<Attempt<RowId>, TableError> {
         let t = &*self.0;
         let _turn = t.turns.take().await;
@@ -291,15 +302,23 @@ impl<E: Env + Clone + 'static> Table<E> {
             Entry::Wait(other) => return Ok(Attempt::Wait(other)),
             Entry::NoTable => return Ok(Attempt::NoTable),
         }
-        let permit = t.pool.permit(pins(t.indexes.len())).await?;
-        for (index, key) in keys.iter().enumerate() {
+        // Now: before its turn somebody could have created another one.
+        let indexes = t.versions.borrow().current_indexes();
+        // A key that is too long for one tells of the commit that created it.
+        call.txn().met_commits();
+        let permit = t.pool.permit(pins(indexes.len())).await?;
+        let mut keys = Vec::new();
+        for index in &indexes {
+            keys.push(t.schema.index_key(&index.schema, row)?);
+        }
+        for (index, key) in indexes.iter().zip(&keys) {
             if let Some(other) = self.probe(call, &permit, index, row, key).await? {
                 return Ok(Attempt::Wait(other));
             }
         }
         let (id, change) = self.place(&permit, row, None).await?;
-        let entries = keys.iter().cloned().enumerate();
-        let entries = entries.map(|(index, key)| (index, with_row_id(key, id)));
+        let entries = indexes.iter().zip(keys);
+        let entries = entries.map(|(index, key)| (index.id, with_row_id(key, id)));
         let done = self.write(call, &permit, vec![change], entries.collect());
         if let Attempt::Memory(bytes) = done.await? {
             return Ok(Attempt::Memory(bytes));
@@ -371,7 +390,10 @@ impl<E: Env + Clone + 'static> Table<E> {
             Entry::Wait(other) => return Ok(Attempt::Wait(other)),
             Entry::NoTable => return Ok(Attempt::NoTable),
         }
-        let permit = t.pool.permit(pins(t.indexes.len())).await?;
+        let indexes = t.versions.borrow().current_indexes();
+        // As in `try_insert`.
+        call.txn().met_commits();
+        let permit = t.pool.permit(pins(indexes.len())).await?;
         let (pin, slot, old) = match self.meet(call, statement, &permit, id).await? {
             Met::Row { pin, slot, row } => (pin, slot, row),
             Met::Is(outcome) => return Ok(Attempt::Done(outcome)),
@@ -384,16 +406,16 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         t.schema.fits(variable(&new))?;
         let (mut keys, mut replaced) = (Vec::new(), Vec::new());
-        for index in 0..t.indexes.len() {
-            let before = t.schema.key(index, &old)?;
-            let after = t.schema.key(index, &new)?;
+        for index in &indexes {
+            let before = t.schema.index_key(&index.schema, &old)?;
+            let after = t.schema.index_key(&index.schema, &new)?;
             // The keys count, not the values: 0.0 and -0.0 have the same.
             let changes = before != after;
             if changes && let Some(other) = self.probe(call, &permit, index, &new, &after).await? {
                 return Ok(Attempt::Wait(other));
             }
             if changes {
-                replaced.push((index, before));
+                replaced.push((index.id, before));
             }
             keys.push((changes, after));
         }
@@ -428,9 +450,9 @@ impl<E: Env + Clone + 'static> Table<E> {
             let deletion = Self::deletion(pin, id, slot, old, Some(new_id));
             (new_id, vec![deletion, insertion])
         };
-        let entries = keys.into_iter().enumerate();
+        let entries = indexes.iter().zip(keys);
         let entries = entries.filter(|(_, (changes, _))| new_id != id || *changes);
-        let entries = entries.map(|(index, (_, key))| (index, with_row_id(key, new_id)));
+        let entries = entries.map(|(index, (_, key))| (index.id, with_row_id(key, new_id)));
         let done = self.write(call, &permit, changes, entries.collect());
         if let Attempt::Memory(bytes) = done.await? {
             return Ok(Attempt::Memory(bytes));
@@ -559,7 +581,7 @@ impl<E: Env + Clone + 'static> Table<E> {
 
     /// Passes on what became of a change. If the disk was full, somebody may
     /// have to make room for the next one.
-    pub(super) fn heed<T>(
+    pub(crate) fn heed<T>(
         &self,
         done: Result<T, TableError>,
         call: &Call<'_, E>,
@@ -646,19 +668,19 @@ impl<E: Env + Clone + 'static> Table<E> {
     ///
     /// # Complexity
     /// O(entries with the key), each with a look at its row.
-    async fn probe(
+    pub(super) async fn probe(
         &self,
         call: &Call<'_, E>,
         permit: &Permit<E>,
-        index: usize,
+        index: &Index,
         row: &[Datum<'_>],
         key: &[u8],
     ) -> Result<Option<Writer>, TableError> {
-        let schema = &self.0.schema.indexes[index];
+        let schema = &index.schema;
         if !schema.unique || schema.columns.iter().any(|&(c, _)| row[c].is_null()) {
             return Ok(None);
         }
-        let tree = &self.0.indexes[index];
+        let tree = self.tree(index.id)?;
         let mut from = key.to_vec();
         loop {
             let (found, _) = tree.ceiling(permit, &from).await?;
@@ -677,12 +699,12 @@ impl<E: Env + Clone + 'static> Table<E> {
                 return Ok(changing);
             }
             if let (_, Some(other)) = self.newest(&pin, base, id)?
-                && self.0.schema.key(index, &other)? == key
+                && self.0.schema.index_key(schema, &other)? == key
             {
                 call.txn().met_commits();
-                return Err(TableError::Unique { index });
+                return Err(TableError::Unique { index: index.id });
             }
-            self.0.versions.borrow_mut().met(id, index, key);
+            self.0.versions.borrow_mut().met(id, index.id, key);
             // The next entry after this one.
             entry.push(0);
             from = entry;
@@ -697,7 +719,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     ///
     /// # Arguments
     /// * `changes` - of different pages.
-    /// * `entries` - for the indexes, by their numbers, all of one row. One
+    /// * `entries` - for the indexes, by their IDs, all of one row. One
     ///   that is there already stays, unless the row is new: then it is damage.
     ///
     /// # Returns
@@ -707,7 +729,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         call: &mut Call<'_, E>,
         permit: &Permit<E>,
         changes: Vec<HotChange<E>>,
-        entries: Vec<(usize, Vec<u8>)>,
+        entries: Vec<(IndexId, Vec<u8>)>,
     ) -> Result<Attempt<()>, TableError> {
         let t = &*self.0;
         let versions = changes.iter().map(|change| change.change.charge()).sum();
@@ -730,10 +752,12 @@ impl<E: Env + Clone + 'static> Table<E> {
             undo += undo_len(len);
             needs.push((page, len));
         }
-        let mut leaves = Vec::new();
-        for (index, key) in &entries {
-            leaves.push(t.indexes[*index].leaf_with_room(permit, key, 0).await?);
+        let (mut leaves, mut keys) = (Vec::new(), Vec::new());
+        for (index, key) in entries {
+            let tree = self.tree(index)?;
+            leaves.push(tree.leaf_with_room(permit, &key, 0).await?);
             bytes += write_log(key.len(), 0);
+            keys.push((tree, key));
         }
         let mut pins: Vec<&Pin<E>> = changes.iter().map(|change| &change.pin).collect();
         let first_leaf = pins.len();
@@ -748,17 +772,14 @@ impl<E: Env + Clone + 'static> Table<E> {
             // A record that the page refuses would stop the server after the
             // others were logged: the page is damaged, and nothing is logged.
             for (at, change) in changes.iter().enumerate() {
-                let compact = change.compact.then(|| (COMPACT, Vec::new()));
-                let record = (change.kind, change.body.clone());
-                let records: Vec<_> = compact.into_iter().chain([record]).collect();
-                if !hot::accepts_all(&records, w.page(at)) {
+                if !hot::accepts_all(&change.records(), w.page(at)) {
                     return Err(TableError::Damaged(w.page(at).page_id()));
                 }
             }
             let mut places = Vec::new();
-            for (at, (index, key)) in (first_leaf..).zip(&entries) {
+            for (at, (tree, key)) in (first_leaf..).zip(&keys) {
                 let space = entry_space(key.len(), 0);
-                let place = t.indexes[*index].place(w.page(at), key, space)?;
+                let place = tree.place(w.page(at), key, space)?;
                 if new && place.found() {
                     return Err(TableError::Damaged(w.page(at).page_id()));
                 }
@@ -776,9 +797,9 @@ impl<E: Env + Clone + 'static> Table<E> {
                 };
                 records.push(w.change_in(at, record, fields));
             }
-            for ((at, (index, key)), place) in (first_leaf..).zip(&entries).zip(places) {
+            for ((at, (tree, key)), place) in (first_leaf..).zip(&keys).zip(places) {
                 if !place.found() {
-                    t.indexes[*index].write(w, at, place, key, &[]);
+                    tree.write(w, at, place, key, &[]);
                 }
             }
             Ok(records)

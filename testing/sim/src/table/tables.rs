@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Clients that create and drop tables in transactions (P2-A6), beside those
-//! that work with the main one.
+//! Clients that create and drop tables and indexes in transactions (P2-A6,
+//! P2-A7), beside those that work with the main one.
 //!
-//! These tables have one column with a unique index, and no number is given
-//! out twice. The model has their numbers after each commit, in the same
+//! These tables have one column, and no number is given out twice. The model
+//! has their numbers and indexes after each commit, in the same
 //! list as the changes of the main table: after a crash both have to be as
 //! after the same commit.
 
@@ -12,8 +12,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use columnite_base::id::TableId;
+use columnite_base::id::{IndexId, TableId};
 use columnite_hot::page::Column;
+use columnite_storage::system::Roots;
+use columnite_storage::table::within::Outcome;
 use columnite_storage::table::{IndexSchema, Schema};
 use columnite_storage::transaction::{Savepoint, Statement, Transaction, TransactionError};
 use columnite_sys::Env;
@@ -24,15 +26,25 @@ use super::{
     Change, Database, FIRST_ROW, Level, Rng, SimEnv, Table, TableError, Trouble, World, pick, wrong,
 };
 
-/// The tables, each with its numbers.
-pub(super) type Tables = BTreeMap<TableId, BTreeSet<i32>>;
+/// The tables.
+pub(super) type Tables = BTreeMap<TableId, Content>;
+
+/// What a table has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Content {
+    numbers: BTreeSet<i32>,
+    indexes: BTreeSet<IndexId>,
+}
 
 /// What a transaction did to a table.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Step {
     Created,
     Added(i32),
+    Removed(i32),
     Dropped,
+    Indexed(IndexId),
+    IndexDropped(IndexId),
 }
 
 /// The most that one seed creates: a dropped table keeps its place in the
@@ -40,6 +52,9 @@ pub(super) enum Step {
 const MOST: u32 = 60;
 /// The most that a client wants to see. With few of them clients meet.
 const FEW: usize = 3;
+/// The same for indexes, of all tables and of one.
+const MOST_INDEXES: u32 = 200;
+const FEW_INDEXES: usize = 3;
 
 #[derive(Default)]
 pub(super) struct Side {
@@ -48,18 +63,51 @@ pub(super) struct Side {
     /// The last number that was given out.
     number: Cell<i32>,
     created: Cell<u32>,
+    indexed: Cell<u32>,
+    /// The definitions of all indexes that ever were.
+    definitions: RefCell<BTreeMap<IndexId, IndexSchema>>,
+}
+
+impl Side {
+    fn define(&self, id: IndexId, index: IndexSchema) {
+        self.definitions.borrow_mut().insert(id, index);
+    }
+
+    /// Opens a table. All definitions are given, also those of other tables.
+    async fn open(&self, db: &Database<SimEnv>, id: TableId) -> Result<Table<SimEnv>, TableError> {
+        let (ids, indexes): (Vec<_>, Vec<_>) = {
+            let definitions = self.definitions.borrow();
+            definitions.iter().map(|(id, i)| (*id, i.clone())).unzip()
+        };
+        db.table(id, &schema(indexes), &ids).await
+    }
 }
 
 pub(super) fn apply(tables: &mut Tables, steps: &[(TableId, Step)]) {
     for (id, step) in steps {
         match step {
             Step::Created => {
-                tables.insert(*id, BTreeSet::new());
+                tables.insert(*id, Content::default());
             }
             Step::Added(number) => {
                 // An older snapshot may not have the table.
-                if let Some(numbers) = tables.get_mut(id) {
-                    numbers.insert(*number);
+                if let Some(table) = tables.get_mut(id) {
+                    table.numbers.insert(*number);
+                }
+            }
+            Step::Removed(number) => {
+                if let Some(table) = tables.get_mut(id) {
+                    table.numbers.remove(number);
+                }
+            }
+            Step::Indexed(index) => {
+                if let Some(table) = tables.get_mut(id) {
+                    table.indexes.insert(*index);
+                }
+            }
+            Step::IndexDropped(index) => {
+                if let Some(table) = tables.get_mut(id) {
+                    table.indexes.remove(index);
                 }
             }
             Step::Dropped => {
@@ -70,21 +118,32 @@ pub(super) fn apply(tables: &mut Tables, steps: &[(TableId, Step)]) {
 }
 
 pub(super) fn count_rows(tables: &Tables) -> u64 {
-    tables.values().map(|numbers| numbers.len() as u64).sum()
+    let numbers = tables.values().map(|table| table.numbers.len() as u64);
+    numbers.sum()
 }
 
-fn schema() -> Schema {
+fn schema(indexes: Vec<IndexSchema>) -> Schema {
     Schema {
         version: 1,
         columns: vec![Column {
             data_type: DataType::Int4,
             nullable: false,
         }],
-        indexes: vec![IndexSchema {
-            columns: vec![(0, false)],
-            unique: true,
-        }],
+        indexes,
     }
+}
+
+/// Some index.
+fn definition(env: &SimEnv) -> IndexSchema {
+    IndexSchema {
+        columns: vec![(0, env.below(2) == 0)],
+        unique: env.below(2) == 0,
+    }
+}
+
+fn indexes_of(tables: &Tables, id: TableId) -> BTreeSet<IndexId> {
+    let table = tables.get(&id);
+    table.map(|table| table.indexes.clone()).unwrap_or_default()
 }
 
 fn numbers(
@@ -100,21 +159,61 @@ fn numbers(
     Ok(())
 }
 
-/// Reads all these tables after an opening.
+/// Reads the numbers by an index.
+async fn by_index(
+    table: &Table<SimEnv>,
+    statement: &Statement<SimEnv>,
+    index: IndexId,
+) -> Result<BTreeSet<i32>, Trouble> {
+    let (mut found, mut from) = (BTreeSet::new(), Some(Vec::new()));
+    while let Some(first) = from {
+        let part = table.scan_index_in(statement, index, &first, None).await?;
+        let rows = columnite_storage::table::Rows {
+            rows: part.rows,
+            next: None,
+        };
+        numbers(&rows, &mut found)?;
+        from = part.next;
+    }
+    Ok(found)
+}
+
+/// Reads all these tables after an opening, also by their indexes.
 pub(super) async fn read_all(
+    world: &World,
     db: &Database<SimEnv>,
-    ids: impl Iterator<Item = TableId>,
+    all: &[Roots],
 ) -> Result<Tables, Trouble> {
     let mut tables = Tables::new();
-    for id in ids {
-        let table = db.table(id, &schema()).await?;
+    for roots in all {
+        let id = roots.table;
+        let table = world.side.open(db, id).await?;
         let (mut found, mut from) = (BTreeSet::new(), Some(FIRST_ROW));
         while let Some(first) = from {
             let part = table.confirm(table.scan(first).await?).await?;
             numbers(&part, &mut found)?;
             from = part.next;
         }
-        tables.insert(id, found);
+        let mut t = db.begin(Level::ReadCommitted);
+        let statement = t.statement().map_err(failed)?;
+        let usable = table.indexes(&statement)?.into_iter().map(|index| index.0);
+        let indexes: Vec<_> = usable.collect();
+        if indexes != roots.index_ids() {
+            return wrong(format!("table {id} has the indexes {indexes:?}: {roots:?}"));
+        }
+        for index in &indexes {
+            let other = by_index(&table, &statement, *index).await?;
+            if other != found {
+                return wrong(format!(
+                    "{index:?} of table {id} has {other:?}, not {found:?}"
+                ));
+            }
+        }
+        let content = Content {
+            numbers: found,
+            indexes: indexes.into_iter().collect(),
+        };
+        tables.insert(id, content);
     }
     Ok(tables)
 }
@@ -177,7 +276,7 @@ async fn run(world: &World, db: &Database<SimEnv>) -> Result<(), Trouble> {
         } else {
             client.step().await?;
         }
-        if env.below(4) == 0 {
+        if env.below(3) == 0 {
             // Others drop what it has seen.
             env.sleep(Duration::from_micros(env.below(5000))).await;
         }
@@ -214,18 +313,25 @@ impl Client<'_> {
         known.extend(self.snapshot.iter().flat_map(Tables::keys));
         known.extend(self.handles.keys());
         let some = known.iter().nth(pick(env, known.len().max(1))).copied();
-        let what = env.below(10);
+        let what = env.below(14);
         let Some(id) = some.filter(|_| what > 1) else {
             if side.created.get() == MOST || self.newest().len() >= FEW {
                 return Ok(());
             }
             side.created.set(side.created.get() + 1);
-            let table = self.db.create_table_in(&mut self.t, schema()).await?;
+            // Some begin without an index.
+            let indexes: Vec<_> = (0..env.below(3)).map(|_| definition(env)).collect();
+            let create = self.db.create_table_in(&mut self.t, schema(indexes));
+            let table = create.await?;
             let id = table.id();
             if self.newest().contains_key(&id) {
                 return wrong(format!("table {id} was created twice"));
             }
             self.steps.push((id, Step::Created));
+            for (index, definition) in table.current_indexes() {
+                side.define(index, definition);
+                self.steps.push((id, Step::Indexed(index)));
+            }
             self.handles.insert(id, table);
             world.count(|c| c.created += 1);
             return Ok(());
@@ -236,7 +342,7 @@ impl Client<'_> {
         let met = self.handles.get(&id).filter(|_| env.below(3) != 0);
         let found = match met.cloned() {
             Some(table) => Ok(table),
-            None => self.db.table(id, &schema()).await,
+            None => side.open(self.db, id).await,
         };
         let table = match found {
             Err(TableError::NoTable(_)) => {
@@ -258,38 +364,151 @@ impl Client<'_> {
                 let number = side.number.get() + 1;
                 side.number.set(number);
                 let done = table.insert_in(&mut self.t, &[Datum::Int4(number)]).await;
-                self.changed(id, done.map(|_| ()), Step::Added(number))
+                let row = done.as_ref().ok().copied();
+                self.changed(id, done.map(|_| Step::Added(number)))?;
+                if let Some(row) = row {
+                    if env.below(3) == 0 {
+                        self.change(id, &table, row, number).await?;
+                    }
+                    if env.below(2) == 0 {
+                        // Others may have dropped an index that it still has.
+                        self.read(id, &table).await?;
+                    }
+                }
+                Ok(())
             }
-            _ => {
+            9 => {
                 let done = self.db.drop_table_in(&mut self.t, &table).await;
-                self.changed(id, done, Step::Dropped)
+                self.changed(id, done.map(|()| Step::Dropped))
             }
+            10 | 11 => {
+                self.create_index(id, &table).await?;
+                if !self.t.has_failed() && env.below(2) == 0 {
+                    self.read(id, &table).await?;
+                }
+                Ok(())
+            }
+            _ => self.drop_index(id, &table).await,
         }
     }
 
-    /// Compares what a change has found with the model.
-    fn changed(
+    /// Changes a row that it has inserted, or deletes it.
+    async fn change(
         &mut self,
         id: TableId,
-        done: Result<(), TableError>,
-        step: Step,
+        table: &Table<SimEnv>,
+        row: columnite_base::id::RowId,
+        number: i32,
     ) -> Result<(), Trouble> {
+        let (statement, _) = self.begin()?;
+        let numbers = &self.world.side.number;
+        let new = numbers.get() + 1;
+        let done = if self.world.env.below(3) == 0 {
+            table.delete_in(&mut self.t, &statement, row).await?
+        } else {
+            numbers.set(new);
+            let values = [(0, Datum::Int4(new))];
+            let done = table.update_in(&mut self.t, &statement, row, &values);
+            let done = done.await?;
+            self.steps.push((id, Step::Added(new)));
+            done
+        };
+        self.steps.push((id, Step::Removed(number)));
+        match done {
+            Outcome::Done(_) => Ok(()),
+            other => wrong(format!("a change of the own row {row}: {other:?}")),
+        }
+    }
+
+    async fn create_index(&mut self, id: TableId, table: &Table<SimEnv>) -> Result<(), Trouble> {
+        let side = &self.world.side;
+        let there = self.newest().get(&id).map_or(0, |t| t.indexes.len());
+        if side.indexed.get() == MOST_INDEXES || there >= FEW_INDEXES {
+            return Ok(());
+        }
+        side.indexed.set(side.indexed.get() + 1);
+        let index = definition(&self.world.env);
+        let done = self.db.create_index_in(&mut self.t, table, index.clone());
+        let done = done.await;
+        if let Ok(new) = done {
+            side.define(new, index);
+            self.world.count(|c| c.indexed += 1);
+        }
+        self.changed(id, done.map(Step::Indexed))
+    }
+
+    async fn drop_index(&mut self, id: TableId, table: &Table<SimEnv>) -> Result<(), Trouble> {
+        // Also one that others have dropped since the snapshot.
+        let mut known = indexes_of(&self.newest(), id);
+        known.extend(self.snapshot.iter().flat_map(|s| indexes_of(s, id)));
+        known.extend(table.current_indexes().into_iter().map(|index| index.0));
+        let some = pick(&self.world.env, known.len().max(1));
+        let Some(index) = known.into_iter().nth(some) else {
+            return Ok(());
+        };
+        let done = self.db.drop_index_in(&mut self.t, table, index).await;
+        let (newest, kept) = (self.newest(), self.kept());
+        let there = |tables: &Tables| tables.get(&id).is_some_and(|t| t.indexes.contains(&index));
+        // That of the table comes first.
+        if !newest.contains_key(&id) {
+            return self.changed(id, done.map(|()| Step::IndexDropped(index)));
+        }
+        let keeps = kept.as_ref().is_some_and(there);
+        let may_keep = keeps || (self.world.tight && self.snapshot.is_some());
+        match done {
+            Ok(()) if there(&newest) => {
+                self.steps.push((id, Step::IndexDropped(index)));
+                self.world.count(|c| c.index_dropped += 1);
+                Ok(())
+            }
+            // It cannot use one without the rows that it has changed itself.
+            Err(TableError::NoIndex(_))
+                if !there(&newest) && !self.t.has_failed() && (!keeps || self.writes(id)) =>
+            {
+                self.world.count(|c| c.no_index += 1);
+                Ok(())
+            }
+            Err(TableError::Serialization)
+                if !there(&newest) && self.t.has_failed() && may_keep =>
+            {
+                self.world.count(|c| c.no_index += 1);
+                Ok(())
+            }
+            Ok(()) | Err(TableError::NoIndex(_) | TableError::Serialization) => wrong(format!(
+                "a drop of {index:?} of table {id}, in {newest:?}, {kept:?}: {done:?}"
+            )),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether it has changed rows of a table.
+    fn writes(&self, id: TableId) -> bool {
+        let mut steps = self.steps.iter();
+        steps.any(|step| step.0 == id && matches!(step.1, Step::Added(_)))
+    }
+
+    /// What its next statement sees, if it keeps its snapshot.
+    fn kept(&self) -> Option<Tables> {
+        let mut tables = self.snapshot.clone()?;
+        apply(&mut tables, &self.steps);
+        Some(tables)
+    }
+
+    /// Compares what a change has found with the model.
+    fn changed(&mut self, id: TableId, done: Result<Step, TableError>) -> Result<(), Trouble> {
         let there = self.newest().contains_key(&id);
         // Whether the next statement would find the table again.
-        let keeps = self.snapshot.clone().is_some_and(|mut tables| {
-            apply(&mut tables, &self.steps);
-            tables.contains_key(&id)
-        });
+        let keeps = self.kept().is_some_and(|tables| tables.contains_key(&id));
         // Without the versions nobody can tell.
         let may_keep = keeps || (self.world.tight && self.snapshot.is_some());
         match done {
-            Ok(()) if there => {
+            Ok(step) if there => {
                 self.steps.push((id, step));
                 let drops = matches!(step, Step::Dropped);
                 self.world.count(|c| c.dropped += u32::from(drops));
                 Ok(())
             }
-            Ok(()) => wrong(format!("{step:?} in table {id}, which is not there")),
+            Ok(step) => wrong(format!("{step:?} in table {id}, which is not there")),
             Err(TableError::NoTable(_)) if !there && !self.t.has_failed() && !keeps => {
                 self.world.count(|c| c.no_table += 1);
                 Ok(())
@@ -299,7 +518,7 @@ impl Client<'_> {
                 Ok(())
             }
             Err(e @ (TableError::NoTable(_) | TableError::Serialization)) => {
-                wrong(format!("{step:?} in table {id}, there: {there}: {e}"))
+                wrong(format!("a change of table {id}, there: {there}: {e}"))
             }
             Err(e) => Err(e.into()),
         }
@@ -340,8 +559,51 @@ impl Client<'_> {
                 Err(e) => return Err(e.into()),
             }
         }
-        if Some(&found) != expected {
+        let Some(expected) = expected.filter(|expected| expected.numbers == found) else {
             return wrong(format!("table {id} has {found:?}, not {expected:?}"));
+        };
+        self.read_by(id, table, &statement, expected).await
+    }
+
+    /// Reads by all indexes that the statement can use. Each has to lead to
+    /// all rows, and only for a reason may one be missing.
+    async fn read_by(
+        &self,
+        id: TableId,
+        table: &Table<SimEnv>,
+        statement: &Statement<SimEnv>,
+        expected: &Content,
+    ) -> Result<(), Trouble> {
+        let usable = table.indexes(statement)?.into_iter().map(|index| index.0);
+        let usable: BTreeSet<_> = usable.collect();
+        let is_own = |index: IndexId| {
+            let mut steps = self.steps.iter();
+            steps.any(|(_, step)| matches!(step, Step::Indexed(own) if *own == index))
+        };
+        for index in &expected.indexes {
+            if usable.contains(index) {
+                continue;
+            }
+            // It is younger than the snapshot, or others have dropped it
+            // before this one has changed rows.
+            let now = indexes_of(&self.world.side.now.borrow(), id);
+            let old = self.level == Level::RepeatableRead;
+            if !old || !(is_own(*index) || (self.writes(id) && !now.contains(index))) {
+                return wrong(format!("{index:?} of table {id} cannot be used"));
+            }
+            self.world.count(|c| c.not_usable += 1);
+        }
+        for index in usable {
+            if !expected.indexes.contains(&index) {
+                return wrong(format!("{index:?} of table {id} is not in {expected:?}"));
+            }
+            let found = by_index(table, statement, index).await?;
+            if found != expected.numbers {
+                return wrong(format!(
+                    "{index:?} of table {id} has {found:?}, not {expected:?}"
+                ));
+            }
+            self.world.count(|c| c.by_index += 1);
         }
         Ok(())
     }
@@ -349,11 +611,21 @@ impl Client<'_> {
     /// Compares the list of the tables, if none was committed or dropped
     /// while it was made.
     async fn list(&self) -> Result<(), Trouble> {
-        let ids = || self.world.side.now.borrow().keys().copied().collect();
-        let (before, commits): (Vec<TableId>, _) = (ids(), self.world.since.borrow().len());
+        let there = || {
+            let now = self.world.side.now.borrow();
+            let indexes = |table: &Content| table.indexes.iter().copied().collect();
+            now.iter()
+                .map(|(id, table)| (*id, indexes(table)))
+                .collect()
+        };
+        let before: Vec<(TableId, Vec<IndexId>)> = there();
+        let commits = self.world.since.borrow().len();
         let found = self.db.tables().await?;
         // The first one is the main one.
-        let found: Vec<TableId> = found.iter().skip(1).map(|roots| roots.table).collect();
+        let found = found.iter().skip(1);
+        let found: Vec<_> = found
+            .map(|roots| (roots.table, roots.index_ids()))
+            .collect();
         let since = self.world.since.borrow();
         if since[commits..].iter().all(|c| c.tables.is_empty()) && found != before {
             return wrong(format!("there are the tables {found:?}, not {before:?}"));

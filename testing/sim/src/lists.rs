@@ -185,8 +185,11 @@ impl World {
         let mut found = Vec::new();
         if self.env.below(3) != 0 {
             let mut next = Some(from);
+            let index = table.current_indexes()[0].0;
             while let Some(from) = next {
-                let part = table.scan_index_in(statement, 0, &from, Some(&to)).await?;
+                let part = table
+                    .scan_index_in(statement, index, &from, Some(&to))
+                    .await?;
                 found.extend(part.rows);
                 next = part.next;
             }
@@ -417,7 +420,7 @@ async fn round(world: Rc<World>, p: Params, crash: Option<u64>) -> Result<(), St
     let Some(roots) = roots.first() else {
         return Err("the table is gone".into());
     };
-    let table = db.table(roots.table, &schema()).await;
+    let table = db.table(roots.table, &schema(), &roots.index_ids()).await;
     let table = table.map_err(|e| e.to_string())?;
     let read = world.recovered(&db, &table).await;
     read.or_else(|e| explain(e, false))?;

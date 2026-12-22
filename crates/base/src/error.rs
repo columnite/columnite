@@ -101,6 +101,8 @@ impl SqlState {
     pub const UNDEFINED_COLUMN: Self = Self::new(b"42703");
     /// Undefined table.
     pub const UNDEFINED_TABLE: Self = Self::new(b"42P01");
+    /// Undefined object.
+    pub const UNDEFINED_OBJECT: Self = Self::new(b"42704");
     /// Disk full.
     pub const DISK_FULL: Self = Self::new(b"53100");
     /// Out of memory (query exceeded its memory budget).
@@ -209,6 +211,7 @@ mod tests {
             SqlState::SYNTAX_ERROR,
             SqlState::UNDEFINED_COLUMN,
             SqlState::UNDEFINED_TABLE,
+            SqlState::UNDEFINED_OBJECT,
             SqlState::DISK_FULL,
             SqlState::OUT_OF_MEMORY,
             SqlState::PROGRAM_LIMIT_EXCEEDED,

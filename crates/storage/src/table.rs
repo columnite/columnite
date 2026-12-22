@@ -13,11 +13,12 @@
 //! need no turn, and nobody waits for a transaction while it is his turn.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::rc::Rc;
 
 use columnite_base::error::{SqlError, SqlState};
-use columnite_base::id::{Lsn, PageId, RowId, TableId};
+use columnite_base::id::{IndexId, Lsn, PageId, RowId, TableId, Ts};
 use columnite_btree::node::{MAX_KEY, entry_space};
 use columnite_btree::tree::{Batch, Refused, SPLIT_PINS, Tree, TreeError, write_log};
 use columnite_buffer::change::{Change, change_len};
@@ -37,9 +38,10 @@ use crate::store::StoreError;
 use crate::system::{MAX_INDEXES, Roots};
 use crate::transaction::{Level, Transaction, TransactionError, Transactions};
 use crate::turn::Turns;
-use crate::versions::{self, Versions};
+use crate::versions::{self, Index, Versions};
 
 mod clean;
+mod index;
 mod whole;
 pub mod within;
 
@@ -89,27 +91,46 @@ pub struct IndexSchema {
 
 impl Schema {
     pub(crate) fn check(&self) -> Result<(), TableError> {
+        if self.indexes.len() > MAX_INDEXES {
+            return Err(TableError::Schema);
+        }
+        self.check_all()
+    }
+
+    /// [`Schema::check`], but it may have more indexes than are there.
+    pub(crate) fn check_all(&self) -> Result<(), TableError> {
         let columns = self.columns.len();
-        let index = |index: &IndexSchema| {
-            !index.columns.is_empty() && index.columns.iter().all(|&(column, _)| column < columns)
-        };
-        let valid = (1..=MAX_COLUMNS).contains(&columns)
-            && self.indexes.len() <= MAX_INDEXES
-            && self.indexes.iter().all(index)
-            && hot::capacity(&self.columns, 0, 0).is_some();
-        // Even the shortest key of each index fits into a tree (review 10B).
-        let shortest: Vec<_> = self.columns.iter().copied().map(shortest).collect();
-        let fit = |index| self.key(index, &shortest).is_ok();
-        if valid && (0..self.indexes.len()).all(fit) {
+        let valid =
+            (1..=MAX_COLUMNS).contains(&columns) && hot::capacity(&self.columns, 0, 0).is_some();
+        if valid && self.indexes.iter().all(|index| self.allows(index)) {
             Ok(())
         } else {
             Err(TableError::Schema)
         }
     }
 
-    /// The key of a row in an index, without the row ID.
+    /// Whether the table can have such an index: the columns are there, and
+    /// even the shortest key fits into a tree (review 10B).
+    pub(crate) fn allows(&self, index: &IndexSchema) -> bool {
+        let there = |&(column, _): &(usize, bool)| column < self.columns.len();
+        let shortest: Vec<_> = self.columns.iter().copied().map(shortest).collect();
+        !index.columns.is_empty()
+            && index.columns.iter().all(there)
+            && self.index_key(index, &shortest).is_ok()
+    }
+
+    /// The key of a row in an index of the schema, by its place.
+    #[cfg(test)]
     pub(crate) fn key(&self, index: usize, row: &[Datum<'_>]) -> Result<Vec<u8>, TableError> {
-        let index = &self.indexes[index];
+        self.index_key(&self.indexes[index], row)
+    }
+
+    /// The key of a row in an index, without the row ID.
+    pub(crate) fn index_key(
+        &self,
+        index: &IndexSchema,
+        row: &[Datum<'_>],
+    ) -> Result<Vec<u8>, TableError> {
         let column = |&(column, descending): &(usize, bool)| KeyColumn {
             data_type: self.columns[column].data_type,
             descending,
@@ -181,8 +202,12 @@ pub enum TableError {
     Schema,
     /// There is no such table.
     NoTable(TableId),
-    /// The system root has no room for another table.
+    /// There is no such index for this statement or transaction.
+    NoIndex(IndexId),
+    /// The system root has no room for another table or index.
     TooManyTables,
+    /// The table has as many indexes as it can have.
+    TooManyIndexes,
     /// The number or a type of the values is wrong.
     Columns,
     /// A null where none may be.
@@ -194,8 +219,8 @@ pub enum TableError {
     TooLong,
     /// There is a row with this key.
     Unique {
-        /// Number of the index.
-        index: usize,
+        /// The index.
+        index: IndexId,
     },
     /// A page has changed although it was this operation's turn.
     Changed,
@@ -228,11 +253,15 @@ impl fmt::Display for TableError {
             ),
             Self::Schema => f.write_str("the schema is not possible for this table"),
             Self::NoTable(id) => write!(f, "there is no table {}", id.get()),
-            Self::TooManyTables => f.write_str("there is no room for another table"),
+            Self::TooManyTables => f.write_str("there is no room for another table or index"),
+            Self::NoIndex(id) => write!(f, "there is no index {}", id.get()),
+            Self::TooManyIndexes => {
+                write!(f, "a table has at most {MAX_INDEXES} indexes")
+            }
             Self::Columns => f.write_str("the values do not fit to the columns"),
             Self::Null { column } => write!(f, "column {column} must not be null"),
             Self::TooLong => f.write_str("a value, an index key or the row is too long"),
-            Self::Unique { index } => write!(f, "index {index} has this key already"),
+            Self::Unique { index } => write!(f, "index {} has this key already", index.get()),
             Self::Changed => f.write_str("a page was changed out of turn"),
             Self::Transaction(e) => e.fmt(f),
             Self::Serialization => f.write_str(
@@ -259,7 +288,10 @@ impl SqlError for TableError {
             Self::Damaged(_) => SqlState::DATA_CORRUPTED,
             Self::Limits => SqlState::CONFIG_FILE_ERROR,
             Self::NoTable(_) => SqlState::UNDEFINED_TABLE,
-            Self::TooManyTables | Self::TooLong => SqlState::PROGRAM_LIMIT_EXCEEDED,
+            Self::NoIndex(_) => SqlState::UNDEFINED_OBJECT,
+            Self::TooManyTables | Self::TooManyIndexes | Self::TooLong => {
+                SqlState::PROGRAM_LIMIT_EXCEEDED
+            }
             Self::Null { .. } => SqlState::NOT_NULL_VIOLATION,
             Self::Unique { .. } => SqlState::UNIQUE_VIOLATION,
             Self::Transaction(e) => e.sqlstate(),
@@ -390,6 +422,15 @@ struct HotChange<E: Env> {
     hold: usize,
 }
 
+impl<E: Env> HotChange<E> {
+    /// Kinds and bodies of its records.
+    fn records(&self) -> Vec<(u8, Vec<u8>)> {
+        let compact = self.compact.then(|| (hot::COMPACT, Vec::new()));
+        let record = (self.kind, self.body.clone());
+        compact.into_iter().chain([record]).collect()
+    }
+}
+
 struct Inner<E: Env> {
     pool: Pool<E>,
     wal: Wal<E>,
@@ -399,7 +440,9 @@ struct Inner<E: Env> {
     owner: Owner,
     schema: Rc<Schema>,
     rows: Tree<E>,
-    indexes: Vec<Tree<E>>,
+    /// Of its indexes, also of those that are dropped. Those that are there
+    /// are in the list of the versions.
+    trees: RefCell<BTreeMap<IndexId, Tree<E>>>,
     turns: Turns,
     last: Cell<Option<Last>>,
     /// The task that removes index entries runs.
@@ -441,31 +484,81 @@ impl<E: Env + Clone + 'static> Table<E> {
         transactions: &Transactions<E>,
         roots: &Roots,
         schema: Schema,
+        ids: &[IndexId],
     ) -> Self {
-        let tree = |root, owner: Option<Owner>| {
-            // The IDs were checked when the system root was read.
-            Tree::new(pool.clone(), root, owner.unwrap_or(Owner::SYSTEM))
-        };
         let owner = Owner::table(roots.table);
-        let indexes = roots.indexes.iter();
+        let mut versions = Versions::default();
+        for index in roots.indexes.iter().filter(|index| !index.dropped) {
+            // The caller has checked that each is there.
+            let mut given = ids.iter().zip(&schema.indexes);
+            if let Some((_, schema)) = given.find(|(id, _)| **id == index.id) {
+                versions.add_index(Index {
+                    id: index.id,
+                    schema: Rc::new(schema.clone()),
+                    dropped: false,
+                    since: Ts::ZERO,
+                });
+            }
+        }
         let table = Self(Rc::new(Inner {
-            rows: tree(roots.rows, owner),
-            indexes: indexes
-                .map(|index| tree(index.root, Owner::index(index.id)))
-                .collect(),
+            // The IDs were checked when the system root was read.
+            rows: Tree::new(pool.clone(), roots.rows, owner.unwrap_or(Owner::SYSTEM)),
+            trees: RefCell::default(),
             id: roots.table,
             owner: owner.unwrap_or(Owner::SYSTEM),
             pool: pool.clone(),
             wal,
             transactions: transactions.clone(),
-            versions: Rc::default(),
+            versions: Rc::new(RefCell::new(versions)),
             schema: Rc::new(schema),
             turns: Turns::default(),
             last: Cell::new(None),
             cleaning: Cell::new(false),
         }));
+        for index in &roots.indexes {
+            table.add_tree(index.id, index.root);
+        }
         table.watch();
         table
+    }
+
+    /// Notes where an index is. Its ID was checked.
+    pub(crate) fn add_tree(&self, id: IndexId, root: PageId) -> Tree<E> {
+        let owner = Owner::index(id).unwrap_or(Owner::SYSTEM);
+        let tree = Tree::new(self.0.pool.clone(), root, owner);
+        self.0.trees.borrow_mut().insert(id, tree.clone());
+        tree
+    }
+
+    fn tree(&self, id: IndexId) -> Result<Tree<E>, TableError> {
+        let tree = self.0.trees.borrow().get(&id).cloned();
+        tree.ok_or(TableError::NoIndex(id))
+    }
+
+    /// The ID of an index by its place, for tests.
+    #[cfg(test)]
+    pub(crate) fn nth(&self, place: usize) -> IndexId {
+        self.0.versions.borrow().indexes()[place].id
+    }
+
+    /// Whether it has these columns, and each index that is in the list and
+    /// is given has the given definition.
+    pub(crate) fn has(&self, schema: &Schema, ids: &[IndexId]) -> bool {
+        let own = &self.0.schema;
+        let versions = self.0.versions.borrow();
+        let mut given = ids.iter().zip(&schema.indexes);
+        own.version == schema.version
+            && own.columns == schema.columns
+            && given.all(|(&id, schema)| versions.index(id).is_none_or(|i| *i.schema == *schema))
+    }
+
+    /// The indexes that are not dropped now, whoever can see them, in the
+    /// order in which they were created. Changes maintain them.
+    #[must_use]
+    pub fn current_indexes(&self) -> Vec<(IndexId, IndexSchema)> {
+        let indexes = self.0.versions.borrow().current_indexes();
+        let index = |index: Index| (index.id, (*index.schema).clone());
+        indexes.into_iter().map(index).collect()
     }
 
     /// See [`Versions::charges`].
@@ -510,7 +603,8 @@ impl<E: Env + Clone + 'static> Table<E> {
         self.0.id
     }
 
-    /// Its schema.
+    /// The schema that it was created or opened with. It may have other
+    /// indexes since: see [`Table::indexes`].
     #[must_use]
     pub fn schema(&self) -> &Schema {
         &self.0.schema
@@ -623,7 +717,10 @@ impl<E: Env + Clone + 'static> Table<E> {
                 let tells = matches!(
                     e,
                     TableError::Unique { .. }
+                        | TableError::TooLong
                         | TableError::NoTable(_)
+                        | TableError::NoIndex(_)
+                        | TableError::TooManyIndexes
                         | TableError::Transaction(TransactionError::TooOld)
                 );
                 if let (Ok(lsn), true) = (seen, tells) {
@@ -669,7 +766,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// about to give it one: [`Table::scan_index_in`] finds rows.
     ///
     /// # Arguments
-    /// * `index` - its number in the schema.
+    /// * `index` - one that is there now, or was dropped since the opening.
     /// * `from` - the first key, or [`Batch::next`] of the last call.
     ///
     /// # Returns
@@ -677,17 +774,15 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// [`Batch::next`] tells the end.
     ///
     /// # Errors
-    /// [`TableError::Store`], [`TableError::Damaged`].
-    ///
-    /// # Panics
-    /// If there is no such index.
+    /// [`TableError::NoIndex`], [`TableError::Store`],
+    /// [`TableError::Damaged`].
     pub async fn index_entries(
         &self,
-        index: usize,
+        index: IndexId,
         from: &[u8],
     ) -> Result<Unconfirmed<Batch>, TableError> {
         let permit = self.0.pool.permit(1).await?;
-        let value = self.0.indexes[index].scan(&permit, from).await?;
+        let value = self.tree(index)?.scan(&permit, from).await?;
         let lsn = value.lsn;
         Ok(Unconfirmed { value, lsn })
     }

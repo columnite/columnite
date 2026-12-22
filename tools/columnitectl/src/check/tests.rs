@@ -619,7 +619,7 @@ fn page_ahead_of_log_refused_by_server_but_passed_by_check() {
             async move {
                 let db = Database::open(e, srv_cfg).await.unwrap();
                 let roots = db.tables().await.unwrap().remove(0);
-                let table = db.table(roots.table, &schema).await?;
+                let table = db.table(roots.table, &schema, &roots.index_ids()).await?;
                 let mut from = Some(FIRST_ROW);
                 while let Some(next) = from {
                     let batch = table.scan(next).await?;
@@ -980,7 +980,7 @@ fn review_newer_page_format_must_exit_unable_not_damaged() {
             async move {
                 let db = Database::open(e, srv_cfg).await.unwrap();
                 let roots = db.tables().await.unwrap().remove(0);
-                let table = db.table(roots.table, &schema).await?;
+                let table = db.table(roots.table, &schema, &roots.index_ids()).await?;
                 let mut from = Some(FIRST_ROW);
                 while let Some(next) = from {
                     let batch = table.scan(next).await?;
@@ -1181,13 +1181,17 @@ fn check_rejects_zero_column_and_mixed_schema_hot_pages_that_server_refuses() {
                 version: 2,
                 ..v1.clone()
             };
+            let ids: Vec<_> = (1..)
+                .take(v1.indexes.len())
+                .map(columnite_base::id::IndexId::new)
+                .collect();
             // Damage since broad review B1: the first page agrees with v2.
-            let refused = db.table(TableId::new(1), &v2).await.err().unwrap();
+            let refused = db.table(TableId::new(1), &v2, &ids).await.err().unwrap();
             assert!(
                 matches!(refused, TableError::Schema | TableError::Damaged(_)),
                 "{refused:?}"
             );
-            let table = db.table(TableId::new(1), &v1).await.unwrap();
+            let table = db.table(TableId::new(1), &v1, &ids).await.unwrap();
             let scan_err = table.scan(FIRST_ROW).await.err().unwrap();
             assert_eq!(scan_err.sqlstate(), SqlState::DATA_CORRUPTED);
             drop(table);
@@ -1216,7 +1220,11 @@ fn check_rejects_zero_column_and_mixed_schema_hot_pages_that_server_refuses() {
                     indexes: vec![],
                 };
                 // Damage since broad review A2: no page has 0 columns.
-                let refused = db.table(TableId::new(1), &candidate).await.err().unwrap();
+                let refused = db
+                    .table(TableId::new(1), &candidate, &[])
+                    .await
+                    .err()
+                    .unwrap();
                 assert!(
                     refused == TableError::Schema || refused.sqlstate() == SqlState::DATA_CORRUPTED,
                     "{refused:?}"

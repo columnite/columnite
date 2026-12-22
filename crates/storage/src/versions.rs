@@ -17,7 +17,7 @@ use std::fmt;
 use std::ops::Range;
 use std::rc::Rc;
 
-use columnite_base::id::{PageId, RowId, Ts};
+use columnite_base::id::{IndexId, PageId, RowId, Ts};
 use columnite_btree::node::MAX_KEY;
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::{MAX_COLUMNS, variable_bytes};
@@ -26,7 +26,7 @@ use columnite_types::Datum;
 
 use crate::stale::{IndexKey, Stale};
 use crate::system::{MAX_INDEXES, TreeId};
-use crate::table::{Row, Schema};
+use crate::table::{IndexSchema, Row, Schema};
 use crate::transaction::ITEM;
 
 /// The row that stands for the table itself: whether there is one (P2-A6).
@@ -200,24 +200,41 @@ pub struct Versions {
     stale: Stale,
     /// The last commit of which a change was freed.
     freed: Ts,
-    /// `None` if there are no indexes.
-    indexes: Option<Indexes>,
+    /// The indexes that a change has to maintain, or an undo may bring back,
+    /// in the order in which they were created.
+    indexes: Vec<Index>,
+    /// `None` until the table tells it.
+    columns: Option<Columns>,
     /// What the system root says of the table now. For the row [`TABLE`] it
     /// is what a page is for others.
     dropped: bool,
 }
 
-/// What a table tells its versions about its indexes.
-struct Indexes {
+/// An index of a table, as all who have the table open know it (P2-A7).
+#[derive(Clone, Debug)]
+pub struct Index {
+    /// Its ID.
+    pub id: IndexId,
+    /// Its columns.
+    pub schema: Rc<IndexSchema>,
+    /// What the system root says of it.
+    pub dropped: bool,
+    /// The last commit of others among the changes that it was filled over.
+    /// It lacks what an older snapshot sees.
+    pub since: Ts,
+}
+
+/// What a table tells its versions.
+struct Columns {
     schema: Rc<Schema>,
     /// Called when there is something in the queue. The versions are borrowed
     /// then.
     wake: Box<dyn Fn()>,
 }
 
-impl fmt::Debug for Indexes {
+impl fmt::Debug for Columns {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.schema.indexes.fmt(f)
+        self.schema.columns.fmt(f)
     }
 }
 
@@ -227,7 +244,48 @@ impl Versions {
     /// # Arguments
     /// * `wake` - called when there are some. It must not use the versions.
     pub fn watch(&mut self, schema: Rc<Schema>, wake: Box<dyn Fn()>) {
-        self.indexes = Some(Indexes { schema, wake });
+        self.columns = Some(Columns { schema, wake });
+    }
+
+    /// Adds an index that is filled. Changes maintain it from this step on.
+    pub fn add_index(&mut self, index: Index) {
+        self.indexes.push(index);
+    }
+
+    /// All indexes, also those that are dropped but may come back.
+    #[must_use]
+    pub fn indexes(&self) -> &[Index] {
+        &self.indexes
+    }
+
+    /// One of them. If there is none any more, nobody can see it.
+    #[must_use]
+    pub fn index(&self, id: IndexId) -> Option<&Index> {
+        self.indexes.iter().find(|index| index.id == id)
+    }
+
+    /// Those that a change has to maintain, whoever can see them.
+    #[must_use]
+    pub fn current_indexes(&self) -> Vec<Index> {
+        let indexes = self.indexes.iter().filter(|index| !index.dropped);
+        indexes.cloned().collect()
+    }
+
+    /// The last commit of another transaction among the changes of the rows.
+    ///
+    /// # Complexity
+    /// O(versions of the table).
+    #[must_use]
+    pub fn last_change(&self, txn: &Txn) -> Ts {
+        let rows = self.chains.range(RowId::new(TABLE.get() + 1)..);
+        let entries = rows.flat_map(|(_, chain)| chain);
+        let others = entries
+            .filter(|entry| !txn.is(&entry.writer) && !matches!(entry.change, Change::Locked(_)));
+        let commits = others.filter_map(|entry| match entry.writer.status() {
+            Status::Committed { ts } => Some(ts),
+            _ => None,
+        });
+        commits.max().unwrap_or_default()
     }
 
     /// The last commit of which a change was freed. An older snapshot may
@@ -251,29 +309,42 @@ impl Versions {
 
     /// The indexes in which the newest version of a row has a key that no
     /// other version need have, if its last change is undone.
+    ///
+    /// Also those that are dropped, which the change has not maintained: the
+    /// entry may be of an older version with the same key, for which it was
+    /// kept only because of this one.
     #[must_use]
-    pub fn new_keys(&self, change: &Change) -> Vec<usize> {
-        match (change, &self.indexes) {
-            (Change::Inserted, Some(indexes)) => (0..indexes.schema.indexes.len()).collect(),
-            (Change::Updated { keys, .. }, Some(_)) => keys.iter().map(|key| key.0).collect(),
-            _ => Vec::new(),
-        }
+    pub fn new_keys(&self, change: &Change) -> Vec<IndexId> {
+        let changes = |index: &&Index| match change {
+            Change::Inserted => true,
+            Change::Updated { old, keys } => {
+                let mut columns = index.schema.columns.iter();
+                let is_old = |&(column, _): &(usize, bool)| old.iter().any(|o| o.0 == column);
+                keys.iter().any(|key| key.0 == index.id) || index.dropped && columns.any(is_old)
+            }
+            _ => false,
+        };
+        let indexes = self.indexes.iter().filter(changes);
+        indexes.map(|index| index.id).collect()
     }
 
     /// Notes the keys of a version that has gone in this step.
-    pub fn gone(&mut self, id: RowId, row: &Row, indexes: &[usize]) {
-        let Some(Indexes { schema, .. }) = &self.indexes else {
+    pub fn gone(&mut self, id: RowId, row: &Row, indexes: &[IndexId]) {
+        let Some(Columns { schema, .. }) = &self.columns else {
             return;
         };
-        // The key was made before, so there is no error now.
-        let key = |&index: &usize| Some((index, schema.key(index, row).ok()?));
+        // A key that cannot be made was never in the index.
+        let key = |&id: &IndexId| {
+            let index = self.index(id)?;
+            Some((id, schema.index_key(&index.schema, row).ok()?))
+        };
         let keys: Vec<_> = indexes.iter().filter_map(key).collect();
         self.note(id, keys);
     }
 
     /// Notes an entry that a reader has met, if the row has only the version
     /// on its page, and that has another key or is deleted.
-    pub fn met(&mut self, id: RowId, index: usize, key: &[u8]) {
+    pub fn met(&mut self, id: RowId, index: IndexId, key: &[u8]) {
         // Otherwise it is noted when the version with the key goes.
         if !self.chains.contains_key(&id) {
             self.note(id, vec![(index, key.to_vec())]);
@@ -285,8 +356,8 @@ impl Versions {
             return;
         }
         self.stale.add(id, keys);
-        if let Some(indexes) = self.indexes.as_ref().filter(|_| !self.stale.is_empty()) {
-            (indexes.wake)();
+        if let Some(columns) = self.columns.as_ref().filter(|_| !self.stale.is_empty()) {
+            (columns.wake)();
         }
     }
 
@@ -420,6 +491,48 @@ impl Versions {
         there
     }
 
+    /// Whether there is an index for a statement. The table is there.
+    ///
+    /// Besides, the index has to lead to all rows that the statement sees.
+    ///
+    /// # Arguments
+    /// * `changes` - whether the statement sees a change of a row of this
+    ///   table by its own transaction. Asked only if it matters.
+    ///
+    /// # Returns
+    /// `None` if it cannot use one. This never changes for a statement.
+    ///
+    /// # Complexity
+    /// O(entries about the table and its indexes).
+    #[must_use]
+    pub fn index_for(
+        &self,
+        view: View<'_>,
+        id: IndexId,
+        changes: impl FnOnce() -> bool,
+    ) -> Option<&Index> {
+        let index = self.index(id)?;
+        let (mut there, mut dropper) = (!index.dropped, None);
+        for entry in self.chains.get(&TABLE).into_iter().flatten() {
+            let was = match entry.change {
+                Change::Created(tree) if tree.index == Some(id) => false,
+                Change::Dropped(tree) if tree.index == Some(id) => true,
+                // It tells nothing about this index, seen or not.
+                _ => continue,
+            };
+            if view.sees(entry) {
+                break;
+            }
+            there = was;
+            dropper = was.then_some(&entry.writer);
+        }
+        // Whoever has dropped it has waited for all who had changed rows. So
+        // what its own transaction has changed came later, without entries.
+        let is_foreign = dropper.is_some_and(|dropper| !view.txn.is(dropper));
+        let is_whole = view.snapshot.ts() >= index.since && !(is_foreign && changes());
+        (there && is_whole).then_some(index)
+    }
+
     /// Whether there is a table that a transaction can change now.
     ///
     /// # Errors
@@ -499,9 +612,10 @@ impl Versions {
                 newest.writer
             );
         }
-        if matches!(change, Change::Dropped(tree) if tree.index.is_none()) {
-            self.dropped = true;
-        }
+        let dropped = match change {
+            Change::Dropped(tree) => Some(tree),
+            _ => None,
+        };
         let bytes = change.charge();
         chain.push_front(Entry {
             writer,
@@ -509,6 +623,9 @@ impl Versions {
             change,
             charge: bytes,
         });
+        if let Some(tree) = dropped {
+            self.set_dropped(tree, true);
+        }
         bytes
     }
 
@@ -540,7 +657,8 @@ impl Versions {
         };
         match entry.change {
             Change::Created(tree) if tree.index.is_none() => self.dropped = true,
-            Change::Dropped(tree) if tree.index.is_none() => self.dropped = false,
+            Change::Created(tree) => self.forget(tree),
+            Change::Dropped(tree) => self.set_dropped(tree, false),
             _ => {}
         }
         entry.charge
@@ -573,12 +691,29 @@ impl Versions {
         match entry.change {
             Change::Updated { keys, .. } => self.note(id, keys),
             Change::Deleted { row, .. } => {
-                let indexes = self.indexes.as_ref().map_or(0, |i| i.schema.indexes.len());
-                self.gone(id, &row, &(0..indexes).collect::<Vec<_>>());
+                let indexes: Vec<_> = self.indexes.iter().map(|index| index.id).collect();
+                self.gone(id, &row, &indexes);
             }
-            Change::Inserted | Change::Locked(_) | Change::Created(_) | Change::Dropped(_) => {}
+            // Nobody sees it any more, and nobody can go back to it.
+            Change::Dropped(tree) => self.forget(tree),
+            Change::Inserted | Change::Locked(_) | Change::Created(_) => {}
         }
         entry.charge
+    }
+
+    fn set_dropped(&mut self, tree: TreeId, dropped: bool) {
+        let Some(id) = tree.index else {
+            self.dropped = dropped;
+            return;
+        };
+        for index in self.indexes.iter_mut().filter(|index| index.id == id) {
+            index.dropped = dropped;
+        }
+    }
+
+    /// Takes an index out of the list. The table itself stays dropped.
+    fn forget(&mut self, tree: TreeId) {
+        self.indexes.retain(|index| Some(index.id) != tree.index);
     }
 
     /// Takes a lock of a row away whose transaction has ended. No reader needs

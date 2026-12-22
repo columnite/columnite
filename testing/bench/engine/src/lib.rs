@@ -250,7 +250,7 @@ fn since(env: &impl Env, start: columnite_sys::time::Instant) -> f64 {
 /// The table, which is created if it is missing.
 async fn table<E: Env + Clone + 'static>(db: &Database<E>) -> Result<Table<E>, String> {
     match db.tables().await.map_err(text)?.first() {
-        Some(roots) => db.table(roots.table, &schema()).await,
+        Some(roots) => db.table(roots.table, &schema(), &roots.index_ids()).await,
         None => db.create_table(schema()).await,
     }
     .map_err(text)
@@ -392,8 +392,9 @@ async fn look_up<E: Env + Clone + 'static>(table: &Table<E>, n: u64) -> Result<R
     let mut wanted = Vec::new();
     encode(&[column], &[key(n)], &mut wanted).map_err(|e| format!("{e:?}"))?;
     let mut from = wanted.clone();
+    let index = table.current_indexes()[0].0;
     let entry = loop {
-        let part = table.index_entries(0, &from).await.map_err(text)?;
+        let part = table.index_entries(index, &from).await.map_err(text)?;
         let part = part.peek();
         match (part.entries.first(), &part.next) {
             (Some(entry), _) => break Some(entry.clone()),

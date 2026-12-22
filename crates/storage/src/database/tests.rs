@@ -145,14 +145,14 @@ fn rows_come_and_go() {
         assert_eq!(insert(&table, &row(3, "two", None)).await, Ok(3.into()));
 
         let refused = insert(&table, &row(2, "x", Some(7.0))).await;
-        assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+        assert_eq!(refused, Err(TableError::Unique { index: 1.into() }));
         let refused = update(
             &table,
             2.into(),
             &[(1, one[1].clone()), (2, one[2].clone())],
         )
         .await;
-        assert_eq!(refused, Err(TableError::Unique { index: 1 }));
+        assert_eq!(refused, Err(TableError::Unique { index: 2.into() }));
         let refused = refused.unwrap_err();
         assert_eq!(refused.sqlstate(), SqlState::UNIQUE_VIOLATION);
 
@@ -179,7 +179,7 @@ fn rows_come_and_go() {
         // Those of the deleted row are gone, and that of the first row's old
         // number.
         db.quiet().await;
-        let first = table.index_entries(0, &[]).await.unwrap();
+        let first = table.index_entries(table.nth(0), &[]).await.unwrap();
         assert_eq!(first.peek().entries.len(), 3);
         let summary = checked(&db).await.unwrap();
         assert_eq!((summary.tables, summary.indexes, summary.rows), (1, 3, 3));
@@ -203,7 +203,7 @@ fn refusals_are_certain() {
         let first = table.insert(&row(1, "", None)).await.unwrap();
         assert!(db.store().wal().durable() < first.lsn());
         let refused = table.insert(&row(1, "", None)).await;
-        assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+        assert_eq!(refused, Err(TableError::Unique { index: 1.into() }));
         assert!(db.store().wal().durable() >= first.lsn());
         db.close().await.unwrap();
     });
@@ -238,7 +238,7 @@ fn rows_that_move() {
 
         let db = Database::open(e.clone(), config()).await.unwrap();
         let id = db.tables().await.unwrap()[0].table;
-        let table = db.table(id, &schema()).await.unwrap();
+        let table = db.reopen(id, &schema()).await.unwrap();
         assert_eq!(rows(&table).await, before);
         let next = insert(&table, &row(999, "", None)).await.unwrap();
         assert!(next > before[199].0);
@@ -320,7 +320,7 @@ fn what_is_refused() {
             assert!(error.hint().is_some());
         }
         let db = Database::open(e.clone(), c).await.unwrap();
-        let none = db.table(1.into(), &schema()).await.err();
+        let none = db.reopen(1.into(), &schema()).await.err();
         assert_eq!(none, Some(TableError::NoTable(1.into())));
         let wrong = [
             Schema {
@@ -349,12 +349,12 @@ fn what_is_refused() {
         }
         let table = db.create_table(schema()).await.unwrap();
         let id = TableId::new(1);
-        assert!(db.table(id, &schema()).await.is_ok());
+        assert!(db.reopen(id, &schema()).await.is_ok());
         let other = Schema {
             version: 2,
             ..schema()
         };
-        assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+        assert_eq!(db.reopen(id, &other).await.err(), Some(TableError::Schema));
 
         let long = "x".repeat(2049);
         let refused = [
@@ -383,9 +383,9 @@ fn what_is_refused() {
         let db = Database::open(e.clone(), config()).await.unwrap();
         let mut other = schema();
         other.columns[0].nullable = true;
-        assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+        assert_eq!(db.reopen(id, &other).await.err(), Some(TableError::Schema));
         other.indexes.pop();
-        assert_eq!(db.table(id, &other).await.err(), Some(TableError::Schema));
+        assert_eq!(db.reopen(id, &other).await.err(), Some(TableError::Schema));
         db.close().await.unwrap();
     });
 }
@@ -487,7 +487,12 @@ fn contradictions_between_pages() {
         }
 
         // An index without the entry of a row.
-        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[7]
+        let key = table
+            .index_entries(table.nth(0), &[])
+            .await
+            .unwrap()
+            .peek()
+            .entries[7]
             .0
             .clone();
         drop(permit);
@@ -562,7 +567,7 @@ fn errors_speak_for_their_source() {
         (TableError::Columns, "XX000"),
         (TableError::Null { column: 7 }, "23502"),
         (TableError::TooLong, "54000"),
-        (TableError::Unique { index: 7 }, "23505"),
+        (TableError::Unique { index: 8.into() }, "23505"),
         (TableError::Changed, "XX000"),
     ];
     for (error, state) in errors {
@@ -771,7 +776,7 @@ fn damaged_garbage_does_not_panic_after_logging() {
         let db = Database::open(e.clone(), config()).await.unwrap();
         // The pool refuses the page as it reads it (broad review B1), here
         // when the table is opened and its last page is read.
-        let res = db.table(TableId::new(1), &s).await.err();
+        let res = db.reopen(TableId::new(1), &s).await.err();
         let state = res.as_ref().map(SqlError::sqlstate);
         assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
@@ -827,7 +832,7 @@ fn damaged_older_page_schema_does_not_panic() {
         .await;
 
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let table = db.table(TableId::new(1), &schema()).await.unwrap();
+        let table = db.reopen(TableId::new(1), &schema()).await.unwrap();
         let res = table.update(FIRST_ROW, &[(2, Datum::Float8(1.0))]).await;
         assert!(matches!(res, Err(TableError::Damaged(_))), "{res:?}");
         drop(table);
@@ -877,7 +882,7 @@ fn damaged_base_overflow_does_not_panic() {
         let db = Database::open(e.clone(), config()).await.unwrap();
         // The page is refused when it is first read, here as the last page of
         // the table when it is opened.
-        let res = db.table(TableId::new(1), &s).await.err();
+        let res = db.reopen(TableId::new(1), &s).await.err();
         let state = res.as_ref().map(SqlError::sqlstate);
         assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
@@ -957,7 +962,7 @@ fn kill_and_crash_after_add_page_reuses_empty_page_without_gaps() {
                 let (e, s) = (env.clone(), wide.clone());
                 let _ = env.block_on(async move {
                     let db = Database::open(e.clone(), config()).await.unwrap();
-                    let t = db.table(TableId::new(1), &s).await.unwrap();
+                    let t = db.reopen(TableId::new(1), &s).await.unwrap();
                     let base_io = e.sim_disk().io_count();
                     e.sim_disk().set_faults(DiskFaults {
                         crash_after_io: Some(base_io + cut),
@@ -993,7 +998,7 @@ fn kill_and_crash_after_add_page_reuses_empty_page_without_gaps() {
             let empty_hit = env
                 .block_on(async move {
                     let db = Database::open(e.clone(), config()).await.unwrap();
-                    let table = db.table(TableId::new(1), &s).await.unwrap();
+                    let table = db.reopen(TableId::new(1), &s).await.unwrap();
                     let before = rows(&table).await;
                     let summary_before = checked(&db).await.unwrap();
                     // 1 system root + 2 tree roots = 3 pages without hot pages;
@@ -1066,7 +1071,7 @@ fn concurrent_unique_inserts_and_delete_under_eviction() {
             let _ = rows(&table).await;
             let mut cursor = Some(Vec::new());
             while let Some(from) = cursor.take() {
-                let batch = table.index_entries(1, &from).await.unwrap();
+                let batch = table.index_entries(table.nth(1), &from).await.unwrap();
                 cursor.clone_from(&batch.peek().next);
             }
 
@@ -1222,7 +1227,7 @@ fn pages_of_another_schema_version_are_refused() {
             tamper_page_where(&e, cluster_id, page, |bytes| bytes[40] = 2).await;
 
             let db = Database::open(e.clone(), config()).await.unwrap();
-            let opened = db.table(TableId::new(1), &schema()).await;
+            let opened = db.reopen(TableId::new(1), &schema()).await;
             if last {
                 // Its first page has the schema: the last one is damaged
                 // (broad review B1).
@@ -1329,7 +1334,7 @@ fn an_update_in_place_on_values_that_share_bytes_is_refused() {
         // write into it (broad review B1); here when the table is opened,
         // which reads its last page.
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let opened = db.table(TableId::new(1), &s).await.err();
+        let opened = db.reopen(TableId::new(1), &s).await.err();
         let state = opened.as_ref().map(SqlError::sqlstate);
         assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{opened:?}");
         let _ = second;
@@ -1400,7 +1405,7 @@ fn damaged_garbage_field_returns_damaged_without_panicking() {
         let db = Database::open(e.clone(), config()).await.unwrap();
         // The pool refuses the page as it reads it (broad review B1), here
         // when the table is opened and its last page is read.
-        let res = db.table(TableId::new(1), &s).await.err();
+        let res = db.reopen(TableId::new(1), &s).await.err();
         let state = res.as_ref().map(SqlError::sqlstate);
         assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
@@ -1445,7 +1450,7 @@ fn damaged_base_max_returns_damaged_without_overflow_panic() {
 
         let db = Database::open(e.clone(), config()).await.unwrap();
         // Its last page is read when the table is opened.
-        let res = db.table(TableId::new(1), &s).await.err();
+        let res = db.reopen(TableId::new(1), &s).await.err();
         let state = res.as_ref().map(SqlError::sqlstate);
         assert_eq!(state, Some(SqlState::DATA_CORRUPTED), "{res:?}");
         db.close().await.unwrap();
@@ -1467,7 +1472,7 @@ fn reopening_rejects_wrong_schema_version() {
             ..schema()
         };
         assert_eq!(
-            db.table(TableId::new(1), &wrong_version).await.err(),
+            db.reopen(TableId::new(1), &wrong_version).await.err(),
             Some(TableError::Schema)
         );
         db.close().await.unwrap();
@@ -1559,7 +1564,7 @@ fn worst_case_move_concurrent_unique_and_crash_after_add_page() {
         let e = env.clone();
         async move {
             let db = Database::open(e.clone(), config()).await.unwrap();
-            let reopened = db.table(TableId::new(3), &schema()).await.unwrap();
+            let reopened = db.reopen(TableId::new(3), &schema()).await.unwrap();
             assert_eq!(
                 insert(&reopened, &row(7, "reused", None)).await,
                 Ok(FIRST_ROW)
@@ -1637,7 +1642,7 @@ fn a_refused_update_waits_for_the_row_it_read() {
         let wal = db.store().wal().clone();
         assert!(wal.durable() < lsn);
         let refused = table.update(second, &[(0, Datum::Int4(1))]).await;
-        assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+        assert_eq!(refused, Err(TableError::Unique { index: 1.into() }));
         assert!(wal.durable() >= lsn, "{:?} < {lsn:?}", wal.durable());
         drop(table);
         db.close().await.unwrap();
@@ -1687,7 +1692,7 @@ fn update_refusal_waits_for_target_row_durability() {
                 let refused = table
                     .update(first_id, &[(0, Datum::Text(high_key.into()))])
                     .await;
-                assert_eq!(refused, Err(TableError::Unique { index: 0 }));
+                assert_eq!(refused, Err(TableError::Unique { index: 1.into() }));
                 let durable = db.store().wal().durable();
                 (first_id, unconfirmed.lsn(), durable)
             }
@@ -1702,7 +1707,7 @@ fn update_refusal_waits_for_target_row_durability() {
             let e = e.clone();
             async move {
                 let db = Database::open(e.clone(), config()).await.unwrap();
-                let reopened = db.table(TableId::new(1), &s).await.unwrap();
+                let reopened = db.reopen(TableId::new(1), &s).await.unwrap();
                 let retried = update(&reopened, r_low, &[(0, Datum::Text(high_key.into()))]).await;
                 drop(reopened);
                 db.close().await.unwrap();
@@ -1842,8 +1847,8 @@ fn multi_table_checkpoint_split_move_full_disk_and_close_while_writers_wait() {
             let wide_schema = wide_schema.clone();
             async move {
                 let db = Database::open(e.clone(), config()).await.unwrap();
-                let t1 = db.table(TableId::new(1), &wide_schema).await.unwrap();
-                let t2 = db.table(TableId::new(2), &wide_schema).await.unwrap();
+                let t1 = db.reopen(TableId::new(1), &wide_schema).await.unwrap();
+                let t2 = db.reopen(TableId::new(2), &wide_schema).await.unwrap();
                 db.checkpoint().await.unwrap();
 
                 e.sim_disk().set_faults(DiskFaults {
@@ -1874,7 +1879,7 @@ fn multi_table_checkpoint_split_move_full_disk_and_close_while_writers_wait() {
             let db = Database::open(e.clone(), config()).await.unwrap();
             let summary = checked(&db).await.unwrap();
             assert_eq!(summary.tables, 2);
-            let t1 = db.table(TableId::new(1), &wide_schema).await.unwrap();
+            let t1 = db.reopen(TableId::new(1), &wide_schema).await.unwrap();
             let row_a = get(&t1, acked_t1).await.unwrap();
             assert_eq!(row_a[1], Datum::Text("z".repeat(2048).into()));
             drop(t1);
@@ -1921,7 +1926,7 @@ fn review_update_on_unsorted_checksum_valid_index_leaf_must_not_panic() {
         .await;
 
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let table = db.table(TableId::new(1), &schema()).await.unwrap();
+        let table = db.reopen(TableId::new(1), &schema()).await.unwrap();
         let res = table.update(FIRST_ROW, &[(0, Datum::Int4(5))]).await;
         assert_eq!(
             res.expect_err("unsorted index leaf must be rejected as XX001")
@@ -2106,7 +2111,7 @@ fn review_high_mapped_page_id_must_respect_memory_budget() {
 
         let mut handles = Vec::new();
         for _ in 0..2 {
-            let t = db.table(TableId::new(1), &s).await.unwrap();
+            let t = db.reopen(TableId::new(1), &s).await.unwrap();
             let _ = t.update(FIRST_ROW, &[(0, Datum::Int4(11))]).await;
             let _ = t.update(RowId::new(2), &[(0, Datum::Int4(21))]).await;
             handles.push(t);
@@ -2374,7 +2379,7 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
         assert_eq!(PageHeader::read_from(&leaf).unwrap().page_id, node(1, 0));
         write_sealed(&e, &codec, leaf_slot, leaf).await;
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let err = db.table(r2.table, &schema()).await.err().unwrap();
+        let err = db.reopen(r2.table, &schema()).await.err().unwrap();
         assert_eq!(err.sqlstate(), SqlState::DATA_CORRUPTED, "case 1: {err}");
         db.close().await.unwrap();
         write_sealed(&e, &codec, leaf_slot, orig_leaf.clone()).await;
@@ -2392,9 +2397,12 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
         damaged_inner[e0 + 4 + klen..e0 + 12 + klen].copy_from_slice(&r2.rows.get().to_le_bytes());
         write_sealed(&e, &codec, inner_slot, damaged_inner).await;
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let t1 = db.table(r1.table, &schema()).await.unwrap();
+        let t1 = db.reopen(r1.table, &schema()).await.unwrap();
         assert_eq!(
-            t1.index_entries(1, &[]).await.unwrap_err().sqlstate(),
+            t1.index_entries(t1.nth(1), &[])
+                .await
+                .unwrap_err()
+                .sqlstate(),
             SqlState::DATA_CORRUPTED
         );
         drop(t1);
@@ -2416,7 +2424,7 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
         write_sealed(&e, &codec, sys_slot, damaged_sys).await;
         let db = Database::open(e.clone(), config()).await.unwrap();
         assert_eq!(
-            db.table(r2.table, &schema())
+            db.reopen(r2.table, &schema())
                 .await
                 .err()
                 .unwrap()
@@ -2435,7 +2443,7 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
         val.extend_from_slice(&t2_hot_id.get().to_le_bytes());
         tree.put(&permit, &1_u64.to_be_bytes(), &val).await.unwrap();
         drop(permit);
-        let t1 = db.table(r1.table, &schema()).await.unwrap();
+        let t1 = db.reopen(r1.table, &schema()).await.unwrap();
         assert_eq!(
             t1.get(FIRST_ROW).await.unwrap_err().sqlstate(),
             SqlState::DATA_CORRUPTED
@@ -2558,7 +2566,7 @@ fn redo_rejects_foreign_rm_on_space_page_and_impossible_checkpoint_record() {
             match Database::open(foreign.clone(), config()).await {
                 Ok(db) => {
                     let cluster_id = db.store().log().cluster_id;
-                    let t = db.table(TableId::new(1), &schema()).await.unwrap();
+                    let t = db.reopen(TableId::new(1), &schema()).await.unwrap();
                     let count = rows(&t).await.len();
                     drop(t);
                     db.checkpoint().await.unwrap();
@@ -2714,7 +2722,7 @@ fn crash_and_kill_at_every_io_of_recovery_preserves_acknowledged_rows() {
                     });
                     let open_end = db.store().wal().insert_position();
                     let summary = checked(&db).await.unwrap();
-                    let table = db.table(TableId::new(1), &schema()).await.unwrap();
+                    let table = db.reopen(TableId::new(1), &schema()).await.unwrap();
                     let found = rows(&table).await;
                     assert_eq!(summary.rows, found.len() as u64);
 
@@ -2837,7 +2845,7 @@ fn pool_growth_starves_shared_wal_budget() {
         )
         .await
         .unwrap();
-        let table = db.table(TableId::new(1), &schema()).await.unwrap();
+        let table = db.reopen(TableId::new(1), &schema()).await.unwrap();
 
         // A read-only table scan warms 256 frames (4 MiB) of clean, evictable cache pages,
         // consuming the shared budget down to 0 bytes remaining.
@@ -2918,7 +2926,7 @@ fn close_after_io_error_releases_budget_and_handles() {
         )
         .await
         .unwrap();
-        let table = reopened.table(TableId::new(1), &schema()).await.unwrap();
+        let table = reopened.reopen(TableId::new(1), &schema()).await.unwrap();
         assert!(rows(&table).await.len() >= 20);
         drop(table);
         reopened.close().await.unwrap();
@@ -3023,7 +3031,7 @@ fn recovery_leaves_the_memory_for_versions() {
         let c = small(Limit::Bytes(limit));
         let budget = c.budget.clone();
         let db = Database::open(e, c).await.unwrap();
-        let table = db.table(1.into(), &schema()).await.unwrap();
+        let table = db.reopen(1.into(), &schema()).await.unwrap();
         assert_eq!(rows(&table).await.len(), 2500);
         drop(table);
         db.close().await.unwrap();
@@ -3066,7 +3074,7 @@ fn a_long_update_stays_in_its_page() {
         db.close().await.unwrap();
         let db = Database::open(e.clone(), config()).await.unwrap();
         let roots = db.tables().await.unwrap().remove(0);
-        let table = db.table(roots.table, &texts(7)).await.unwrap();
+        let table = db.reopen(roots.table, &texts(7)).await.unwrap();
         assert_eq!(rows(&table).await, [(id, row)]);
         assert_eq!(checked(&db).await.unwrap().rows, 1);
         drop(table);
@@ -3129,7 +3137,7 @@ fn hot_rows_of_format_1_are_not_supported() {
         .await;
         let db = Database::open(e.clone(), config()).await.unwrap();
         let roots = db.tables().await.unwrap().remove(0);
-        let error = match db.table(roots.table, &texts(1)).await {
+        let error = match db.reopen(roots.table, &texts(1)).await {
             Ok(table) => table.get(FIRST_ROW).await.err().unwrap().sqlstate(),
             Err(error) => error.sqlstate(),
         };

@@ -4,8 +4,9 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
-use columnite_base::id::{IndexId, Lsn, PageId, TableId};
+use columnite_base::id::{IndexId, Lsn, PageId, TableId, Ts};
 use columnite_btree::node;
 use columnite_btree::tree::{INIT_LOG, init_root};
 use columnite_buffer::access::{Page, PageMut};
@@ -17,10 +18,10 @@ use columnite_sys::Env;
 
 use crate::store::{Config, Store};
 use crate::system::{self, IndexRoot, RM_SYSTEM, Roots, SYSTEM_ROOT, System, TreeId};
-use crate::table::{MAX_PINS, Schema, Table, TableError};
+use crate::table::{IndexSchema, MAX_PINS, Schema, Table, TableError};
 use crate::transaction::{Call, Level, Transaction, Transactions, VersionCounts};
 use crate::turn::Turns;
-use crate::versions::{self, LOCK_CHARGE, MAX_CHARGE};
+use crate::versions::{self, Index, LOCK_CHARGE, MAX_CHARGE};
 
 /// Least `log_buffer`: the records of any operation fit into it. The largest
 /// is an update that moves a row of a table with 16 indexes, which changes 18
@@ -208,8 +209,8 @@ impl<E: Env + Clone + 'static> Database<E> {
         &self.turns
     }
 
-    /// The tables that are committed, also those that somebody is about to
-    /// drop.
+    /// The tables that are committed and their indexes, also those that
+    /// somebody is about to drop.
     ///
     /// # Returns
     /// They stay so after a crash.
@@ -230,7 +231,16 @@ impl<E: Env + Clone + 'static> Database<E> {
                 // Without an object nothing has happened to it since the
                 // opening.
                 let table = self.tables.borrow().get(&roots.table).cloned();
-                if table.map_or(Ok(!roots.dropped), |table| table.is_there(&statement))? {
+                let is_there = table.as_ref().map(|table| table.is_there(&statement));
+                if is_there.unwrap_or(Ok(!roots.dropped))? {
+                    let usable = table.map(|table| table.indexes(&statement)).transpose()?;
+                    roots.indexes.retain(|index| match &usable {
+                        Some(usable) => usable.iter().any(|(id, _)| *id == index.id),
+                        None => !index.dropped,
+                    });
+                    for index in &mut roots.indexes {
+                        index.dropped = false;
+                    }
                     roots.dropped = false;
                     there.push(roots);
                 }
@@ -371,7 +381,8 @@ impl<E: Env + Clone + 'static> Database<E> {
         })?;
         let (record, placed) = done?;
         let wal = self.store.wal().clone();
-        let table = Table::new(pool, wal, &self.transactions, &roots, schema);
+        let ids = roots.index_ids();
+        let table = Table::new(pool, wal, &self.transactions, &roots, schema, &ids);
         if let Some(placed) = placed {
             let created = table.whole(
                 versions::Change::Created(TreeId {
@@ -422,45 +433,254 @@ impl<E: Env + Clone + 'static> Database<E> {
         table.drop_in(transaction).await
     }
 
+    /// Creates an index on a table, in a transaction of its own.
+    ///
+    /// # Returns
+    /// Its ID, when it is durable.
+    ///
+    /// # Errors
+    /// Those of [`Database::create_index_in`]. There is no index then, unless
+    /// the log has stopped, as for [`Database::create_table`].
+    pub async fn create_index(
+        &self,
+        table: &Table<E>,
+        schema: IndexSchema,
+    ) -> Result<IndexId, TableError> {
+        let create = async |t: &mut Transaction<E>| self.create_index_in(t, table, schema).await;
+        let done = table.alone(create).await?;
+        table.confirm(done).await
+    }
+
+    /// Creates an index on a table, which can have rows. Waits until no other
+    /// transaction that has changed or locked something in the table is
+    /// active; others that want to do so wait from now on until this one has
+    /// ended. Others can read meanwhile.
+    ///
+    /// Until the transaction has committed, only its own statements can use
+    /// the index. If the snapshot of the transaction is older than what
+    /// others have changed, not even those: see [`Table::indexes`].
+    ///
+    /// # Errors
+    /// [`TableError::NoTable`] and [`TableError::TooManyIndexes`] do not fail
+    /// the transaction. All others do: [`TableError::Schema`];
+    /// [`TableError::Unique`] if two rows have the same key;
+    /// [`TableError::TooLong`] if a row has a key that is too long;
+    /// [`TableError::TooManyTables`]; [`TableError::Serialization`] if
+    /// somebody else has dropped the table and the snapshot of the
+    /// transaction still has it; [`TableError::Transaction`], for example
+    /// after a deadlock; [`TableError::Store`], [`TableError::Damaged`].
+    ///
+    /// # Complexity
+    /// O(n log n) for n rows.
+    pub async fn create_index_in(
+        &self,
+        transaction: &mut Transaction<E>,
+        table: &Table<E>,
+        schema: IndexSchema,
+    ) -> Result<IndexId, TableError> {
+        let mut call = transaction.call()?;
+        if !table.schema().allows(&schema) {
+            return Err(TableError::Schema);
+        }
+        let locked = table.lock_for_index(&mut call).await;
+        let since = match table.heed(locked, &call) {
+            Ok(since) => since,
+            Err(TableError::NoTable(_)) => return Err(table.no_table(call)),
+            Err(TableError::TooManyIndexes) => {
+                call.txn().met_commits();
+                call.done();
+                return Err(TableError::TooManyIndexes);
+            }
+            Err(e) => return Err(e),
+        };
+        let done = self.build(&mut call, table, schema, since).await;
+        let id = table.heed(done, &call)?;
+        call.done();
+        Ok(id)
+    }
+
+    /// Creates an index on a table that is locked.
+    async fn build(
+        &self,
+        call: &mut Call<'_, E>,
+        table: &Table<E>,
+        schema: IndexSchema,
+        since: Ts,
+    ) -> Result<IndexId, TableError> {
+        let IndexRoot { id, root, .. } = self.new_tree(call, table.id()).await?;
+        let index = Index {
+            id,
+            schema: Rc::new(schema),
+            dropped: false,
+            since,
+        };
+        let tree = table.add_tree(id, root);
+        table.fill(call, &index, &tree).await?;
+        table.switch_on(call, index).await?;
+        Ok(id)
+    }
+
+    /// Adds an empty tree for an index, which is dropped until it is filled.
+    /// This is no change of the transaction.
+    async fn new_tree(&self, call: &Call<'_, E>, table: TableId) -> Result<IndexRoot, TableError> {
+        let _turn = self.turns.take().await;
+        let pool = self.store.pool();
+        let permit = pool.permit(2 + ALLOCATION_PINS).await?;
+        let pin = permit.page(SYSTEM_ROOT).await?;
+        let (system, fits, seen) = pin.read(|page| {
+            let fits = system::has_room(page, 1);
+            (System::read(page), fits, page.page_lsn())
+        })?;
+        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let id = IndexId::new(system.next_index);
+        let Some(owner) = Owner::index(id).filter(|_| fits) else {
+            // As in `try_create_table`.
+            drop((pin, permit));
+            self.durable(seen).await?;
+            return Err(TableError::TooManyTables);
+        };
+        let new = permit.allocate(1).await?;
+        let index = IndexRoot {
+            id,
+            root: new.first(),
+            dropped: true,
+        };
+        let body = index.encode(table);
+        let len = change_len(body.len()).ok_or(TableError::Schema)?;
+        let credit = pool.credit_new(INIT_LOG + len, 1, &new).await?;
+        // From here on in one step.
+        call.check()?;
+        let done = pool.with_new(&[&pin], new, credit, |w| {
+            // A record that does not fit would stop the server.
+            let system = System::read(w.page(0));
+            let roots = system.as_ref().and_then(|system| system.table(table));
+            if roots.is_none_or(|roots| roots.dropped) {
+                return Err(TableError::Damaged(SYSTEM_ROOT));
+            }
+            init_root(w, 1, owner);
+            w.change(0, RM_SYSTEM, system::ADD, &body);
+            Ok(())
+        })?;
+        done?;
+        Ok(index)
+    }
+
+    /// Drops an index, in a transaction of its own.
+    ///
+    /// # Returns
+    /// When that is durable.
+    ///
+    /// # Errors
+    /// Those of [`Database::drop_index_in`]. The index is as it was then,
+    /// unless the log has stopped, as for [`Database::create_table`].
+    pub async fn drop_index(&self, table: &Table<E>, index: IndexId) -> Result<(), TableError> {
+        let done = table.alone(async |t| table.drop_index_in(t, index).await);
+        table.confirm(done.await?).await
+    }
+
+    /// Drops an index. Waits as [`Database::drop_table_in`]. Statements that
+    /// began before can still use it, as [`Table::indexes`] says.
+    ///
+    /// Its pages stay in use.
+    ///
+    /// # Errors
+    /// [`TableError::NoIndex`] and [`TableError::NoTable`] if it or the table
+    /// was dropped, which does not fail the transaction;
+    /// [`TableError::Serialization`] if somebody else has done that and the
+    /// snapshot of the transaction still has it; [`TableError::Transaction`],
+    /// for example after a deadlock; [`TableError::Store`],
+    /// [`TableError::Damaged`].
+    pub async fn drop_index_in(
+        &self,
+        transaction: &mut Transaction<E>,
+        table: &Table<E>,
+        index: IndexId,
+    ) -> Result<(), TableError> {
+        table.drop_index_in(transaction, index).await
+    }
+
     /// Opens a table. Whether a transaction can see it is said when that
     /// reads or changes something: it may be of one that has not committed.
     ///
     /// # Arguments
     /// * `schema` - the one that it was created with. The caller has to know
     ///   it; what the pages tell about it is checked.
+    /// * `indexes` - the IDs of the schema's indexes, in the same order. It
+    ///   can have more than there are, but none may be missing. If the table
+    ///   is open already, one can be missing: it may be of a transaction that
+    ///   has not committed.
     ///
     /// # Errors
     /// [`TableError::NoTable`] if nobody can see it any more;
     /// [`TableError::Schema`] if it has another schema;
     /// [`TableError::Store`]; [`TableError::Damaged`].
-    pub async fn table(&self, id: TableId, schema: &Schema) -> Result<Table<E>, TableError> {
-        schema.check()?;
-        match self.find_table(id, schema).await {
+    pub async fn table(
+        &self,
+        id: TableId,
+        schema: &Schema,
+        indexes: &[IndexId],
+    ) -> Result<Table<E>, TableError> {
+        schema.check_all()?;
+        if schema.indexes.len() != indexes.len() {
+            return Err(TableError::Schema);
+        }
+        match self.find_table(id, schema, indexes).await {
             // Without the turn: this waits for the log.
             Err(TableError::NoTable(_)) => Err(self.no_table(id).await),
             found => found,
         }
     }
 
+    /// [`Database::table`] for tests that name the indexes by their places on
+    /// the system root. Without such a place an index gets an unused ID.
+    #[cfg(test)]
+    pub(crate) async fn reopen(
+        &self,
+        id: TableId,
+        schema: &Schema,
+    ) -> Result<Table<E>, TableError> {
+        let mut ids = Vec::new();
+        if let Ok(permit) = self.store.pool().permit(1).await
+            && let Ok(root) = permit.page(SYSTEM_ROOT).await
+            && let Ok(Some(system)) = root.read(System::read)
+            && let Some(roots) = system.table(id)
+        {
+            ids = roots.index_ids();
+        }
+        ids.extend((1 << 30..).map(IndexId::new).take(schema.indexes.len()));
+        ids.truncate(schema.indexes.len());
+        self.table(id, schema, &ids).await
+    }
+
     /// A table that is open already.
-    fn open_table(&self, id: TableId, schema: &Schema) -> Option<Result<Table<E>, TableError>> {
+    fn open_table(
+        &self,
+        id: TableId,
+        schema: &Schema,
+        indexes: &[IndexId],
+    ) -> Option<Result<Table<E>, TableError>> {
         let table = self.tables.borrow().get(&id).cloned()?;
         Some(if table.is_gone() {
             Err(TableError::NoTable(id))
-        } else if table.schema() != schema {
+        } else if !table.has(schema, indexes) {
             Err(TableError::Schema)
         } else {
             Ok(table)
         })
     }
 
-    async fn find_table(&self, id: TableId, schema: &Schema) -> Result<Table<E>, TableError> {
+    async fn find_table(
+        &self,
+        id: TableId,
+        schema: &Schema,
+        indexes: &[IndexId],
+    ) -> Result<Table<E>, TableError> {
         // Whoever creates a table can have the turn for long.
-        if let Some(found) = self.open_table(id, schema) {
+        if let Some(found) = self.open_table(id, schema, indexes) {
             return found;
         }
         let _turn = self.turns.take().await;
-        if let Some(found) = self.open_table(id, schema) {
+        if let Some(found) = self.open_table(id, schema, indexes) {
             return found;
         }
         // Nothing has happened to it since the opening, or it would be there.
@@ -473,12 +693,13 @@ impl<E: Env + Clone + 'static> Database<E> {
             tables.find(|roots| roots.table == id && !roots.dropped)
         };
         let roots = roots.ok_or(TableError::NoTable(id))?;
-        if roots.indexes.len() != schema.indexes.len() {
+        let mut there = roots.indexes.iter().filter(|index| !index.dropped);
+        if !there.all(|index| indexes.contains(&index.id)) {
             return Err(TableError::Schema);
         }
         let (pool, wal) = (self.store.pool(), self.store.wal());
         let all = &self.transactions;
-        let table = Table::new(pool, wal.clone(), all, &roots, schema.clone());
+        let table = Table::new(pool, wal.clone(), all, &roots, schema.clone(), indexes);
         table.find_end().await?;
         self.tables.borrow_mut().insert(id, table.clone());
         Ok(table)
