@@ -23,11 +23,12 @@ use crate::manifests::{ManifestError, Manifests, PAGE_FILE};
 
 mod analysis;
 mod checkpointer;
-mod undo;
+pub(crate) mod undo;
 
 use analysis::Analysis;
 pub use checkpointer::Checkpoints;
 use checkpointer::Shared;
+pub(crate) use checkpointer::yield_now;
 
 /// How a database is opened.
 #[derive(Clone)]

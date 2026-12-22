@@ -1,0 +1,870 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The transactions of an open database: savepoints, commit, and undo in the
+//! background (P2-A3, "Undo" and "Commit").
+//!
+//! A transaction keeps a list of what it did, its *undo list*. One routine
+//! takes items from its end until a goal is reached: for an error, a call
+//! that is dropped, a rollback, and a transaction that is dropped. It runs in
+//! a task of its own, so nobody can stop it by going away. Whoever wants the
+//! result only waits for it.
+//!
+//! After a commit the list has another use: it names the versions that nobody
+//! needs once every snapshot sees the commit.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::fmt;
+use std::future::poll_fn;
+use std::ops::Deref;
+use std::rc::Rc;
+use std::task::{Poll, Waker};
+use std::time::Duration;
+
+use columnite_base::error::{SqlError, SqlState};
+use columnite_base::id::{Lsn, PageId, RowId, Ts};
+use columnite_base::memory::{MemoryBudget, MemoryReservation};
+use columnite_buffer::change::{Apply, Change};
+use columnite_buffer::page::PAGE_SIZE;
+use columnite_buffer::pool::PoolError;
+use columnite_hot::page::{
+    REMOVE, RESTORE, RM_HOT, UNDELETE, remove_body, restore_body, undelete_body,
+};
+use columnite_sys::{Env, SysError};
+use columnite_txn::manager::{COMMIT_LEN, Committed, Manager, Snapshot, Txn, TxnError, Writer};
+use columnite_wal::error::WalError;
+use columnite_wal::writer::{Placed, UndoSpace, Wal};
+
+use crate::store::undo::{Step, reverse_one};
+use crate::store::{Store, StoreError, yield_now};
+use crate::versions::{self, Versions};
+
+/// Items that are handled without letting others run, if none of them waits.
+const PORTION: usize = 256;
+/// How often undo tries to read a page before the database stops.
+const TRIES: u32 = 5;
+/// The pause after an attempt that failed.
+const PAUSE: Duration = Duration::from_millis(20);
+
+/// Why a transaction cannot go on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransactionError {
+    /// Something below the tables.
+    Store(StoreError),
+    /// The manager of transactions.
+    Txn(TxnError),
+    /// A statement has failed: only a rollback is possible, whole or to a
+    /// savepoint.
+    Failed,
+    /// The savepoint was released, or is gone with an older one.
+    NoSavepoint,
+}
+
+impl fmt::Display for TransactionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(e) => e.fmt(f),
+            Self::Txn(e) => e.fmt(f),
+            Self::Failed => f.write_str("the transaction has failed and has to be rolled back"),
+            Self::NoSavepoint => f.write_str("there is no such savepoint"),
+        }
+    }
+}
+
+impl std::error::Error for TransactionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(e) => Some(e),
+            Self::Txn(e) => Some(e),
+            Self::Failed | Self::NoSavepoint => None,
+        }
+    }
+}
+
+impl SqlError for TransactionError {
+    fn sqlstate(&self) -> SqlState {
+        match self {
+            Self::Store(e) => e.sqlstate(),
+            Self::Txn(e) => e.sqlstate(),
+            Self::Failed => SqlState::IN_FAILED_SQL_TRANSACTION,
+            Self::NoSavepoint => SqlState::INVALID_SAVEPOINT_SPECIFICATION,
+        }
+    }
+
+    fn hint(&self) -> Option<&str> {
+        match self {
+            Self::Store(e) => e.hint(),
+            Self::Txn(e) => e.hint(),
+            Self::Failed | Self::NoSavepoint => None,
+        }
+    }
+}
+
+impl From<StoreError> for TransactionError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<TxnError> for TransactionError {
+    fn from(e: TxnError) -> Self {
+        Self::Txn(e)
+    }
+}
+
+/// The transactions of a database, and what works for them in the
+/// background. Clones are the same ones.
+pub struct Transactions<E: Env>(Rc<Inner<E>>);
+
+impl<E: Env> Clone for Transactions<E> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+struct Inner<E: Env> {
+    env: E,
+    pool: columnite_buffer::pool::Pool<E>,
+    wal: Wal<E>,
+    manager: Manager,
+    apply: Apply,
+    /// Undo tries its changes on it, within one step.
+    copy: RefCell<Vec<u8>>,
+    _memory: MemoryReservation,
+    /// Tasks that undo.
+    undoing: Cell<usize>,
+    /// Why undo is not possible any more. What is active stays so, and the
+    /// next opening undoes it.
+    broken: RefCell<Option<StoreError>>,
+    /// Those who wait for an undo.
+    waiting: RefCell<Vec<Waker>>,
+    /// Lists of transactions that have committed, in that order.
+    ended: RefCell<VecDeque<Ended>>,
+    /// The task that takes them runs.
+    freeing: Cell<bool>,
+}
+
+struct Ended {
+    /// Nobody needs the versions when every snapshot has this timestamp.
+    ts: Ts,
+    writer: Writer,
+    items: std::vec::IntoIter<Item>,
+}
+
+/// Something that a transaction did. The old values are in the versions.
+struct Item {
+    versions: Rc<RefCell<Versions>>,
+    row: RowId,
+    /// `None` for a lock, which is not in the log.
+    logged: Option<Logged>,
+}
+
+/// Where a change was made.
+#[derive(Clone, Copy)]
+struct Logged {
+    at: Place,
+    /// The undo position before it.
+    prev: Lsn,
+}
+
+/// The page of a change, and what its undo needs.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    /// The page.
+    pub page: PageId,
+    /// The row's slot on it.
+    pub slot: usize,
+    /// The number that `Writer::change_in` gave to the record.
+    pub record: usize,
+    /// `change_len` or `later_change_len` of the record: what it has reserved
+    /// in the log.
+    pub reserved: usize,
+    /// Bytes on the page that its undo needs (P2-A2).
+    pub hold: usize,
+}
+
+/// A change of a row that is in the log and on its page.
+pub struct Changed {
+    /// The versions of its table.
+    pub versions: Rc<RefCell<Versions>>,
+    /// The row.
+    pub row: RowId,
+    /// What was there before.
+    pub change: versions::Change,
+    /// Where it is.
+    pub at: Place,
+}
+
+/// Up to where undo goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Goal {
+    /// What stays of the undo list.
+    length: usize,
+    /// The transaction ends there.
+    ends: bool,
+}
+
+/// The whole transaction.
+const WHOLE: Goal = Goal {
+    length: 0,
+    ends: true,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Open,
+    /// On the way to a goal. The goal may only be moved further back.
+    Undoing(Goal),
+    /// There. It has to be told what follows.
+    Failed,
+    /// Committed or undone.
+    Ended,
+}
+
+/// A transaction with its log space, which only end together: undo needs
+/// both.
+struct Core<E: Env> {
+    all: Transactions<E>,
+    txn: Txn,
+    space: UndoSpace<E>,
+    /// The undo list.
+    items: RefCell<Vec<Item>>,
+    state: Cell<State>,
+}
+
+impl<E: Env + Clone + 'static> Transactions<E> {
+    /// # Arguments
+    /// * `apply` - how the pages are changed.
+    ///
+    /// # Errors
+    /// [`PoolError::OutOfMemory`] if there is no room for the page that undo
+    /// needs.
+    pub(crate) fn new(
+        env: E,
+        store: &Store<E>,
+        apply: Apply,
+        budget: &MemoryBudget,
+    ) -> Result<Self, StoreError> {
+        let memory = budget.try_reserve(PAGE_SIZE);
+        Ok(Self(Rc::new(Inner {
+            env,
+            pool: store.pool().clone(),
+            wal: store.wal().clone(),
+            manager: store.transactions().clone(),
+            apply,
+            copy: RefCell::new(vec![0; PAGE_SIZE]),
+            _memory: memory.map_err(PoolError::OutOfMemory)?,
+            undoing: Cell::new(0),
+            broken: RefCell::default(),
+            waiting: RefCell::default(),
+            ended: RefCell::default(),
+            freeing: Cell::new(false),
+        })))
+    }
+
+    /// Begins a transaction.
+    pub fn begin(&self) -> Transaction<E> {
+        Transaction {
+            core: Rc::new(Core {
+                all: self.clone(),
+                txn: self.0.manager.begin(),
+                space: self.0.wal.undo_space(None),
+                items: RefCell::default(),
+                state: Cell::new(State::Open),
+            }),
+            savepoints: Vec::new(),
+            next: 0,
+        }
+    }
+
+    /// Ends all waits for transactions, and waits for the undo under way. A
+    /// transaction that is still held is left to the next opening, as after
+    /// a crash. Then the store can be closed.
+    ///
+    /// # Errors
+    /// Why undo was not possible.
+    pub(crate) async fn close(&self) -> Result<(), StoreError> {
+        self.0.manager.stop(&WalError::Closed);
+        self.until(|| self.0.undoing.get() == 0).await;
+        // In the same step: nothing new begins.
+        let broken = self.0.broken.borrow().clone();
+        self.give_up(WalError::Closed.into());
+        broken.map_or(Ok(()), Err)
+    }
+
+    /// Undo is not possible any more. The first reason counts.
+    fn give_up(&self, error: StoreError) {
+        self.0.broken.borrow_mut().get_or_insert(error);
+        self.wake();
+    }
+
+    /// Lets those look again who wait for an undo.
+    fn wake(&self) {
+        self.0.waiting.take().into_iter().for_each(Waker::wake);
+    }
+
+    async fn until(&self, done: impl Fn() -> bool) {
+        poll_fn(|cx| {
+            if done() {
+                return Poll::Ready(());
+            }
+            let mut waiting = self.0.waiting.borrow_mut();
+            if !waiting.iter().any(|waker| waker.will_wake(cx.waker())) {
+                waiting.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+
+    /// Whether nobody needs the versions of the first list any more.
+    fn can_free(&self) -> bool {
+        let ended = self.0.ended.borrow();
+        let first = ended.front();
+        first.is_some_and(|first| first.ts <= self.0.manager.horizon())
+    }
+
+    /// Begins to free versions if there are any that nobody needs. Has to be
+    /// called when a snapshot or a transaction ends.
+    fn free(&self) {
+        if self.0.freeing.get() || !self.can_free() {
+            return;
+        }
+        self.0.freeing.set(true);
+        let all = self.clone();
+        // Dropped, the handle leaves the task alone.
+        drop(self.0.env.spawn(async move {
+            while all.free_some() {
+                yield_now().await;
+            }
+        }));
+    }
+
+    /// Frees a portion of them.
+    ///
+    /// # Returns
+    /// Whether there are more. If not, the next one to call
+    /// [`Transactions::free`] begins again.
+    fn free_some(&self) -> bool {
+        for _ in 0..PORTION {
+            if !self.can_free() {
+                self.0.freeing.set(false);
+                return false;
+            }
+            let mut ended = self.0.ended.borrow_mut();
+            let Some(first) = ended.front_mut() else {
+                continue;
+            };
+            if let Some(item) = first.items.next() {
+                item.versions.borrow_mut().free(item.row, &first.writer);
+            } else {
+                ended.pop_front();
+            }
+        }
+        true
+    }
+}
+
+impl<E: Env + Clone + 'static> Core<E> {
+    /// Sends undo to a goal, or an undo under way further back. The state
+    /// changes now, so from this step on nothing can be added or committed.
+    fn undo_to(self: &Rc<Self>, goal: Goal) {
+        match self.state.get() {
+            State::Ended => return,
+            State::Undoing(before) => {
+                // The task looks at it before every item.
+                self.state.set(State::Undoing(Goal {
+                    length: goal.length.min(before.length),
+                    ends: goal.ends || before.ends,
+                }));
+                return;
+            }
+            State::Open | State::Failed => self.state.set(State::Undoing(goal)),
+        }
+        if self.items.borrow().len() <= goal.length {
+            self.arrive(goal);
+        } else if self.all.0.broken.borrow().is_none() {
+            let undoing = &self.all.0.undoing;
+            undoing.set(undoing.get() + 1);
+            // Dropped, the handle leaves the task alone.
+            drop(self.all.0.env.spawn(Rc::clone(self).undo()));
+        }
+    }
+
+    /// The routine that undoes.
+    async fn undo(self: Rc<Self>) {
+        let (mut failed, mut handled) = (0, 0);
+        while let State::Undoing(goal) = self.state.get() {
+            if self.items.borrow().len() <= goal.length {
+                self.arrive(goal);
+                break;
+            }
+            match self.undo_one().await {
+                Ok(()) => failed = 0,
+                Err(error) => {
+                    failed += 1;
+                    if self.is_final(&error, failed) {
+                        self.all.give_up(error);
+                        break;
+                    }
+                    self.all.0.env.sleep(PAUSE).await;
+                }
+            }
+            handled += 1;
+            if handled % PORTION == 0 {
+                yield_now().await;
+            }
+        }
+        let undoing = &self.all.0.undoing;
+        undoing.set(undoing.get() - 1);
+        self.all.wake();
+    }
+
+    /// Whether undo has to give up after this error, the last of so many.
+    /// The database stops then, if it has not: the locks would stay for ever.
+    fn is_final(&self, error: &StoreError, failed: u32) -> bool {
+        let cause = match error {
+            // Others will give some back.
+            StoreError::Pages(
+                PoolError::OutOfMemory(_)
+                | PoolError::Log(WalError::OutOfMemory(_) | WalError::DiskFull),
+            ) => return false,
+            StoreError::Pages(PoolError::Redo(..)) => {
+                SysError::InvalidInput("a change that does not fit to its page")
+            }
+            _ if self.all.0.wal.check().is_ok() && failed < TRIES => return false,
+            StoreError::Pages(PoolError::Io { cause, .. }) => cause.clone(),
+            _ => SysError::InvalidInput("a page that undo needs"),
+        };
+        // Nothing happens if it has stopped or is closed.
+        self.all.0.wal.stop("undo", "pages/main.db", cause);
+        if let Err(e) = self.all.0.wal.check() {
+            self.all.0.manager.stop(&e);
+        }
+        true
+    }
+
+    /// The goal of an undo is reached.
+    fn arrive(&self, goal: Goal) {
+        if goal.ends {
+            self.txn.end();
+            self.space.end();
+            self.state.set(State::Ended);
+        } else {
+            self.txn.released();
+            self.state.set(State::Failed);
+        }
+        self.all.wake();
+    }
+
+    /// Undoes the last item of the list. If it fails, nothing has happened.
+    async fn undo_one(&self) -> Result<(), StoreError> {
+        let writer = self.writer()?;
+        let (versions, row, number, logged) = {
+            let items = self.items.borrow();
+            let Some((item, before)) = items.split_last() else {
+                return Ok(());
+            };
+            let versions = Rc::clone(&item.versions);
+            (versions, item.row, before.len(), item.logged)
+        };
+        if let Some(Logged { at, prev }) = logged {
+            let position = self.txn.undo_position();
+            let reverse = {
+                let versions = versions.borrow();
+                let change = versions.last(row, &writer, number);
+                change.and_then(|change| compensation(change, at.slot))
+            };
+            let Some((kind, body)) = reverse else {
+                return Err(PoolError::Redo(position, Some(at.page)).into());
+            };
+            let step = Step {
+                page: at.page,
+                reverse: Change {
+                    rm: RM_HOT,
+                    kind,
+                    body: &body,
+                },
+                reserved: at.reserved,
+                at: position,
+                prev,
+            };
+            let all = &self.all.0;
+            let permit = all.pool.permit(1).await?;
+            let txn = (&self.txn, &self.space);
+            reverse_one(&all.pool, &permit, txn, step, all.apply, &all.copy).await?;
+        }
+        // No wait since the page has changed.
+        let mut versions = versions.borrow_mut();
+        versions.undone(row, &writer, number);
+        if let Some(Logged { at, .. }) = logged {
+            versions.unhold(at.page, &writer, at.hold);
+        }
+        self.items.borrow_mut().pop();
+        Ok(())
+    }
+
+    fn writer(&self) -> Result<Writer, StoreError> {
+        // Who has something to undo has an ID.
+        let writer = self.txn.writer();
+        writer.map_err(|_| PoolError::Redo(self.txn.undo_position(), None).into())
+    }
+
+    fn check(&self) -> Result<(), TransactionError> {
+        if self.state.get() == State::Open {
+            Ok(())
+        } else {
+            Err(TransactionError::Failed)
+        }
+    }
+
+    /// Waits until no undo is under way.
+    async fn settled(&self) -> Result<(), TransactionError> {
+        let undoing = || matches!(self.state.get(), State::Undoing(_));
+        let all = &self.all;
+        all.until(|| !undoing() || all.0.broken.borrow().is_some())
+            .await;
+        let broken = all.0.broken.borrow().clone();
+        match broken.filter(|_| undoing()) {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What reverses a change of a row, from its version.
+fn compensation(change: &versions::Change, slot: usize) -> Option<(u8, Vec<u8>)> {
+    match change {
+        versions::Change::Inserted => Some((REMOVE, remove_body(slot))),
+        versions::Change::Updated(old) => Some((RESTORE, restore_body(slot, old))),
+        versions::Change::Deleted { row, .. } => Some((UNDELETE, undelete_body(slot, row))),
+        versions::Change::Locked => None,
+    }
+}
+
+/// A point to which a transaction can go back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Savepoint(u64);
+
+/// A transaction of a client.
+///
+/// Dropped without [`Transaction::commit`] it is rolled back in the
+/// background. It is not `Clone`, and what changes it takes `&mut`: a
+/// transaction does one thing at a time.
+#[must_use = "dropping it rolls it back"]
+pub struct Transaction<E: Env + Clone + 'static> {
+    core: Rc<Core<E>>,
+    /// Those that there are, and the length of the undo list at each. Row
+    /// locks have no place in the log, so that would not be enough.
+    savepoints: Vec<(Savepoint, usize)>,
+    /// Number of the next savepoint.
+    next: u64,
+}
+
+impl<E: Env + Clone + 'static> Transaction<E> {
+    /// The transaction below, for what it sees and whom it waits for.
+    pub fn txn(&self) -> &Txn {
+        &self.core.txn
+    }
+
+    /// Everything that is committed now. Versions that it needs are kept
+    /// until it is dropped.
+    #[must_use]
+    pub fn snapshot(&self) -> Seen<E> {
+        Seen {
+            snapshot: self.core.txn.snapshot(),
+            _after: Free(self.core.all.clone()),
+        }
+    }
+
+    /// Length of the undo list. A statement that begins now sees what is in
+    /// it, and not what follows.
+    #[must_use]
+    pub fn length(&self) -> usize {
+        self.core.items.borrow().len()
+    }
+
+    /// Whether only a rollback is possible.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.core.check().is_err()
+    }
+
+    /// Begins to change or to lock something.
+    ///
+    /// # Returns
+    /// What has to be told about it. Dropped without [`Call::done`], for an
+    /// error or because the caller is gone, the transaction has failed.
+    ///
+    /// # Errors
+    /// [`TransactionError::Failed`]; [`TransactionError::Txn`] if there are no
+    /// more IDs, which fails the transaction too.
+    pub fn call(&mut self) -> Result<Call<'_, E>, TransactionError> {
+        self.core.check()?;
+        match self.core.txn.writer() {
+            Ok(writer) => Ok(Call {
+                transaction: self,
+                writer,
+                done: false,
+            }),
+            Err(e) => {
+                self.fail();
+                Err(e.into())
+            }
+        }
+    }
+
+    /// A statement has failed: goes back to the last savepoint, or to the
+    /// start, in the background. What was locked since is free then, whether
+    /// the client does anything or not.
+    pub fn fail(&mut self) {
+        if self.core.state.get() == State::Open {
+            let last = self.savepoints.last();
+            self.core.undo_to(last.map_or(WHOLE, |&(_, length)| Goal {
+                length,
+                ends: false,
+            }));
+        }
+    }
+
+    /// Sets a savepoint.
+    ///
+    /// # Errors
+    /// [`TransactionError::Failed`].
+    pub fn savepoint(&mut self) -> Result<Savepoint, TransactionError> {
+        self.core.check()?;
+        let savepoint = Savepoint(self.next);
+        self.next += 1;
+        self.savepoints.push((savepoint, self.length()));
+        Ok(savepoint)
+    }
+
+    /// Forgets a savepoint and those after it. What was done since stays.
+    ///
+    /// # Errors
+    /// [`TransactionError::Failed`]; [`TransactionError::NoSavepoint`], which
+    /// fails the transaction.
+    pub fn release(&mut self, savepoint: Savepoint) -> Result<(), TransactionError> {
+        self.core.check()?;
+        let Some(at) = self.find(savepoint) else {
+            self.fail();
+            return Err(TransactionError::NoSavepoint);
+        };
+        self.savepoints.truncate(at);
+        Ok(())
+    }
+
+    /// Undoes everything since a savepoint, which stays, and forgets those
+    /// after it. A transaction that has failed can go on then.
+    ///
+    /// Statements that began after the savepoint must not be used any more.
+    /// Dropped before its end, the transaction has failed.
+    ///
+    /// # Errors
+    /// [`TransactionError::NoSavepoint`], which fails the transaction;
+    /// [`TransactionError::Store`] if the database has stopped.
+    pub async fn rollback_to(&mut self, savepoint: Savepoint) -> Result<(), TransactionError> {
+        let Some(at) = self.find(savepoint) else {
+            self.fail();
+            return Err(TransactionError::NoSavepoint);
+        };
+        let (_, length) = self.savepoints[at];
+        self.savepoints.truncate(at + 1);
+        self.core.undo_to(Goal {
+            length,
+            ends: false,
+        });
+        self.core.settled().await?;
+        self.core.state.set(State::Open);
+        Ok(())
+    }
+
+    fn find(&self, savepoint: Savepoint) -> Option<usize> {
+        self.savepoints.iter().position(|&(s, _)| s == savepoint)
+    }
+
+    /// Undoes everything and ends the transaction. That goes on if the call
+    /// is dropped.
+    ///
+    /// # Returns
+    /// The log has to be durable up to here before the client is told
+    /// anything of what the transaction has seen.
+    ///
+    /// # Errors
+    /// [`TransactionError::Store`] if the database has stopped. The next
+    /// opening undoes the rest.
+    pub async fn rollback(self) -> Result<Lsn, TransactionError> {
+        self.core.undo_to(WHOLE);
+        self.core.settled().await?;
+        Ok(self.core.txn.depends_on())
+    }
+
+    /// Commits. Others see the changes from then on.
+    ///
+    /// # Returns
+    /// When it was, and up to where the log has to be durable before the
+    /// client is told.
+    ///
+    /// # Errors
+    /// [`TransactionError::Failed`], or why the log takes no record. The
+    /// transaction is rolled back then, as if it were dropped.
+    pub async fn commit(self) -> Result<Committed, TransactionError> {
+        let core = &self.core;
+        core.check()?;
+        let credit = if core.txn.undo_position() == Lsn::ZERO {
+            None
+        } else {
+            let credit = core.space.commit(COMMIT_LEN).await;
+            Some(credit.map_err(StoreError::Log)?)
+        };
+        // It may have been made to fail in the meantime.
+        core.check()?;
+        let done = core.txn.commit(&core.all.0.wal, credit)?;
+        core.space.end();
+        core.state.set(State::Ended);
+        let items = core.items.take();
+        if !items.is_empty() {
+            let writer = core.writer()?;
+            // Without a timestamp it has only locked rows: whatever is below
+            // its entries is at most as old as this.
+            let ts = done.ts.unwrap_or_else(|| core.all.0.manager.last());
+            core.all.0.ended.borrow_mut().push_back(Ended {
+                ts,
+                writer,
+                items: items.into_iter(),
+            });
+        }
+        core.all.free();
+        Ok(done)
+    }
+}
+
+impl<E: Env + Clone + 'static> Drop for Transaction<E> {
+    fn drop(&mut self) {
+        self.core.undo_to(WHOLE);
+    }
+}
+
+/// A change or a lock that a transaction is working on.
+#[must_use = "dropping it fails the transaction"]
+pub struct Call<'a, E: Env + Clone + 'static> {
+    transaction: &'a mut Transaction<E>,
+    writer: Writer,
+    done: bool,
+}
+
+impl<E: Env + Clone + 'static> Call<'_, E> {
+    /// The transaction below.
+    pub fn txn(&self) -> &Txn {
+        &self.transaction.core.txn
+    }
+
+    /// Its log space.
+    pub fn space(&self) -> &UndoSpace<E> {
+        &self.transaction.core.space
+    }
+
+    /// Whether it may still change something. Has to be asked in the step of
+    /// the change.
+    ///
+    /// # Errors
+    /// [`TransactionError::Failed`].
+    pub fn check(&self) -> Result<(), TransactionError> {
+        self.transaction.core.check()
+    }
+
+    /// Notes changes, in the step in which their group was placed.
+    ///
+    /// # Arguments
+    /// * `placed` - the group.
+    /// * `changes` - all changes of the transaction in it, in the order of
+    ///   their records.
+    ///
+    /// # Panics
+    /// If the transaction has failed, or a row is locked by another one.
+    pub fn changed(&mut self, placed: &Placed, changes: Vec<Changed>) {
+        let core = &self.transaction.core;
+        assert_eq!(core.state.get(), State::Open, "a change after the end");
+        let mut prev = core.txn.undo_position();
+        let mut items = core.items.borrow_mut();
+        for changed in changes {
+            let Changed {
+                versions,
+                row,
+                change,
+                at,
+            } = changed;
+            {
+                let mut versions = versions.borrow_mut();
+                versions.push(row, self.writer.clone(), items.len(), change);
+                versions.hold(at.page, &self.writer, at.hold);
+            }
+            let logged = Some(Logged { at, prev });
+            prev = placed.start_of(at.record);
+            items.push(Item {
+                versions,
+                row,
+                logged,
+            });
+            core.txn.logged(placed.start(), prev);
+        }
+    }
+
+    /// Locks a row until the end of the transaction, or until it goes back
+    /// to a savepoint before this.
+    ///
+    /// # Panics
+    /// If the transaction has failed, or another one has locked the row.
+    pub fn locked(&mut self, versions: Rc<RefCell<Versions>>, row: RowId) {
+        let core = &self.transaction.core;
+        assert_eq!(core.state.get(), State::Open, "a lock after the end");
+        let mut items = core.items.borrow_mut();
+        let (writer, number) = (self.writer.clone(), items.len());
+        let lock = versions::Change::Locked;
+        versions.borrow_mut().push(row, writer, number, lock);
+        items.push(Item {
+            versions,
+            row,
+            logged: None,
+        });
+    }
+
+    /// The call has succeeded.
+    pub fn done(mut self) {
+        self.done = true;
+    }
+}
+
+impl<E: Env + Clone + 'static> Drop for Call<'_, E> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.transaction.fail();
+        }
+    }
+}
+
+/// A snapshot. When it ends, the versions are freed that only it needed.
+pub struct Seen<E: Env + Clone + 'static> {
+    // Dropped in this order.
+    snapshot: Snapshot,
+    _after: Free<E>,
+}
+
+impl<E: Env + Clone + 'static> Deref for Seen<E> {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        &self.snapshot
+    }
+}
+
+struct Free<E: Env + Clone + 'static>(Transactions<E>);
+
+impl<E: Env + Clone + 'static> Drop for Free<E> {
+    fn drop(&mut self) {
+        self.0.free();
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -91,6 +91,15 @@ pub enum Verdict {
     },
 }
 
+/// What the undo of a transaction needs on a page.
+#[derive(Debug)]
+struct Hold {
+    writer: Writer,
+    /// Its changes on the page that are not undone.
+    changes: usize,
+    bytes: usize,
+}
+
 /// The versions of the rows of one table, and the room on its pages that
 /// undo needs.
 #[derive(Debug, Default)]
@@ -99,7 +108,7 @@ pub struct Versions {
     chains: BTreeMap<RowId, VecDeque<Entry>>,
     /// For each page the bytes that the undo of each transaction needs on
     /// it. Only those of active ones count, so a commit need not come here.
-    holds: BTreeMap<PageId, Vec<(Writer, usize)>>,
+    holds: BTreeMap<PageId, Vec<Hold>>,
 }
 
 impl Versions {
@@ -277,8 +286,8 @@ impl Versions {
     #[must_use]
     pub fn held(&self, page: PageId) -> usize {
         let holds = self.holds.get(&page).into_iter().flatten();
-        let active = holds.filter(|(writer, _)| writer.status() == Status::Active);
-        active.map(|&(_, bytes)| bytes).sum()
+        let active = holds.filter(|hold| hold.writer.status() == Status::Active);
+        active.map(|hold| hold.bytes).sum()
     }
 
     /// Whether an active transaction has a change on a page that is not
@@ -286,7 +295,7 @@ impl Versions {
     #[must_use]
     pub fn in_use(&self, page: PageId) -> bool {
         let mut holds = self.holds.get(&page).into_iter().flatten();
-        holds.any(|(writer, _)| writer.status() == Status::Active)
+        holds.any(|hold| hold.writer.status() == Status::Active)
     }
 
     /// Notes what the undo of a change needs on its page, in the step of the
@@ -294,40 +303,41 @@ impl Versions {
     pub fn hold(&mut self, page: PageId, writer: &Writer, bytes: usize) {
         self.settle(page);
         let holds = self.holds.entry(page).or_default();
-        match holds.iter_mut().find(|(other, _)| other.is(writer)) {
-            Some((_, held)) => *held += bytes,
-            None => holds.push((writer.clone(), bytes)),
+        if let Some(hold) = holds.iter_mut().find(|hold| hold.writer.is(writer)) {
+            hold.changes += 1;
+            hold.bytes += bytes;
+        } else {
+            holds.push(Hold {
+                writer: writer.clone(),
+                changes: 1,
+                bytes,
+            });
         }
     }
 
     /// Ends a hold in the step in which its change was reversed.
     ///
-    /// # Arguments
-    /// * `last` - the transaction has no other change on the page.
-    ///
     /// # Panics
-    /// If it holds less.
-    pub fn unhold(&mut self, page: PageId, writer: &Writer, bytes: usize, last: bool) {
+    /// If it holds less, or something is left without a change.
+    pub fn unhold(&mut self, page: PageId, writer: &Writer, bytes: usize) {
         let holds = self.holds.get_mut(&page);
-        let hold = holds.and_then(|holds| holds.iter_mut().find(|(other, _)| other.is(writer)));
-        let left = hold.and_then(|(_, held)| {
-            *held = held.checked_sub(bytes)?;
-            Some(*held)
+        let hold = holds.and_then(|holds| holds.iter_mut().find(|hold| hold.writer.is(writer)));
+        let done = hold.and_then(|hold| {
+            hold.changes = hold.changes.checked_sub(1)?;
+            hold.bytes = hold.bytes.checked_sub(bytes)?;
+            Some(hold.changes > 0 || hold.bytes == 0)
         });
         assert!(
-            left.is_some_and(|left| !last || left == 0),
+            done == Some(true),
             "{writer:?} does not hold {bytes} bytes on page {page}"
         );
-        if last && let Some(holds) = self.holds.get_mut(&page) {
-            holds.retain(|(other, _)| !other.is(writer));
-        }
         self.settle(page);
     }
 
-    /// Forgets the holds of ended transactions on a page.
+    /// Forgets the holds on a page that are over.
     pub fn settle(&mut self, page: PageId) {
         if let Some(holds) = self.holds.get_mut(&page) {
-            holds.retain(|(writer, _)| writer.status() == Status::Active);
+            holds.retain(|hold| hold.changes > 0 && hold.writer.status() == Status::Active);
             if holds.is_empty() {
                 self.holds.remove(&page);
             }

@@ -187,7 +187,7 @@ fn a_commit_that_fails_leaves_the_transaction_active() {
         assert_eq!(txn.id().unwrap().get(), MAX_TS - 1);
         change(&txn, &wal).await;
         let credit = wal.credit(COMMIT_LEN).await.unwrap();
-        let (txn, error) = txn.commit(&wal, Some(credit)).unwrap_err();
+        let error = txn.commit(&wal, Some(credit)).unwrap_err();
         assert_eq!(error, TxnError::Exhausted);
         assert_eq!(error.sqlstate(), SqlState::PROGRAM_LIMIT_EXCEEDED);
         assert_eq!(all.begin().id(), Err(TxnError::Exhausted));
@@ -199,7 +199,7 @@ fn a_commit_that_fails_leaves_the_transaction_active() {
         change(&txn, &wal).await;
         let credit = wal.credit(COMMIT_LEN).await.unwrap();
         wal.stop("write", "f", columnite_sys::SysError::Io);
-        let (txn, error) = txn.commit(&wal, Some(credit)).unwrap_err();
+        let error = txn.commit(&wal, Some(credit)).unwrap_err();
         assert!(matches!(error, TxnError::Log(_)), "{error}");
         assert!(std::error::Error::source(&error).is_some());
         // No timestamp was drawn for it.

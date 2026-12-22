@@ -547,16 +547,17 @@ impl Txn {
     /// When it was, and what to wait for.
     ///
     /// # Errors
-    /// [`TxnError::Log`] or [`TxnError::Exhausted`], with the transaction,
-    /// which is still active and can only be rolled back.
+    /// [`TxnError::Log`] or [`TxnError::Exhausted`]. The transaction is still
+    /// active then, and can only be rolled back.
     ///
     /// # Panics
-    /// If it needs a credit and has none.
+    /// If it has ended, or needs a credit and has none.
     pub fn commit<E: Env>(
-        self,
+        &self,
         wal: &Wal<E>,
         credit: Option<WalCredit<E>>,
-    ) -> Result<Committed, (Self, TxnError)> {
+    ) -> Result<Committed, TxnError> {
+        assert!(self.shared.is_active(), "a transaction ends twice");
         if self.shared.undo.get() == Lsn::ZERO {
             return Ok(Committed {
                 ts: None,
@@ -566,19 +567,9 @@ impl Txn {
         let Some(credit) = credit else {
             panic!("a transaction with changes commits without credit");
         };
-        let txn = match self.forward() {
-            Ok(txn) => txn,
-            Err(e) => return Err((self, e)),
-        };
-        let mut group = match wal.begin(credit) {
-            Ok(group) => group,
-            Err(e) => return Err((self, TxnError::Log(e))),
-        };
-        let ts = self.manager.0.borrow_mut().draw();
-        let ts = match ts {
-            Ok(ts) => ts,
-            Err(e) => return Err((self, e)),
-        };
+        let txn = self.forward()?;
+        let mut group = wal.begin(credit).map_err(TxnError::Log)?;
+        let ts = self.manager.0.borrow_mut().draw()?;
         let header = RecordHeader {
             rm: RM_TXN,
             kind: KIND_COMMIT,
@@ -587,9 +578,8 @@ impl Txn {
             space: 0,
             txn: Some(txn),
         };
-        if let Err(e) = group.append(&header, &ts.to_le_bytes()) {
-            return Err((self, TxnError::Log(e)));
-        }
+        let body = ts.to_le_bytes();
+        group.append(&header, &body).map_err(TxnError::Log)?;
         let (ts, end) = (Ts::new(ts), group.finish().end());
         self.manager.0.borrow_mut().committed = end;
         self.manager.end(&self.shared, Status::Committed { ts });
@@ -603,8 +593,9 @@ impl Txn {
     /// [`Txn::depends_on`], for the answer to the client.
     ///
     /// # Panics
-    /// If there is something left to undo.
-    pub fn end(self) -> Lsn {
+    /// If it has ended, or there is something left to undo.
+    pub fn end(&self) -> Lsn {
+        assert!(self.shared.is_active(), "a transaction ends twice");
         assert_eq!(
             self.shared.undo.get(),
             Lsn::ZERO,

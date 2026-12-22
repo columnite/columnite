@@ -15,6 +15,7 @@
 //! | [`store`] | Below the tables: recovery, checkpoints |
 //! | [`system`] | The system root: where the tables are |
 //! | [`table`] | A table: rows and indexes |
+//! | [`transaction`] | Transactions: savepoints, commit, undo in the background |
 //! | [`verify`] | Checks the page file of a closed database |
 //! | [`versions`] | Older versions of rows, and their locks |
 
@@ -28,6 +29,7 @@ pub mod manifests;
 pub mod store;
 pub mod system;
 pub mod table;
+pub mod transaction;
 mod turn;
 pub mod verify;
 pub mod versions;

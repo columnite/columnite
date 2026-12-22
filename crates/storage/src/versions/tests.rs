@@ -261,9 +261,7 @@ impl Model {
             };
             session.txn.compensated(step.prev);
             let page = item.row / PAGE;
-            let same = |item: &Item| item.row / PAGE == page && item.change.is_some();
-            let last = !session.items.iter().any(same);
-            self.versions.unhold(page.into(), &writer, step.hold, last);
+            self.versions.unhold(page.into(), &writer, step.hold);
         }
         session.before = session.before.min(session.items.len());
     }
@@ -473,9 +471,9 @@ fn mistakes_are_noticed() {
         |v, _, b| v.undone(1.into(), b, 3),
         // It has not ended.
         |v, a, _| v.free(1.into(), a),
-        |v, a, _| v.unhold(9.into(), a, 6, false),
+        |v, a, _| v.unhold(9.into(), a, 6),
         // Something is left.
-        |v, a, _| v.unhold(9.into(), a, 4, true),
+        |v, a, _| v.unhold(9.into(), a, 4),
     ];
     for (n, wrong) in wrong.into_iter().enumerate() {
         let done = std::panic::catch_unwind(|| {

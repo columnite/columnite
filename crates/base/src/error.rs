@@ -83,6 +83,10 @@ impl SqlState {
     pub const UNIQUE_VIOLATION: Self = Self::new(b"23505");
     /// Invalid transaction state.
     pub const INVALID_TRANSACTION_STATE: Self = Self::new(b"25000");
+    /// The transaction has failed: only a rollback is accepted.
+    pub const IN_FAILED_SQL_TRANSACTION: Self = Self::new(b"25P02");
+    /// There is no such savepoint.
+    pub const INVALID_SAVEPOINT_SPECIFICATION: Self = Self::new(b"3B001");
     /// Serialization failure; retryable.
     pub const SERIALIZATION_FAILURE: Self = Self::new(b"40001");
     /// Deadlock detected; retryable.
@@ -194,6 +198,8 @@ mod tests {
             SqlState::NOT_NULL_VIOLATION,
             SqlState::UNIQUE_VIOLATION,
             SqlState::INVALID_TRANSACTION_STATE,
+            SqlState::IN_FAILED_SQL_TRANSACTION,
+            SqlState::INVALID_SAVEPOINT_SPECIFICATION,
             SqlState::SERIALIZATION_FAILURE,
             SqlState::DEADLOCK_DETECTED,
             SqlState::INSUFFICIENT_PRIVILEGE,

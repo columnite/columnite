@@ -929,10 +929,10 @@ impl<E: Env> UndoSpace<E> {
     pub fn reserved(&self) -> u64 {
         self.0.held.get()
     }
-}
 
-impl<E: Env> Drop for UndoSpace<E> {
-    fn drop(&mut self) {
+    /// Gives up both, as dropping it does. Nothing may be asked of it
+    /// afterwards.
+    pub fn end(&self) {
         let r = &self.0;
         r.open.set(false);
         r.wal.change(|state| {
@@ -941,6 +941,12 @@ impl<E: Env> Drop for UndoSpace<E> {
                 state.firsts.remove(&(first, r.number));
             }
         });
+    }
+}
+
+impl<E: Env> Drop for UndoSpace<E> {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 

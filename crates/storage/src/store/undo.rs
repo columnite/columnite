@@ -3,6 +3,8 @@
 //! What an opening does with the transactions that a crash has ended: it
 //! undoes them (P2-A3, "Recovery's undo").
 
+use std::cell::RefCell;
+
 use columnite_base::id::{Lsn, PageId, TxnId};
 use columnite_base::memory::MemoryBudget;
 use columnite_buffer::access::PageMut;
@@ -53,12 +55,12 @@ pub(super) async fn undo_all<E: Env + Clone + 'static>(
     let mut reader = RecordReader::new(wal.clone(), budget)?;
     let page = budget.try_reserve(PAGE_SIZE);
     let _page = page.map_err(PoolError::OutOfMemory)?;
-    let mut copy = vec![0; PAGE_SIZE];
+    let copy = RefCell::new(vec![0; PAGE_SIZE]);
     let permit = pool.permit(1).await?;
     for (first, txn, space) in open {
         while txn.undo_position() > Lsn::ZERO {
             let to = (&txn, &space, first);
-            step(pool, &permit, &mut reader, to, rules, &mut copy).await?;
+            step(pool, &permit, &mut reader, to, rules, &copy).await?;
         }
         txn.end();
         drop(space);
@@ -73,7 +75,7 @@ async fn step<E: Env + Clone + 'static>(
     reader: &mut RecordReader<E>,
     (txn, space, first): (&Txn, &UndoSpace<E>, Lsn),
     rules: Rules,
-    copy: &mut [u8],
+    copy: &RefCell<Vec<u8>>,
 ) -> Result<(), StoreError> {
     let at = txn.undo_position();
     let bad = PoolError::Redo(at, None);
@@ -113,27 +115,34 @@ async fn step<E: Env + Clone + 'static>(
 }
 
 /// A change to be reversed.
-struct Step<'a> {
-    page: PageId,
+pub(crate) struct Step<'a> {
+    pub(crate) page: PageId,
     /// What reverses it.
-    reverse: Change<'a>,
+    pub(crate) reverse: Change<'a>,
     /// `change_len` or `later_change_len` of the change itself.
-    reserved: usize,
+    pub(crate) reserved: usize,
     /// Where its record starts, and the `prev` in it.
-    at: Lsn,
-    prev: Lsn,
+    pub(crate) at: Lsn,
+    pub(crate) prev: Lsn,
 }
 
 /// Reverses a change, wherever its description is from. The page, the log
 /// and the transaction change in the last step: a caller that goes on
 /// without a wait does so in the same one.
-async fn reverse_one<E: Env + Clone + 'static>(
+///
+/// # Arguments
+/// * `copy` - a page to try the change on, used only within a step.
+///
+/// # Errors
+/// [`PoolError::Redo`] if the change does not fit to the page; those of the
+/// log and the pool. Nothing has happened then.
+pub(crate) async fn reverse_one<E: Env + Clone + 'static>(
     pool: &Pool<E>,
     permit: &Permit<E>,
     (txn, space): (&Txn, &UndoSpace<E>),
     step: Step<'_>,
     apply: Apply,
-    copy: &mut [u8],
+    copy: &RefCell<Vec<u8>>,
 ) -> Result<(), StoreError> {
     let bad = PoolError::Redo(step.at, Some(step.page));
     let Ok(compensation) = txn.compensation(step.prev) else {
@@ -143,8 +152,9 @@ async fn reverse_one<E: Env + Clone + 'static>(
     let credit = pool.credit_undo(space, step.reserved).await?;
     let done = pool.with_transaction(&[&pin], credit, |w| {
         // A change that does not fit would be a panic once it is logged.
-        let fits =
-            PageMut::copy(w.page(0), copy).is_some_and(|mut page| apply(step.reverse, &mut page));
+        let mut copy = copy.borrow_mut();
+        let page = PageMut::copy(w.page(0), &mut copy);
+        let fits = page.is_some_and(|mut page| apply(step.reverse, &mut page));
         if !fits {
             return Err(());
         }

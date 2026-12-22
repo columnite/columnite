@@ -381,7 +381,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
 }
 
 /// Lets the other tasks run once.
-async fn yield_now() {
+pub(crate) async fn yield_now() {
     let mut yielded = false;
     poll_fn(|cx| {
         if yielded {

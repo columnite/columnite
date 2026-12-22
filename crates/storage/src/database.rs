@@ -18,6 +18,7 @@ use columnite_sys::Env;
 use crate::store::{Config, Store};
 use crate::system::{self, RM_SYSTEM, Roots, SYSTEM_ROOT, System};
 use crate::table::{MAX_PINS, Schema, Table, TableError};
+use crate::transaction::{Transaction, Transactions};
 use crate::turn::Turns;
 
 /// Least `log_buffer`: the records of any operation fit into it. The largest
@@ -31,6 +32,7 @@ pub const MIN_LOG_BUFFER: u64 = 1 << 20;
 /// same process, also after an error.
 pub struct Database<E: Env> {
     store: Store<E>,
+    transactions: Transactions<E>,
     /// One object per table, because it knows the next row ID and gives the
     /// turns of those who change it.
     tables: RefCell<BTreeMap<TableId, Table<E>>>,
@@ -99,10 +101,16 @@ impl<E: Env + Clone + 'static> Database<E> {
         config.apply = apply;
         config.check = check;
         config.undo = undo;
-        let store = Store::open(env, config).await?;
-        match Self::prepare(&store).await {
-            Ok(()) => Ok(Self {
+        let budget = config.budget.clone();
+        let store = Store::open(env.clone(), config).await?;
+        let made = match Self::prepare(&store).await {
+            Ok(()) => Transactions::new(env, &store, apply, &budget).map_err(Into::into),
+            Err(e) => Err(e),
+        };
+        match made {
+            Ok(transactions) => Ok(Self {
                 store,
+                transactions,
                 tables: RefCell::default(),
                 turns: Turns::default(),
             }),
@@ -145,6 +153,17 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// What is below the tables.
     pub const fn store(&self) -> &Store<E> {
         &self.store
+    }
+
+    /// Begins a transaction. Tables do not take part in it yet.
+    pub fn begin(&self) -> Transaction<E> {
+        self.transactions.begin()
+    }
+
+    /// All transactions.
+    #[cfg(test)]
+    pub(crate) const fn transactions(&self) -> &Transactions<E> {
+        &self.transactions
     }
 
     /// The tables that there are, when the log of the page that lists them is
@@ -265,12 +284,16 @@ impl<E: Env + Clone + 'static> Database<E> {
         Ok(self.store.checkpoint().await?)
     }
 
-    /// Closes it, see [`Store::close`]. Tables fail from now on.
+    /// Closes it, see [`Store::close`]. Tables fail from now on. A rollback
+    /// under way is finished first; a transaction that is still held is
+    /// undone by the next opening.
     ///
     /// # Errors
-    /// [`TableError::Store`].
+    /// [`TableError::Store`]. Everything is closed in any case.
     pub async fn close(self) -> Result<(), TableError> {
-        Ok(self.store.close().await?)
+        let undone = self.transactions.close().await;
+        let closed = self.store.close().await;
+        Ok(undone.and(closed)?)
     }
 }
 
