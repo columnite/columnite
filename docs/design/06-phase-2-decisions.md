@@ -584,7 +584,7 @@ rollback. No bytes change. Where it differs from P2-D2 to P2-D8, it replaces the
    least one entry. Without a schema they cannot tell that a stale entry hides a missing one; the simulator can.
 4. **The table**, with the index rules of P2-D7, since a rollback cannot bring back an entry that a delete removed.
 
-The refusal with `0A000` that P2-A1 planned for the time between is not needed. Removal of index entries and the
+The refusal with `0A000` that P2-A1 planned for the time between is not needed. Removal of index entries (P2-A4) and the
 version budget stay in step 5.
 
 **The manager.**
@@ -661,7 +661,7 @@ that a row whose key has changed comes once. Raw entries are for `check` and ste
 A row that is locked by the same statement's *changed* counts as seen in 3. A unique key is probed as in P2-D7 before 5: all
 entries with the key, not only the first; an entry's row counts if it is live and has this key. If its newest change is
 of another active transaction, the probe waits as in 1. A lock alone is not waited for. An index entry that is there
-already is not written again; none is removed.
+already is not written again; none is removed here (P2-A4).
 
 **Undo.** Any error of a statement, and a call dropped before its end that changes or locks (a cancel, a timeout), **fails
 the transaction**, as in PostgreSQL: it is undone to its last savepoint, or whole, and until then accepts only ROLLBACK or
@@ -830,3 +830,92 @@ transaction rests on.
 at every wait. Taken: whom to fail when reservations are the reason, since the first one could go for a large one that
 came later, and more after it; the check whether the request would still be refused; the error of a call that was
 overtaken by the rollback. Written down as limits: no automatic checkpoints, and a page file that cannot grow.
+
+### P2-A4. Removing old index entries
+
+Status: accepted, after a review by four agents before the code. Replaces the bullet "GC" of P2-D7 and "stale index
+entries removed" of P2-D8. No bytes change: an entry is removed by the tree's record `REMOVE`, unflagged.
+
+**Terms.** The *versions* of a row are its values on the page, if it is live, and all those that its chain gives back,
+also uncommitted ones. An entry `(key, row ID)` is *stale* if no version of the row has this key.
+
+**When an entry becomes stale.** Only in a step in which a version goes: the oldest, when it is freed, or the newest, when
+its change is undone, whole or to a savepoint. That step puts the keys of the version into a queue. The task that looks
+at one drops it if another version has the key: when that one goes, the key comes again. So each is looked at once, and
+nothing waits for a horizon.
+
+**Where the keys come from.** An update keeps the old keys that it replaced, beside the old values. Those of a deleted row
+are computed from the row in its version when it is freed; so a move reports the old row ID for every index. Undo
+of an insert or of a change of keys reads the row from the page, which it needs anyway, before the change is reversed. So
+an insert stores nothing. The versions of a table know its schema for that; recovery's undo does not, and reports nothing.
+
+**Removing.** One task for each table, which runs while its queue has something. It pins the row's page and the leaf and
+gets ordinary log space. Then in **one step**: if a version of the row has the key, or the entry is not there, nothing
+happens; if the leaf is not the right one any more, it begins again; else the removal is logged and applied.
+
+It needs no turn of the table. A writer finds the place of its entry and writes it in the step in which its version
+appears: it either finds the entry gone and writes it, or its version is there and the entry stays. A removal only adds
+room to the leaf that a writer has chosen, which matters, since a writer does not try again there.
+
+**Others at the same time.**
+
+- A scan has copied entries of a leaf and looks at the rows afterwards. A removed one is of a row that no snapshot sees
+  with this key. Positions between calls are keys, not places.
+- That a unique key is free may rest on a commit that is not yet durable, and nothing in the index may tell of it any more.
+  So a probe that finds the key free always notes the last commit.
+- The log keeps the order: whoever finds a removal in it also finds the commit or the compensation before it.
+
+**The queue** is one per table, holds each entry once, and takes 1 MiB. To lose an entry is always safe: it stays as after a
+crash. If the queue is full, freeing waits for it, since a large deletion would otherwise leave most of its entries; its
+versions stay until then, and the version budget will count them. Undo does not wait, because it holds locks: what it
+cannot report is counted as missed. While the disk is full or memory is short nobody waits.
+
+**After a crash or a close** the queue is gone. Readers find what is left: `scan_index` and the probe put an entry into
+the queue if the row has **no chain** and the page has another key or no such row. That is one lookup. With a chain, a
+mismatch proves nothing, and the key will be reported or met later.
+
+**Errors.** On a full disk or without memory the task gives back pins and permit, puts the entry back and tries again after
+a second; each attempt may try to create a segment. It never has a transaction ended for its sake. If a page cannot be
+read, the entry counts as missed. Closing waits for the step under way, not for the queue.
+
+**Limits.**
+
+- What is missed, or left by a crash, and never read again, takes space until indexes are swept as a whole. That belongs to
+  a later phase, with merging of empty leaves: for rising keys the removal saves time, not space.
+- To look at one entry takes O(length of the chain), so many changes of one row's keys under an old snapshot cost the
+  square of their number when they are freed.
+- DROP TABLE (step 6) has to discard the queue and wait for the task before the trees are freed. When single indexes can
+  be dropped, the queue has to name them by their IDs instead of their numbers.
+
+**Done when.** In the simulator's round without faults, one reading of each index is enough to find what crashes have
+left; and when all work is done and nothing goes on in the background, each index has exactly the entries of the live
+rows. A test of the table does the same without reading an index, so that readers cannot hide what freeing or undo
+forget. Defects built in and found: see the review below.
+
+**Review before the code** (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`): no blocker; nobody
+found an order of events in which a needed entry goes. Taken: the bound and no duplicates; the cheap question of readers,
+which would have cost the square of the changes with every scan; no keys stored for inserts; pins given back before a
+pause, else the smallest pool could stop the undo that frees the disk; the stop at closing; the condition above, which
+readers would have satisfied alone. Changed: the reviews would drop what the queue cannot take, also when freeing.
+Not taken: removing the entry before the version is freed, which saves the stored keys, but then a full disk or a slow
+page would keep versions in memory.
+
+**Review of the code** (`egm-design`): no blocker; the check in the step of the removal, the borrows, the wakeups and the
+lifetime of the task held. Taken: a yield after every 32 entries, since with everything in memory nothing else made the
+task wait; keys that undo could not read count as missed; nobody waits for the queue when the log has stopped; closing
+drops a removal that has not come to its last step, so it does not wait for a page or a permit. Built in on purpose and
+found, by the simulator (S), by tests of the table (T):
+
+| Defect | Found by |
+| --- | --- |
+| the removal ignores the chain | T |
+| the removal ignores the page | S, T |
+| the check is not in the step of the removal | T |
+| undo reports nothing | S, T |
+| freeing an update reports nothing | S, T |
+| readers report nothing | S, T |
+| an update does not keep the keys that it replaced | S, T |
+| the probe of a free key notes no commit | T |
+
+The third needs a writer that brings a key back while the task reads the leaf of its entry. The simulator did not meet
+that in 200 seeds, so a test builds it, with 200 different delays.

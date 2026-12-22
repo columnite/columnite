@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
 use std::ops::Deref;
+use std::pin::pin;
 use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 use std::time::Duration;
@@ -25,11 +26,12 @@ use std::time::Duration;
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{Lsn, PageId, RowId, Ts};
 use columnite_base::memory::{MemoryBudget, MemoryReservation};
+use columnite_buffer::access::Page;
 use columnite_buffer::change::{Apply, Change};
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_buffer::pool::PoolError;
 use columnite_hot::page::{
-    REMOVE, RESTORE, RM_HOT, UNDELETE, remove_body, restore_body, undelete_body,
+    HotPage, REMOVE, RESTORE, RM_HOT, UNDELETE, remove_body, restore_body, undelete_body,
 };
 use columnite_sys::{Env, SysError};
 use columnite_txn::manager::{COMMIT_LEN, Committed, Manager, Snapshot, Txn, TxnError, Writer};
@@ -167,6 +169,10 @@ struct Inner<E: Env> {
     ended: RefCell<VecDeque<Ended>>,
     /// The task that takes them runs.
     freeing: Cell<bool>,
+    /// Tasks that remove index entries.
+    cleaning: Cell<usize>,
+    /// The database is being closed.
+    closing: Cell<bool>,
     /// Those that keep log, by the group of their first change.
     keepers: RefCell<BTreeMap<Lsn, Weak<Core<E>>>>,
 }
@@ -296,8 +302,14 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             waiting: RefCell::default(),
             ended: RefCell::default(),
             freeing: Cell::new(false),
+            cleaning: Cell::new(0),
+            closing: Cell::new(false),
             keepers: RefCell::default(),
         })))
+    }
+
+    pub(crate) fn env(&self) -> &E {
+        &self.0.env
     }
 
     /// Begins a transaction.
@@ -329,13 +341,39 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     /// Why undo was not possible.
     pub(crate) async fn close(&self) -> Result<(), StoreError> {
         self.0.manager.stop(&WalError::Closed);
-        self.until(|| self.0.undoing.get() == 0).await;
+        self.0.closing.set(true);
+        self.wake();
+        self.until(|| self.0.undoing.get() == 0 && self.0.cleaning.get() == 0)
+            .await;
         // In the same step: nothing new begins.
         let broken = self.0.broken.borrow().clone();
         self.give_up(WalError::Closed.into());
         self.0.copy.take();
         self.0.memory.take();
         broken.map_or(Ok(()), Err)
+    }
+
+    /// Waits until nothing is done in the background any more: no undo, no
+    /// version to be freed, no index entry to be removed. On a full disk that
+    /// may be never.
+    pub(crate) async fn quiet(&self) {
+        self.until(|| {
+            self.0.undoing.get() == 0 && !self.0.freeing.get() && self.0.cleaning.get() == 0
+        })
+        .await;
+    }
+
+    /// Lets a task begin that removes index entries.
+    ///
+    /// # Returns
+    /// What it has to hold while it runs, or `None` if the database is being
+    /// closed.
+    pub(crate) fn clean(&self) -> Option<Cleaning<E>> {
+        if self.0.closing.get() {
+            return None;
+        }
+        self.0.cleaning.set(self.0.cleaning.get() + 1);
+        Some(Cleaning(self.clone()))
     }
 
     /// Undo is not possible any more. The first reason counts.
@@ -410,8 +448,20 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         drop(self.0.env.spawn(async move {
             while all.free_some() {
                 yield_now().await;
+                all.until(|| all.can_note()).await;
             }
+            all.wake();
         }));
+    }
+
+    /// Whether the keys of the next version to be freed can be noted. If not,
+    /// it waits: a large deletion would leave most of its index entries.
+    fn can_note(&self) -> bool {
+        let ended = self.0.ended.borrow();
+        let next = ended
+            .front()
+            .and_then(|first| first.items.as_slice().first());
+        self.0.closing.get() || next.is_none_or(|item| item.versions.borrow().takes_keys())
     }
 
     /// Frees a portion of them.
@@ -424,6 +474,9 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             if !self.can_free() {
                 self.0.freeing.set(false);
                 return false;
+            }
+            if !self.can_note() {
+                return true;
             }
             let mut ended = self.0.ended.borrow_mut();
             let Some(first) = ended.front_mut() else {
@@ -440,6 +493,45 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             }
         }
         true
+    }
+}
+
+/// A task that removes index entries. Closing waits until it is dropped.
+pub(crate) struct Cleaning<E: Env + Clone + 'static>(Transactions<E>);
+
+impl<E: Env + Clone + 'static> Cleaning<E> {
+    /// Whether the task has to end.
+    pub(crate) fn is_over(&self) -> bool {
+        self.0.0.closing.get()
+    }
+
+    /// Tells that there is room for more, or that nobody should wait for it.
+    pub(crate) fn wake(&self) {
+        self.0.wake();
+    }
+
+    /// Waits for something, but not when the database is being closed.
+    ///
+    /// # Returns
+    /// `None` if it is; the future is dropped then.
+    pub(crate) async fn unless_over<T>(&self, future: impl Future<Output = T>) -> Option<T> {
+        let mut future = pin!(future);
+        let mut over = pin!(self.0.until(|| self.is_over()));
+        poll_fn(|cx| {
+            if over.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            future.as_mut().poll(cx).map(Some)
+        })
+        .await
+    }
+}
+
+impl<E: Env + Clone + 'static> Drop for Cleaning<E> {
+    fn drop(&mut self) {
+        let cleaning = &self.0.0.cleaning;
+        cleaning.set(cleaning.get() - 1);
+        self.0.wake();
     }
 }
 
@@ -572,14 +664,18 @@ impl<E: Env + Clone + 'static> Core<E> {
             let versions = Rc::clone(&item.versions);
             (versions, item.row, before.len(), item.logged)
         };
+        let mut gone = None;
         if let Some(Logged { at, prev }) = logged {
             let position = self.txn.undo_position();
             let reverse = {
                 let versions = versions.borrow();
                 let change = versions.last(row, &writer, number);
-                change.and_then(|change| compensation(change, at.slot))
+                change.and_then(|change| {
+                    let reverse = compensation(change, at.slot)?;
+                    Some((reverse, versions.new_keys(change)))
+                })
             };
-            let Some((kind, body)) = reverse else {
+            let Some(((kind, body), indexes)) = reverse else {
                 return Err(PoolError::Redo(position, Some(at.page)).into());
             };
             let step = Step {
@@ -595,12 +691,25 @@ impl<E: Env + Clone + 'static> Core<E> {
             };
             let all = &self.all.0;
             let permit = all.pool.permit(1).await?;
+            if !indexes.is_empty() {
+                // The row is locked, so it stays like this until then.
+                let page = permit.page(at.page).await;
+                let read = |page: Page<'_>| HotPage::open(page)?.row(at.slot);
+                let values = page.and_then(|page| page.read(read)).ok().flatten();
+                gone = Some((values, indexes));
+            }
             let txn = (&self.txn, &self.space);
             reverse_one(&all.pool, &permit, txn, step, all.apply, &all.copy).await?;
         }
         // No wait since the page has changed.
         let mut versions = versions.borrow_mut();
         versions.undone(row, &writer, number);
+        match gone {
+            Some((Some(values), indexes)) => versions.gone(row, &values, &indexes),
+            // The page could not be read at first.
+            Some((None, indexes)) => versions.stale().miss(indexes.len()),
+            None => {}
+        }
         if let Some(Logged { at, .. }) = logged {
             versions.unhold(at.page, &writer, at.hold);
         }
@@ -654,7 +763,7 @@ impl<E: Env + Clone + 'static> Core<E> {
 fn compensation(change: &versions::Change, slot: usize) -> Option<(u8, Vec<u8>)> {
     match change {
         versions::Change::Inserted => Some((REMOVE, remove_body(slot))),
-        versions::Change::Updated(old) => Some((RESTORE, restore_body(slot, old))),
+        versions::Change::Updated { old, .. } => Some((RESTORE, restore_body(slot, old))),
         versions::Change::Deleted { row, .. } => Some((UNDELETE, undelete_body(slot, row))),
         versions::Change::Locked(_) => None,
     }

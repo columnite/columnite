@@ -182,7 +182,15 @@ impl World {
                 let values: Vec<(usize, Datum<'static>)> = pick(&new);
                 let hold = bytes(&old).saturating_sub(bytes(&new));
                 let body = update_body(slot, &values, &old);
-                (versions::Change::Updated(pick(&old)), UPDATE, body, hold)
+                (
+                    versions::Change::Updated {
+                        old: pick(&old),
+                        keys: vec![],
+                    },
+                    UPDATE,
+                    body,
+                    hold,
+                )
             }
             (None, None) => panic!("there is no row {id}"),
         };

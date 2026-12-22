@@ -39,6 +39,7 @@ use crate::transaction::{Level, Transaction, TransactionError, Transactions};
 use crate::turn::Turns;
 use crate::versions::{self, Versions};
 
+mod clean;
 pub mod within;
 
 use within::Outcome;
@@ -392,11 +393,13 @@ struct Inner<E: Env> {
     transactions: Transactions<E>,
     versions: Rc<RefCell<Versions>>,
     owner: Owner,
-    schema: Schema,
+    schema: Rc<Schema>,
     rows: Tree<E>,
     indexes: Vec<Tree<E>>,
     turns: Turns,
     last: Cell<Option<Last>>,
+    /// The task that removes index entries runs.
+    cleaning: Cell<bool>,
 }
 
 /// An open table. Clones are the same table.
@@ -441,7 +444,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         };
         let owner = Owner::table(roots.table);
         let indexes = roots.indexes.iter();
-        Self(Rc::new(Inner {
+        let table = Self(Rc::new(Inner {
             rows: tree(roots.rows, owner),
             indexes: indexes
                 .map(|&(id, root)| tree(root, Owner::index(id)))
@@ -451,10 +454,13 @@ impl<E: Env + Clone + 'static> Table<E> {
             wal,
             transactions: transactions.clone(),
             versions: Rc::default(),
-            schema,
+            schema: Rc::new(schema),
             turns: Turns::default(),
             last: Cell::new(None),
-        }))
+            cleaning: Cell::new(false),
+        }));
+        table.watch();
+        table
     }
 
     /// Finds the last page, when the table is opened.

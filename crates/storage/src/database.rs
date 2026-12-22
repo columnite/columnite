@@ -160,6 +160,13 @@ impl<E: Env + Clone + 'static> Database<E> {
         self.transactions.begin(level)
     }
 
+    /// Waits until nothing is done in the background any more: no rollback,
+    /// no old version to be freed, no index entry to be removed. For checks;
+    /// on a full disk it may never return.
+    pub async fn quiet(&self) {
+        self.transactions.quiet().await;
+    }
+
     /// All transactions.
     #[cfg(test)]
     pub(crate) const fn transactions(&self) -> &Transactions<E> {

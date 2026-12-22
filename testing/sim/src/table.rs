@@ -13,7 +13,8 @@
 //!    operations, which includes every acknowledged one;
 //! 3. every index leads to exactly the rows that there are, also with the
 //!    entries that changes and rollbacks leave behind, and
-//!    `columnite_storage::check` finds no fault;
+//!    `columnite_storage::check` finds no fault. Without faults the indexes
+//!    have no other entries in the end;
 //! 4. on a full disk changes are refused, and rows can still be read.
 //!
 //! Some of the tasks run transactions of several statements (`table/clients.rs`).
@@ -159,6 +160,8 @@ pub struct Coverage {
     pub serialization: u32,
     /// Deadlocks.
     pub deadlocks: u32,
+    /// Times that the indexes had exactly the entries of the rows.
+    pub exact: u32,
 }
 
 /// One operation: rows that were written or removed.
@@ -667,6 +670,54 @@ impl World {
         }
     }
 
+    /// Checks that the indexes have the entries of the rows, and no others.
+    ///
+    /// # Arguments
+    /// * `reads` - what a crash has left is there still, so all indexes are
+    ///   read first, which has to be enough to find it.
+    async fn exact(
+        &self,
+        db: &Database<SimEnv>,
+        table: &Table<SimEnv>,
+        reads: bool,
+    ) -> Result<(), Trouble> {
+        db.quiet().await;
+        let indexes = 0..self.schema.indexes.len();
+        if reads {
+            for index in indexes.clone() {
+                self.scan_index(db, table, index).await?;
+            }
+            db.quiet().await;
+        }
+        for index in indexes {
+            let entry = |(id, row): (&RowId, &Row)| {
+                let (mut key, _) = self.key(index, row);
+                encode_row_id(*id, &mut key);
+                key
+            };
+            let needed: BTreeSet<_> = self.now.borrow().iter().map(entry).collect();
+            let (mut found, mut from) = (BTreeSet::new(), Some(Vec::new()));
+            while let Some(first) = from.take() {
+                let answer = table.index_entries(index, &first).await?;
+                found.extend(answer.peek().entries.iter().map(|(key, _)| key.clone()));
+                from.clone_from(&answer.peek().next);
+            }
+            if found != needed {
+                let more = found.difference(&needed).count();
+                let less = needed.difference(&found).count();
+                return wrong(format!(
+                    "index {index} has {more} old entries and lacks {less}, after a reading: \
+                     {reads}"
+                ));
+            }
+        }
+        if table.missed_entries() > 0 {
+            return wrong("index entries were not looked at");
+        }
+        self.count(|c| c.exact += 1);
+        Ok(())
+    }
+
     /// For each index whether a row now has the unique key of this one.
     fn conflicted(&self, id: Option<RowId>, row: &Row) -> Vec<bool> {
         let now = self.now.borrow();
@@ -898,7 +949,8 @@ impl World {
             }
             from.clone_from(&answer.peek().next);
         }
-        // Those of others may have come since, and nothing goes.
+        // Those of others may have come since. None of these can go as long as
+        // the statement is there.
         if keys.iter().any(|key| !entries.contains(key)) {
             return wrong(format!("index {index} lacks an entry"));
         }
@@ -1067,6 +1119,11 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
             return explain(e);
         }
     };
+    let is_sound = || !may_fail && !world.corrupt.get();
+    if is_sound() {
+        let done = world.exact(&db, &table, true).await;
+        done.or_else(|e| explain(e).map_err(|e| format!("before the work: {e}")))?;
+    }
     let mut tasks = Vec::new();
     for _ in 0..p.tasks {
         let (world, db, table) = (Rc::clone(&world), Rc::clone(&db), table.clone());
@@ -1108,6 +1165,11 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     for task in tasks {
         task.await?;
     }
+    if is_sound() {
+        let done = world.exact(&db, &table, false).await;
+        done.or_else(|e| explain(e).map_err(|e| format!("after the work: {e}")))?;
+    }
+    drop(table);
     world.closing(&db);
     if may_fail || world.corrupt.get() {
         return match close(db).await {
@@ -1115,6 +1177,13 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
             Ok(()) => Ok(()),
         };
     }
+    verified(&world, db).await
+}
+
+/// Closes the database when nothing has failed, and checks its files.
+async fn verified(world: &World, db: Rc<Database<SimEnv>>) -> Result<(), String> {
+    let env = &world.env;
+    let explain = |e: Trouble| world.explain(e, false);
     // The rollback of a transaction that was dropped may still go on. What it
     // logs during a checkpoint need not be in the page file afterwards, so
     // the one before the check is taken when nobody else does anything.
@@ -1131,7 +1200,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     if let Err(e) = done.and(close(db).await) {
         return explain(e.into()).map_err(|e| format!("last checkpoint: {e}"));
     }
-    let report = match verify(&env, id, end).await {
+    let report = match verify(env, id, end).await {
         Ok(report) => report,
         Err(e) => {
             return explain(Trouble::Corrupt(e.to_string()))
@@ -1264,6 +1333,7 @@ mod tests {
             sum.told += c.told;
             sum.serialization += c.serialization;
             sum.deadlocks += c.deadlocks;
+            sum.exact += c.exact;
         }
         println!("{sum:?}");
         sum
@@ -1291,7 +1361,7 @@ mod tests {
         assert!(sum.older > 1000 && sum.passed > 1000, "{sum:?}");
         assert!(sum.told > 80 && sum.serialization > 200, "{sum:?}");
         assert!(
-            sum.cut > 20 && sum.half > 20 && sum.deadlocks > 20,
+            sum.exact == 2 * sum.verified && sum.cut > 20 && sum.half > 20 && sum.deadlocks > 20,
             "{sum:?}"
         );
         // Two rounds of each seed have no faults: the last and the check after it.

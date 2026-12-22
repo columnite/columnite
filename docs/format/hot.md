@@ -87,5 +87,5 @@ other one begins where the one before ends.
 ## Indexes
 
 A B+tree whose owner is the index. Key: the [index key](key.md) and the row ID. The value is empty. Every live row has the entry of its present
-key. Other entries may be left from deleted rows, from keys that rows had before and from changes that were undone: they are stale, and
-a reader compares the key with the row. The row ID of every entry was given out.
+key. Other entries may be left from deleted rows, from keys that rows had before and from changes that were undone: they are stale until they are removed
+(P2-A4), and a reader compares the key with the row. The row ID of every entry was given out.

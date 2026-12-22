@@ -396,11 +396,14 @@ pub(crate) async fn yield_now() {
 }
 
 /// `true` for errors after which an automatic checkpoint is tried again.
-fn passing(e: &StoreError) -> bool {
+pub(crate) fn passing(e: &StoreError) -> bool {
     matches!(
         e,
         StoreError::Log(WalError::DiskFull | WalError::OutOfMemory(_))
-            | StoreError::Pages(PoolError::Log(WalError::DiskFull) | PoolError::OutOfMemory(_))
+            | StoreError::Pages(
+                PoolError::Log(WalError::DiskFull | WalError::OutOfMemory(_))
+                    | PoolError::OutOfMemory(_)
+            )
     )
 }
 

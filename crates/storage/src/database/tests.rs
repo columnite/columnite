@@ -175,13 +175,14 @@ fn rows_come_and_go() {
         assert_eq!(insert(&table, &two).await, Ok(RowId::new(4)));
         let found: Vec<u64> = rows(&table).await.iter().map(|(id, _)| id.get()).collect();
         assert_eq!(found, [1, 3, 4]);
+        // Those of the deleted row are gone, and that of the first row's old
+        // number.
+        db.quiet().await;
         let first = table.index_entries(0, &[]).await.unwrap();
-        // That of the deleted row is still there.
-        assert_eq!(first.peek().entries.len(), 4);
+        assert_eq!(first.peek().entries.len(), 3);
         let summary = checked(&db).await.unwrap();
         assert_eq!((summary.tables, summary.indexes, summary.rows), (1, 3, 3));
-        // Three of the deleted row, and one of the first row's old number.
-        assert_eq!(summary.stale, 4);
+        assert_eq!(summary.stale, 0);
         // The root, four trees and a page of rows.
         assert_eq!(summary.pages, 6);
         db.close().await.unwrap();

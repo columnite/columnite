@@ -5,8 +5,8 @@
 //!
 //! A page and the versions of its rows are looked at in one step, and change
 //! in one step. An index only leads to rows that may have a key: every read
-//! compares the entry with the row that it sees. So no entry is removed when
-//! a row is deleted or gets another key.
+//! compares the entry with the row that it sees. No entry is removed when a
+//! row is deleted or gets another key: that is done later, by `clean`.
 //!
 //! An error of anything that changes or locks fails the transaction, and so
 //! does dropping the call before its end.
@@ -209,10 +209,11 @@ impl<E: Env + Clone + 'static> Table<E> {
             let Some((key, id)) = split else {
                 return Err(TableError::Damaged(tree.root()));
             };
-            if let Some(row) = self.see(&permit, statement, id).await?
-                && self.0.schema.key(index, &row)? == key
-            {
-                found.rows.push((id, row));
+            let row = self.see(&permit, statement, id).await?;
+            match row {
+                Some(row) if self.0.schema.key(index, &row)? == key => found.rows.push((id, row)),
+                // In the step in which it was seen.
+                _ => self.0.versions.borrow_mut().met(id, index, key),
             }
         }
         // Also if there was nothing to look at.
@@ -345,7 +346,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             new[*column] = value.clone();
         }
         t.schema.fits(variable(&new))?;
-        let mut keys = Vec::new();
+        let (mut keys, mut replaced) = (Vec::new(), Vec::new());
         for index in 0..t.indexes.len() {
             let before = t.schema.key(index, &old)?;
             let after = t.schema.key(index, &new)?;
@@ -353,6 +354,9 @@ impl<E: Env + Clone + 'static> Table<E> {
             let changes = before != after;
             if changes && let Some(other) = self.probe(call, &permit, index, &new, &after).await? {
                 return Ok(Attempt::Wait(other));
+            }
+            if changes {
+                replaced.push((index, before));
             }
             keys.push((changes, after));
         }
@@ -375,7 +379,10 @@ impl<E: Env + Clone + 'static> Table<E> {
                 kind: UPDATE,
                 body,
                 hold: variable(&old).saturating_sub(variable(&new)),
-                change: versions::Change::Updated(before.collect()),
+                change: versions::Change::Updated {
+                    old: before.collect(),
+                    keys: replaced,
+                },
             };
             (id, vec![change])
         } else {
@@ -595,6 +602,8 @@ impl<E: Env + Clone + 'static> Table<E> {
             let (found, _) = tree.ceiling(permit, &from).await?;
             // No key is the beginning of another one.
             let Some((mut entry, _)) = found.filter(|(entry, _)| entry.starts_with(key)) else {
+                // Entries that are gone may have told of a commit.
+                call.txn().met_commits();
                 return Ok(None);
             };
             let id = decode_row_id(&entry[key.len()..]);
@@ -611,8 +620,7 @@ impl<E: Env + Clone + 'static> Table<E> {
                 call.txn().met_commits();
                 return Err(TableError::Unique { index });
             }
-            // That it does not count may rest on a commit.
-            call.txn().met_commits();
+            self.0.versions.borrow_mut().met(id, index, key);
             // The next entry after this one.
             entry.push(0);
             from = entry;

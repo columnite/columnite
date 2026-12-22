@@ -25,6 +25,8 @@ mod analysis;
 mod checkpointer;
 pub(crate) mod undo;
 
+pub(crate) use checkpointer::passing;
+
 use analysis::Analysis;
 pub use checkpointer::Checkpoints;
 use checkpointer::Shared;

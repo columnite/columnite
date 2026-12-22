@@ -26,6 +26,7 @@ pub mod create;
 pub mod database;
 pub mod manifest;
 pub mod manifests;
+pub mod stale;
 pub mod store;
 pub mod system;
 pub mod table;

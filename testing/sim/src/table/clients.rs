@@ -148,7 +148,7 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
             let made = client.t.savepoint().map_err(failed)?;
             savepoint = Some((made, client.writes.len(), client.steps));
         }
-        if env.below(6) == 0 {
+        if env.below(4) == 0 {
             // The client goes away in the middle.
             let done = cut(1 + env.below(12), client.statement()).await;
             if done.is_none() {

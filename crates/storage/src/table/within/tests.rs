@@ -914,7 +914,7 @@ impl World {
     }
 
     fn row(&self) -> Row {
-        let len = [3, 300, 1200, 1900][self.below(4)];
+        let len = [3, 1200, 1900, 2040][self.below(4)];
         let mut row = row(self.number(12), self.number(5), len);
         if self.e.below(6) == 0 {
             row[0] = Datum::Null;
@@ -1148,6 +1148,9 @@ fn every_statement_sees_one_state() {
             // What was dropped may still be undone.
             let found = all(&world.table, &statement).await.unwrap();
             assert_eq!(found, world.latest());
+            drop((statement, last));
+            exact(&world.db, &world.table).await;
+            assert_eq!(world.table.missed_entries(), 0);
             (world.latest(), world.counts.get())
         });
         let (expected, count) = run.unwrap();
@@ -1169,4 +1172,408 @@ fn every_statement_sees_one_state() {
         .unwrap();
     }
     assert!(counts.iter().all(|&n| n > 5), "{counts:?}");
+}
+
+/// The entries of the indexes when nothing is left to do.
+async fn entries(db: &Db, table: &T) -> Vec<Vec<Vec<u8>>> {
+    db.quiet().await;
+    let mut all = Vec::new();
+    for index in 0..table.schema().indexes.len() {
+        let (mut found, mut from) = (Vec::new(), Some(Vec::new()));
+        while let Some(first) = from {
+            let part = table.index_entries(index, &first).await.unwrap();
+            let part = part.peek().clone();
+            found.extend(part.entries.into_iter().map(|(key, _)| key));
+            from = part.next;
+        }
+        all.push(found);
+    }
+    all
+}
+
+/// Those that the rows need, which are read without an index.
+async fn needed(db: &Db, table: &T) -> Vec<Vec<Vec<u8>>> {
+    let mut t = db.begin(RC);
+    let statement = t.statement().unwrap();
+    let (mut all, mut from) = (vec![Vec::new(); 2], Some(FIRST_ROW));
+    while let Some(first) = from {
+        let part = table.scan_in(&statement, first).await.unwrap();
+        for (id, row) in part.rows {
+            for (index, keys) in all.iter_mut().enumerate() {
+                keys.push(with_row_id(table.schema().key(index, &row).unwrap(), id));
+            }
+        }
+        from = part.next;
+    }
+    for keys in &mut all {
+        keys.sort();
+    }
+    all
+}
+
+/// The indexes have what the rows need, and nothing else. No index is read
+/// before that by a statement, which would find what freeing and undo forget.
+async fn exact(db: &Db, table: &T) {
+    let found = entries(db, table).await;
+    assert_eq!(found, needed(db, table).await);
+}
+
+#[test]
+fn entries_go_with_the_last_version_that_needs_them() {
+    run(|_, db, table| async move {
+        let mut t = db.begin(RC);
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            ids.push(table.insert_in(&mut t, &row(n, 10 + n, 9)).await.unwrap());
+        }
+        t.commit().await.unwrap();
+
+        // An old snapshot keeps the entries of what it sees.
+        let mut old = db.begin(RR);
+        let seen = old.statement().unwrap();
+        let mut t = db.begin(RC);
+        for (id, to) in [(0, 50), (0, 60), (0, 10), (1, 70)] {
+            let s = t.statement().unwrap();
+            let done = table.update_in(&mut t, &s, ids[id], &number(to)).await;
+            assert_eq!(done, Ok(Outcome::Done(ids[id])));
+        }
+        let s = t.statement().unwrap();
+        table.delete_in(&mut t, &s, ids[2]).await.unwrap();
+        drop(s);
+        t.commit().await.unwrap();
+        let found = entries(&db, &table).await;
+        assert_eq!((found[0].len(), found[1].len()), (4, 7));
+        let found = all(&table, &seen).await.unwrap();
+        assert_eq!(numbers(&found), [(1, 10), (2, 11), (3, 12), (4, 13)]);
+        drop(seen);
+        drop(old);
+        exact(&db, &table).await;
+
+        // Undone, whole and to a savepoint, also of a row that has moved.
+        for whole in [true, false] {
+            let mut t = db.begin(RC);
+            let savepoint = t.savepoint().unwrap();
+            let s = t.statement().unwrap();
+            table.insert_in(&mut t, &row(80, 80, 9)).await.unwrap();
+            table
+                .update_in(&mut t, &s, ids[1], &number(81))
+                .await
+                .unwrap();
+            table.delete_in(&mut t, &s, ids[3]).await.unwrap();
+            drop(s);
+            if whole {
+                t.rollback().await.unwrap();
+            } else {
+                t.rollback_to(savepoint).await.unwrap();
+                // One of the keys comes back at once.
+                let s = t.statement().unwrap();
+                table
+                    .update_in(&mut t, &s, ids[1], &number(81))
+                    .await
+                    .unwrap();
+                drop(s);
+                t.commit().await.unwrap();
+            }
+            exact(&db, &table).await;
+        }
+        assert_eq!(table.missed_entries(), 0);
+    });
+}
+
+#[test]
+fn moved_rows_take_their_entries_along() {
+    run(|_, db, table| async move {
+        let mut t = db.begin(RC);
+        for n in 0..8 {
+            table.insert_in(&mut t, &row(n, n, 1900)).await.unwrap();
+        }
+        t.commit().await.unwrap();
+        for commits in [false, true] {
+            let mut t = db.begin(RC);
+            let s = t.statement().unwrap();
+            let mut moved = 0;
+            for id in 1..=8_u64 {
+                let long = [(2, Datum::Text("y".repeat(2040).into()))];
+                let done = table.update_in(&mut t, &s, id.into(), &long).await;
+                moved += u32::from(done != Ok(Outcome::Done(id.into())));
+            }
+            assert!(moved > 0);
+            drop(s);
+            if commits {
+                t.commit().await.unwrap();
+            } else {
+                t.rollback().await.unwrap();
+            }
+            exact(&db, &table).await;
+        }
+    });
+}
+
+/// A deletion with more keys than the queue takes waits for it.
+#[test]
+fn a_large_deletion_leaves_nothing() {
+    run(|_, db, table| async move {
+        let mut t = db.begin(RC);
+        for n in 0..300 {
+            table.insert_in(&mut t, &row(n, n % 7, 9)).await.unwrap();
+        }
+        t.commit().await.unwrap();
+        let mut t = db.begin(RC);
+        let s = t.statement().unwrap();
+        for id in 1..=290_u64 {
+            table.delete_in(&mut t, &s, id.into()).await.unwrap();
+        }
+        drop(s);
+        t.commit().await.unwrap();
+        exact(&db, &table).await;
+        assert_eq!(entries(&db, &table).await[0].len(), 10);
+        assert_eq!(table.missed_entries(), 0);
+    });
+}
+
+/// What a crash has left is found by those who read it.
+#[test]
+fn readers_find_stale_entries() {
+    run(|_, db, table| async move {
+        let mut t = db.begin(RC);
+        for n in 0..3 {
+            table.insert_in(&mut t, &row(n, n, 9)).await.unwrap();
+        }
+        t.commit().await.unwrap();
+        let stale = async |index: usize, key: i32| {
+            let row = row(key, key, 9);
+            let key = table.schema().key(index, &row).unwrap();
+            let permit = table.0.pool.permit(columnite_btree::tree::SPLIT_PINS);
+            let permit = permit.await.unwrap();
+            let entry = with_row_id(key, 2.into());
+            table.0.indexes[index]
+                .put(&permit, &entry, b"")
+                .await
+                .unwrap();
+        };
+        stale(0, 40).await;
+        stale(1, 41).await;
+        assert_ne!(entries(&db, &table).await, needed(&db, &table).await);
+        let mut t = db.begin(RC);
+        let s = t.statement().unwrap();
+        assert_eq!(all(&table, &s).await.unwrap().len(), 3);
+        exact(&db, &table).await;
+        // The check of a unique key is a reader too.
+        stale(0, 40).await;
+        table.insert_in(&mut t, &row(40, 40, 9)).await.unwrap();
+        drop(s);
+        t.commit().await.unwrap();
+        exact(&db, &table).await;
+    });
+}
+
+/// That a key is free may rest on a commit that is not durable, also when
+/// nothing in the index tells of it any more.
+#[test]
+fn a_free_key_waits_for_the_commit_that_freed_it() {
+    run(|_, db, table| async move {
+        let mut t = db.begin(RC);
+        let id = table.insert_in(&mut t, &row(1, 1, 9)).await.unwrap();
+        t.commit().await.unwrap();
+        let mut t = db.begin(RC);
+        let s = t.statement().unwrap();
+        table.delete_in(&mut t, &s, id).await.unwrap();
+        drop(s);
+        let end = t.commit().await.unwrap().end;
+        assert!(entries(&db, &table).await[0].is_empty());
+        let mut t = db.begin(RC);
+        table.insert_in(&mut t, &row(1, 1, 9)).await.unwrap();
+        assert!(t.txn().depends_on() >= end);
+        t.commit().await.unwrap();
+    });
+}
+
+/// On a full disk entries stay until there is space, and closing does not
+/// wait for that.
+#[test]
+fn a_full_disk_only_delays_the_removal() {
+    for closes in [false, true] {
+        let env = SimEnv::new(3, SimConfig::default());
+        let e = env.clone();
+        env.block_on(async move {
+            let c = config();
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let db = Database::open(e.clone(), c).await.unwrap();
+            let table = db.create_table(schema()).await.unwrap();
+            let mut old = db.begin(RR);
+            let seen = old.statement().unwrap();
+            for n in 0..40 {
+                let mut t = db.begin(RC);
+                let id = table.insert_in(&mut t, &row(n, n, 9)).await.unwrap();
+                let s = t.statement().unwrap();
+                table.delete_in(&mut t, &s, id).await.unwrap();
+                drop(s);
+                t.commit().await.unwrap();
+            }
+            let capacity = Some(e.sim_disk().used());
+            e.sim_disk().set_faults(DiskFaults {
+                capacity,
+                ..DiskFaults::default()
+            });
+            // Fills the log that there is.
+            let mut n = 100;
+            loop {
+                let mut t = db.begin(RC);
+                if table.insert_in(&mut t, &row(n, n, 2000)).await.is_err() {
+                    break;
+                }
+                if t.commit().await.is_err() {
+                    break;
+                }
+                n += 1;
+            }
+            drop(seen);
+            drop(old);
+            e.sleep(Duration::from_secs(5)).await;
+            if !closes {
+                e.sim_disk().set_faults(DiskFaults::default());
+                exact(&db, &table).await;
+                assert_eq!(table.missed_entries(), 0);
+            }
+            let before = e.now();
+            let _ = db.close().await;
+            assert!(e.now() - before < Duration::from_millis(900));
+        })
+        .unwrap();
+    }
+}
+
+/// A transaction that deletes many rows, more than the queue takes.
+async fn delete_many(db: &Db, table: &T) {
+    let mut t = db.begin(RC);
+    for n in 0..200 {
+        table.insert_in(&mut t, &row(n, n, 9)).await.unwrap();
+    }
+    t.commit().await.unwrap();
+    let mut t = db.begin(RC);
+    let s = t.statement().unwrap();
+    for id in 1..=200_u64 {
+        table.delete_in(&mut t, &s, id.into()).await.unwrap();
+    }
+    drop(s);
+    t.commit().await.unwrap();
+}
+
+/// If the log stops while versions wait for the queue, nobody waits for ever.
+#[test]
+fn nothing_waits_for_the_queue_when_the_log_has_stopped() {
+    let env = SimEnv::new(4, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        delete_many(&db, &table).await;
+        let cause = SysError::InvalidInput("stopped by the test");
+        db.store().wal().stop("test", "wal", cause);
+        db.quiet().await;
+        assert!(table.0.versions.borrow().is_empty());
+        assert!(db.close().await.is_err());
+    })
+    .unwrap();
+}
+
+/// Closing does not wait for a permit that a call without a poll holds up.
+#[test]
+fn closing_does_not_wait_for_a_removal() {
+    let env = SimEnv::new(5, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        let permit = table.0.pool.permit(MAX_PINS).await.unwrap();
+        table.0.versions.borrow_mut().met(1.into(), 0, b"key");
+        e.sleep(Duration::from_millis(1)).await;
+        assert!(table.0.cleaning.get());
+        db.transactions().close().await.unwrap();
+        assert!(!table.0.cleaning.get());
+        drop(permit);
+        // It is closed already.
+        assert!(db.close().await.is_err());
+    })
+    .unwrap();
+}
+
+/// A key that is undone may be that of an older version, which somebody
+/// still sees.
+#[test]
+fn an_older_version_keeps_its_entry() {
+    run(|_, db, table| async move {
+        let mut t = db.begin(RC);
+        table.insert_in(&mut t, &row(1, 10, 9)).await.unwrap();
+        t.commit().await.unwrap();
+        let mut old = db.begin(RR);
+        let seen = old.statement().unwrap();
+        set(&table, &db, 20).await;
+        let mut t = db.begin(RC);
+        let s = t.statement().unwrap();
+        let ten = number(10);
+        let back = table.update_in(&mut t, &s, FIRST_ROW, &ten).await;
+        assert_eq!(back, Ok(Outcome::Done(FIRST_ROW)));
+        drop(s);
+        t.rollback().await.unwrap();
+        assert_eq!(entries(&db, &table).await[1].len(), 2);
+        assert_eq!(numbers(&all(&table, &seen).await.unwrap()), [(1, 10)]);
+        drop(seen);
+        drop(old);
+        exact(&db, &table).await;
+    });
+}
+
+/// Gives the first row another number.
+async fn set(table: &T, db: &Db, to: i32) {
+    let mut t = db.begin(RC);
+    let s = t.statement().unwrap();
+    let done = table.update_in(&mut t, &s, FIRST_ROW, &number(to)).await;
+    assert_eq!(done, Ok(Outcome::Done(FIRST_ROW)));
+    drop(s);
+    t.commit().await.unwrap();
+}
+
+/// A writer brings a key back while the task reads the leaf to remove its
+/// entry, which was stale until then.
+#[test]
+fn a_key_that_comes_back_keeps_its_entry() {
+    run(|e, db, table| async move {
+        // Several leaves, and more pages than the pool has.
+        let mut t = db.begin(RC);
+        for n in 0..1500 {
+            table.insert_in(&mut t, &row(n, n, 700)).await.unwrap();
+        }
+        t.commit().await.unwrap();
+        let id = FIRST_ROW;
+        for delay in 0..200 {
+            let mut old = db.begin(RR);
+            let seen = old.statement().unwrap();
+            set(&table, &db, 1_000_000).await;
+            // The leaf of the old key leaves the pool, the row's page stays.
+            let mut from = Some(FIRST_ROW);
+            while let Some(first) = from {
+                from = table.scan_in(&seen, first).await.unwrap().next;
+            }
+            table.get_in(&seen, id).await.unwrap();
+            let writer = {
+                let (table, db) = (table.clone(), Rc::clone(&db));
+                e.spawn(async move { set(&table, &db, 0).await })
+            };
+            e.sleep(Duration::from_micros(2 * delay)).await;
+            // Now nobody needs the old key.
+            drop(seen);
+            drop(old);
+            writer.await;
+            db.quiet().await;
+            let first = table.index_entries(1, &[]).await.unwrap();
+            let entry = with_row_id(table.schema().key(1, &row(0, 0, 0)).unwrap(), id);
+            assert_eq!(first.peek().entries[0].0, entry, "after {delay}");
+        }
+        exact(&db, &table).await;
+    });
 }

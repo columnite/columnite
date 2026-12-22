@@ -214,7 +214,10 @@ impl Model {
             },
             (Some(old), Some(new)) => {
                 let columns = (0..2).filter(|&c| old[c] != new[c]);
-                Change::Updated(columns.map(|c| (c, Datum::Int4(old[c]))).collect())
+                Change::Updated {
+                    old: columns.map(|c| (c, Datum::Int4(old[c]))).collect(),
+                    keys: vec![],
+                }
             }
         };
         let session = &mut self.sessions[who];
@@ -475,7 +478,15 @@ fn a_lock_does_not_change_a_row() {
         assert!(versions.changing(id, &b).is_none());
         versions.push(id, writer.clone(), 0, Change::Locked(0));
         assert!(versions.changing(id, &b).is_none());
-        versions.push(id, writer.clone(), 1, Change::Updated(vec![]));
+        versions.push(
+            id,
+            writer.clone(),
+            1,
+            Change::Updated {
+                old: vec![],
+                keys: vec![],
+            },
+        );
         versions.push(id, writer.clone(), 2, Change::Locked(0));
         assert!(versions.changing(id, &b).is_some_and(|w| w.is(&writer)));
         assert!(versions.changing(id, &a).is_none());

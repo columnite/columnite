@@ -13,21 +13,29 @@
 //! the same one, and a reader has to look at both in one.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::ops::Range;
+use std::rc::Rc;
 
 use columnite_base::id::{PageId, RowId};
 use columnite_txn::manager::{Snapshot, Status, Txn, Writer};
 use columnite_types::Datum;
 
-use crate::table::Row;
+use crate::stale::{IndexKey, Stale};
+use crate::table::{Row, Schema};
 
 /// What a transaction did to a row, and what was there before.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     /// There was no row.
     Inserted,
-    /// The old values of the columns that it changed.
-    Updated(Vec<(usize, Datum<'static>)>),
+    /// Other values.
+    Updated {
+        /// The old values of the columns that it changed.
+        old: Vec<(usize, Datum<'static>)>,
+        /// The old keys in the indexes in which it changed the key.
+        keys: Vec<IndexKey>,
+    },
     /// The row, and its new ID if an update has moved it.
     Deleted {
         /// All its values.
@@ -38,6 +46,25 @@ pub enum Change {
     /// The row is as it was, but nobody else may change it. With the number
     /// of the statement that has seen it so, or was told of it.
     Locked(u64),
+}
+
+impl Change {
+    /// Goes back to what was there before.
+    fn reverse(&self, row: &mut Option<Row>) {
+        match self {
+            Self::Inserted => *row = None,
+            Self::Updated { old, .. } => {
+                for (column, value) in old {
+                    // The table has checked that the row has the column.
+                    if let Some(place) = row.as_mut().and_then(|row| row.get_mut(*column)) {
+                        place.clone_from(value);
+                    }
+                }
+            }
+            Self::Deleted { row: old, .. } => *row = Some(old.clone()),
+            Self::Locked(_) => {}
+        }
+    }
 }
 
 /// An entry of a chain.
@@ -112,9 +139,112 @@ pub struct Versions {
     /// For each page the bytes that the undo of each transaction needs on
     /// it. Only those of active ones count, so a commit need not come here.
     holds: BTreeMap<PageId, Vec<Hold>>,
+    /// Index entries that may be stale.
+    stale: Stale,
+    /// `None` if there are no indexes.
+    indexes: Option<Indexes>,
+}
+
+/// What a table tells its versions about its indexes.
+struct Indexes {
+    schema: Rc<Schema>,
+    /// Called when there is something in the queue. The versions are borrowed
+    /// then.
+    wake: Box<dyn Fn()>,
+}
+
+impl fmt::Debug for Indexes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.schema.indexes.fmt(f)
+    }
 }
 
 impl Versions {
+    /// Lets index entries be noted that may be stale from now on.
+    ///
+    /// # Arguments
+    /// * `wake` - called when there are some. It must not use the versions.
+    pub fn watch(&mut self, schema: Rc<Schema>, wake: Box<dyn Fn()>) {
+        self.indexes = Some(Indexes { schema, wake });
+    }
+
+    /// The queue of index entries that may be stale.
+    pub const fn stale(&mut self) -> &mut Stale {
+        &mut self.stale
+    }
+
+    /// Whether the oldest version of a row may be freed now, or the queue
+    /// is too full for its keys.
+    #[must_use]
+    pub const fn takes_keys(&self) -> bool {
+        self.stale.takes()
+    }
+
+    /// The indexes in which the newest version of a row has a key that no
+    /// other version need have, if its last change is undone.
+    #[must_use]
+    pub fn new_keys(&self, change: &Change) -> Vec<usize> {
+        match (change, &self.indexes) {
+            (Change::Inserted, Some(indexes)) => (0..indexes.schema.indexes.len()).collect(),
+            (Change::Updated { keys, .. }, Some(_)) => keys.iter().map(|key| key.0).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Notes the keys of a version that has gone in this step.
+    pub fn gone(&mut self, id: RowId, row: &Row, indexes: &[usize]) {
+        let Some(Indexes { schema, .. }) = &self.indexes else {
+            return;
+        };
+        // The key was made before, so there is no error now.
+        let key = |&index: &usize| Some((index, schema.key(index, row).ok()?));
+        let keys: Vec<_> = indexes.iter().filter_map(key).collect();
+        self.note(id, keys);
+    }
+
+    /// Notes an entry that a reader has met, if the row has only the version
+    /// on its page, and that has another key or is deleted.
+    pub fn met(&mut self, id: RowId, index: usize, key: &[u8]) {
+        // Otherwise it is noted when the version with the key goes.
+        if !self.chains.contains_key(&id) {
+            self.note(id, vec![(index, key.to_vec())]);
+        }
+    }
+
+    fn note(&mut self, id: RowId, keys: Vec<IndexKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        self.stale.add(id, keys);
+        if let Some(indexes) = self.indexes.as_ref().filter(|_| !self.stale.is_empty()) {
+            (indexes.wake)();
+        }
+    }
+
+    /// Whether any version of a row is as asked: the one on its page, or one
+    /// that somebody may still see or go back to.
+    ///
+    /// # Arguments
+    /// * `row` - what is on the page now: `None` if it is deleted.
+    ///
+    /// # Complexity
+    /// O(length of the chain).
+    #[must_use]
+    pub fn has_version(
+        &self,
+        id: RowId,
+        mut row: Option<Row>,
+        wanted: impl Fn(&Row) -> bool,
+    ) -> bool {
+        if row.as_ref().is_some_and(&wanted) {
+            return true;
+        }
+        self.chains.get(&id).into_iter().flatten().any(|entry| {
+            entry.change.reverse(&mut row);
+            row.as_ref().is_some_and(&wanted)
+        })
+    }
+
     /// Whether any row of a page has a version. If not, everybody sees the
     /// page as it is.
     ///
@@ -147,19 +277,7 @@ impl Versions {
             if view.sees(entry) {
                 break;
             }
-            match &entry.change {
-                Change::Inserted => row = None,
-                Change::Updated(old) => {
-                    for (column, value) in old {
-                        // The table has checked that the row has the column.
-                        if let Some(place) = row.as_mut().and_then(|row| row.get_mut(*column)) {
-                            place.clone_from(value);
-                        }
-                    }
-                }
-                Change::Deleted { row: old, .. } => row = Some(old.clone()),
-                Change::Locked(_) => {}
-            }
+            entry.change.reverse(&mut row);
         }
         row
     }
@@ -275,7 +393,8 @@ impl Versions {
     }
 
     /// Takes the oldest entry of a row away, which nobody needs any more:
-    /// its transaction has ended, and every snapshot sees that.
+    /// its transaction has ended, and every snapshot sees that. The keys of
+    /// the version before it are noted.
     ///
     /// # Panics
     /// If it is of another transaction.
@@ -285,16 +404,27 @@ impl Versions {
             oldest.is_some_and(|e| e.writer.is(writer)) && writer.status() != Status::Active,
             "row {id} has older versions than that of {writer:?}"
         );
-        self.remove(id, VecDeque::pop_back);
+        match self.remove(id, VecDeque::pop_back) {
+            Some(Change::Updated { keys, .. }) => self.note(id, keys),
+            Some(Change::Deleted { row, .. }) => {
+                let indexes = self.indexes.as_ref().map_or(0, |i| i.schema.indexes.len());
+                self.gone(id, &row, &(0..indexes).collect::<Vec<_>>());
+            }
+            _ => {}
+        }
     }
 
-    fn remove(&mut self, id: RowId, end: impl FnOnce(&mut VecDeque<Entry>) -> Option<Entry>) {
-        if let Some(chain) = self.chains.get_mut(&id) {
-            end(chain);
-            if chain.is_empty() {
-                self.chains.remove(&id);
-            }
+    fn remove(
+        &mut self,
+        id: RowId,
+        end: impl FnOnce(&mut VecDeque<Entry>) -> Option<Entry>,
+    ) -> Option<Change> {
+        let chain = self.chains.get_mut(&id)?;
+        let entry = end(chain);
+        if chain.is_empty() {
+            self.chains.remove(&id);
         }
+        Some(entry?.change)
     }
 
     /// Bytes on a page that undo of active transactions needs (P2-A2).
