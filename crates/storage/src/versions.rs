@@ -17,7 +17,7 @@ use std::fmt;
 use std::ops::Range;
 use std::rc::Rc;
 
-use columnite_base::id::{PageId, RowId, TableId, Ts};
+use columnite_base::id::{PageId, RowId, Ts};
 use columnite_btree::node::MAX_KEY;
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::{MAX_COLUMNS, variable_bytes};
@@ -25,7 +25,7 @@ use columnite_txn::manager::{Snapshot, Status, Txn, Writer};
 use columnite_types::Datum;
 
 use crate::stale::{IndexKey, Stale};
-use crate::system::MAX_INDEXES;
+use crate::system::{MAX_INDEXES, TreeId};
 use crate::table::{Row, Schema};
 use crate::transaction::ITEM;
 
@@ -75,10 +75,11 @@ pub enum Change {
     /// The row is as it was, but nobody else may change it. With the number
     /// of the statement that has seen it so, or was told of it.
     Locked(u64),
-    /// There was no table. Only of the row `TABLE`, like the next one.
-    Created(TableId),
-    /// There was this table.
-    Dropped(TableId),
+    /// There was no such table or index. Only of the row `TABLE`, like the
+    /// next one.
+    Created(TreeId),
+    /// There was this one.
+    Dropped(TreeId),
 }
 
 impl Change {
@@ -405,13 +406,16 @@ impl Versions {
     pub fn has_table(&self, view: View<'_>) -> bool {
         let mut there = !self.dropped;
         for entry in self.chains.get(&TABLE).into_iter().flatten() {
-            if matches!(entry.change, Change::Locked(_)) {
-                continue;
-            }
+            let was = match entry.change {
+                Change::Created(tree) if tree.index.is_none() => false,
+                Change::Dropped(tree) if tree.index.is_none() => true,
+                // It tells nothing about the table, seen or not.
+                _ => continue,
+            };
             if view.sees(entry) {
                 break;
             }
-            there = matches!(entry.change, Change::Dropped(_));
+            there = was;
         }
         there
     }
@@ -495,7 +499,7 @@ impl Versions {
                 newest.writer
             );
         }
-        if matches!(change, Change::Dropped(_)) {
+        if matches!(change, Change::Dropped(tree) if tree.index.is_none()) {
             self.dropped = true;
         }
         let bytes = change.charge();
@@ -535,8 +539,8 @@ impl Versions {
             return 0;
         };
         match entry.change {
-            Change::Created(_) => self.dropped = true,
-            Change::Dropped(_) => self.dropped = false,
+            Change::Created(tree) if tree.index.is_none() => self.dropped = true,
+            Change::Dropped(tree) if tree.index.is_none() => self.dropped = false,
             _ => {}
         }
         entry.charge

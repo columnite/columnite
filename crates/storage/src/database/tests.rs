@@ -492,7 +492,7 @@ fn contradictions_between_pages() {
             .clone();
         drop(permit);
         let pool = db.store().pool();
-        let (id, root) = roots.indexes[0];
+        let (id, root) = (roots.indexes[0].id, roots.indexes[0].root);
         let tree = Tree::new(pool.clone(), root, Owner::index(id).unwrap());
         let permit = pool.permit(1).await.unwrap();
         assert!(tree.delete(&permit, &key).await.unwrap().0);
@@ -675,7 +675,7 @@ fn an_entry_that_is_there_already() {
         let mut key = schema().key(2, &new).unwrap();
         columnite_types::key::encode_row_id(next, &mut key);
         let roots = db.tables().await.unwrap().remove(0);
-        let (id, root) = roots.indexes[2];
+        let (id, root) = (roots.indexes[2].id, roots.indexes[2].root);
         let pool = db.store().pool();
         let tree = Tree::new(pool.clone(), root, Owner::index(id).unwrap());
         let permit = pool.permit(SPLIT_PINS).await.unwrap();
@@ -1898,7 +1898,7 @@ fn review_update_on_unsorted_checksum_valid_index_leaf_must_not_panic() {
         }
         db.checkpoint().await.unwrap();
         let cluster_id = db.store().log().cluster_id;
-        let idx0_root = db.tables().await.unwrap().remove(0).indexes[0].1;
+        let idx0_root = db.tables().await.unwrap().remove(0).indexes[0].root;
         drop(table);
         db.close().await.unwrap();
 
@@ -2380,7 +2380,7 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
         write_sealed(&e, &codec, leaf_slot, orig_leaf.clone()).await;
 
         // 2. B+tree inner node whose child points to `r2.rows` (owned by another tree).
-        let inner_slot = slot_of(r1.indexes[1].1);
+        let inner_slot = slot_of(r1.indexes[1].root);
         let orig_inner = read_slot(&e, inner_slot).await;
         assert_eq!(orig_inner[4], PageType::BtreeInner as u8);
         let mut damaged_inner = orig_inner.clone();

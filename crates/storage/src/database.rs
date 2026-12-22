@@ -16,7 +16,7 @@ use columnite_hot::page as hot;
 use columnite_sys::Env;
 
 use crate::store::{Config, Store};
-use crate::system::{self, RM_SYSTEM, Roots, SYSTEM_ROOT, System};
+use crate::system::{self, IndexRoot, RM_SYSTEM, Roots, SYSTEM_ROOT, System, TreeId};
 use crate::table::{MAX_PINS, Schema, Table, TableError};
 use crate::transaction::{Call, Level, Transaction, Transactions, VersionCounts};
 use crate::turn::Turns;
@@ -319,7 +319,7 @@ impl<E: Env + Clone + 'static> Database<E> {
         // Others may set or clear "dropped" meanwhile, which changes neither
         // the room nor the next IDs.
         let (system, fits, seen) = pin.read(|page| {
-            let fits = system::has_room(page, trees - 1);
+            let fits = system::has_room(page, trees);
             (System::read(page), fits, page.page_lsn())
         })?;
         let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
@@ -340,7 +340,14 @@ impl<E: Env + Clone + 'static> Database<E> {
         let roots = Roots {
             table: id,
             rows: pages.next().unwrap_or_default(),
-            indexes: ids.zip(pages).collect(),
+            indexes: ids
+                .zip(pages)
+                .map(|(id, root)| IndexRoot {
+                    id,
+                    root,
+                    dropped: false,
+                })
+                .collect(),
             dropped: false,
         };
         let body = roots.encode();
@@ -366,7 +373,14 @@ impl<E: Env + Clone + 'static> Database<E> {
         let wal = self.store.wal().clone();
         let table = Table::new(pool, wal, &self.transactions, &roots, schema);
         if let Some(placed) = placed {
-            let created = table.whole(versions::Change::Created(id), record, len);
+            let created = table.whole(
+                versions::Change::Created(TreeId {
+                    table: id,
+                    index: None,
+                }),
+                record,
+                len,
+            );
             call.changed(&placed, vec![created]);
         }
         // Now, since its versions count from now on.

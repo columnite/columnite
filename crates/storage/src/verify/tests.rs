@@ -256,7 +256,7 @@ fn empty_index_on_nonempty_table_is_rejected() {
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
-        let (idx_id, idx_root) = roots.indexes[0];
+        let (idx_id, idx_root) = (roots.indexes[0].id, roots.indexes[0].root);
         let pool = db.store().pool();
         let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
         let permit = pool.permit(1).await.unwrap();
@@ -320,7 +320,7 @@ fn index_entry_with_nonempty_value_is_rejected() {
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
-        let (idx_id, idx_root) = roots.indexes[0];
+        let (idx_id, idx_root) = (roots.indexes[0].id, roots.indexes[0].root);
         let pool = db.store().pool();
         let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
         let permit = pool.permit(SPLIT_PINS).await.unwrap();
@@ -464,7 +464,7 @@ fn index_keys_hold_more_than_the_row_id() {
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
-        let (idx_id, idx_root) = roots.indexes[0];
+        let (idx_id, idx_root) = (roots.indexes[0].id, roots.indexes[0].root);
         let pool = db.store().pool();
         let tree = Tree::new(pool.clone(), idx_root, Owner::index(idx_id).unwrap());
         let permit = pool.permit(SPLIT_PINS).await.unwrap();
@@ -538,7 +538,8 @@ fn an_empty_index_with_live_rows_is_rejected() {
         let sys_slot = slot_in(&mapping, SYSTEM_ROOT.get()).unwrap().get();
         let sys_bytes = read(&e, sys_slot).await;
         let sys = System::read(Page::from_bytes(&sys_bytes).unwrap()).unwrap();
-        let (index_id, index_root) = sys.tables[0].indexes[0];
+        let index = sys.tables[0].indexes[0];
+        let (index_id, index_root) = (index.id, index.root);
         let index_slot = slot_in(&mapping, index_root.get()).unwrap();
 
         let mut empty_leaf = vec![0; PAGE_SIZE];
@@ -689,7 +690,7 @@ fn stale_entries_are_counted() {
             .peek()
             .entries
             .clone();
-        let (index, root) = roots.indexes[0];
+        let (index, root) = (roots.indexes[0].id, roots.indexes[0].root);
         let pool = db.store().pool();
         let tree = Tree::new(pool.clone(), root, Owner::index(index).unwrap());
         let permit = pool.permit(SPLIT_PINS).await.unwrap();

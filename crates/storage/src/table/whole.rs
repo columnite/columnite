@@ -16,7 +16,7 @@ use columnite_txn::manager::Writer;
 
 use super::within::Attempt;
 use super::{Table, TableError};
-use crate::system::{DROP, RM_SYSTEM, SYSTEM_ROOT, System, encode_id};
+use crate::system::{DROP, RM_SYSTEM, SYSTEM_ROOT, System, TreeId};
 use crate::transaction::{Call, Changed, Place, Statement, Transaction};
 use crate::versions::{self, LOCK_CHARGE, TABLE, Versions, View};
 
@@ -150,7 +150,11 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         let permit = t.pool.permit(1).await?;
         let pin = permit.page(SYSTEM_ROOT).await?;
-        let body = encode_id(t.id);
+        let rows = TreeId {
+            table: t.id,
+            index: None,
+        };
+        let body = rows.encode();
         let len = change_len(body.len()).ok_or(TableError::TooLong)?;
         let credit = t
             .pool
@@ -162,8 +166,8 @@ impl<E: Env + Clone + 'static> Table<E> {
         let done = t.pool.with_transaction(&[&pin], credit, |w| {
             // A record that does not fit would stop the server.
             let system = System::read(w.page(0));
-            let mut tables = system.iter().flat_map(|system| &system.tables);
-            if !tables.any(|roots| roots.table == t.id && !roots.dropped) {
+            let roots = system.as_ref().and_then(|system| system.table(t.id));
+            if roots.is_none_or(|roots| roots.dropped) {
                 return Err(TableError::Damaged(SYSTEM_ROOT));
             }
             let change = Change {
@@ -174,7 +178,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             Ok(w.change_in(0, change, fields))
         })?;
         if let (record, Some(placed)) = done? {
-            let change = versions::Change::Dropped(t.id);
+            let change = versions::Change::Dropped(rows);
             call.changed(&placed, vec![self.whole(change, record, len)]);
         }
         Ok(Attempt::Done(()))

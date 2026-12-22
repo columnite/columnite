@@ -5,13 +5,13 @@
 
 use std::ops::Range;
 
-use columnite_base::id::{IndexId, PageId};
+use columnite_base::id::PageId;
 use columnite_btree::check::{Fault, Stopped, check as check_tree};
 use columnite_buffer::access::Page;
 use columnite_buffer::page::Owner;
 use columnite_hot::page::{HotPage, State};
 
-use crate::system::{SYSTEM_ROOT, System};
+use crate::system::{IndexRoot, SYSTEM_ROOT, System};
 use crate::table::{FIRST_ROW, decode_target};
 
 /// What was found in a database without faults.
@@ -23,6 +23,8 @@ pub struct Summary {
     /// Tables that were dropped, or whose creation was undone, and that
     /// still have their pages.
     pub dropped: u64,
+    /// The same for indexes, of tables that are not dropped.
+    pub dropped_indexes: u64,
     /// Indexes.
     pub indexes: u64,
     /// Rows that are not deleted.
@@ -70,7 +72,7 @@ const fn fault<X>(page: PageId, problem: &'static str) -> Stopped<X> {
 
 /// Checks the system root, all trees and all pages of rows: each one alone,
 /// that the row IDs of a table have no gaps, that every index has an entry for
-/// each live row, and that no entry is of a row that never was.
+/// each live row unless it is dropped, and that no entry is of a row that never was.
 ///
 /// Whether the key of an entry agrees with its row needs the schema, which is
 /// not known here. So a live row whose entry is missing is not noticed if it
@@ -153,9 +155,10 @@ pub async fn check<X>(
             seen(id);
         }
         let mut stale = 0;
-        for &(index, root) in &table.indexes {
+        for index in &table.indexes {
             let rows = (&live, FIRST_ROW.get()..next.get());
-            stale += check_index((index, root), rows, &mut read, &mut seen).await?;
+            let is_dead = table.is_dead(index);
+            stale += check_index(index, is_dead, rows, &mut read, &mut seen).await?;
         }
         if table.dropped {
             summary.dropped += 1;
@@ -163,7 +166,10 @@ pub async fn check<X>(
         }
         summary.stale += stale;
         summary.tables += 1;
-        summary.indexes += table.indexes.len() as u64;
+        let dropped = table.indexes.iter().filter(|index| index.dropped);
+        let dropped = dropped.count() as u64;
+        summary.dropped_indexes += dropped;
+        summary.indexes += table.indexes.len() as u64 - dropped;
         summary.rows += live.len;
     }
     Ok(summary)
@@ -172,20 +178,23 @@ pub async fn check<X>(
 /// Checks an index: its tree, and its entries against the rows of the table.
 ///
 /// # Arguments
+/// * `is_dead` - nobody can use it any more. Rows that were changed since, or
+///   that it was not filled with, have no entry then.
 /// * `live` - the rows that are not deleted.
 /// * `given` - the row IDs that were given out.
 ///
 /// # Returns
 /// How many entries are stale.
 async fn check_index<X>(
-    (index, root): (IndexId, PageId),
+    index: &IndexRoot,
+    is_dead: bool,
     (live, given): (&Bits, Range<u64>),
     read: &mut impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
     seen: &mut impl FnMut(PageId),
 ) -> Result<u64, Stopped<X>> {
-    let owner = Owner::index(index).unwrap_or(Owner::SYSTEM);
+    let owner = Owner::index(index.id).unwrap_or(Owner::SYSTEM);
     let (mut rows, mut wrong, mut damaged) = (Bits::default(), None, None);
-    let found = check_tree(root, owner, read, |id, node| {
+    let found = check_tree(index.root, owner, read, |id, node| {
         seen(id);
         for index in (0..node.count()).filter(|_| node.level() == 0) {
             let Some(entry) = node.entry(index) else {
@@ -217,8 +226,11 @@ async fn check_index<X>(
     if let Some(id) = wrong {
         return Err(fault(id, "an entry of the index belongs to no row"));
     }
+    if is_dead {
+        return Ok(0);
+    }
     if rows.len != live.len {
-        return Err(fault(root, "the index lacks the entry of a row"));
+        return Err(fault(index.root, "the index lacks the entry of a row"));
     }
     // Each live row needs one.
     Ok(found.entries - live.len)

@@ -1124,12 +1124,13 @@ everybody, whatever the snapshot: so after the undo of a create, and after an op
    *user*), it goes on: whoever waits to drop the table waits for it. It is found by a search from the end of its undo
    list, only in this case. Nobody can have dropped the table then, which is asserted.
 2. If it is no user, it gives up everything, waits for that transaction and begins again.
-3. If the table is gone, the call ends with *gone*, and the last commit is noted. If the transaction keeps
-   a snapshot (REPEATABLE READ) that has the table, that is `40001`, as for a row that was changed since: it would find
-   the same table again. Otherwise the call has done nothing and does not fail the transaction. If the statement has not changed or locked anything before, in any
-   table, the session can bind the name again, with a new statement, and find another table; if there is none the
-   client gets `42P01`. Otherwise the session has to fail the transaction, since half a statement must never be
-   committed. A transaction that was evicted meanwhile gets that error and not *gone*.
+3. If the table is gone, the call ends with *gone*, and the last commit is noted. If the transaction keeps a snapshot
+   (REPEATABLE READ) that has the table, that is `40001`, as for a row that was changed since: it would find the same
+   table again. Otherwise the call has done nothing and does not fail the transaction. If the statement has not
+   changed or locked anything before, in any table, the session can bind the name again, with a new statement, and
+   find another table; if there is none the client gets `42P01`. Otherwise the session has to fail the transaction,
+   since half a statement must never be committed. A transaction that was evicted meanwhile gets that error and not
+   *gone*.
 
 **A drop**
 
@@ -1220,3 +1221,174 @@ another table and in REPEATABLE READ, no wait for memory with the turn.
 
 Review of the code (`egm-design`), no blocker: `40001` only if the kept snapshot has the table; open tables are found
 without the turn of the database.
+
+### P2-A7. Indexes on an existing table
+
+Status: **accepted after two rounds of EGM review** (Dec 23, 2026). Part 2 of P2-A6. Fixes how a transaction creates an
+index on a table that has rows, and drops one. It uses the rules of P2-A6 for tables; what is not said here is as
+there. It replaces the layout of the entries of the system root in P2-A6, and `add_index` in P2-D9 and P2-D15.
+
+**What is in the log.** The system root becomes a list of trees, 16 bytes each, in place of a list of tables. So a new
+index comes to the end like a new table, its undo sets a bit, and no entry of another table moves.
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | ID of the table |
+| 4 | 4 | bits 0 to 30: ID of the index, 0 for the rows of the table; bit 31: *dropped* |
+| 8 | 8 | root |
+
+| `kind` | Body | Change |
+| --- | --- | --- |
+| 2 `add` | one or more entries | they are added at the end |
+| 3 `drop` | the first 8 bytes of an entry, without *dropped* | *dropped* is set; it must not be set before |
+| 4 `restore` | the same | *dropped* is cleared; it must be set before |
+
+- *count* on the page is the number of trees. The limit of 1,016 trees stays, and so does the number of the format,
+  since format 2 is not released before 2A closes.
+- An `add` that begins with index ID 0 is a new table, not *dropped*, with all its trees. Another one is a single
+  index, *dropped* from the start, of a table that is there and not *dropped*.
+- Each table has one entry with index ID 0, before those of its indexes; these need not be neighbours. IDs of tables
+  rise, those of indexes and the roots are unique. The page can have more than 16 indexes of a table, since the limit
+  of 16 counts only those that are not *dropped*.
+- A tree is dead if its own bit or that of its table's rows is set. One function says so.
+- In a transaction three kinds of records are flagged: `add` of a table and `drop`, as before, and now `restore`. What
+  reverses `restore` is `drop`. A `restore` that itself reverses a `drop` is a compensation, and is never reversed.
+
+**First filled, then there**
+
+1. *Lock.* As a drop of a table: a *locked* entry on row 0, then the wait until no other transaction has an active
+   entry in the table. In the step in which the wait ends, *since* is noted, the latest commit of another transaction
+   among the entries of the rows, 0 if there is none, and the last commit is noted as seen. Only the memory for the
+   lock is asked for, and what is left of the grant is given back. Then the turn of the table is given up: with it was
+   seen that no change is under way, and nobody can become a user.
+2. *A tree.* With the turn of the database one group, not flagged: a new page, an empty root and `add` of the index. In
+   the step of the group it asks whether its transaction can still go on, and looks at the page again. If the system
+   root has no room, that is *too many tables*; the table is locked by then, so it fails the transaction.
+3. *Fill.* Page after page, the keys of the rows as they are on the page now, each put into the tree as an insert does
+   it, not flagged. For a unique index each key is looked up first as in an insert (`probe`). Before each entry is
+   written, and before anything is concluded from `probe`, it asks in the same step whether its transaction can still
+   go on: if it was rolled back meanwhile, others may change the rows. Only if it can go on, somebody to wait for is a
+   broken assertion. Every 32 rows it yields, and takes its permit anew. It holds no turn and no grant.
+4. *There.* Without permit, turn or credit it asks for the memory of the entry; if it has to queue for it, the lock
+   stays, and `53200` is possible also here. Then in one step: it asks again whether it can go on, logs `restore`,
+   flagged, and puts the *created* entry of the index on row 0 and the index into the table's list.
+
+- An index that is not *dropped* is complete, at every place in the log. A crash, an error, an eviction or a dropped
+  future before step 4 leave a tree that is dead already: there is nothing to undo.
+- The pages have the newest state of all rows, and that is committed or of this transaction, since nobody else has an
+  active entry. So the index has the key of each row as every later snapshot sees it, but not those of older versions.
+- Until step 4 nothing of the transaction is in the log unless it has changed something before. So checkpoints can free
+  the log while an index is filled.
+- The log has the entries before `restore`, and that before the commit.
+
+**Dropping an index** locks in the same way and then logs `drop`. It waits for users since these would not maintain an
+index whose drop may still be undone. One could let them go on and maintain it until the commit; put off, since it is
+rare.
+
+**In memory.** The versions of a table have the list of its indexes: ID, definition, *dropped* and *since*. The trees
+are in a map of the table by ID, and stay there as long as the table is open. The entries *created* and *dropped* of
+row 0 name a tree, the rows or an index. An index leaves the list when its *created* entry is undone or its *dropped*
+entry is freed.
+
+- Everything names an index by its ID, not by its place: the queue of P2-A4, the keys that a version keeps, the error
+  of a unique key, `scan_index_in` and `index_entries`.
+- The walk along row 0 for the table looks only at entries of the table's rows, that for an index only at entries of
+  this index. All others are passed over, seen or not. If no entry says otherwise, the bit counts.
+- Every table has the queue and its task from the beginning, also without indexes.
+- The cleaning and the noting of keys skip an ID that is not in the list. They go on while an index is *dropped* and in
+  the list, or an undone drop would leave old entries. For the same reason the undo of an update notes the keys of all
+  indexes in the list whose columns it changes, not only of those that the update has maintained. A key that cannot be
+  made was never in the index and is skipped. An index that is gone when the cleaning looks again leaves nothing to do.
+
+**Who may read by an index.** A statement may use an index if all of this is so:
+
+1. its view sees the index on row 0;
+2. its snapshot is not older than *since*. That can only be wrong for the creator, in REPEATABLE READ, whose snapshot
+   is older than the lock: the index lacks the versions before what others have changed between them. If some of these
+   are freed already, the snapshot is too old anyway;
+3. if somebody else has dropped the index and the snapshot does not see that, the statement sees no change of its own
+   transaction in this table. The drop has waited for users, so each such change came after it and has no entry. This
+   needs a search in the undo list, only in this case.
+
+None of these answers changes while a statement goes on. Without own changes such an old statement can use a dropped
+index: it has the keys of all versions that it can see, since entries go only when no version has them, and what others
+write after the drop it does not see.
+
+`Table::indexes(&Statement)` lists the ID and the definition of each index that the statement may use. An index that is
+not listed is no error for a query: there is always the scan of the rows. A read by another one ends with *no such
+index*, which fails nothing; the session plans again. Every read asks for its view first, so `72000` comes before it.
+
+**Who has to maintain it.** Changes look at the list when they have the turn and have looked at row 0, not before, and
+take all that are not *dropped* now, whatever their snapshot sees. An insert computes its keys only there.
+
+**What a create or a drop finds.** With the turn, in this order: row 0; whether the table is there; whether the index
+is there, or whether there are already 16 that are not *dropped*; only then the *locked* entry, unless its own is
+there. So *no such index* and *too many indexes* have done nothing and do not fail the transaction. If the snapshot
+that it keeps still has the index, it is `40001`, as for a table. The definition is checked before anything else. A
+single operation waits for the commits that it has seen before it returns an error that depends on rows or on the list:
+a key that is there twice or too long, *no such index*, *too many indexes*.
+
+**Undo.** Savepoints go back in the order of the undo list. So when a change of a row is undone that is older than a
+new index, the index is *dropped* already; and when a drop is undone, all changes of rows after it have been undone,
+and the index has an entry for each row again.
+
+**Opening.** `Database::table` gets the definitions of indexes with their IDs. Every index that is not *dropped* needs
+one, others are ignored, so a caller can give all that it ever knew. For a table that is open already the version and
+the columns are compared, and those definitions whose index is in the list. One that is missing is no error then: the
+index may be of a transaction that has not committed. `Database::tables()` lists the indexes that its snapshot sees, by
+the same walk and in the same step.
+
+**Checking.** `check` compares the entries of an index with the rows only if the tree is not dead. Of dead ones it
+walks the pages: rows that were changed after a drop have no entry there.
+
+**Interface.** `Database::create_index_in(&mut Transaction, &Table, IndexSchema) -> IndexId`, `drop_index_in(&mut
+Transaction, &Table, IndexId)`, and both in a transaction of their own.
+
+**Limits.**
+
+- Others cannot change the table while an index is filled. There is no `CREATE INDEX CONCURRENTLY` in Phase 2.
+- An index is filled key by key in the order of the rows: a record for each key, and an image of each leaf that is
+  touched after a checkpoint. Before 2A closes, one filling of a table that is larger than the pool is measured (time,
+  log written), and the numbers are written here. If they are not good enough for the tables of Phase 2, the keys are
+  sorted first, in portions that fit into memory; that changes neither a format nor the interface. Writing whole pages
+  comes with bulk loading (P1-A10, Phase 3).
+- An old index entry can stay until a reader meets it, as after a crash, if an update that is older than the index has
+  a version in memory with the same key. Reads compare each entry with the row, so they are right.
+- The tree of a filling that has ended early is dead, but keeps its pages and its entry in the system root until part
+  4. So does each `CREATE UNIQUE INDEX` that finds a key twice.
+
+**For part 4.** While the server runs, *dropped* on the page alone does not say that a tree may be freed: an index that
+is filled has the bit too. A tree is handed over by the end of the filling, by the undo of its *created* entry or by
+the freeing of its *dropped* entry; only an opening goes by the bit. The entries of the indexes of a dropped table
+leave the page before that of its rows, or in the same group.
+
+**Done when.**
+
+- The clients of the simulator that create and drop tables also create and drop indexes on them, unique or not, with
+  rows there and with others that change and read. Every read by an index is compared with a scan of the same
+  statement; after a crash the indexes are as after the same commit, and `check` finds an entry for each row.
+- Tests: rollback to a savepoint before and after changes of rows; a dropped future and an eviction during the filling;
+  a crash after `add`, in the middle of the filling, after `restore` and after `drop`; an eviction in the middle of a
+  portion, after which somebody else changes a row that is in the tree already; an eviction before `add`, with a table
+  of the same transaction; a writer of another table that needs memory for versions during a filling; the creator in
+  REPEATABLE READ, with and without a commit of others between; a checkpoint during a filling; a filling on a disk that
+  becomes full; other clients that make progress meanwhile; a unique index over rows that are not unique, over deleted
+  ones and over nulls; a key that is too long; an old snapshot of others and of the creator; an older statement of the
+  creator; two indexes, of which the snapshot sees only the later one; a reader that inserts, updates and moves a row
+  after somebody else has dropped the index; a writer that began before the index came; a second drop; the 17th index;
+  a table that begins without indexes and gets more old entries than the queue takes; an opening with too few, too many
+  and exchanged definitions.
+- Defects to be built in: *since* is not asked; own changes after a foreign drop are ignored; the walk stops at an
+  entry of something else; the index is maintained only by those who see it; keys are computed before the turn; a drop
+  does not wait for users; the lock comes before the look at the list; the filling does not ask whether it can go on;
+  `restore` is not flagged; `check` compares a dead index.
+
+**Review.** Four reviews of the first draft (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`,
+`egm-codebase-details`). One blocker, found by two of them: in REPEATABLE READ a dropped index lacks what the reader
+itself wrote after the drop. Taken: the third condition; first filled, then there, in place of an `add` that the
+transaction has to undo and that keeps the log; one walk for each tree; the yield; IDs at the opening; the order of the
+looks before the lock; errors that wait for commits; the queue of every table; the rules of the list. Not taken:
+*since* as a flag of the entry, which saves nothing now; the object of the index in the *dropped* entry in place of the
+bit in memory. Put off: a drop that lets writers go on; sorting before the filling. Second round (`egm-design`), no
+blocker: the question before each entry, no grant during the filling, *since* from the entries of the rows again, since
+the last commit of the database would keep the creator from its own index.

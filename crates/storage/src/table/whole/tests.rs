@@ -552,7 +552,11 @@ fn undo_has_its_space_in_the_log() {
         let roots = crate::system::Roots {
             table: table.id(),
             rows: 1.into(),
-            indexes: vec![(1.into(), 2.into())],
+            indexes: vec![crate::system::IndexRoot {
+                id: 1.into(),
+                root: 2.into(),
+                dropped: false,
+            }],
             dropped: false,
         };
         let need = |body: usize| undo_len(change_len(body).unwrap());
@@ -560,7 +564,7 @@ fn undo_has_its_space_in_the_log() {
         assert_eq!(reserved(&mut a), created);
         let point = a.savepoint().unwrap();
         db.drop_table_in(&mut a, &table).await.unwrap();
-        let dropped = created + need(encode_id(table.id()).len());
+        let dropped = created + need(8);
         assert_eq!(reserved(&mut a), dropped);
         a.rollback_to(point).await.unwrap();
         assert_eq!(reserved(&mut a), created);

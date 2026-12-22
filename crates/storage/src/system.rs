@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The system root, page 1: where the trees of the tables are (P1-A22, P2-A6,
-//! `docs/format/system.md`).
+//! P2-A7, `docs/format/system.md`).
+//!
+//! The page is a list of trees. A table has one for its rows, and then one
+//! for each index.
 //!
 //! It knows no names and no columns. Those are in the catalog, whose own
 //! tables are found here.
+
+use std::collections::BTreeSet;
 
 use columnite_base::id::{IndexId, PageId, TableId};
 use columnite_buffer::access::{Page, PageMut};
@@ -16,26 +21,114 @@ use columnite_buffer::page::{BODY, Owner, PageType};
 pub const SYSTEM_ROOT: PageId = PageId::new(1);
 /// The resource manager of its records.
 pub const RM_SYSTEM: u8 = 4;
-/// The most indexes of a table.
+/// The most indexes of a table that are not dropped.
 pub const MAX_INDEXES: usize = 16;
 
 /// Record: an empty system root.
 pub(crate) const INIT: u8 = 1;
-/// Record: one more table.
+/// Record: the trees of one more table, or one more index of a table. The
+/// index is dropped until it is filled.
 pub(crate) const ADD: u8 = 2;
-/// Record: a table is dropped. Reverses [`ADD`].
+/// Record: a tree is dropped. Reverses [`ADD`] of a table and [`RESTORE`].
 pub(crate) const DROP: u8 = 3;
-/// Record: it is not dropped any more. Reverses [`DROP`].
+/// Record: it is not dropped any more. Reverses [`DROP`], and is the last step
+/// of creating an index.
 pub(crate) const RESTORE: u8 = 4;
 
-/// Beside the number of indexes of a table: it is dropped.
+/// Beside the ID of the index: the tree is dropped.
 const DROPPED: u32 = 1 << 31;
+/// Bytes of a tree.
+const TREE: usize = 16;
 
 const NEXT_TABLE: usize = 32;
 const NEXT_INDEX: usize = 36;
 /// Zero up to [`TABLES`].
 const RESERVED: usize = 40;
 const TABLES: usize = 64;
+
+/// Names a tree: the rows of a table, or an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TreeId {
+    /// The table.
+    pub table: TableId,
+    /// The index; `None` for the rows.
+    pub index: Option<IndexId>,
+}
+
+impl TreeId {
+    /// The body of a [`DROP`] or [`RESTORE`] record, and the beginning of a
+    /// tree on the page. Its length is that of a record, so redo gives it
+    /// back as it is.
+    pub(crate) fn encode(self) -> Vec<u8> {
+        let mut out = self.table.get().to_le_bytes().to_vec();
+        out.extend(self.index.map_or(0, IndexId::get).to_le_bytes());
+        out
+    }
+
+    fn decode(body: &[u8]) -> Option<Self> {
+        let (table, index) = body.split_first_chunk::<4>()?;
+        let index = u32::from_le_bytes(index.try_into().ok()?);
+        let table = TableId::new(u32::from_le_bytes(*table));
+        Owner::table(table)?;
+        let index = (index != 0).then(|| IndexId::new(index));
+        // This refuses the bit too.
+        index.map_or(Some(Owner::SYSTEM), Owner::index)?;
+        Some(Self { table, index })
+    }
+}
+
+/// A tree as it is on the page.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    id: TreeId,
+    root: PageId,
+    dropped: bool,
+}
+
+impl Entry {
+    fn encode(self) -> Vec<u8> {
+        let mut out = self.id.encode();
+        if self.dropped {
+            out[7] |= 0x80;
+        }
+        out.extend(self.root.get().to_le_bytes());
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (id, root) = bytes.split_first_chunk::<8>()?;
+        let mut id = *id;
+        let dropped = id[7] & 0x80 != 0;
+        id[7] &= 0x7F;
+        let root = u64::from_le_bytes(root.try_into().ok()?);
+        // Every root is a page after the system root that can be mapped.
+        let pages = SYSTEM_ROOT.get() + 1..mapping::END;
+        pages.contains(&root).then_some(())?;
+        Some(Self {
+            id: TreeId::decode(&id)?,
+            root: PageId::new(root),
+            dropped,
+        })
+    }
+
+    /// The body of an [`ADD`] record.
+    fn decode_all(body: &[u8]) -> Option<Vec<Self>> {
+        let trees = body.chunks(TREE).map(Self::decode);
+        trees.collect::<Option<Vec<_>>>().filter(|t| !t.is_empty())
+    }
+}
+
+/// An index of a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexRoot {
+    /// Its ID.
+    pub id: IndexId,
+    /// Its root.
+    pub root: PageId,
+    /// It was dropped, its creation was undone, or it is not filled yet.
+    /// After an opening nobody can see it any more.
+    pub dropped: bool,
+}
 
 /// Where the trees of a table are.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,97 +137,64 @@ pub struct Roots {
     pub table: TableId,
     /// Root of its row ID tree.
     pub rows: PageId,
-    /// Its indexes and their roots.
-    pub indexes: Vec<(IndexId, PageId)>,
+    /// Its indexes, in the order in which they were created.
+    pub indexes: Vec<IndexRoot>,
     /// It was dropped, or its creation was undone. After an opening nobody
     /// can see it any more; only its pages are still there.
     pub dropped: bool,
 }
 
 impl Roots {
-    const fn len(indexes: usize) -> usize {
-        16 + 16 * indexes
-    }
-
-    /// As it is in the page, and the body of an [`ADD`] record.
+    /// The body of an [`ADD`] record for a new table.
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = self.table.get().to_le_bytes().to_vec();
-        let count = u32::try_from(self.indexes.len()).unwrap_or(u32::MAX);
-        let dropped = if self.dropped { DROPPED } else { 0 };
-        out.extend((count | dropped).to_le_bytes());
-        out.extend(self.rows.get().to_le_bytes());
-        for (id, root) in &self.indexes {
-            out.extend(u64::from(id.get()).to_le_bytes());
-            out.extend(root.get().to_le_bytes());
-        }
-        out
-    }
-
-    /// The roots of the table's trees.
-    fn roots(&self) -> impl Iterator<Item = PageId> {
-        Self::roots_of(self.rows, &self.indexes)
-    }
-
-    fn roots_of(rows: PageId, indexes: &[(IndexId, PageId)]) -> impl Iterator<Item = PageId> {
-        std::iter::once(rows).chain(indexes.iter().map(|&(_, root)| root))
-    }
-
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        let number = |at: usize, len: usize| {
-            let bytes = bytes.get(at..at + len)?;
-            Some(bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)))
-        };
-        let table = TableId::new(u32::try_from(number(0, 4)?).ok()?);
-        let count = u32::try_from(number(4, 4)?).ok()?;
-        let dropped = count & DROPPED != 0;
-        let count = usize::try_from(count & !DROPPED).ok()?;
-        if count > MAX_INDEXES || bytes.len() != Self::len(count) {
-            return None;
-        }
-        let indexes = (1..=count).map(|n| {
-            let id = u32::try_from(number(16 * n, 8)?).ok()?;
-            Some((IndexId::new(id), PageId::new(number(16 * n + 8, 8)?)))
-        });
-        let indexes: Vec<_> = indexes.collect::<Option<_>>()?;
-        let rows = PageId::new(number(8, 8)?);
-        // Every root is a page after the system root that can be mapped.
-        let pages = SYSTEM_ROOT.get() + 1..mapping::END;
-        if !Self::roots_of(rows, &indexes).all(|root| pages.contains(&root.get())) {
-            return None;
-        }
-        Some(Self {
-            table,
-            rows,
-            indexes,
+        let (table, dropped) = (self.table, self.dropped);
+        let rows = Entry {
+            id: TreeId { table, index: None },
+            root: self.rows,
             dropped,
-        })
+        };
+        let indexes = self.indexes.iter().map(|index| Entry {
+            id: TreeId {
+                table,
+                index: Some(index.id),
+            },
+            root: index.root,
+            dropped: index.dropped,
+        });
+        let trees = std::iter::once(rows).chain(indexes);
+        trees.flat_map(Entry::encode).collect()
     }
-}
 
-/// The body of a [`DROP`] or [`RESTORE`] record. Its length is that of a
-/// record, so redo gives it back as it is.
-pub(crate) fn encode_id(table: TableId) -> Vec<u8> {
-    u64::from(table.get()).to_le_bytes().to_vec()
-}
-
-fn decode_id(body: &[u8]) -> Option<TableId> {
-    let id = u64::from_le_bytes(body.try_into().ok()?);
-    Some(TableId::new(u32::try_from(id).ok()?))
+    /// Whether nobody can use an index: it or the table is dropped.
+    #[must_use]
+    pub const fn is_dead(&self, index: &IndexRoot) -> bool {
+        self.dropped || index.dropped
+    }
 }
 
 /// What reverses a change, from its record alone
-/// (`columnite_buffer::change::Undo`).
+/// (`columnite_buffer::change::Undo`). Not for a record that reverses another
+/// one itself.
 ///
 /// # Returns
 /// The kind and the body of the reversing record. `None` if this is no change
 /// of a transaction, or a damaged one.
 #[must_use]
 pub fn compensation(change: Change<'_>) -> Option<(u8, Vec<u8>)> {
-    match (change.rm, change.kind) {
-        (RM_SYSTEM, ADD) => Some((DROP, encode_id(Roots::decode(change.body)?.table))),
-        (RM_SYSTEM, DROP) => Some((RESTORE, encode_id(decode_id(change.body)?))),
-        _ => None,
+    if change.rm != RM_SYSTEM {
+        return None;
     }
+    let (kind, id) = match change.kind {
+        // An index is not added by a transaction, only restored.
+        ADD => {
+            let table = Entry::decode_all(change.body)?[0].id;
+            (DROP, Some(table).filter(|id| id.index.is_none())?)
+        }
+        DROP => (RESTORE, TreeId::decode(change.body)?),
+        RESTORE => (DROP, TreeId::decode(change.body)?),
+        _ => return None,
+    };
+    Some((kind, id.encode()))
 }
 
 /// What the page says.
@@ -169,78 +229,72 @@ impl System {
         if unused.iter().any(|&b| b != 0) {
             return None;
         }
+        let mut bytes = Vec::new();
+        page.copy_to(TABLES..end, &mut bytes);
+        if bytes.len() != usize::from(page.count()) * TREE {
+            return None;
+        }
         let mut this = Self {
             tables: Vec::new(),
             next_table: 1,
             next_index: 1,
         };
-        let mut at = TABLES;
-        for _ in 0..page.count() {
-            if at + 8 > end {
+        let (mut roots, mut indexes) = (BTreeSet::new(), BTreeSet::new());
+        for tree in bytes.chunks(TREE) {
+            let tree = Entry::decode(tree)?;
+            let is_new = tree.id.index.is_none_or(|index| indexes.insert(index));
+            if !is_new || !roots.insert(tree.root) {
                 return None;
             }
-            let count = usize::try_from(page.u32_at(at + 4) & !DROPPED).ok()?;
-            let next = at + Roots::len(count.min(MAX_INDEXES));
-            if next > end {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            page.copy_to(at..next, &mut bytes);
-            this.add(Roots::decode(&bytes)?)?;
-            at = next;
+            this.add(tree)?;
         }
         let (table, index) = (page.u32_at(NEXT_TABLE), page.u32_at(NEXT_INDEX));
-        if at != end || table < this.next_table || index < this.next_index {
+        if table < this.next_table || index < this.next_index {
             return None;
         }
         (this.next_table, this.next_index) = (table, index);
         Some(this)
     }
 
-    /// Adds a table. The IDs of tables rise, those of indexes are unique,
-    /// and no two trees have one root.
-    ///
-    /// # Complexity
-    /// O(r) for r roots of all tables; reading a page is O(r²), at most
-    /// about 1000² comparisons, and done only when tables are listed, added
-    /// or dropped.
-    fn add(&mut self, roots: Roots) -> Option<()> {
-        if roots.table.get() < self.next_table {
-            return None;
-        }
-        let new: Vec<_> = roots.roots().collect();
-        let shared = |root: &PageId| {
-            self.tables
-                .iter()
-                .flat_map(Roots::roots)
-                .any(|o| o == *root)
-        };
-        let twice = new
-            .iter()
-            .enumerate()
-            .any(|(n, root)| new[..n].contains(root));
-        if twice || new.iter().any(shared) {
-            return None;
-        }
-        Owner::table(roots.table)?;
-        self.next_table = roots.table.get() + 1;
-        for (n, (id, _)) in roots.indexes.iter().enumerate() {
-            let others = self.tables.iter().flat_map(|table| &table.indexes);
-            let mut others = others.chain(&roots.indexes[..n]);
-            if others.any(|(other, _)| other == id) {
+    /// The trees of a table.
+    #[must_use]
+    pub fn table(&self, id: TableId) -> Option<&Roots> {
+        let place = self.tables.binary_search_by_key(&id, |roots| roots.table);
+        self.tables.get(place.ok()?)
+    }
+
+    /// Adds a tree of the page. The IDs of tables rise, and a table comes
+    /// before its indexes.
+    fn add(&mut self, tree: Entry) -> Option<()> {
+        let Some(id) = tree.id.index else {
+            let table = tree.id.table;
+            if table.get() < self.next_table {
                 return None;
             }
-            Owner::index(*id)?;
-            self.next_index = self.next_index.max(id.get() + 1);
-        }
-        self.tables.push(roots);
+            self.next_table = table.get() + 1;
+            self.tables.push(Roots {
+                table,
+                rows: tree.root,
+                indexes: Vec::new(),
+                dropped: tree.dropped,
+            });
+            return Some(());
+        };
+        self.next_index = self.next_index.max(id.get() + 1);
+        let table = &tree.id.table;
+        let place = self.tables.binary_search_by_key(table, |roots| roots.table);
+        self.tables[place.ok()?].indexes.push(IndexRoot {
+            id,
+            root: tree.root,
+            dropped: tree.dropped,
+        });
         Some(())
     }
 }
 
-/// `true` if the page has room for a table with so many indexes.
-pub(crate) fn has_room(page: Page<'_>, indexes: usize) -> bool {
-    usize::from(page.free()) + Roots::len(indexes) <= BODY.end
+/// `true` if the page has room for so many trees.
+pub(crate) fn has_room(page: Page<'_>, trees: usize) -> bool {
+    usize::from(page.free()) + trees * TREE <= BODY.end
 }
 
 /// Applies a record of this resource manager (`columnite_buffer::change::Apply`).
@@ -274,37 +328,65 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
 }
 
 fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
-    let mut system = System::read(page.as_page())?;
-    let roots = Roots::decode(body)?;
-    // It gets the next IDs, all of them.
-    let next = (system.next_index..).zip(&roots.indexes);
-    let given = roots.table.get() == system.next_table
-        && next.into_iter().all(|(next, (id, _))| id.get() == next);
-    if !given || roots.dropped || !has_room(page.as_page(), roots.indexes.len()) {
+    let system = System::read(page.as_page())?;
+    let new = Entry::decode_all(body)?;
+    let (first, more) = new.split_first()?;
+    let table = first.id.table;
+    let indexes = if first.id.index.is_some() {
+        // One index of a table that is there. It is not filled yet.
+        if !more.is_empty() || !first.dropped || system.table(table)?.dropped {
+            return None;
+        }
+        &new[..]
+    } else {
+        let is_new = table.get() == system.next_table && more.len() <= MAX_INDEXES;
+        if !is_new || new.iter().any(|tree| tree.dropped) {
+            return None;
+        }
+        more
+    };
+    // They get the next IDs, all of them.
+    let mut given = (system.next_index..).zip(indexes);
+    let fits = given.all(|(next, tree)| {
+        tree.id.table == table && tree.id.index.map(IndexId::get) == Some(next)
+    });
+    if !fits || !has_room(page.as_page(), new.len()) {
         return None;
     }
-    system.add(roots)?;
+    let old = system.tables.iter().flat_map(|roots| {
+        let indexes = roots.indexes.iter().map(|index| index.root);
+        indexes.chain([roots.rows])
+    });
+    let mut roots: BTreeSet<PageId> = old.collect();
+    if !new.iter().all(|tree| roots.insert(tree.root)) {
+        return None;
+    }
     let (at, count) = (page.as_page().free(), page.as_page().count());
     page.put(at.into(), body);
-    page.put_u32(NEXT_TABLE, system.next_table);
-    page.put_u32(NEXT_INDEX, system.next_index);
-    page.set_count(count + 1);
+    page.put_u32(NEXT_TABLE, system.next_table.max(table.get() + 1));
+    let next = system.next_index + u32::try_from(indexes.len()).ok()?;
+    page.put_u32(NEXT_INDEX, next);
+    page.set_count(count + u16::try_from(new.len()).ok()?);
     page.set_free(at + u16::try_from(body.len()).ok()?);
     Some(())
 }
 
-/// Drops a table that is there, or restores one that is dropped.
+/// Drops a tree that is there, or restores one that is dropped.
 fn mark(body: &[u8], dropped: bool, page: &mut PageMut<'_>) -> Option<()> {
-    let id = decode_id(body)?;
-    let system = System::read(page.as_page())?;
-    let place = system.tables.iter().position(|roots| roots.table == id)?;
-    let (before, roots) = (&system.tables[..place], &system.tables[place]);
-    if roots.dropped == dropped {
+    let id = TreeId::decode(body)?;
+    System::read(page.as_page())?;
+    let index = id.index.map_or(0, IndexId::get);
+    let place = |at: &usize| {
+        let page = page.as_page();
+        page.u32_at(*at) == id.table.get() && page.u32_at(at + 4) & !DROPPED == index
+    };
+    let mut trees = (TABLES..page.as_page().free().into()).step_by(TREE);
+    let at = trees.find(place)? + 4;
+    let old = page.as_page().u32_at(at);
+    if (old & DROPPED != 0) == dropped {
         return None;
     }
-    let lengths = before.iter().map(|roots| Roots::len(roots.indexes.len()));
-    let at = TABLES + lengths.sum::<usize>() + 4;
-    page.put_u32(at, page.as_page().u32_at(at) ^ DROPPED);
+    page.put_u32(at, old ^ DROPPED);
     Some(())
 }
 
@@ -322,12 +404,20 @@ mod tests {
         }
     }
 
+    const fn index(id: u32, dropped: bool) -> IndexRoot {
+        IndexRoot {
+            id: IndexId::new(id),
+            root: PageId::new(id as u64 + 200),
+            dropped,
+        }
+    }
+
     fn roots(table: u32, first_index: u32, indexes: u32) -> Roots {
         Roots {
             table: TableId::new(table),
             rows: PageId::new(u64::from(table) + 100_000),
             indexes: (first_index..first_index + indexes)
-                .map(|n| (IndexId::new(n), PageId::new(u64::from(n) + 200)))
+                .map(|n| index(n, false))
                 .collect(),
             dropped: false,
         }
@@ -356,7 +446,7 @@ mod tests {
             let next = roots(table, index, table % 17);
             let added = apply(change(ADD, &next.encode()), &mut page);
             if !added {
-                assert!(!has_room(page.as_page(), next.indexes.len()));
+                assert!(!has_room(page.as_page(), 1 + next.indexes.len()));
                 break;
             }
             index += table % 17;
@@ -383,9 +473,9 @@ mod tests {
             bytes[at] = 1;
             assert_eq!(System::read(Page::from_bytes(&bytes).unwrap()), None);
         }
-        // Type, flags, owner, count, end, reserved, table ID,
-        // number of indexes, index ID, a byte after the end.
-        for at in [4, 5, 24, 28, 30, 31, 44, 64, 68, 71, 80, 84, 112] {
+        // Type, flags, owner, count, end, reserved, table ID, index ID of the
+        // rows, a root, table and index ID of an index, a byte after the end.
+        for at in [4, 5, 24, 28, 30, 31, 44, 64, 68, 79, 80, 84, 112] {
             let mut bytes = bytes.clone();
             bytes[at] ^= 0x41;
             assert_eq!(
@@ -408,7 +498,10 @@ mod tests {
             assert!(apply(change(ADD, &table.encode()), &mut page));
         }
         let free = page.as_page().free();
-        let id = |table: u32| encode_id(TableId::new(table));
+        let id = |table: u32| {
+            let table = TableId::new(table);
+            TreeId { table, index: None }.encode()
+        };
         for (table, kind) in [(3, DROP), (1, DROP), (3, RESTORE), (2, DROP), (1, RESTORE)] {
             let other = if kind == DROP { RESTORE } else { DROP };
             assert!(!apply(change(other, &id(table)), &mut page));
@@ -436,13 +529,21 @@ mod tests {
     #[test]
     fn records_are_reversed() {
         let table = roots(7, 1, 3);
-        let id = encode_id(table.table);
+        let id = TreeId {
+            table: table.table,
+            index: None,
+        };
+        let id = id.encode();
         // Redo and undo see bodies with the padding of a record.
         assert_eq!((id.len() % 8, table.encode().len() % 8), (0, 0));
         let add = table.encode();
         assert_eq!(compensation(change(ADD, &add)), Some((DROP, id.clone())));
         assert_eq!(compensation(change(DROP, &id)), Some((RESTORE, id.clone())));
-        for (kind, body) in [(INIT, &id), (RESTORE, &id), (ADD, &id), (DROP, &add)] {
+        assert_eq!(compensation(change(RESTORE, &id)), Some((DROP, id.clone())));
+        // An index comes with the record that restores it.
+        let single = &add[TREE..2 * TREE];
+        assert_eq!(compensation(change(ADD, single)), None);
+        for (kind, body) in [(INIT, &id), (RESTORE, &add), (ADD, &id), (DROP, &add)] {
             assert_eq!(compensation(change(kind, body)), None);
         }
         let mut other = change(DROP, &id);
@@ -469,8 +570,76 @@ mod tests {
         page.put_u32(second, 5);
         assert_eq!(System::read(page.as_page()), None);
         page.put_u32(second, 6);
-        page.put_u32(second + 16, 10);
+        page.put_u32(second + TREE + 4, 10);
         assert_eq!(System::read(page.as_page()), None);
+    }
+
+    /// An index comes to a table that is there, dropped until it is filled.
+    /// Dropped ones do not count, and need not be beside their table.
+    #[test]
+    fn indexes_come_and_go() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut page));
+        let mut tables = vec![roots(1, 1, 1), roots(2, 2, 0)];
+        for table in &tables {
+            assert!(apply(change(ADD, &table.encode()), &mut page));
+        }
+        let tree = |table: u32, index: u32| TreeId {
+            table: TableId::new(table),
+            index: Some(IndexId::new(index)),
+        };
+        let single = |table, id: u32, dropped| {
+            let id = tree(table, id);
+            let root = PageId::new(u64::from(id.index.unwrap().get()) + 200);
+            Entry { id, root, dropped }.encode()
+        };
+        // Not dropped; another ID than the next; no such table; two at once.
+        let two = [single(1, 2, true), single(1, 3, true)].concat();
+        for wrong in [
+            single(1, 2, false),
+            single(1, 3, true),
+            single(3, 2, true),
+            two,
+        ] {
+            assert!(!apply(change(ADD, &wrong), &mut page));
+        }
+        for id in 2..30 {
+            let table = 1 + id % 2;
+            assert!(apply(change(ADD, &single(table, id, true)), &mut page));
+            tables[table as usize - 1].indexes.push(index(id, true));
+            assert_eq!(System::read(page.as_page()).unwrap().tables, tables);
+        }
+        for (place, id) in [(0, 1), (3, 6), (14, 28)] {
+            let body = tree(1, id).encode();
+            let is_dropped = tables[0].indexes[place].dropped;
+            let kinds = [DROP, RESTORE];
+            assert!(!apply(
+                change(kinds[usize::from(!is_dropped)], &body),
+                &mut page
+            ));
+            assert!(apply(
+                change(kinds[usize::from(is_dropped)], &body),
+                &mut page
+            ));
+            tables[0].indexes[place].dropped = !is_dropped;
+            assert_eq!(System::read(page.as_page()).unwrap().tables, tables);
+        }
+        // It is an index of the other table.
+        assert!(!apply(change(RESTORE, &tree(2, 28).encode()), &mut page));
+        // A table that is dropped gets none, and all of its trees are dead.
+        let table = TreeId {
+            table: TableId::new(1),
+            index: None,
+        };
+        assert!(apply(change(DROP, &table.encode()), &mut page));
+        assert!(!apply(change(ADD, &single(1, 30, true)), &mut page));
+        let system = System::read(page.as_page()).unwrap();
+        let dropped = system.table(TableId::new(1)).unwrap();
+        assert!(dropped.indexes.iter().all(|index| dropped.is_dead(index)));
+        let other = system.table(TableId::new(2)).unwrap();
+        assert!(!other.is_dead(&index(1, false)) && other.is_dead(&index(1, true)));
+        assert_eq!(system.table(TableId::new(3)), None);
     }
 
     #[test]
@@ -478,11 +647,11 @@ mod tests {
         // A root that is no page after the system root.
         for root in [0, 1] {
             let mut bad = roots(1, 1, 1);
-            bad.indexes[0].1 = PageId::new(root);
-            assert_eq!(Roots::decode(&bad.encode()), None);
+            bad.indexes[0].root = PageId::new(root);
+            assert!(Entry::decode_all(&bad.encode()).is_none());
             bad = roots(1, 1, 0);
             bad.rows = PageId::new(root);
-            assert_eq!(Roots::decode(&bad.encode()), None);
+            assert!(Entry::decode_all(&bad.encode()).is_none());
         }
         // INIT only on page 1, and nothing of the old bytes stays.
         let mut bytes = vec![0; PAGE_SIZE];
@@ -520,11 +689,11 @@ mod tests {
         assert!(apply(change(INIT, &[]), &mut page));
         assert!(apply(change(ADD, &roots(1, 1, 2).encode()), &mut page));
         let mut twice = roots(2, 3, 2);
-        twice.indexes[1].1 = twice.indexes[0].1;
+        twice.indexes[1].root = twice.indexes[0].root;
         let mut old = roots(2, 3, 1);
         old.rows = PageId::new(201);
         let mut far = roots(2, 3, 1);
-        far.indexes[0].1 = PageId::new(mapping::END);
+        far.indexes[0].root = PageId::new(mapping::END);
         for wrong in [twice, old, far] {
             assert!(!apply(change(ADD, &wrong.encode()), &mut page), "{wrong:?}");
         }
@@ -558,7 +727,11 @@ mod tests {
         let zero_root = Roots {
             table: TableId::new(1),
             rows: PageId::ZERO,
-            indexes: vec![(IndexId::new(1), PageId::ZERO)],
+            indexes: vec![IndexRoot {
+                id: IndexId::new(1),
+                root: PageId::ZERO,
+                dropped: false,
+            }],
             dropped: false,
         };
         assert!(

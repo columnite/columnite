@@ -451,7 +451,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         let table = Self(Rc::new(Inner {
             rows: tree(roots.rows, owner),
             indexes: indexes
-                .map(|&(id, root)| tree(root, Owner::index(id)))
+                .map(|index| tree(index.root, Owner::index(index.id)))
                 .collect(),
             id: roots.table,
             owner: owner.unwrap_or(Owner::SYSTEM),

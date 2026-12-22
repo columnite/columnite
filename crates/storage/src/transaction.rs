@@ -1038,8 +1038,8 @@ fn compensation(change: &versions::Change, slot: usize) -> Option<(u8, u8, Vec<u
         C::Inserted => (RM_HOT, (REMOVE, remove_body(slot))),
         C::Updated { old, .. } => (RM_HOT, (RESTORE, restore_body(slot, old))),
         C::Deleted { row, .. } => (RM_HOT, (UNDELETE, undelete_body(slot, row))),
-        C::Created(table) => (RM_SYSTEM, (system::DROP, system::encode_id(*table))),
-        C::Dropped(table) => (RM_SYSTEM, (system::RESTORE, system::encode_id(*table))),
+        C::Created(tree) => (RM_SYSTEM, (system::DROP, tree.encode())),
+        C::Dropped(tree) => (RM_SYSTEM, (system::RESTORE, tree.encode())),
         C::Locked(_) => return None,
     };
     Some((rm, kind, body))

@@ -161,16 +161,20 @@ fn prelude(choice: u8) -> Vec<(u8, u8, Vec<u8>)> {
         }
         3 => {
             // A table with 16 indexes.
-            let mut add = 1_u32.to_le_bytes().to_vec();
-            add.extend(16_u32.to_le_bytes());
-            add.extend(2_u64.to_le_bytes());
-            for n in 1..=16_u64 {
-                add.extend(n.to_le_bytes());
-                add.extend((n + 2).to_le_bytes());
-            }
+            let tree = |index: u32| {
+                let id = 1_u64 | u64::from(index) << 32;
+                let root = u64::from(index & 0xFF) + 2;
+                [id.to_le_bytes(), root.to_le_bytes()].concat()
+            };
+            let add = (0..=16).flat_map(tree).collect();
+            // One more, that is dropped until it is filled.
+            let more = tree(17 | 1 << 31);
+            let id = tree(17)[..8].to_vec();
             vec![
                 (system::RM_SYSTEM, 1, Vec::new()),
                 (system::RM_SYSTEM, 2, add),
+                (system::RM_SYSTEM, 2, more),
+                (system::RM_SYSTEM, 4, id),
                 (system::RM_SYSTEM, 3, 1_u64.to_le_bytes().to_vec()),
                 (system::RM_SYSTEM, 4, 1_u64.to_le_bytes().to_vec()),
             ]
