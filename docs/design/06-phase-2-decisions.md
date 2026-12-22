@@ -361,3 +361,114 @@ eight drivers on every pull request.
 5. Indexes under MVCC, GC, the version budget.
 6. The catalog and DDL; several tables in the simulation.
 7. The broad reviews of 2A (ADR 0021).
+
+## Phase 2 amendments (gate rule 2)
+
+### P2-A1. The log and the manifest with transactions, reviewed before implementation
+
+Status: **accepted after two rounds of EGM review** (Dec 22, 2026). Fixes the bytes of the first three rows of P2-D15 (step 2
+of 2A) and closes gaps that P2-D1, P2-D2 and P2-D6 left; where it differs from them, it replaces them. Hot rows
+follow in an amendment of their own; the system root's records come with the DDL code that first writes them.
+
+**Review record.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details` read the first
+draft (D, I, Z, C):
+
+- The draft closed each undo step with an `undone` record and a rollback with `abort`. Both repeat what `prev` can
+  say; the reservations of P2-D2 could not be rebuilt from them and P2-D6 did not reserve their room (I 1–3, Z 4–5,
+  D 3, D 5) → one flag bit, and neither record.
+- "The oldest transaction" by ID loses undo, because waits for credit reorder first writes; transactions being
+  undone did not count as active; *R* and the set must be read in one step (D 1, D 2, C 6) → "`undo_from`" below.
+- An undo step was undefined for a move (D 4, Z 2) → one step, one record.
+- Wrong chains passed every rule (D 6) → "What the reader checks".
+- Rules that `Record::check` cannot decide, since a record has no position before its group is placed; the pool's
+  allocation window outlives a group that ends with a record it does not see (C 2–4, T1) → where each rule is
+  checked, and a commit is a group of its own.
+- Format 1 would have been reported as damage (C 1); "format 2" would have named several formats (D 7, Z 3).
+- A build between steps 3 and 4 could take uncommitted values for committed ones (Z 1) → "What is written when".
+- `SELECT … FOR UPDATE` needs an ID without a write (I 5).
+
+Second round (`egm-design`): `prev` of a forward record named the last flagged record, also a compensation. After a
+rollback to the start, new work and a full rollback, the last compensation then pointed at an older one, perhaps below
+`undo_from`, and a healthy database did not open → `prev` is the undo position and never names a compensation. The
+simulator must run this sequence with another transaction holding `undo_from` between the two rollbacks.
+
+**WAL format 2.**
+
+| Flag bit | Meaning |
+| --- | --- |
+| 1 | `txn` and `prev` follow the header: undo has to reverse this change, or the record is a commit |
+| 3 | *compensation*: this change reverses another one and is never reversed. Only together with bit 1, only on page records |
+
+- `txn` is 1 to 2^63 − 1.
+- `prev` says **where undo goes on**, 0 for nowhere. A transaction has an *undo position*: 0 at first; after a forward
+  record that record's start; after a compensation the compensation's `prev`. A forward record and a commit carry the
+  undo position before them, a compensation the `prev` of the record it reversed. So `prev` never names a compensation.
+- Undo starts at the transaction's last flagged record. Only that one can be a compensation, which is passed over;
+  every record reached through `prev` is a forward one and is reversed. So nothing is reversed twice, also after a crash
+  during undo or after ROLLBACK TO SAVEPOINT.
+- The reservations of P2-D2 are rebuilt from the forward records reached this way, not from all flagged ones.
+- **One undo step reverses exactly one flagged record**; a move is two steps. The step is one group: a `COMPACT` if
+  it needs one, then the page record with bits 1 and 3. Page change and progress are the same record, so nothing
+  can separate them. This is the compensation record of P2-D6, and its reservation holds as written there.
+- Unflagged page records are only repeated: splits, index entries, row ID tree entries, compactions.
+- All flagged records of a group belong to one transaction. The caller gives the `prev` of the first; the log fills
+  in the others when it places the group. Placing returns the start of the group and of each record: undo needs
+  each, `undo_from` the group's.
+- Resource manager 5 is `txn`, with one record, `commit` (kind 1): bits 0 and 1, body the commit timestamp (8),
+  above `txn` and at most 2^63 − 1. It is a group of its own, like a checkpoint. A transaction that logged nothing
+  writes none.
+- **There is no abort record.** A transaction is finished if its last flagged record is a commit, or a compensation
+  whose `prev` is 0. One that rolled back to a savepoint at its start looks the same and also has nothing to undo; if
+  it goes on, its next record says so. The price: a dump cannot tell the two apart.
+
+**One counter.** Transaction IDs come from the counter of the timestamps (P2-D1), drawn at the transaction's first
+write or row lock, so all are different and a commit timestamp is above its transaction's ID. The body of the
+checkpoint record is 8 bytes: the next value when the record is appended, 1 to 2^63 − 1. It covers all that was drawn
+before; what was drawn later is in the records after it. Recovery continues above the largest value it finds in any
+checkpoint body, `txn` or commit timestamp it reads. An ID that never reached the durable log may be drawn again. A
+new database starts at 1. At the last value the counter stops with `54000` instead of wrapping.
+
+**Manifest format 2.**
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 80 | 8 | `undo_from` |
+| 88 | 4004 | zero |
+
+- **`undo_from` is the least of *R* and the first group starts of all active transactions**, whatever their IDs. A
+  group's start, because a reader can begin only between groups and an unflagged record may come first.
+- A transaction is active from the append of its first flagged group (registered in that same step) until its
+  commit is appended or its full ROLLBACK has ended; a rollback to a savepoint does not end it. Recovery registers every transaction it will undo, with its first
+  group's start, before undo or any checkpoint runs.
+- *R* and `undo_from` are taken in the same synchronous step.
+- It is a normal position, a multiple of 8, in a segment that can exist; in a new database it is *R*. It never goes
+  down from one copy to the next.
+- *K*, below which segments are removed, is the older copy's `undo_from`, in place of its *R*. The check that the log
+  exists uses `undo_from` too.
+- Opening reads from `undo_from`. Records below *R* are only looked at, those from *R* on are applied. *C* verifies
+  every record from `undo_from` to *M*.
+
+**What the reader checks**, each a corruption if broken:
+
+| Where | Rule |
+| --- | --- |
+| a record alone | lengths, flags and their combinations, `txn`, `prev` a multiple of 8, the commit's body; the checkpoint's body is checked by recovery, which defines it |
+| with its position | `prev` is below the record's start |
+| within a group | one transaction; a commit alone; no group reaches across *R* |
+| analysis, transaction seen before | nothing follows its commit; the `prev` of a forward record or commit is the undo position; that of a compensation is the `prev` of the last flagged record if this was a forward one, else below the `prev` of that compensation |
+| analysis | flagged records only of managers whose changes undo can reverse (3, 4) or 5; commit timestamps rise; a checkpoint's body is above every value before it |
+| undo | each `prev` followed is a forward flagged record of the same transaction, not below `undo_from` |
+
+If `undo_from` = *R*, no reader can check that it lies between groups, as before.
+
+**Formats 1** of the log and the manifest are refused as not supported (`0A000`), not as damage: they are intact, and
+no data exists to upgrade (rule S6). Format 0 stays corruption. The hint must not recommend a newer version for them.
+**Format 2 is the format of Phase 2 and provisional until 2A closes**: later records of 2A join it without a new
+number, and databases of builds in between are to be thrown away.
+
+**What is written when.** From this step on: the checkpoint body (the counter keeps its recovered value) and
+`undo_from` = *R*. Flagged records and commits are read and checked, but not written. **The commit that first writes a
+flagged record also registers transactions and writes the true `undo_from`**, and until recovery can undo (step 4),
+opening a log with an unfinished transaction is refused with `0A000`. Then also: 16 more bytes of credit for every
+flagged record, "space is short" judged by `undo_from`, and the `wal` and `manifest` scenarios of the simulator with
+`undo_from` below *R*.
