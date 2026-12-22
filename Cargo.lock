@@ -362,8 +362,10 @@ dependencies = [
 name = "columnite-txn"
 version = "0.0.1"
 dependencies = [
- "columnite-types",
+ "columnite-base",
+ "columnite-sys",
  "columnite-wal",
+ "proptest",
 ]
 
 [[package]]
