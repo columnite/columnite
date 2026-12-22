@@ -23,6 +23,7 @@ use crate::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use crate::store::{Checkpoints, Config, yield_now};
 use crate::table::{IndexSchema, MAX_PINS, Schema};
 use crate::transaction::TransactionError;
+use crate::versions::Versions;
 
 fn config() -> Config {
     Config {
@@ -483,7 +484,7 @@ fn a_forgotten_transaction_makes_room() {
         for error in [
             old.statement().err().unwrap(),
             old.savepoint().unwrap_err(),
-            s.view().err().unwrap(),
+            s.view(&Versions::default()).err().unwrap(),
             old.rollback_to(savepoint).await.unwrap_err(),
             old.rollback_to(savepoint).await.unwrap_err(),
             old.statement().err().unwrap(),
@@ -902,7 +903,7 @@ impl World {
 
     /// What a statement that begins now has to see.
     fn expected(&self, client: &Client, statement: &Statement<SimEnv>) -> State {
-        let ts = statement.view().unwrap().snapshot.ts();
+        let ts = statement.view(&Versions::default()).unwrap().snapshot.ts();
         let states = self.states.borrow();
         let (_, state) = states.iter().rfind(|(at, _)| *at <= ts).unwrap();
         let mut state = state.clone();
@@ -1117,7 +1118,7 @@ async fn cut<O>(polls: u64, future: impl Future<Output = O>) -> Option<O> {
 #[test]
 fn every_statement_sees_one_state() {
     let mut counts = [0; 7];
-    for seed in 0..40 {
+    for seed in 0..60 {
         let env = SimEnv::new(seed, SimConfig::default());
         let e = env.clone();
         let run = env.block_on(async move {
@@ -1576,5 +1577,160 @@ fn a_key_that_comes_back_keeps_its_entry() {
             assert_eq!(first.peek().entries[0].0, entry, "after {delay}");
         }
         exact(&db, &table).await;
+    });
+}
+
+const TOO_OLD: TableError = TableError::Transaction(TransactionError::TooOld);
+
+/// All ways to look at rows. The row and the entry that the last ones ask
+/// for are gone altogether.
+async fn look_by(
+    way: usize,
+    table: &T,
+    a: &mut Transaction<SimEnv>,
+    s: &Statement<SimEnv>,
+) -> Result<(), TableError> {
+    let id = 1.into();
+    match way {
+        0 => table.get_in(s, id).await.map(drop),
+        1 => table.scan_in(s, FIRST_ROW).await.map(drop),
+        2 => table.scan_index_in(s, 0, &[], None).await.map(drop),
+        3 => table.lock_in(a, s, id).await.map(drop),
+        4 => table.update_in(a, s, id, &number(7)).await.map(drop),
+        _ => table.delete_in(a, s, id).await.map(drop),
+    }
+}
+
+/// A snapshot without protection can read a table that has kept its
+/// versions. In one that has not, every way to look at rows says so, and the
+/// transaction cannot commit what it did before.
+#[test]
+fn a_snapshot_is_too_old_only_where_versions_are_gone() {
+    run(|_, db, quiet| async move {
+        let busy = db.create_table(schema()).await.unwrap();
+        let _ = quiet.insert(&row(1, 1, 10)).await.unwrap();
+        for way in 0..6 {
+            for deletes in [false, true] {
+                let id = busy.insert(&row(1, 1, 10)).await.unwrap();
+                let id = *id.peek();
+                let mut a = db.begin(if way % 2 == 0 { RC } else { RR });
+                a.savepoint().unwrap();
+                quiet.insert_in(&mut a, &row(100, 0, 10)).await.unwrap();
+                let s = a.statement().unwrap();
+                if deletes {
+                    let _ = busy.delete(id).await.unwrap();
+                } else {
+                    let _ = busy.update(id, &number(2)).await.unwrap();
+                }
+                db.quiet().await;
+                assert_eq!(all(&busy, &s).await.unwrap().len(), 1);
+                db.transactions().unprotect();
+                db.quiet().await;
+                // The row is not there any more, nor is its entry.
+                assert!(!busy.0.versions.borrow().any(id..RowId::MAX));
+                // The other one is its own.
+                assert_eq!(all(&quiet, &s).await.unwrap().len(), 2, "way {way}");
+                let before = a.txn().depends_on();
+                assert_eq!(look_by(way, &busy, &mut a, &s).await, Err(TOO_OLD));
+                assert!(a.txn().depends_on() > before);
+                assert_eq!(TOO_OLD.sqlstate(), SqlState::SNAPSHOT_TOO_OLD);
+                assert!(TOO_OLD.hint().is_some());
+                let after = quiet.get_in(&s, 1.into()).await.unwrap_err();
+                assert_eq!(after, TransactionError::Failed.into());
+                assert_eq!(a.commit().await.unwrap_err(), TransactionError::Failed);
+                if !deletes {
+                    let _ = busy.delete(id).await.unwrap();
+                }
+                db.quiet().await;
+            }
+        }
+        assert_eq!(rows(&quiet).await.len(), 1);
+    });
+}
+
+/// Going back to a savepoint does not bring versions back: with the same
+/// snapshot it fails again, with a new one it does not.
+#[test]
+fn a_savepoint_does_not_help_an_old_snapshot() {
+    run(|_, db, table| async move {
+        let _ = table.insert(&row(1, 1, 10)).await.unwrap();
+        for (level, again) in [(RC, false), (RR, true)] {
+            let mut a = db.begin(level);
+            let s = a.statement().unwrap();
+            let savepoint = a.savepoint().unwrap();
+            let _ = table.update(1.into(), &number(2)).await.unwrap();
+            db.transactions().unprotect();
+            db.quiet().await;
+            assert_eq!(table.get_in(&s, 1.into()).await, Err(TOO_OLD));
+            a.rollback_to(savepoint).await.unwrap();
+            let s = a.statement().unwrap();
+            let done = table.get_in(&s, 1.into()).await;
+            assert_eq!(done.is_err(), again, "{done:?}");
+        }
+    });
+}
+
+/// A cursor is read while a change of the same transaction waits for a row.
+/// When the read fails, the change must not wait on.
+#[test]
+fn a_failed_read_ends_the_wait_of_a_change() {
+    run(|e, db, table| async move {
+        for key in 1..=2 {
+            let _ = table.insert(&row(key, 1, 10)).await.unwrap();
+        }
+        for with_savepoint in [false, true] {
+            let mut holder = db.begin(RC);
+            let s = holder.statement().unwrap();
+            table.lock_in(&mut holder, &s, 2.into()).await.unwrap();
+            let mut a = db.begin(RC);
+            if with_savepoint {
+                a.savepoint().unwrap();
+            }
+            let cursor = a.statement().unwrap();
+            let _ = table.update(1.into(), &number(2)).await.unwrap();
+            db.transactions().unprotect();
+            db.quiet().await;
+            let change = e.spawn({
+                let table = table.clone();
+                async move {
+                    let s = a.statement().unwrap();
+                    let done = table.update_in(&mut a, &s, 2.into(), &number(3)).await;
+                    (done, a)
+                }
+            });
+            e.sleep(Duration::from_millis(1)).await;
+            assert_eq!(table.get_in(&cursor, 1.into()).await, Err(TOO_OLD));
+            // The holder has not ended.
+            let (done, a) = change.await;
+            assert_eq!(done, Err(TransactionError::Failed.into()));
+            // Nor is it in the way of anybody who waits for the other one.
+            drop(a);
+            holder.commit().await.unwrap();
+        }
+    });
+}
+
+/// A client can keep the cursor of a transaction that has ended. It keeps no
+/// versions.
+#[test]
+fn a_dead_cursor_keeps_nothing() {
+    run(|_, db, table| async move {
+        let _ = table.insert(&row(1, 1, 10)).await.unwrap();
+        let mut cursors = Vec::new();
+        for ends in 0..3 {
+            let mut a = db.begin(RR);
+            cursors.push(a.statement().unwrap());
+            match ends {
+                0 => drop(a.commit().await.unwrap()),
+                1 => drop(a),
+                _ => {
+                    a.fail();
+                    cursors.push(db.begin(RC).statement().unwrap());
+                }
+            }
+        }
+        let _ = table.update(1.into(), &number(2)).await.unwrap();
+        db.quiet().await;
+        assert!(table.0.versions.borrow().is_empty());
     });
 }

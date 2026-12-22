@@ -17,7 +17,7 @@ use std::fmt;
 use std::ops::Range;
 use std::rc::Rc;
 
-use columnite_base::id::{PageId, RowId};
+use columnite_base::id::{PageId, RowId, Ts};
 use columnite_btree::node::MAX_KEY;
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::{MAX_COLUMNS, variable_bytes};
@@ -185,6 +185,8 @@ pub struct Versions {
     holds: BTreeMap<PageId, Vec<Hold>>,
     /// Index entries that may be stale.
     stale: Stale,
+    /// The last commit of which a change was freed.
+    freed: Ts,
     /// `None` if there are no indexes.
     indexes: Option<Indexes>,
 }
@@ -210,6 +212,13 @@ impl Versions {
     /// * `wake` - called when there are some. It must not use the versions.
     pub fn watch(&mut self, schema: Rc<Schema>, wake: Box<dyn Fn()>) {
         self.indexes = Some(Indexes { schema, wake });
+    }
+
+    /// The last commit of which a change was freed. An older snapshot may
+    /// lack a version.
+    #[must_use]
+    pub const fn freed(&self) -> Ts {
+        self.freed
     }
 
     /// The queue of index entries that may be stale.
@@ -467,6 +476,11 @@ impl Versions {
         let Some(entry) = self.remove(id, VecDeque::pop_back) else {
             return 0;
         };
+        if let Status::Committed { ts } = writer.status()
+            && !matches!(entry.change, Change::Locked(_))
+        {
+            self.freed = self.freed.max(ts);
+        }
         match entry.change {
             Change::Updated { keys, .. } => self.note(id, keys),
             Change::Deleted { row, .. } => {

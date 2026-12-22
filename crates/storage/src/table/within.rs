@@ -25,7 +25,7 @@ use columnite_types::Datum;
 use columnite_types::key::decode_row_id;
 
 use super::{FIRST_ROW, HotChange, Row, Rows, Table, TableError, pins, variable, with_row_id};
-use crate::transaction::{Call, Changed, Level, Place, Statement, Transaction};
+use crate::transaction::{Call, Changed, Level, Place, Statement, Transaction, TransactionError};
 use crate::versions::{self, Verdict};
 
 /// What has become of a change or a lock of a row.
@@ -84,7 +84,8 @@ impl<E: Env + Clone + 'static> Table<E> {
     ///
     /// # Errors
     /// [`TableError::Transaction`], [`TableError::Store`],
-    /// [`TableError::Damaged`]. The transaction has not failed by it.
+    /// [`TableError::Damaged`]. The transaction has not failed by it, except
+    /// for [`TransactionError::TooOld`](crate::transaction::TransactionError).
     pub async fn get_in(
         &self,
         statement: &Statement<E>,
@@ -101,12 +102,13 @@ impl<E: Env + Clone + 'static> Table<E> {
         id: RowId,
     ) -> Result<Option<Row>, TableError> {
         let found = self.page_of(permit, id).await?;
-        let view = statement.view()?;
+        let versions = self.0.versions.borrow();
+        let view = statement.view(&versions)?;
         let Some((base, pin)) = found else {
             return Ok(None);
         };
         let (_, row) = self.newest(&pin, base, id)?;
-        Ok(self.0.versions.borrow().see(id, view, row))
+        Ok(versions.see(id, view, row))
     }
 
     /// Reads rows in the order of their IDs: those of one page.
@@ -123,7 +125,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         loop {
             let found = self.page_of(&permit, from).await?;
             let Some((base, pin)) = found else {
-                statement.view()?;
+                statement.view(&self.0.versions.borrow())?;
                 return Ok(Rows::default());
             };
             let (rows, page) = self.rows_from(&pin, base, from, statement)?;
@@ -145,8 +147,8 @@ impl<E: Env + Clone + 'static> Table<E> {
         from: RowId,
         statement: &Statement<E>,
     ) -> Result<(Rows, PageId), TableError> {
-        let view = statement.view()?;
         let versions = self.0.versions.borrow();
+        let view = statement.view(&versions)?;
         let last = self.0.last.get().map(|last| last.page);
         self.read(pin, |hot, page| {
             let first = usize::try_from(from.get() - base.get()).ok()?;
@@ -216,8 +218,9 @@ impl<E: Env + Clone + 'static> Table<E> {
                 _ => self.0.versions.borrow_mut().met(id, index, key),
             }
         }
-        // Also if there was nothing to look at.
-        statement.view()?;
+        // Also if there was nothing to look at, and if an entry was removed
+        // before it could be met.
+        statement.view(&self.0.versions.borrow())?;
         Ok(found)
     }
 
@@ -509,6 +512,10 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// have to make room for the next one.
     fn heed<T>(&self, done: Result<T, TableError>, call: &Call<'_, E>) -> Result<T, TableError> {
         done.or_else(|e| {
+            // This one has failed the transaction itself.
+            if e == TableError::Transaction(TransactionError::TooOld) {
+                return Err(e);
+            }
             // Rolled back in the meantime, it may have seen anything.
             call.check()?;
             if e.is_disk_full() {
@@ -543,7 +550,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         id: RowId,
     ) -> Result<Met<E>, TableError> {
         let found = self.page_of(permit, id).await?;
-        let view = statement.view()?;
+        let view = statement.view(&self.0.versions.borrow())?;
         let Some((base, pin)) = found else {
             return Ok(Met::Is(Outcome::Gone));
         };

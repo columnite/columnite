@@ -117,6 +117,8 @@ struct Shared {
     /// The log has to be durable up to here before anybody is told what it
     /// has seen.
     depends_on: Cell<Lsn>,
+    /// How many snapshots of each timestamp are held for it.
+    snapshots: RefCell<BTreeMap<Ts, usize>>,
 }
 
 impl Shared {
@@ -148,8 +150,10 @@ struct State {
     order: u64,
     /// By [`Shared::order`].
     active: BTreeMap<u64, Rc<Shared>>,
-    /// How many hold a snapshot of this timestamp.
+    /// How many hold a snapshot of this timestamp, if it is protected.
     snapshots: BTreeMap<Ts, usize>,
+    /// Snapshots below this are not protected any more.
+    unprotected: Ts,
     /// End of the last commit record.
     committed: Lsn,
     /// Why nobody can wait any more.
@@ -184,6 +188,7 @@ impl Manager {
             order: 0,
             active: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            unprotected: Ts::ZERO,
             committed: end,
             stopped: None,
         })))
@@ -225,6 +230,7 @@ impl Manager {
             waiting: RefCell::new(Waiting::No),
             waker: RefCell::default(),
             depends_on: Cell::new(Lsn::ZERO),
+            snapshots: RefCell::default(),
         });
         state.active.insert(order, Rc::clone(&shared));
         Txn {
@@ -243,7 +249,7 @@ impl Manager {
     /// Up to where versions are needed by nobody.
     ///
     /// # Returns
-    /// The timestamp of the oldest snapshot that is held, else
+    /// The timestamp of the oldest snapshot that is held and protected, else
     /// [`Manager::last`]. A version that was replaced by a commit up to here
     /// can be freed.
     ///
@@ -254,6 +260,23 @@ impl Manager {
         let state = self.0.borrow();
         let oldest = state.snapshots.keys().next();
         oldest.copied().unwrap_or(Ts::new(state.next - 1))
+    }
+
+    /// Ends the protection of old snapshots: the versions that only they need
+    /// may be freed from now on. Whoever reads with one has to find out
+    /// whether that has happened.
+    ///
+    /// # Arguments
+    /// * `below` - the timestamp of a commit. Older snapshots lose their
+    ///   protection. No new one can be older.
+    ///
+    /// # Complexity
+    /// O(n) for n different snapshots below.
+    pub fn unprotect(&self, below: Ts) {
+        let mut state = self.0.borrow_mut();
+        debug_assert!(below.get() < state.next);
+        state.unprotected = state.unprotected.max(below);
+        state.snapshots = state.snapshots.split_off(&below);
     }
 
     /// Where recovery has to begin to read, if a checkpoint begins now. Has
@@ -315,10 +338,24 @@ impl Manager {
     }
 }
 
+impl State {
+    /// Forgets some that hold a snapshot, unless it is not protected.
+    fn let_go(&mut self, ts: Ts, count: usize) {
+        if let Some(held) = self.snapshots.get_mut(&ts) {
+            *held -= count;
+            if *held == 0 {
+                self.snapshots.remove(&ts);
+            }
+        }
+    }
+}
+
 /// What a statement or a transaction sees. Versions that it needs are kept
-/// until it is dropped.
+/// until it is dropped, its transaction gives it up, or it loses its
+/// protection.
 pub struct Snapshot {
     ts: Ts,
+    txn: Rc<Shared>,
     manager: Manager,
 }
 
@@ -330,12 +367,14 @@ impl fmt::Debug for Snapshot {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let mut state = self.manager.0.borrow_mut();
-        if let Some(held) = state.snapshots.get_mut(&self.ts) {
+        let mut own = self.txn.snapshots.borrow_mut();
+        // Not there if the transaction has given it up.
+        if let Some(held) = own.get_mut(&self.ts) {
             *held -= 1;
             if *held == 0 {
-                state.snapshots.remove(&self.ts);
+                own.remove(&self.ts);
             }
+            self.manager.0.borrow_mut().let_go(self.ts, 1);
         }
     }
 }
@@ -345,6 +384,13 @@ impl Snapshot {
     #[must_use]
     pub const fn ts(&self) -> Ts {
         self.ts
+    }
+
+    /// Whether all versions that it needs are kept, see
+    /// [`Manager::unprotect`].
+    #[must_use]
+    pub fn is_protected(&self) -> bool {
+        self.ts >= self.manager.0.borrow().unprotected
     }
 
     /// Whether it shows what a transaction wrote. A transaction sees its own
@@ -506,9 +552,25 @@ impl Txn {
         let ts = Ts::new(state.next - 1);
         *state.snapshots.entry(ts).or_default() += 1;
         drop(state);
+        *self.shared.snapshots.borrow_mut().entry(ts).or_default() += 1;
         Snapshot {
             ts,
+            txn: Rc::clone(&self.shared),
             manager: self.manager.clone(),
+        }
+    }
+
+    /// Lets go of all its snapshots, whoever still holds one: the
+    /// transaction has ended or is being undone as a whole, so nothing is
+    /// read with them any more, and it takes no new ones.
+    ///
+    /// # Complexity
+    /// O(n log m) for n different ones of m that are held.
+    pub fn give_up_snapshots(&self) {
+        let own = self.shared.snapshots.take();
+        let mut state = self.manager.0.borrow_mut();
+        for (ts, count) in own {
+            state.let_go(ts, count);
         }
     }
 

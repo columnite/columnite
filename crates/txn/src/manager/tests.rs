@@ -178,6 +178,32 @@ fn the_horizon_is_the_oldest_snapshot_held() {
     assert_eq!(all.horizon(), Ts::new(6));
 }
 
+/// Without protection a snapshot does not count, and dropping it changes
+/// nothing for those who hold one of the same timestamp as others.
+#[test]
+fn a_snapshot_can_lose_its_protection_or_be_given_up() {
+    let all = Manager::new(5, Lsn::ZERO);
+    let (a, b) = (all.begin(), all.begin());
+    let old = a.snapshot();
+    all.begin().id().unwrap();
+    let (mine, others) = ([a.snapshot(), a.snapshot()], b.snapshot());
+    all.unprotect(Ts::new(5));
+    assert!(!old.is_protected() && others.is_protected());
+    assert_eq!(all.horizon(), Ts::new(5));
+    // It never comes back.
+    all.unprotect(Ts::new(2));
+    assert!(!old.is_protected());
+    drop(old);
+    all.begin().id().unwrap();
+    a.give_up_snapshots();
+    drop(mine);
+    assert_eq!(all.horizon(), Ts::new(5));
+    b.give_up_snapshots();
+    assert_eq!(all.horizon(), Ts::new(6));
+    drop(others);
+    assert_eq!(all.horizon(), Ts::new(6));
+}
+
 #[test]
 fn a_commit_that_fails_leaves_the_transaction_active() {
     with_log(|wal| async move {

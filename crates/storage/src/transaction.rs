@@ -81,6 +81,9 @@ pub enum TransactionError {
     /// The database has rolled it back: the disk was full, and it kept old
     /// log or had reserved the space that others need.
     Evicted,
+    /// The versions that the statement needs are gone: others needed their
+    /// memory. The transaction has failed.
+    TooOld,
 }
 
 impl fmt::Display for TransactionError {
@@ -91,6 +94,9 @@ impl fmt::Display for TransactionError {
             Self::Failed => f.write_str("the transaction has failed and has to be rolled back"),
             Self::NoSavepoint => f.write_str("there is no such savepoint"),
             Self::Closed => f.write_str("a rollback to a savepoint has closed the statement"),
+            Self::TooOld => f.write_str(
+                "snapshot too old: rows were changed since and the old versions are gone",
+            ),
             Self::Evicted => f.write_str(
                 "the transaction was rolled back because the disk is full and it held log space",
             ),
@@ -103,7 +109,7 @@ impl std::error::Error for TransactionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Txn(e) => Some(e),
-            Self::Failed | Self::NoSavepoint | Self::Closed | Self::Evicted => None,
+            Self::Failed | Self::NoSavepoint | Self::Closed | Self::Evicted | Self::TooOld => None,
         }
     }
 }
@@ -117,6 +123,7 @@ impl SqlError for TransactionError {
             Self::NoSavepoint => SqlState::INVALID_SAVEPOINT_SPECIFICATION,
             Self::Closed => SqlState::INVALID_CURSOR_STATE,
             Self::Evicted => SqlState::DISK_FULL,
+            Self::TooOld => SqlState::SNAPSHOT_TOO_OLD,
         }
     }
 
@@ -124,6 +131,7 @@ impl SqlError for TransactionError {
         match self {
             Self::Store(e) => e.hint(),
             Self::Txn(e) => e.hint(),
+            Self::TooOld => Some("run the transaction again, or read in shorter transactions"),
             Self::Failed | Self::NoSavepoint | Self::Closed | Self::Evicted => None,
         }
     }
@@ -296,6 +304,9 @@ struct Core<E: Env> {
     /// What its versions take. It is part of one sum of [`Room`], as its
     /// state says.
     charged: Cell<usize>,
+    /// Those that there are, and the length of the undo list at each. Row
+    /// locks have no place in the log, so that would not be enough.
+    savepoints: RefCell<Vec<(Savepoint, usize)>>,
 }
 
 impl<E: Env + Clone + 'static> Transactions<E> {
@@ -376,10 +387,10 @@ impl<E: Env + Clone + 'static> Transactions<E> {
                 committing: Cell::new(false),
                 evicted: Cell::new(false),
                 charged: Cell::new(0),
+                savepoints: RefCell::default(),
             }),
             level,
             snapshot: None,
-            savepoints: Vec::new(),
             next: 0,
         }
     }
@@ -478,6 +489,13 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         if let Some(keeper) = keeper.and_then(|keeper| keeper.upgrade()) {
             keeper.evict();
         }
+    }
+
+    /// Frees all versions, also those that old snapshots need.
+    #[cfg(test)]
+    pub(crate) fn unprotect(&self) {
+        self.0.manager.unprotect(self.0.manager.last());
+        self.free();
     }
 
     /// Whether nobody needs the versions of the first list any more.
@@ -625,6 +643,9 @@ impl<E: Env + Clone + 'static> Core<E> {
     /// Sends undo to a goal, or an undo under way further back. The state
     /// changes now, so from this step on nothing can be added or committed.
     fn undo_to(self: &Rc<Self>, goal: Goal) {
+        if goal.ends {
+            self.give_up_snapshots();
+        }
         match self.state.get() {
             State::Ended => return,
             State::Undoing(before) => {
@@ -647,6 +668,29 @@ impl<E: Env + Clone + 'static> Core<E> {
             // Dropped, the handle leaves the task alone.
             drop(self.all.0.env.spawn(Rc::clone(self).undo()));
         }
+    }
+
+    /// Nothing is read any more: versions that only its statements need are
+    /// freed, also if a client keeps them.
+    fn give_up_snapshots(&self) {
+        self.txn.give_up_snapshots();
+        self.all.free();
+    }
+
+    /// Something has failed: goes back to the last savepoint, or to the
+    /// start. If a change waits meanwhile, that ends: a statement can be read
+    /// at the same time.
+    fn fail(self: &Rc<Self>) {
+        if self.state.get() != State::Open {
+            return;
+        }
+        let last = self.savepoints.borrow().last().map(|&(_, length)| length);
+        self.undo_to(last.map_or(WHOLE, |length| Goal {
+            length,
+            ends: false,
+        }));
+        // Whoever waits asks the transaction before it looks at this error.
+        self.txn.stop_waiting(&WalError::Closed);
     }
 
     /// Whether it commits, or an undo is under way.
@@ -890,9 +934,6 @@ pub struct Transaction<E: Env + Clone + 'static> {
     level: Level,
     /// That of all statements, from the first on, in REPEATABLE READ.
     snapshot: Option<Rc<Seen<E>>>,
-    /// Those that there are, and the length of the undo list at each. Row
-    /// locks have no place in the log, so that would not be enough.
-    savepoints: Vec<(Savepoint, usize)>,
     /// Number of the next savepoint.
     next: u64,
 }
@@ -904,9 +945,10 @@ impl<E: Env + Clone + 'static> Transaction<E> {
     }
 
     /// Everything that is committed now. Versions that it needs are kept
-    /// until it is dropped.
+    /// until it is dropped. Only [`Statement::view`] tells whether it can
+    /// still be read with.
     #[must_use]
-    pub fn snapshot(&self) -> Seen<E> {
+    pub(crate) fn snapshot(&self) -> Seen<E> {
         Seen {
             snapshot: self.core.txn.snapshot(),
             _after: Free(self.core.all.clone()),
@@ -989,13 +1031,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
     /// start, in the background. What was locked since is free then, whether
     /// the client does anything or not.
     pub fn fail(&mut self) {
-        if self.core.state.get() == State::Open {
-            let last = self.savepoints.last();
-            self.core.undo_to(last.map_or(WHOLE, |&(_, length)| Goal {
-                length,
-                ends: false,
-            }));
-        }
+        self.core.fail();
     }
 
     /// Sets a savepoint.
@@ -1006,7 +1042,8 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         self.core.check()?;
         let savepoint = Savepoint(self.next);
         self.next += 1;
-        self.savepoints.push((savepoint, self.length()));
+        let length = self.length();
+        self.core.savepoints.borrow_mut().push((savepoint, length));
         Ok(savepoint)
     }
 
@@ -1021,7 +1058,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
             self.fail();
             return Err(TransactionError::NoSavepoint);
         };
-        self.savepoints.truncate(at);
+        self.core.savepoints.borrow_mut().truncate(at);
         Ok(())
     }
 
@@ -1039,8 +1076,11 @@ impl<E: Env + Clone + 'static> Transaction<E> {
             self.fail();
             return Err(TransactionError::NoSavepoint);
         };
-        let (_, length) = self.savepoints[at];
-        self.savepoints.truncate(at + 1);
+        let length = {
+            let mut savepoints = self.core.savepoints.borrow_mut();
+            savepoints.truncate(at + 1);
+            savepoints[at].1
+        };
         self.core.undo_to(Goal {
             length,
             ends: false,
@@ -1055,7 +1095,11 @@ impl<E: Env + Clone + 'static> Transaction<E> {
     }
 
     fn find(&self, savepoint: Savepoint) -> Option<usize> {
-        self.savepoints.iter().position(|&(s, _)| s == savepoint)
+        self.core
+            .savepoints
+            .borrow()
+            .iter()
+            .position(|&(s, _)| s == savepoint)
     }
 
     /// Undoes everything and ends the transaction. That goes on if the call
@@ -1099,6 +1143,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         core.space.end();
         core.forget();
         core.state.set(State::Ended);
+        core.txn.give_up_snapshots();
         let room = &core.all.0.room;
         room.active.move_to(&room.ended, core.charged.take());
         let items = core.items.take();
@@ -1143,16 +1188,33 @@ pub struct Statement<E: Env + Clone + 'static> {
 impl<E: Env + Clone + 'static> Statement<E> {
     /// What it sees. Has to be asked in the step in which something is read.
     ///
+    /// # Arguments
+    /// * `versions` - those of the table that is read.
+    ///
     /// # Errors
     /// [`TransactionError::Failed`]; [`TransactionError::Closed`] if a
-    /// rollback has undone what it saw.
-    pub fn view(&self) -> Result<View<'_>, TransactionError> {
+    /// rollback has undone what it saw; [`TransactionError::TooOld`], which
+    /// fails the transaction.
+    ///
+    /// # Panics
+    /// If versions were freed that a protected snapshot needs.
+    pub fn view(&self, versions: &Versions) -> Result<View<'_>, TransactionError> {
         self.core.check()?;
-        let items = self.core.items.borrow();
         let last = self.before.checked_sub(1);
-        let last = last.map(|last| items.get(last).map(|item| item.serial));
+        let last = last.map(|last| self.core.items.borrow().get(last).map(|item| item.serial));
         if last != self.last.map(Some) {
             return Err(TransactionError::Closed);
+        }
+        if versions.freed() > self.seen.ts() {
+            assert!(
+                !self.seen.is_protected(),
+                "versions that {:?} needs are gone",
+                self.seen.snapshot
+            );
+            // The error tells of a commit.
+            self.core.txn.met_commits();
+            self.core.fail();
+            return Err(TransactionError::TooOld);
         }
         Ok(View {
             snapshot: &self.seen,
