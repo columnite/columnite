@@ -16,6 +16,7 @@
 //! | [`system`] | The system root: where the tables are |
 //! | [`table`] | A table: rows and indexes |
 //! | [`verify`] | Checks the page file of a closed database |
+//! | [`versions`] | Older versions of rows, and their locks |
 
 #![forbid(unsafe_code)]
 
@@ -29,3 +30,4 @@ pub mod system;
 pub mod table;
 mod turn;
 pub mod verify;
+pub mod versions;

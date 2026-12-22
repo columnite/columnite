@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The versions of the rows of a table, in memory (P2-A3, "Versions").
+//!
+//! A page has the newest state of each row. What was there before is here,
+//! as long as a snapshot or undo may need it: for each row a chain of
+//! changes, each with what it takes to go back. Who has written a change
+//! tells whether it is seen, so a commit changes nothing here. A row whose
+//! newest entry is of an active transaction is locked by that one, so the
+//! entries of a chain are in the order in which their transactions end.
+//!
+//! Everything happens in one step. A page and its entries have to change in
+//! the same one, and a reader has to look at both in one.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
+
+use columnite_base::id::{PageId, RowId};
+use columnite_txn::manager::{Snapshot, Status, Txn, Writer};
+use columnite_types::Datum;
+
+use crate::table::Row;
+
+/// What a transaction did to a row, and what was there before.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// There was no row.
+    Inserted,
+    /// The old values of the columns that it changed.
+    Updated(Vec<(usize, Datum<'static>)>),
+    /// The row, and its new ID if an update has moved it.
+    Deleted {
+        /// All its values.
+        row: Row,
+        /// Where it is now.
+        moved: Option<RowId>,
+    },
+    /// The row is as it was, but nobody else may change it.
+    Locked,
+}
+
+/// An entry of a chain.
+#[derive(Debug)]
+struct Entry {
+    writer: Writer,
+    /// Its place in the writer's undo list.
+    number: usize,
+    change: Change,
+}
+
+/// What a statement sees: what its snapshot has, and what its transaction
+/// did before the statement began.
+#[derive(Clone, Copy, Debug)]
+pub struct View<'a> {
+    /// The snapshot of the statement.
+    pub snapshot: &'a Snapshot,
+    /// Its transaction.
+    pub txn: &'a Txn,
+    /// The length of the transaction's undo list when the statement began.
+    pub before: usize,
+}
+
+impl View<'_> {
+    fn sees(&self, entry: &Entry) -> bool {
+        if self.txn.is(&entry.writer) {
+            entry.number < self.before
+        } else {
+            self.snapshot.sees(&entry.writer)
+        }
+    }
+}
+
+/// Whether a statement may change a row (P2-A3, "Changing a row").
+#[derive(Clone, Debug)]
+pub enum Verdict {
+    /// It may, and the row on the page is the one that it saw or has locked.
+    Free,
+    /// It is locked by this transaction, for which the statement has to wait
+    /// before it looks again.
+    Locked(Writer),
+    /// The statement has changed it already.
+    Done,
+    /// The row was changed after the snapshot, and is not locked.
+    Changed,
+    /// The row was moved to this ID after the snapshot.
+    Moved(RowId),
+    /// The row was deleted. If the flag is set, after the snapshot.
+    Gone {
+        /// The snapshot does not show it.
+        unseen: bool,
+    },
+}
+
+/// The versions of the rows of one table, and the room on its pages that
+/// undo needs.
+#[derive(Debug, Default)]
+pub struct Versions {
+    /// By row, the newest entry first. No chain is empty.
+    chains: BTreeMap<RowId, VecDeque<Entry>>,
+    /// For each page the bytes that the undo of each transaction needs on
+    /// it. Only those of active ones count, so a commit need not come here.
+    holds: BTreeMap<PageId, Vec<(Writer, usize)>>,
+}
+
+impl Versions {
+    /// Whether any row of a page has a version. If not, everybody sees the
+    /// page as it is.
+    ///
+    /// # Arguments
+    /// * `rows` - the IDs of the page's rows.
+    ///
+    /// # Complexity
+    /// O(log n) for n rows with versions.
+    #[must_use]
+    pub fn any(&self, rows: Range<RowId>) -> bool {
+        !rows.is_empty() && self.chains.range(rows).next().is_some()
+    }
+
+    /// The row as a statement sees it.
+    ///
+    /// # Arguments
+    /// * `row` - what is on the page now: `None` if it is deleted.
+    ///
+    /// # Returns
+    /// `None` if the statement sees no such row.
+    ///
+    /// # Complexity
+    /// O(changes that it does not see).
+    #[must_use]
+    pub fn see(&self, id: RowId, view: View<'_>, mut row: Option<Row>) -> Option<Row> {
+        for entry in self.chains.get(&id).into_iter().flatten() {
+            if entry.change == Change::Locked {
+                continue;
+            }
+            if view.sees(entry) {
+                break;
+            }
+            match &entry.change {
+                Change::Inserted => row = None,
+                Change::Updated(old) => {
+                    for (column, value) in old {
+                        // The table has checked that the row has the column.
+                        if let Some(place) = row.as_mut().and_then(|row| row.get_mut(*column)) {
+                            place.clone_from(value);
+                        }
+                    }
+                }
+                Change::Deleted { row: old, .. } => row = Some(old.clone()),
+                Change::Locked => {}
+            }
+        }
+        row
+    }
+
+    /// Whether a statement may change a row. Rules 1 to 3 of P2-A3; what
+    /// follows from the answer depends on the isolation level.
+    ///
+    /// # Complexity
+    /// O(length of the chain).
+    #[must_use]
+    pub fn judge(&self, id: RowId, view: View<'_>) -> Verdict {
+        let Some(chain) = self.chains.get(&id) else {
+            return Verdict::Free;
+        };
+        let Some(newest) = chain.front() else {
+            return Verdict::Free;
+        };
+        let own = view.txn.is(&newest.writer);
+        if !own && newest.writer.status() == Status::Active {
+            return Verdict::Locked(newest.writer.clone());
+        }
+        let mut changes = chain.iter().filter(|entry| entry.change != Change::Locked);
+        // Nothing of others is above its own, since it has the lock.
+        let by_statement = |e: &Entry| view.txn.is(&e.writer) && e.number >= view.before;
+        let Some(change) = changes.next() else {
+            return Verdict::Free;
+        };
+        if by_statement(change) {
+            return Verdict::Done;
+        }
+        // Its own lock is on what it has seen, or has been told of.
+        let unseen = !own && !view.sees(change);
+        match change.change {
+            Change::Deleted {
+                moved: Some(to), ..
+            } if unseen => Verdict::Moved(to),
+            Change::Deleted { .. } => Verdict::Gone { unseen },
+            _ if unseen => Verdict::Changed,
+            _ => Verdict::Free,
+        }
+    }
+
+    /// The active transaction whose change of a row is not decided yet, for
+    /// the check of a unique key: a lock alone does not matter there.
+    #[must_use]
+    pub fn changing(&self, id: RowId, txn: &Txn) -> Option<Writer> {
+        let mut chain = self.chains.get(&id)?.iter();
+        let change = chain.find(|entry| entry.change != Change::Locked)?;
+        let undecided = !txn.is(&change.writer) && change.writer.status() == Status::Active;
+        undecided.then(|| change.writer.clone())
+    }
+
+    /// Adds a change that was made in this step, or a lock.
+    ///
+    /// # Arguments
+    /// * `number` - its place in the writer's undo list.
+    ///
+    /// # Panics
+    /// If somebody else has the row locked.
+    pub fn push(&mut self, id: RowId, writer: Writer, number: usize, change: Change) {
+        let chain = self.chains.entry(id).or_default();
+        if let Some(newest) = chain.front() {
+            let own = newest.writer.is(&writer);
+            assert!(
+                own && newest.number < number || !own && newest.writer.status() != Status::Active,
+                "row {id} is locked by {:?}, not {writer:?}",
+                newest.writer
+            );
+        }
+        chain.push_front(Entry {
+            writer,
+            number,
+            change,
+        });
+    }
+
+    /// What undo has to reverse next in a row.
+    ///
+    /// # Returns
+    /// The newest change, if it is this one.
+    #[must_use]
+    pub fn last(&self, id: RowId, writer: &Writer, number: usize) -> Option<&Change> {
+        let newest = self.chains.get(&id)?.front()?;
+        (newest.writer.is(writer) && newest.number == number).then_some(&newest.change)
+    }
+
+    /// Takes the newest entry of a row away, in the step in which its change
+    /// was reversed.
+    ///
+    /// # Panics
+    /// If it is another one.
+    pub fn undone(&mut self, id: RowId, writer: &Writer, number: usize) {
+        assert!(
+            self.last(id, writer, number).is_some(),
+            "change {number} of row {id} is not the last one of {writer:?}"
+        );
+        self.remove(id, VecDeque::pop_front);
+    }
+
+    /// Takes the oldest entry of a row away, which nobody needs any more:
+    /// its transaction has ended, and every snapshot sees that.
+    ///
+    /// # Panics
+    /// If it is of another transaction.
+    pub fn free(&mut self, id: RowId, writer: &Writer) {
+        let oldest = self.chains.get(&id).and_then(|chain| chain.back());
+        assert!(
+            oldest.is_some_and(|e| e.writer.is(writer)) && writer.status() != Status::Active,
+            "row {id} has older versions than that of {writer:?}"
+        );
+        self.remove(id, VecDeque::pop_back);
+    }
+
+    fn remove(&mut self, id: RowId, end: impl FnOnce(&mut VecDeque<Entry>) -> Option<Entry>) {
+        if let Some(chain) = self.chains.get_mut(&id) {
+            end(chain);
+            if chain.is_empty() {
+                self.chains.remove(&id);
+            }
+        }
+    }
+
+    /// Bytes on a page that undo of active transactions needs (P2-A2).
+    ///
+    /// # Complexity
+    /// O(transactions with changes on the page).
+    #[must_use]
+    pub fn held(&self, page: PageId) -> usize {
+        let holds = self.holds.get(&page).into_iter().flatten();
+        let active = holds.filter(|(writer, _)| writer.status() == Status::Active);
+        active.map(|&(_, bytes)| bytes).sum()
+    }
+
+    /// Whether an active transaction has a change on a page that is not
+    /// undone: the page cannot be freed then, also if nothing is held.
+    #[must_use]
+    pub fn in_use(&self, page: PageId) -> bool {
+        let mut holds = self.holds.get(&page).into_iter().flatten();
+        holds.any(|(writer, _)| writer.status() == Status::Active)
+    }
+
+    /// Notes what the undo of a change needs on its page, in the step of the
+    /// change.
+    pub fn hold(&mut self, page: PageId, writer: &Writer, bytes: usize) {
+        self.settle(page);
+        let holds = self.holds.entry(page).or_default();
+        match holds.iter_mut().find(|(other, _)| other.is(writer)) {
+            Some((_, held)) => *held += bytes,
+            None => holds.push((writer.clone(), bytes)),
+        }
+    }
+
+    /// Ends a hold in the step in which its change was reversed.
+    ///
+    /// # Arguments
+    /// * `last` - the transaction has no other change on the page.
+    ///
+    /// # Panics
+    /// If it holds less.
+    pub fn unhold(&mut self, page: PageId, writer: &Writer, bytes: usize, last: bool) {
+        let holds = self.holds.get_mut(&page);
+        let hold = holds.and_then(|holds| holds.iter_mut().find(|(other, _)| other.is(writer)));
+        let left = hold.and_then(|(_, held)| {
+            *held = held.checked_sub(bytes)?;
+            Some(*held)
+        });
+        assert!(
+            left.is_some_and(|left| !last || left == 0),
+            "{writer:?} does not hold {bytes} bytes on page {page}"
+        );
+        if last && let Some(holds) = self.holds.get_mut(&page) {
+            holds.retain(|(other, _)| !other.is(writer));
+        }
+        self.settle(page);
+    }
+
+    /// Forgets the holds of ended transactions on a page.
+    pub fn settle(&mut self, page: PageId) {
+        if let Some(holds) = self.holds.get_mut(&page) {
+            holds.retain(|(writer, _)| writer.status() == Status::Active);
+            if holds.is_empty() {
+                self.holds.remove(&page);
+            }
+        }
+    }
+
+    /// Whether nothing is kept.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.chains.is_empty() && self.holds.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests;

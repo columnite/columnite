@@ -365,6 +365,12 @@ impl Writer {
     pub fn status(&self) -> Status {
         self.0.status.get()
     }
+
+    /// Whether both are the same transaction.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl fmt::Debug for Writer {
