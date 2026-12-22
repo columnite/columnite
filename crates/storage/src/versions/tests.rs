@@ -74,6 +74,8 @@ type Table = BTreeMap<u64, [i32; 2]>;
 struct Item {
     row: u64,
     change: Option<Step>,
+    /// The statement that did it.
+    statement: u64,
 }
 
 struct Step {
@@ -92,6 +94,9 @@ struct Session {
     snapshot: Snapshot,
     shows: Table,
     before: usize,
+    statement: u64,
+    /// Statements so far.
+    statements: u64,
 }
 
 impl Session {
@@ -104,6 +109,8 @@ impl Session {
             items: Vec::new(),
             shows: now.clone(),
             before: 0,
+            statement: 0,
+            statements: 0,
         }
     }
 
@@ -112,6 +119,7 @@ impl Session {
             snapshot: &self.snapshot,
             txn: &self.txn,
             before: self.before,
+            statement: self.statement,
         }
     }
 
@@ -158,7 +166,8 @@ impl Model {
         {
             return Verdict::Done;
         }
-        let own = me.items.iter().any(|item| item.row == id);
+        let told = |item: &Item| item.change.is_some() || item.statement == me.statement;
+        let own = me.items.iter().any(|item| item.row == id && told(item));
         match self.changed.get(&id) {
             Some(&(ts, moved)) if !own && ts > me.snapshot.ts() => match moved {
                 Some(to) => Verdict::Moved(to),
@@ -229,18 +238,20 @@ impl Model {
         session.items.push(Item {
             row: id,
             change: Some(step),
+            statement: session.statement,
         });
     }
 
-    fn lock(&mut self, who: usize, id: u64) {
+    fn lock(&mut self, who: usize, id: u64, statement: u64) {
         let session = &mut self.sessions[who];
         let writer = session.txn.writer().unwrap();
         let number = session.items.len();
         self.versions
-            .push(id.into(), writer, number, Change::Locked);
+            .push(id.into(), writer, number, Change::Locked(statement));
         session.items.push(Item {
             row: id,
             change: None,
+            statement,
         });
     }
 
@@ -252,7 +263,7 @@ impl Model {
         let (id, number) = (RowId::new(item.row), session.items.len());
         let writer = session.txn.writer().unwrap();
         let change = self.versions.last(id, &writer, number).unwrap();
-        assert_eq!(*change == Change::Locked, item.change.is_none());
+        assert_eq!(matches!(change, Change::Locked(_)), item.change.is_none());
         self.versions.undone(id, &writer, number);
         if let Some(step) = item.change {
             match step.before {
@@ -317,6 +328,7 @@ impl Model {
                     snapshot,
                     txn,
                     before: 0,
+                    statement: 0,
                 };
                 let seen = see(view);
                 assert_eq!(seen, shows.get(&id).copied().map(row), "row {id}");
@@ -341,6 +353,8 @@ impl Model {
                 let shows = self.committed.clone();
                 let session = &mut self.sessions[who];
                 session.before = session.items.len();
+                session.statements += 1;
+                session.statement = session.statements;
                 if !session.repeatable {
                     session.snapshot = session.txn.snapshot();
                     session.shows = shows;
@@ -363,14 +377,14 @@ impl Model {
                         self.change(who, new, (Some([value, old[1]]), None), 0)
                             .await;
                     }
-                    (Verdict::Free, 8) => self.lock(who, id),
+                    (Verdict::Free, 8) => self.lock(who, id, self.sessions[who].statement),
                     (Verdict::Free, _) => {
                         let mut new = self.page[&id];
                         new[usize::from(what == 9)] = value;
                         self.change(who, id, (Some(new), None), hold).await;
                     }
                     (Verdict::Changed, _) if !self.sessions[who].repeatable => {
-                        self.lock(who, id);
+                        self.lock(who, id, self.sessions[who].statement);
                         assert!(matches!(self.judge(who, id), Verdict::Free));
                     }
                     _ => {}
@@ -383,6 +397,17 @@ impl Model {
                 let txn = self.all.begin();
                 let snapshot = txn.snapshot();
                 self.readers.push((txn, snapshot, self.committed.clone()));
+            }
+            // A newer statement locks a row, and the older one goes on.
+            21 => {
+                let locked = |s: &Session| s.items.iter().any(|item| item.row == id);
+                let mut others = self.sessions.iter().enumerate();
+                let free = !others.any(|(other, s)| other != who && locked(s));
+                if free && !self.sessions[who].repeatable && self.page.contains_key(&id) {
+                    self.sessions[who].statements += 1;
+                    self.lock(who, id, self.sessions[who].statements);
+                    self.judge(who, id);
+                }
             }
             _ if !self.readers.is_empty() => {
                 let at = usize::try_from(at).unwrap() % self.readers.len();
@@ -406,7 +431,7 @@ proptest! {
     /// whatever the others do; and nothing is left at the end.
     #[test]
     fn everybody_sees_a_snapshot(
-        steps in proptest::collection::vec((0..21_u8, 0..3_usize, 0..1000_u64, 0..1000_i32), 0..120),
+        steps in proptest::collection::vec((0..22_u8, 0..3_usize, 0..1000_u64, 0..1000_i32), 0..120),
     ) {
         run(move |all, wal| async move {
             let sessions = [false, true, false].map(|r| Session::new(&all, &Table::new(), r));
@@ -448,10 +473,10 @@ fn a_lock_does_not_change_a_row() {
         let id = RowId::new(1);
         let writer = a.writer().unwrap();
         assert!(versions.changing(id, &b).is_none());
-        versions.push(id, writer.clone(), 0, Change::Locked);
+        versions.push(id, writer.clone(), 0, Change::Locked(0));
         assert!(versions.changing(id, &b).is_none());
         versions.push(id, writer.clone(), 1, Change::Updated(vec![]));
-        versions.push(id, writer.clone(), 2, Change::Locked);
+        versions.push(id, writer.clone(), 2, Change::Locked(0));
         assert!(versions.changing(id, &b).is_some_and(|w| w.is(&writer)));
         assert!(versions.changing(id, &a).is_none());
         a.end();
@@ -464,9 +489,9 @@ fn a_lock_does_not_change_a_row() {
 fn mistakes_are_noticed() {
     let wrong: [fn(&mut Versions, &Writer, &Writer); 7] = [
         // A row that is locked by another one.
-        |v, _, b| v.push(1.into(), b.clone(), 0, Change::Locked),
+        |v, _, b| v.push(1.into(), b.clone(), 0, Change::Locked(0)),
         // The same number again.
-        |v, a, _| v.push(1.into(), a.clone(), 3, Change::Locked),
+        |v, a, _| v.push(1.into(), a.clone(), 3, Change::Locked(0)),
         |v, a, _| v.undone(1.into(), a, 2),
         |v, _, b| v.undone(1.into(), b, 3),
         // It has not ended.

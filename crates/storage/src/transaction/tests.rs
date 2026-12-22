@@ -219,8 +219,9 @@ impl World {
     }
 
     fn lock(&self, transaction: &mut Transaction<SimEnv>, id: u64) {
+        let statement = transaction.statement().unwrap();
         let mut call = transaction.call().unwrap();
-        call.locked(Rc::clone(&self.versions), id.into());
+        call.locked(&statement, Rc::clone(&self.versions), id.into());
         call.done();
     }
 
@@ -239,10 +240,7 @@ impl World {
     /// Nothing is left of any transaction.
     async fn check_empty(&self) {
         self.quiet().await;
-        let mut versions = self.versions.borrow_mut();
-        for n in 0..PAGES {
-            versions.settle(PageId::new(self.first.get() + n));
-        }
+        let versions = self.versions.borrow();
         assert!(versions.is_empty(), "{versions:?}");
         assert!(self.all().ended.borrow().is_empty());
         let redo = Lsn::new(1 << 40);
@@ -326,7 +324,7 @@ impl Model {
 
     fn client(&self) -> Client {
         Client {
-            transaction: self.world.db.begin(),
+            transaction: self.world.db.begin(Level::ReadCommitted),
             work: Vec::new(),
             savepoints: Vec::new(),
         }
@@ -358,6 +356,7 @@ impl Model {
             snapshot: &snapshot,
             txn: transaction.txn(),
             before: usize::MAX,
+            statement: 0,
         };
         let verdict = self.world.versions.borrow().judge(id.into(), view);
         match verdict {
@@ -498,7 +497,7 @@ impl Model {
                 self.gone(client.work);
             }
             23 if self.readers.len() < 3 => {
-                let transaction = self.world.db.begin();
+                let transaction = self.world.db.begin(Level::ReadCommitted);
                 self.readers.push(Reader {
                     snapshot: transaction.snapshot(),
                     transaction,
@@ -540,6 +539,7 @@ impl Model {
                     snapshot: &reader.snapshot,
                     txn: reader.transaction.txn(),
                     before: 0,
+                    statement: 0,
                 };
                 for page in 0..PAGES {
                     let first = page * u64::from(CAPACITY) + 1;
@@ -633,11 +633,11 @@ fn run<F: Future<Output = ()> + 'static>(f: impl FnOnce(World) -> F + 'static) {
 #[test]
 fn a_failure_lets_others_go_on() {
     run(|world| async move {
-        let mut a = world.db.begin();
+        let mut a = world.db.begin(Level::ReadCommitted);
         world.lock(&mut a, 50);
         let savepoint = a.savepoint().unwrap();
         world.change(&mut a, 1, Some(row(1, "a"))).await.unwrap();
-        let mut b = world.db.begin();
+        let mut b = world.db.begin(Level::ReadCommitted);
         let writer = a.txn().writer().unwrap();
         let call = b.call().unwrap();
         {
@@ -658,6 +658,7 @@ fn a_failure_lets_others_go_on() {
             snapshot: &snapshot,
             txn: b.txn(),
             before: 0,
+            statement: 0,
         };
         let judge = |id: u64| world.versions.borrow().judge(id.into(), view);
         assert!(matches!(judge(50), Verdict::Locked(_)));
@@ -677,7 +678,7 @@ fn a_failure_lets_others_go_on() {
 #[test]
 fn a_savepoint_can_be_gone() {
     run(|world| async move {
-        let mut a = world.db.begin();
+        let mut a = world.db.begin(Level::ReadCommitted);
         let outer = a.savepoint().unwrap();
         let inner = a.savepoint().unwrap();
         a.release(outer).unwrap();
@@ -688,7 +689,7 @@ fn a_savepoint_can_be_gone() {
             a.rollback().await,
             Ok(world.all().manager.begin().depends_on())
         );
-        let mut b = world.db.begin();
+        let mut b = world.db.begin(Level::ReadCommitted);
         world.change(&mut b, 1, Some(row(1, ""))).await.unwrap();
         let writer = b.txn().writer().unwrap();
         assert_eq!(b.release(outer), gone);
@@ -714,10 +715,10 @@ fn a_savepoint_can_be_gone() {
 #[test]
 fn versions_go_when_the_last_snapshot_does() {
     run(|world| async move {
-        let reader = world.db.begin();
+        let reader = world.db.begin(Level::ReadCommitted);
         let old = reader.snapshot();
         for commits in [true, false] {
-            let mut a = world.db.begin();
+            let mut a = world.db.begin(Level::ReadCommitted);
             for id in 0..1000 {
                 world.lock(&mut a, 1000 + id);
             }
@@ -728,7 +729,7 @@ fn versions_go_when_the_last_snapshot_does() {
             }
         }
         let rows = RowId::new(1000)..RowId::new(2000);
-        let mut b = world.db.begin();
+        let mut b = world.db.begin(Level::ReadCommitted);
         world.change(&mut b, 1, Some(row(1, "b"))).await.unwrap();
         world.commit(b).await;
         world.quiet().await;
@@ -751,10 +752,10 @@ fn undo_is_left_to_the_next_opening_if_the_log_stops() {
     let e = env.clone();
     let first = env.block_on(async move {
         let world = World::new(&e).await;
-        let mut a = world.db.begin();
+        let mut a = world.db.begin(Level::ReadCommitted);
         let savepoint = a.savepoint().unwrap();
         world.change(&mut a, 1, Some(row(1, "a"))).await.unwrap();
-        let mut b = world.db.begin();
+        let mut b = world.db.begin(Level::ReadCommitted);
         world.change(&mut b, 2, Some(row(2, "b"))).await.unwrap();
         let end = world.db.store().wal().last_group_end();
         world.db.store().wal().wait_durable(end).await.unwrap();
@@ -777,7 +778,7 @@ fn undo_is_left_to_the_next_opening_if_the_log_stops() {
 #[test]
 fn closing_waits_for_undo() {
     run(|world| async move {
-        let mut a = world.db.begin();
+        let mut a = world.db.begin(Level::ReadCommitted);
         world.change(&mut a, 1, Some(row(1, "a"))).await.unwrap();
         let writer = a.txn().writer().unwrap();
         // Somebody needs all the pages that there are.
@@ -799,7 +800,7 @@ fn closing_waits_for_undo() {
 fn undo_tries_again_to_read_a_page() {
     for heals in [true, false] {
         run(move |world| async move {
-            let mut a = world.db.begin();
+            let mut a = world.db.begin(Level::ReadCommitted);
             world.change(&mut a, 1, Some(row(1, "a"))).await.unwrap();
             // More pages than there is room for.
             for _ in 0..8 {
@@ -840,7 +841,7 @@ fn undo_tries_again_to_read_a_page() {
 #[test]
 fn a_change_that_does_not_fit_any_more_stops_the_database() {
     run(|world| async move {
-        let mut a = world.db.begin();
+        let mut a = world.db.begin(Level::ReadCommitted);
         world.change(&mut a, 1, Some(row(1, "a"))).await.unwrap();
         // Somebody deletes the row without a transaction.
         let pool = world.db.store().pool();

@@ -81,6 +81,8 @@ impl SqlState {
     pub const NOT_NULL_VIOLATION: Self = Self::new(b"23502");
     /// Unique constraint violation.
     pub const UNIQUE_VIOLATION: Self = Self::new(b"23505");
+    /// The cursor cannot be read any more.
+    pub const INVALID_CURSOR_STATE: Self = Self::new(b"24000");
     /// Invalid transaction state.
     pub const INVALID_TRANSACTION_STATE: Self = Self::new(b"25000");
     /// The transaction has failed: only a rollback is accepted.
@@ -197,6 +199,7 @@ mod tests {
             SqlState::INVALID_PARAMETER_VALUE,
             SqlState::NOT_NULL_VIOLATION,
             SqlState::UNIQUE_VIOLATION,
+            SqlState::INVALID_CURSOR_STATE,
             SqlState::INVALID_TRANSACTION_STATE,
             SqlState::IN_FAILED_SQL_TRANSACTION,
             SqlState::INVALID_SAVEPOINT_SPECIFICATION,

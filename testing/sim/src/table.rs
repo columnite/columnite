@@ -11,7 +11,8 @@
 //!    the log, and row IDs are never given out again;
 //! 2. after an opening the table holds the map after some prefix of the
 //!    operations, which includes every acknowledged one;
-//! 3. every index holds exactly the entries that follow from the rows, and
+//! 3. every index leads to exactly the rows that there are, also with the
+//!    entries that changes and rollbacks leave behind, and
 //!    `columnite_storage::check` finds no fault;
 //! 4. on a full disk changes are refused, and rows can still be read.
 //!
@@ -45,11 +46,12 @@ use columnite_storage::store::Config;
 use columnite_storage::table::{
     FIRST_ROW, IndexSchema, MAX_PINS, Row, Schema, Table, TableError, Unconfirmed,
 };
+use columnite_storage::transaction::Level;
 use columnite_storage::verify::verify;
 use columnite_sys::Env;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimConfig, SimEnv};
-use columnite_types::key::{KeyColumn, decode_row_id, encode, encode_row_id};
+use columnite_types::key::{KeyColumn, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
 use columnite_wal::writer::Wal;
@@ -151,6 +153,10 @@ struct World {
     crashed: Cell<usize>,
     /// Highest ID of a row since the opening, also if it was deleted.
     highest: Cell<RowId>,
+    /// Row IDs that were given out since the last opening.
+    given: RefCell<BTreeSet<RowId>>,
+    /// Where rows went that an update has moved, since the last opening.
+    moved: RefCell<BTreeMap<RowId, RowId>>,
     /// Highest ID of a row that the database has had for certain, also if
     /// the row was deleted: it is never given out again, also after a crash.
     kept: Cell<RowId>,
@@ -482,17 +488,6 @@ impl World {
         }
     }
 
-    /// The entries of an index that follow from the rows.
-    fn entries(&self, index: usize) -> BTreeSet<Vec<u8>> {
-        let now = self.now.borrow();
-        let entries = now.iter().map(|(id, row)| {
-            let (mut key, _) = self.key(index, row);
-            encode_row_id(*id, &mut key);
-            key
-        });
-        entries.collect()
-    }
-
     /// Checks an insert or an update that was refused or not.
     fn check_unique(
         &self,
@@ -569,8 +564,8 @@ impl World {
     }
 
     /// One operation: most change the table.
-    async fn operate(&self, table: &Table<SimEnv>, wal: &Wal<SimEnv>) -> Result<(), Trouble> {
-        let env = &self.env;
+    async fn operate(&self, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Result<(), Trouble> {
+        let (env, wal) = (&self.env, db.store().wal());
         let columns = self.schema.columns.len();
         // Mostly a row that is there.
         let id = {
@@ -604,6 +599,7 @@ impl World {
             5..=7 => self.update(table, wal, id, old, before).await,
             8 => {
                 let answer = table.delete(id).await?;
+                let id = self.trail(id, old.as_ref()).pop().unwrap_or(id);
                 let found = self.now.borrow().contains_key(&id);
                 if *answer.peek() != found {
                     return wrong(format!("delete of {id}: {}", answer.peek()));
@@ -630,7 +626,7 @@ impl World {
             _ if self.schema.indexes.is_empty() => Ok(()),
             _ => {
                 let index = pick(env, self.schema.indexes.len());
-                self.scan_index(table, index).await
+                self.scan_index(db, table, index).await
             }
         }
     }
@@ -673,7 +669,9 @@ impl World {
             .as_ref()
             .map(|old| self.conflicted(Some(id), &updated(old)));
         let answer = table.update(id, &values).await;
-        // Others may have changed it while this one waited.
+        // Others may have changed it while this one waited, or moved it.
+        let trail = self.trail(id, old.as_ref());
+        let id = *trail.last().unwrap_or(&id);
         let found = self.now.borrow().get(&id).cloned();
         match answer {
             Ok(answer) => match (*answer.peek(), found) {
@@ -687,6 +685,7 @@ impl World {
                     let mut rows = vec![(new_id, Some(new))];
                     if new_id != id {
                         self.new_id(new_id)?;
+                        self.moved.borrow_mut().insert(id, new_id);
                         self.count(|c| c.moved += 1);
                         rows.insert(0, (id, None));
                     } else if change_len(hot::update_body(0, &values, &found).len()).is_none() {
@@ -699,7 +698,7 @@ impl World {
             Err(TableError::Unique { index }) => {
                 // The row as it was read, if that changes the key.
                 let candidate = |rows: &Rows| {
-                    let old = rows.get(&id)?;
+                    let old = trail.iter().find_map(|id| rows.get(id))?;
                     let new = updated(old);
                     (self.key(index, old).0 != self.key(index, &new).0).then_some(new)
                 };
@@ -718,9 +717,29 @@ impl World {
         }
     }
 
+    /// The IDs that a row has had since an operation began, the last one now.
+    /// A change that has to wait for the one that moves the row follows it.
+    ///
+    /// # Arguments
+    /// * `old` - the row when the operation began: only then can it move.
+    fn trail(&self, id: RowId, old: Option<&Row>) -> Vec<RowId> {
+        let moved = self.moved.borrow();
+        let mut trail = vec![id];
+        let mut now = id;
+        while let Some(&to) = moved.get(&now).filter(|_| old.is_some()) {
+            trail.push(to);
+            now = to;
+        }
+        trail
+    }
+
     /// A row got a new ID.
+    ///
+    /// Transactions that insert at the same time need not commit in the order
+    /// of their row IDs.
     fn new_id(&self, id: RowId) -> Result<(), Trouble> {
-        if id <= self.highest.replace(id) {
+        self.highest.set(self.highest.get().max(id));
+        if id <= self.kept.get() || !self.given.borrow_mut().insert(id) {
             return wrong(format!("row ID {id} was given out twice"));
         }
         Ok(())
@@ -739,46 +758,6 @@ impl World {
         let start = last.checked_sub(1).map_or(Lsn::ZERO, |n| since[n].end);
         if lsn <= start {
             return wrong(format!("an answer about row {id} may be lost"));
-        }
-        Ok(())
-    }
-
-    /// Checks that an answer with an index entry waits for the change that
-    /// made the entry.
-    ///
-    /// Later changes of the row that keep its key leave the entry as it is,
-    /// so its leaf may rightly be older than the row's last change.
-    fn check_entry_lsn(
-        &self,
-        index: usize,
-        id: RowId,
-        key: &[u8],
-        lsn: Lsn,
-    ) -> Result<(), Trouble> {
-        let since = self.since.borrow();
-        let keeps = |row: &Option<Row>| row.as_ref().is_some_and(|r| self.key(index, r).0 == key);
-        // The earliest of the last changes of the row that all have the key.
-        let mut made = None;
-        let mut earlier = None;
-        for (n, done) in since.iter().enumerate().rev() {
-            match done.rows.iter().find(|(other, _)| *other == id) {
-                None => {}
-                Some((_, row)) if keeps(row) => made = Some(n),
-                Some(_) => {
-                    earlier = Some(n);
-                    break;
-                }
-            }
-        }
-        // If no change before it touched the row, the entry may be older.
-        let base = self.base.borrow();
-        let older = earlier.is_none() && base.get(&id).is_some_and(|r| self.key(index, r).0 == key);
-        let Some(made) = made.filter(|_| !older) else {
-            return Ok(());
-        };
-        let start = made.checked_sub(1).map_or(Lsn::ZERO, |n| since[n].end);
-        if lsn <= start {
-            return wrong(format!("an answer with an entry of row {id} may be lost"));
         }
         Ok(())
     }
@@ -804,43 +783,66 @@ impl World {
     async fn scan(&self, table: &Table<SimEnv>, from: RowId) -> Result<(), Trouble> {
         let mut from = Some(from);
         while let Some(first) = from {
+            // The snapshot is taken in this step.
+            let before = self.now.borrow().clone();
             let answer = table.scan(first).await?;
             let found = answer.peek();
-            let now = self.now.borrow();
-            let expected = now.range(first..);
+            let expected = before.range(first..);
             let expected = expected.take_while(|(id, _)| found.next.is_none_or(|n| **id < n));
             if !expected.eq(found.rows.iter().map(|(id, row)| (id, row))) {
                 return wrong(format!("a scan from {first} differs"));
             }
-            for (id, _) in &found.rows {
-                self.check_lsn(*id, answer.lsn())?;
+            for (id, row) in &found.rows {
+                if self.now.borrow().get(id) == Some(row) {
+                    self.check_lsn(*id, answer.lsn())?;
+                }
             }
             from = found.next;
         }
         Ok(())
     }
 
-    async fn scan_index(&self, table: &Table<SimEnv>, index: usize) -> Result<(), Trouble> {
+    /// Reads all rows by an index, in one statement, and the entries as they
+    /// are.
+    async fn scan_index(
+        &self,
+        db: &Database<SimEnv>,
+        table: &Table<SimEnv>,
+        index: usize,
+    ) -> Result<(), Trouble> {
+        let mut transaction = db.begin(Level::ReadCommitted);
+        let statement = transaction.statement().map_err(TableError::from)?;
+        let before = self.now.borrow().clone();
+        let (mut keys, mut rows) = (Vec::new(), Rows::new());
         let mut from = Some(Vec::new());
         while let Some(first) = from.take() {
-            let answer = table.scan_index(index, &first).await?;
-            let found = answer.peek();
-            let expected = self.entries(index);
-            let expected = expected.range(first.clone()..);
-            let expected = expected.take_while(|k| found.next.as_ref().is_none_or(|n| *k < n));
-            if !expected.eq(found.entries.iter().map(|(key, _)| key)) {
-                return wrong(format!("the entries of index {index} differ"));
-            }
-            for (entry, value) in &found.entries {
-                if !value.is_empty() {
-                    return wrong(format!("an entry of index {index} has a value"));
+            let found = table.scan_index_in(&statement, index, &first, None).await?;
+            for (id, row) in found.rows {
+                let (mut key, _) = self.key(index, &row);
+                encode_row_id(id, &mut key);
+                keys.push(key);
+                if rows.insert(id, row).is_some() {
+                    return wrong(format!("index {index} leads to row {id} twice"));
                 }
-                // Equal to an expected entry, so it ends with a row ID.
-                let (key, id) = entry.split_at(entry.len() - 8);
-                let id = decode_row_id(id).unwrap_or(RowId::ZERO);
-                self.check_entry_lsn(index, id, key, answer.lsn())?;
             }
-            from.clone_from(&found.next);
+            from = found.next;
+        }
+        if rows != before || !keys.is_sorted() {
+            return wrong(format!("the rows of index {index} differ"));
+        }
+        let (mut entries, mut from) = (BTreeSet::new(), Some(Vec::new()));
+        while let Some(first) = from.take() {
+            let answer = table.index_entries(index, &first).await?;
+            for (entry, value) in &answer.peek().entries {
+                if !value.is_empty() || !entries.insert(entry.clone()) {
+                    return wrong(format!("an entry of index {index} is wrong"));
+                }
+            }
+            from.clone_from(&answer.peek().next);
+        }
+        // Those of others may have come since, and nothing goes.
+        if keys.iter().any(|key| !entries.contains(key)) {
+            return wrong(format!("index {index} lacks an entry"));
         }
         Ok(())
     }
@@ -927,11 +929,13 @@ impl World {
             c.pages += u32::try_from(pages.len()).unwrap_or(0);
         });
         self.highest.set(self.kept.get());
+        self.given.borrow_mut().clear();
+        self.moved.borrow_mut().clear();
         self.base.borrow_mut().clone_from(&found);
         *self.now.borrow_mut() = found;
         self.acked.set(Lsn::ZERO);
         for index in 0..self.schema.indexes.len() {
-            self.scan_index(&table, index).await?;
+            self.scan_index(db, &table, index).await?;
         }
         Ok(table)
     }
@@ -975,6 +979,14 @@ impl World {
     }
 }
 
+/// Closes a database that no task uses any more.
+async fn close(db: Rc<Database<SimEnv>>) -> Result<(), TableError> {
+    match Rc::into_inner(db) {
+        Some(db) => db.close().await,
+        None => unreachable!("a task still uses the database"),
+    }
+}
+
 /// Opens the database, works with it and closes it.
 async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Result<(), String> {
     let env = world.env.clone();
@@ -982,25 +994,24 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     env.sim_disk().set_faults(faults.unwrap_or_default());
     let explain = |e: Trouble| world.explain(e, may_fail);
     let db = match Database::open(env.clone(), world.config.clone()).await {
-        Ok(db) => db,
+        Ok(db) => Rc::new(db),
         Err(e) => return explain(e.into()).map_err(|e| format!("opening: {e}")),
     };
     let table = match world.compare(&db).await {
         Ok(table) => table,
         Err(e) => {
             world.closing(&db);
-            let _ = db.close().await;
+            let _ = close(db).await;
             return explain(e);
         }
     };
     let mut tasks = Vec::new();
     for _ in 0..p.tasks {
-        let (world, table) = (Rc::clone(&world), table.clone());
-        let wal = db.store().wal().clone();
+        let (world, db, table) = (Rc::clone(&world), Rc::clone(&db), table.clone());
         let ops = world.env.below(u64::from(p.ops) + 1);
         tasks.push(env.spawn(async move {
             for _ in 0..ops {
-                let done = match world.operate(&table, &wal).await {
+                let done = match world.operate(&db, &table).await {
                     Err(Trouble::Full) if may_fail => world.read_when_full(&table).await,
                     done => done,
                 };
@@ -1026,7 +1037,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     }
     world.closing(&db);
     if may_fail || world.corrupt.get() {
-        return match db.close().await {
+        return match close(db).await {
             Err(e) => explain(e.into()).map_err(|e| format!("close: {e}")),
             Ok(()) => Ok(()),
         };
@@ -1035,7 +1046,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let done = db.checkpoint().await;
     let id = db.store().log().cluster_id;
     let end = db.store().wal().insert_position();
-    if let Err(e) = done.and(db.close().await) {
+    if let Err(e) = done.and(close(db).await) {
         return explain(e.into()).map_err(|e| format!("last checkpoint: {e}"));
     }
     let report = match verify(&env, id, end).await {
@@ -1047,10 +1058,6 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     };
     if report.tables.rows != world.now.borrow().len() as u64 {
         return Err("the closed database has other rows".into());
-    }
-    // Until changes of tables belong to transactions (P2-A3, part 4).
-    if report.tables.stale != 0 {
-        return Err(format!("{} index entries are stale", report.tables.stale));
     }
     world.count(|c| c.verified += 1);
     Ok(())
@@ -1099,6 +1106,8 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         opened: Cell::new(0),
         crashed: Cell::new(0),
         highest: Cell::new(RowId::ZERO),
+        given: RefCell::default(),
+        moved: RefCell::default(),
         kept: Cell::new(RowId::ZERO),
         silent: p.silent,
         corrupt: Cell::new(false),
@@ -1211,6 +1220,8 @@ mod tests {
             opened: Cell::new(0),
             crashed: Cell::new(0),
             highest: Cell::new(RowId::ZERO),
+            given: RefCell::default(),
+            moved: RefCell::default(),
             kept: Cell::new(RowId::ZERO),
             silent: false,
             corrupt: Cell::new(false),
@@ -1323,6 +1334,8 @@ mod tests {
             opened: Cell::new(0),
             crashed: Cell::new(0),
             highest: Cell::new(RowId::ZERO),
+            given: RefCell::default(),
+            moved: RefCell::default(),
             kept: Cell::new(RowId::ZERO),
             silent: true,
             corrupt: Cell::new(false),
@@ -1415,6 +1428,8 @@ mod tests {
             opened: Cell::new(0),
             crashed: Cell::new(0),
             highest: Cell::new(RowId::ZERO),
+            given: RefCell::default(),
+            moved: RefCell::default(),
             kept: Cell::new(RowId::ZERO),
             silent: false,
             corrupt: Cell::new(false),
@@ -1545,6 +1560,8 @@ mod tests {
             opened: Cell::new(0),
             crashed: Cell::new(0),
             highest: Cell::new(RowId::ZERO),
+            given: RefCell::default(),
+            moved: RefCell::default(),
             kept: Cell::new(RowId::ZERO),
             silent: false,
             corrupt: Cell::new(false),

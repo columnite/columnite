@@ -4,7 +4,7 @@
 //!
 //! Two tasks do all I/O: the flusher writes batches one at a time, the
 //! segment task creates and removes segments. Everything else changes the
-//! shared state in synchronous steps. [`State::update`] follows every change
+//! shared state in synchronous steps. `State::update` follows every change
 //! and wakes whoever can go on, so no other place has to know who waits.
 
 use std::cell::{Cell, RefCell};
@@ -69,6 +69,8 @@ struct State {
     removal: Vec<Waker>,
     /// Waiters for [`State::space_short`].
     space: Vec<Waker>,
+    /// Wait for the end of the log.
+    ended: Vec<Waker>,
     /// The waiters of [`Wal::watch`], each with the position it waits for
     /// and whether the disk was full when it began; one per task.
     watch: Vec<(Lsn, bool, Waker)>,
@@ -164,6 +166,9 @@ impl State {
         }
         if ending || !self.wants_removal() {
             self.wake.append(&mut self.removal);
+        }
+        if ending {
+            self.wake.append(&mut self.ended);
         }
         if ending || self.space_short() {
             self.wake.append(&mut self.space);
@@ -490,6 +495,24 @@ impl<E: Env> Wal<E> {
         self.with(|state| state.credit.is_full())
     }
 
+    /// Waits until nothing can be appended any more. It is for a task that
+    /// lives as long as the log: what a dropped wait leaves stays until then.
+    ///
+    /// # Returns
+    /// [`WalError::Stopped`] or [`WalError::Closed`].
+    pub async fn ended(&self) -> WalError {
+        poll_fn(|cx| {
+            self.with(|state| {
+                if let Some(error) = state.refusal() {
+                    return Poll::Ready(error);
+                }
+                enlist(&mut state.ended, cx);
+                Poll::Pending
+            })
+        })
+        .await
+    }
+
     /// Waits in `list`, which [`State::update`] wakes when `done` is true.
     async fn wait_until(
         &self,
@@ -689,6 +712,7 @@ impl<E: Env + Clone + 'static> Wal<E> {
                 segment_task: None,
                 removal: Vec::new(),
                 space: Vec::new(),
+                ended: Vec::new(),
                 watch: Vec::new(),
                 closers: Vec::new(),
                 wake: Vec::new(),

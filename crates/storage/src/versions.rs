@@ -35,8 +35,9 @@ pub enum Change {
         /// Where it is now.
         moved: Option<RowId>,
     },
-    /// The row is as it was, but nobody else may change it.
-    Locked,
+    /// The row is as it was, but nobody else may change it. With the number
+    /// of the statement that has seen it so, or was told of it.
+    Locked(u64),
 }
 
 /// An entry of a chain.
@@ -58,6 +59,8 @@ pub struct View<'a> {
     pub txn: &'a Txn,
     /// The length of the transaction's undo list when the statement began.
     pub before: usize,
+    /// Its number, which no other statement of the transaction has.
+    pub statement: u64,
 }
 
 impl View<'_> {
@@ -138,7 +141,7 @@ impl Versions {
     #[must_use]
     pub fn see(&self, id: RowId, view: View<'_>, mut row: Option<Row>) -> Option<Row> {
         for entry in self.chains.get(&id).into_iter().flatten() {
-            if entry.change == Change::Locked {
+            if matches!(entry.change, Change::Locked(_)) {
                 continue;
             }
             if view.sees(entry) {
@@ -155,7 +158,7 @@ impl Versions {
                     }
                 }
                 Change::Deleted { row: old, .. } => row = Some(old.clone()),
-                Change::Locked => {}
+                Change::Locked(_) => {}
             }
         }
         row
@@ -178,7 +181,9 @@ impl Versions {
         if !own && newest.writer.status() == Status::Active {
             return Verdict::Locked(newest.writer.clone());
         }
-        let mut changes = chain.iter().filter(|entry| entry.change != Change::Locked);
+        let mut changes = chain
+            .iter()
+            .filter(|entry| !matches!(entry.change, Change::Locked(_)));
         // Nothing of others is above its own, since it has the lock.
         let by_statement = |e: &Entry| view.txn.is(&e.writer) && e.number >= view.before;
         let Some(change) = changes.next() else {
@@ -187,8 +192,14 @@ impl Versions {
         if by_statement(change) {
             return Verdict::Done;
         }
-        // Its own lock is on what it has seen, or has been told of.
-        let unseen = !own && !view.sees(change);
+        // Its own lock is on what it has seen, or has been told of. A lock of
+        // another statement, of whatever transaction, says nothing about it.
+        let mut locks = chain.iter().map_while(|entry| match entry.change {
+            Change::Locked(statement) => Some((&entry.writer, statement)),
+            _ => None,
+        });
+        let told = locks.any(|(writer, by)| by == view.statement && view.txn.is(writer));
+        let unseen = !told && !view.sees(change);
         match change.change {
             Change::Deleted {
                 moved: Some(to), ..
@@ -199,12 +210,19 @@ impl Versions {
         }
     }
 
+    /// Whether a transaction has a row locked, by a change or a lock.
+    #[must_use]
+    pub fn is_locked_by(&self, id: RowId, txn: &Txn) -> bool {
+        let newest = self.chains.get(&id).and_then(|chain| chain.front());
+        newest.is_some_and(|newest| txn.is(&newest.writer))
+    }
+
     /// The active transaction whose change of a row is not decided yet, for
     /// the check of a unique key: a lock alone does not matter there.
     #[must_use]
     pub fn changing(&self, id: RowId, txn: &Txn) -> Option<Writer> {
         let mut chain = self.chains.get(&id)?.iter();
-        let change = chain.find(|entry| entry.change != Change::Locked)?;
+        let change = chain.find(|entry| !matches!(entry.change, Change::Locked(_)))?;
         let undecided = !txn.is(&change.writer) && change.writer.status() == Status::Active;
         undecided.then(|| change.writer.clone())
     }

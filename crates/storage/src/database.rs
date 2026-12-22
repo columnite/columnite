@@ -18,12 +18,12 @@ use columnite_sys::Env;
 use crate::store::{Config, Store};
 use crate::system::{self, RM_SYSTEM, Roots, SYSTEM_ROOT, System};
 use crate::table::{MAX_PINS, Schema, Table, TableError};
-use crate::transaction::{Transaction, Transactions};
+use crate::transaction::{Level, Transaction, Transactions};
 use crate::turn::Turns;
 
 /// Least `log_buffer`: the records of any operation fit into it. The largest
-/// is an update that moves a row of a table with 16 indexes, which changes 34
-/// pages (555 KiB of images).
+/// is an update that moves a row of a table with 16 indexes, which changes 18
+/// pages (287 KiB of images).
 pub const MIN_LOG_BUFFER: u64 = 1 << 20;
 
 /// An open database.
@@ -155,9 +155,9 @@ impl<E: Env + Clone + 'static> Database<E> {
         &self.store
     }
 
-    /// Begins a transaction. Tables do not take part in it yet.
-    pub fn begin(&self) -> Transaction<E> {
-        self.transactions.begin()
+    /// Begins a transaction.
+    pub fn begin(&self, level: Level) -> Transaction<E> {
+        self.transactions.begin(level)
     }
 
     /// All transactions.
@@ -239,7 +239,7 @@ impl<E: Env + Clone + 'static> Database<E> {
         let durable = wal.wait_durable(end.unwrap_or(Lsn::ZERO)).await;
         durable.map_err(PoolError::Log)?;
         // Only a table that survives a crash is found by others.
-        let opened = Table::new(pool, wal.clone(), &roots, schema);
+        let opened = Table::new(pool, wal.clone(), &self.transactions, &roots, schema);
         self.tables.borrow_mut().insert(table, opened.clone());
         Ok(opened)
     }
@@ -270,7 +270,8 @@ impl<E: Env + Clone + 'static> Database<E> {
             return Err(TableError::Schema);
         }
         let (pool, wal) = (self.store.pool(), self.store.wal());
-        let table = Table::new(pool, wal.clone(), &roots, schema.clone());
+        let all = &self.transactions;
+        let table = Table::new(pool, wal.clone(), all, &roots, schema.clone());
         table.find_end().await?;
         self.tables.borrow_mut().insert(id, table.clone());
         Ok(table)

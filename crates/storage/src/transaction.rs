@@ -37,7 +37,7 @@ use columnite_wal::writer::{Placed, UndoSpace, Wal};
 
 use crate::store::undo::{Step, reverse_one};
 use crate::store::{Store, StoreError, yield_now};
-use crate::versions::{self, Versions};
+use crate::versions::{self, Versions, View};
 
 /// Items that are handled without letting others run, if none of them waits.
 const PORTION: usize = 256;
@@ -45,6 +45,17 @@ const PORTION: usize = 256;
 const TRIES: u32 = 5;
 /// The pause after an attempt that failed.
 const PAUSE: Duration = Duration::from_millis(20);
+
+/// What the statements of a transaction see of others (P2-D3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Level {
+    /// What was committed when the statement began.
+    #[default]
+    ReadCommitted,
+    /// What was committed when the first statement began. Changing what
+    /// somebody else has changed since is an error.
+    RepeatableRead,
+}
 
 /// Why a transaction cannot go on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +69,9 @@ pub enum TransactionError {
     Failed,
     /// The savepoint was released, or is gone with an older one.
     NoSavepoint,
+    /// The statement has seen changes that a rollback to a savepoint has
+    /// undone.
+    Closed,
 }
 
 impl fmt::Display for TransactionError {
@@ -67,6 +81,7 @@ impl fmt::Display for TransactionError {
             Self::Txn(e) => e.fmt(f),
             Self::Failed => f.write_str("the transaction has failed and has to be rolled back"),
             Self::NoSavepoint => f.write_str("there is no such savepoint"),
+            Self::Closed => f.write_str("a rollback to a savepoint has closed the statement"),
         }
     }
 }
@@ -76,7 +91,7 @@ impl std::error::Error for TransactionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Txn(e) => Some(e),
-            Self::Failed | Self::NoSavepoint => None,
+            Self::Failed | Self::NoSavepoint | Self::Closed => None,
         }
     }
 }
@@ -88,6 +103,7 @@ impl SqlError for TransactionError {
             Self::Txn(e) => e.sqlstate(),
             Self::Failed => SqlState::IN_FAILED_SQL_TRANSACTION,
             Self::NoSavepoint => SqlState::INVALID_SAVEPOINT_SPECIFICATION,
+            Self::Closed => SqlState::INVALID_CURSOR_STATE,
         }
     }
 
@@ -95,7 +111,7 @@ impl SqlError for TransactionError {
         match self {
             Self::Store(e) => e.hint(),
             Self::Txn(e) => e.hint(),
-            Self::Failed | Self::NoSavepoint => None,
+            Self::Failed | Self::NoSavepoint | Self::Closed => None,
         }
     }
 }
@@ -130,7 +146,8 @@ struct Inner<E: Env> {
     apply: Apply,
     /// Undo tries its changes on it, within one step.
     copy: RefCell<Vec<u8>>,
-    _memory: MemoryReservation,
+    /// For `copy`, until the database closes.
+    memory: Cell<Option<MemoryReservation>>,
     /// Tasks that undo.
     undoing: Cell<usize>,
     /// Why undo is not possible any more. What is active stays so, and the
@@ -153,6 +170,8 @@ struct Ended {
 
 /// Something that a transaction did. The old values are in the versions.
 struct Item {
+    /// Never used again, unlike the item's place in the list.
+    serial: u64,
     versions: Rc<RefCell<Versions>>,
     row: RowId,
     /// `None` for a lock, which is not in the log.
@@ -229,6 +248,8 @@ struct Core<E: Env> {
     space: UndoSpace<E>,
     /// The undo list.
     items: RefCell<Vec<Item>>,
+    /// Of the last item that there ever was.
+    serial: Cell<u64>,
     state: Cell<State>,
 }
 
@@ -253,7 +274,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             manager: store.transactions().clone(),
             apply,
             copy: RefCell::new(vec![0; PAGE_SIZE]),
-            _memory: memory.map_err(PoolError::OutOfMemory)?,
+            memory: Cell::new(Some(memory.map_err(PoolError::OutOfMemory)?)),
             undoing: Cell::new(0),
             broken: RefCell::default(),
             waiting: RefCell::default(),
@@ -263,15 +284,18 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     }
 
     /// Begins a transaction.
-    pub fn begin(&self) -> Transaction<E> {
+    pub fn begin(&self, level: Level) -> Transaction<E> {
         Transaction {
             core: Rc::new(Core {
                 all: self.clone(),
                 txn: self.0.manager.begin(),
                 space: self.0.wal.undo_space(None),
                 items: RefCell::default(),
+                serial: Cell::new(0),
                 state: Cell::new(State::Open),
             }),
+            level,
+            snapshot: None,
             savepoints: Vec::new(),
             next: 0,
         }
@@ -289,6 +313,8 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         // In the same step: nothing new begins.
         let broken = self.0.broken.borrow().clone();
         self.give_up(WalError::Closed.into());
+        self.0.copy.take();
+        self.0.memory.take();
         broken.map_or(Ok(()), Err)
     }
 
@@ -356,7 +382,11 @@ impl<E: Env + Clone + 'static> Transactions<E> {
                 continue;
             };
             if let Some(item) = first.items.next() {
-                item.versions.borrow_mut().free(item.row, &first.writer);
+                let mut versions = item.versions.borrow_mut();
+                versions.free(item.row, &first.writer);
+                if let Some(Logged { at, .. }) = item.logged {
+                    versions.settle(at.page);
+                }
             } else {
                 ended.pop_front();
             }
@@ -510,6 +540,11 @@ impl<E: Env + Clone + 'static> Core<E> {
         writer.map_err(|_| PoolError::Redo(self.txn.undo_position(), None).into())
     }
 
+    fn next_serial(&self) -> u64 {
+        self.serial.set(self.serial.get() + 1);
+        self.serial.get()
+    }
+
     fn check(&self) -> Result<(), TransactionError> {
         if self.state.get() == State::Open {
             Ok(())
@@ -538,7 +573,7 @@ fn compensation(change: &versions::Change, slot: usize) -> Option<(u8, Vec<u8>)>
         versions::Change::Inserted => Some((REMOVE, remove_body(slot))),
         versions::Change::Updated(old) => Some((RESTORE, restore_body(slot, old))),
         versions::Change::Deleted { row, .. } => Some((UNDELETE, undelete_body(slot, row))),
-        versions::Change::Locked => None,
+        versions::Change::Locked(_) => None,
     }
 }
 
@@ -554,6 +589,9 @@ pub struct Savepoint(u64);
 #[must_use = "dropping it rolls it back"]
 pub struct Transaction<E: Env + Clone + 'static> {
     core: Rc<Core<E>>,
+    level: Level,
+    /// That of all statements, from the first on, in REPEATABLE READ.
+    snapshot: Option<Rc<Seen<E>>>,
     /// Those that there are, and the length of the undo list at each. Row
     /// locks have no place in the log, so that would not be enough.
     savepoints: Vec<(Savepoint, usize)>,
@@ -577,10 +615,38 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         }
     }
 
-    /// Length of the undo list. A statement that begins now sees what is in
-    /// it, and not what follows.
-    #[must_use]
-    pub fn length(&self) -> usize {
+    /// Begins a statement. It sees what was committed, as [`Level`] says, and
+    /// what the transaction itself did before.
+    ///
+    /// It can be read while the transaction does other things, and dropped at
+    /// any time.
+    ///
+    /// # Errors
+    /// [`TransactionError::Failed`].
+    pub fn statement(&mut self) -> Result<Statement<E>, TransactionError> {
+        self.core.check()?;
+        let seen = match (self.level, &self.snapshot) {
+            (Level::RepeatableRead, Some(seen)) => Rc::clone(seen),
+            (level, _) => {
+                let seen = Rc::new(self.snapshot());
+                if level == Level::RepeatableRead {
+                    self.snapshot = Some(Rc::clone(&seen));
+                }
+                seen
+            }
+        };
+        let items = self.core.items.borrow();
+        Ok(Statement {
+            core: Rc::clone(&self.core),
+            level: self.level,
+            seen,
+            before: items.len(),
+            last: items.last().map(|item| item.serial),
+            serial: self.core.next_serial(),
+        })
+    }
+
+    fn length(&self) -> usize {
         self.core.items.borrow().len()
     }
 
@@ -745,6 +811,48 @@ impl<E: Env + Clone + 'static> Drop for Transaction<E> {
     }
 }
 
+/// A statement of a transaction: what it sees, and which changes are its own.
+pub struct Statement<E: Env + Clone + 'static> {
+    core: Rc<Core<E>>,
+    level: Level,
+    seen: Rc<Seen<E>>,
+    /// Length of the undo list when it began.
+    before: usize,
+    /// Serial number of the last item then.
+    last: Option<u64>,
+    /// Its own.
+    serial: u64,
+}
+
+impl<E: Env + Clone + 'static> Statement<E> {
+    /// What it sees. Has to be asked in the step in which something is read.
+    ///
+    /// # Errors
+    /// [`TransactionError::Failed`]; [`TransactionError::Closed`] if a
+    /// rollback has undone what it saw.
+    pub fn view(&self) -> Result<View<'_>, TransactionError> {
+        self.core.check()?;
+        let items = self.core.items.borrow();
+        let last = self.before.checked_sub(1);
+        let last = last.map(|last| items.get(last).map(|item| item.serial));
+        if last != self.last.map(Some) {
+            return Err(TransactionError::Closed);
+        }
+        Ok(View {
+            snapshot: &self.seen,
+            txn: &self.core.txn,
+            before: self.before,
+            statement: self.serial,
+        })
+    }
+
+    /// The level of its transaction.
+    #[must_use]
+    pub const fn level(&self) -> Level {
+        self.level
+    }
+}
+
 /// A change or a lock that a transaction is working on.
 #[must_use = "dropping it fails the transaction"]
 pub struct Call<'a, E: Env + Clone + 'static> {
@@ -762,6 +870,12 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     /// Its log space.
     pub fn space(&self) -> &UndoSpace<E> {
         &self.transaction.core.space
+    }
+
+    /// Whether a statement is one of this transaction.
+    #[must_use]
+    pub fn has(&self, statement: &Statement<E>) -> bool {
+        Rc::ptr_eq(&self.transaction.core, &statement.core)
     }
 
     /// Whether it may still change something. Has to be asked in the step of
@@ -802,10 +916,13 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
             let logged = Some(Logged { at, prev });
             prev = placed.start_of(at.record);
             items.push(Item {
+                serial: core.next_serial(),
                 versions,
                 row,
                 logged,
             });
+        }
+        if prev > core.txn.undo_position() {
             core.txn.logged(placed.start(), prev);
         }
     }
@@ -813,16 +930,26 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     /// Locks a row until the end of the transaction, or until it goes back
     /// to a savepoint before this.
     ///
+    /// # Arguments
+    /// * `statement` - the one that has seen the row as it is now, or is told
+    ///   of it in this step.
+    ///
     /// # Panics
     /// If the transaction has failed, or another one has locked the row.
-    pub fn locked(&mut self, versions: Rc<RefCell<Versions>>, row: RowId) {
+    pub fn locked(
+        &mut self,
+        statement: &Statement<E>,
+        versions: Rc<RefCell<Versions>>,
+        row: RowId,
+    ) {
         let core = &self.transaction.core;
         assert_eq!(core.state.get(), State::Open, "a lock after the end");
         let mut items = core.items.borrow_mut();
         let (writer, number) = (self.writer.clone(), items.len());
-        let lock = versions::Change::Locked;
+        let lock = versions::Change::Locked(statement.serial);
         versions.borrow_mut().push(row, writer, number, lock);
         items.push(Item {
+            serial: core.next_serial(),
             versions,
             row,
             logged: None,

@@ -245,7 +245,7 @@ fn empty_index_on_nonempty_table_is_rejected() {
         table.confirm(ins).await.unwrap();
 
         // Remove the sole entry from the index tree so `found.entries == 0` while `live.len == 1`.
-        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[0]
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
@@ -308,7 +308,7 @@ fn index_entry_with_nonempty_value_is_rejected() {
         table.confirm(ins).await.unwrap();
 
         // Replace the index entry's empty value with non-empty bytes (violating `docs/format/hot.md`).
-        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[0]
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
@@ -450,7 +450,7 @@ fn index_keys_hold_more_than_the_row_id() {
         table.confirm(ins).await.unwrap();
 
         // Only the row ID is left of the key.
-        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[0]
+        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[0]
             .0
             .clone();
         let roots = db.tables().await.unwrap().remove(0);
@@ -667,7 +667,7 @@ fn stale_entries_are_counted() {
         }
         let _ = table.delete(3.into()).await.unwrap();
         let entries = table
-            .scan_index(0, &[])
+            .index_entries(0, &[])
             .await
             .unwrap()
             .peek()
@@ -696,10 +696,11 @@ fn stale_entries_are_counted() {
     let lacks = "the index lacks the entry of a row";
     let unknown = "an entry of the index belongs to no row";
     let cases: [(&[_], _, _); 8] = [
-        (&[], None, Ok(0)),
-        // Of the deleted row, and of two earlier keys of a live one.
-        (&[(1, 3)], None, Ok(1)),
-        (&[(1, 3), (1, 1), (2, 1)], None, Ok(3)),
+        // The deleted row has one.
+        (&[], None, Ok(1)),
+        // Of an earlier key of that row, and of two of a live one.
+        (&[(1, 3)], None, Ok(2)),
+        (&[(1, 3), (1, 1), (2, 1)], None, Ok(4)),
         (&[(1, 3)], Some(0), Err(lacks)),
         (&[(1, 1)], Some(1), Err(lacks)),
         (&[(1, 0)], None, Err(unknown)),

@@ -392,7 +392,7 @@ async fn look_up<E: Env + Clone + 'static>(table: &Table<E>, n: u64) -> Result<R
     encode(&[column], &[key(n)], &mut wanted).map_err(|e| format!("{e:?}"))?;
     let mut from = wanted.clone();
     let entry = loop {
-        let part = table.scan_index(0, &from).await.map_err(text)?;
+        let part = table.index_entries(0, &from).await.map_err(text)?;
         let part = part.peek();
         match (part.entries.first(), &part.next) {
             (Some(entry), _) => break Some(entry.clone()),

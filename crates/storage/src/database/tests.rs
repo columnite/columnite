@@ -127,10 +127,7 @@ async fn checked(db: &Database<SimEnv>) -> Result<Summary, Stopped<PoolError>> {
             bytes
         })
     };
-    let found = check(read, |id| assert!(seen.insert(id), "{id} is used twice")).await?;
-    // Until changes of tables belong to transactions (P2-A3, part 4).
-    assert_eq!(found.stale, 0, "entries that a table should have removed");
-    Ok(found)
+    check(read, |id| assert!(seen.insert(id), "{id} is used twice")).await
 }
 
 #[test]
@@ -178,10 +175,13 @@ fn rows_come_and_go() {
         assert_eq!(insert(&table, &two).await, Ok(RowId::new(4)));
         let found: Vec<u64> = rows(&table).await.iter().map(|(id, _)| id.get()).collect();
         assert_eq!(found, [1, 3, 4]);
-        let first = table.scan_index(0, &[]).await.unwrap();
-        assert_eq!(first.peek().entries.len(), 3);
+        let first = table.index_entries(0, &[]).await.unwrap();
+        // That of the deleted row is still there.
+        assert_eq!(first.peek().entries.len(), 4);
         let summary = checked(&db).await.unwrap();
         assert_eq!((summary.tables, summary.indexes, summary.rows), (1, 3, 3));
+        // Three of the deleted row, and one of the first row's old number.
+        assert_eq!(summary.stale, 4);
         // The root, four trees and a page of rows.
         assert_eq!(summary.pages, 6);
         db.close().await.unwrap();
@@ -481,7 +481,7 @@ fn contradictions_between_pages() {
         }
 
         // An index without the entry of a row.
-        let key = table.scan_index(0, &[]).await.unwrap().peek().entries[7]
+        let key = table.index_entries(0, &[]).await.unwrap().peek().entries[7]
             .0
             .clone();
         drop(permit);
@@ -502,10 +502,9 @@ fn contradictions_between_pages() {
         };
         assert_eq!(fault.problem, "an entry of the index belongs to no row");
         drop(permit);
-        // The operation that meets it changes nothing.
-        let answer = table.delete(8.into()).await;
-        assert!(matches!(answer, Err(TableError::Damaged(_))));
-        assert!(get(&table, 8.into()).await.is_some());
+        // A delete does not look at the indexes, so it does not mind.
+        assert!(*table.delete(8.into()).await.unwrap().peek());
+        assert!(get(&table, 8.into()).await.is_none());
 
         let read = async |_| Err::<Vec<u8>, _>(5);
         assert_eq!(check(read, |_| {}).await, Err(Stopped::Read(5)));
@@ -1061,7 +1060,7 @@ fn concurrent_unique_inserts_and_delete_under_eviction() {
             let _ = rows(&table).await;
             let mut cursor = Some(Vec::new());
             while let Some(from) = cursor.take() {
-                let batch = table.scan_index(1, &from).await.unwrap();
+                let batch = table.index_entries(1, &from).await.unwrap();
                 cursor.clone_from(&batch.peek().next);
             }
 
@@ -1113,7 +1112,7 @@ fn concurrent_unique_inserts_and_delete_under_eviction() {
 
 /// An update that grows a `Text` column to `MAX_VALUE` (2,048 bytes) in a full
 /// page of a table with 16 indexes and 2,032-byte keys (`MAX_KEY` = 2,040 with
-/// the row ID), touching 34 existing pages with full page images under
+/// the row ID), touching 18 existing pages with full page images under
 /// `MIN_LOG_BUFFER` (1 MiB) and `MAX_PINS` (43 frames) (Questions 8 and 9).
 #[test]
 fn largest_moving_update_with_16_indexes_at_min_limits() {
@@ -1149,7 +1148,7 @@ fn largest_moving_update_with_16_indexes_at_min_limits() {
         // 7 rows fill Page 1; 5 `'y'` rows + 2 `'b'`/`'d'` rows fill Page 2
         // and open Page 3 while filling index 15's rightmost (`'m'..'y'`) leaf
         // to 6 entries + 1 low fence (14,316 bytes), so moving `FIRST_ROW` to
-        // `'z'` splits index 15's leaf inside `commit` with 32 pins held.
+        // `'z'` splits index 15's leaf inside `write` with 17 pins held.
         for n in 0..7_i16 {
             let ch = char::from(b'a' + u8::try_from(n * 2).unwrap());
             insert(&table, &make_row(ch, n, 0)).await.unwrap();
@@ -1159,7 +1158,7 @@ fn largest_moving_update_with_16_indexes_at_min_limits() {
         }
         insert(&table, &make_row('b', 12, 0)).await.unwrap();
         insert(&table, &make_row('d', 13, 0)).await.unwrap();
-        // Force every one of the 34 pages touched next to log a full page image.
+        // Force every one of the 18 pages touched next to log a full page image.
         db.checkpoint().await.unwrap();
 
         let updates = [
@@ -2389,7 +2388,7 @@ fn review_cross_layer_checksum_valid_damage_returns_xx001() {
         let db = Database::open(e.clone(), config()).await.unwrap();
         let t1 = db.table(r1.table, &schema()).await.unwrap();
         assert_eq!(
-            t1.scan_index(1, &[]).await.unwrap_err().sqlstate(),
+            t1.index_entries(1, &[]).await.unwrap_err().sqlstate(),
             SqlState::DATA_CORRUPTED
         );
         drop(t1);

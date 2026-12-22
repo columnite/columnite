@@ -781,3 +781,12 @@ checkpointer counts the records of undo as growth of the log, else every later o
 a step gives up what its change reserved, not what its undo needs; reading the record and reversing the change are
 two functions, and the second is for the undo task too; timestamps below the counter and the last value of it are
 damage. Left: a record across the end of the reader's window is read twice.
+
+**Review of the tables' code** (`egm-design`, `egm-codebase-details`): no blocker; atomicity in one step, the unique check, the room
+for undo, the order of waiting, and live undo against that of recovery held. Taken: a lock names the statement that has
+seen the row or was told of it, since a lock of a later statement let an earlier one in READ COMMITTED overwrite a
+commit that it had not seen; the checkpoint task watches the log also without automatic checkpoints, and ends all waits
+for locks when the log stops; the room noted for committed transactions is given back when their versions are freed,
+not only when the page changes again; a key that is free because of somebody's commit counts as something the
+transaction rests on. Still to be built, before 2A closes: the end of the transaction that holds a full disk (`53100`,
+"Log space"). Until then such a transaction keeps others from writing for as long as its client leaves it open.

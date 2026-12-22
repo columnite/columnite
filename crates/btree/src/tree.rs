@@ -315,18 +315,6 @@ impl<E: Env> Tree<E> {
             assert_eq!(node.search(key), Some(at), "the place is of another key");
         }
     }
-
-    /// Like [`Tree::erase`], for a leaf that has changed since the place was
-    /// found.
-    ///
-    /// # Panics
-    /// If the leaf does not have the key.
-    pub fn erase_key(&self, w: &mut Writer<E>, index: usize, key: &[u8]) {
-        let Ok(place) = self.place(w.page(index), key, 0) else {
-            panic!("a leaf that was checked has changed");
-        };
-        self.erase(w, index, place);
-    }
 }
 
 /// What to do next in a descent.

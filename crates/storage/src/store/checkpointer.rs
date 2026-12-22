@@ -345,7 +345,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
         let mut watch = pin!(async {
             match at {
                 Some(at) => self.wal.watch(at).await,
-                None => std::future::pending().await,
+                None => Err(self.wal.ended().await),
             }
         });
         let now = self.env.now();
@@ -483,6 +483,10 @@ pub(super) async fn run<E: Env + Clone + 'static>(shared: Rc<Shared<E>>) {
         if retry {
             shared.pause().await;
         }
+    }
+    // Those whom others wait for may never end now (P2-A3).
+    if let Err(e) = shared.wal.check() {
+        shared.transactions.stop(&e);
     }
     let mut t = shared.turn.borrow_mut();
     t.finished = true;
