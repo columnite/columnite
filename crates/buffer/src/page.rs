@@ -44,7 +44,8 @@ pub const HEADER_SIZE: usize = 32;
 /// 64 bytes at the end, which are reserved for encryption at rest (ADR 0020)
 /// and zero in this file format.
 pub const BODY: Range<usize> = HEADER_SIZE..PAGE_SIZE - 64;
-/// The page format version every page type has in this release.
+/// The format of an empty page that has no type yet. One with a type has the
+/// type's, see [`PageType::format`].
 pub const PAGE_FORMAT: u16 = 1;
 
 /// Byte offset of a page slot in the page file. Cannot overflow: the last
@@ -90,6 +91,19 @@ impl PageType {
             7 => Self::SystemRoot,
             _ => return None,
         })
+    }
+
+    /// The format in which this release writes and reads pages of this type.
+    #[must_use]
+    pub const fn format(self) -> u16 {
+        match self {
+            Self::Mapping
+            | Self::Space
+            | Self::BtreeInner
+            | Self::BtreeLeaf
+            | Self::HotRow
+            | Self::SystemRoot => 1,
+        }
     }
 
     /// Short lower-case name, as `columnitectl` prints it.
@@ -219,7 +233,7 @@ impl PageHeader {
         Self {
             page_type,
             flags: 0,
-            format: PAGE_FORMAT,
+            format: page_type.format(),
             page_lsn: Lsn::ZERO,
             page_id,
             owner,
@@ -262,7 +276,7 @@ impl PageHeader {
             return Err(PageError::BadOwner(owner));
         }
         let format = u16_at(page, 6);
-        if format != PAGE_FORMAT {
+        if format != page_type.format() {
             return Err(PageError::UnknownFormat { page_type, format });
         }
         Ok(Self {
@@ -629,15 +643,19 @@ impl std::error::Error for PageError {}
 impl PageError {
     /// Whether the data is intact but written in a form this release does not
     /// read, as opposed to damaged. [`PageCodec::verify`] and
-    /// [`FileHeader::decode`] report this only after the checksum held. Only
-    /// a format above 1 is: format 0 was never issued, and a page size other
-    /// than 16384 is damage, since a new page size raises the file format.
+    /// [`FileHeader::decode`] report this only after the checksum held. Every
+    /// format but this release's is, an older one too; format 0 was never
+    /// issued, and a page size other than 16384 is damage, since a new page
+    /// size raises the file format.
     #[must_use]
     pub const fn is_unsupported(&self) -> bool {
-        matches!(
-            self,
-            Self::UnknownFormat { format: 2.., .. } | Self::UnknownFileFormat(2..)
-        )
+        match self {
+            Self::UnknownFormat { page_type, format } => {
+                *format != 0 && *format != page_type.format()
+            }
+            Self::UnknownFileFormat(v) => *v != 0 && *v != FILE_FORMAT,
+            _ => false,
+        }
     }
 
     /// The SQLSTATE for the reader's error: `0A000` for an unsupported
@@ -682,7 +700,7 @@ mod tests {
         PageHeader {
             page_type: PageType::HotRow,
             flags: 0xA5,
-            format: PAGE_FORMAT,
+            format: PageType::HotRow.format(),
             page_lsn: Lsn::new(0x0102_0304_0506_0708),
             page_id: PageId::new(0x1122_3344_5566_7788),
             owner: Owner::table(TableId::new(42)).unwrap(),
@@ -1149,8 +1167,7 @@ mod tests {
             }
             force_seal(&mut bytes);
             let r = codec().verify(SLOT, &bytes, PageId::new(id));
-            let ok = PageType::from_u8(t).is_some()
-                && u16_at(&bytes, 6) == PAGE_FORMAT
+            let ok = PageType::from_u8(t).is_some_and(|t| u16_at(&bytes, 6) == t.format())
                 && u32_at(&bytes, 24) != INDEX_BIT
                 && bytes[16_320..].iter().all(|&b| b == 0)
                 && u64_at(&bytes, 16) == id;
@@ -1163,10 +1180,11 @@ mod tests {
             flags: u8, lsn: u64, id: u64, owner: u32, count: u16, free: u16,
         ) {
             prop_assume!(owner != INDEX_BIT);
+            let page_type = PageType::from_u8(t).unwrap();
             let h = PageHeader {
-                page_type: PageType::from_u8(t).unwrap(),
+                page_type,
                 flags,
-                format: PAGE_FORMAT,
+                format: page_type.format(),
                 page_lsn: Lsn::new(lsn),
                 page_id: PageId::new(id),
                 owner: Owner(owner),

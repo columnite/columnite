@@ -2,8 +2,8 @@
 
 //! The records that change pages (`docs/format/wal.md`, Page records).
 
-use columnite_base::id::{PageId, Slot};
-use columnite_wal::record::RecordHeader;
+use columnite_base::id::{Lsn, PageId, Slot};
+use columnite_wal::record::{MAX_RECORD, RecordHeader, TxnFields};
 
 use crate::access::{Page, PageMut};
 use crate::page::BODY;
@@ -62,17 +62,40 @@ pub(crate) enum Base<'a> {
 /// * `body` - length of the operation's data.
 ///
 /// # Returns
-/// `None` if the record would be too long when it carries an image.
+/// `None` if the record would be too long when it carries an image and the
+/// fields of a transaction, whether it will or not (P2-A2).
 #[must_use]
 pub const fn change_len(body: usize) -> Option<usize> {
-    if body > columnite_wal::record::MAX_RECORD {
+    len(body, IMAGE)
+}
+
+/// [`change_len`] of a change that never carries an image, since another
+/// change of the same page is before it in its group.
+///
+/// # Arguments
+/// * `body` - length of the operation's data.
+///
+/// # Returns
+/// `None` if the record would be too long with the fields of a transaction.
+#[must_use]
+pub const fn later_change_len(body: usize) -> Option<usize> {
+    len(body, 0)
+}
+
+const fn len(body: usize, image: usize) -> Option<usize> {
+    if body > MAX_RECORD {
         return None;
     }
-    let header = header(0, 0, true);
-    match header.record_len(PREFIX + IMAGE + body) {
-        Some(len) => Some(len - IMAGE),
-        None => None,
+    let mut longest = header(0, 0, true);
+    longest.txn = Some(TxnFields {
+        txn: 0,
+        prev: Lsn::ZERO,
+        compensation: false,
+    });
+    if longest.record_len(PREFIX + image + body).is_none() {
+        return None;
     }
+    header(0, 0, false).record_len(PREFIX + body)
 }
 
 pub(crate) const fn header(rm: u8, kind: u8, page_images: bool) -> RecordHeader {
@@ -159,12 +182,16 @@ mod tests {
 
     #[test]
     fn lengths() {
-        // Record header 24, prefix 16.
+        // Record header 24, prefix 16; the limits leave 16 for a transaction.
         assert_eq!(change_len(0), Some(40));
         assert_eq!(change_len(1), Some(48));
-        let most = 32 * 1024 - 24 - PREFIX - IMAGE;
+        let most = 16_392;
+        assert_eq!(most, 32 * 1024 - 24 - 16 - PREFIX - IMAGE);
         assert_eq!(change_len(most), Some(40 + most));
         assert_eq!(change_len(most + 1), None);
         assert_eq!(change_len(usize::MAX), None);
+        assert_eq!(later_change_len(1), Some(48));
+        assert_eq!(later_change_len(32_712), Some(40 + 32_712));
+        assert_eq!(later_change_len(32_713), None);
     }
 }

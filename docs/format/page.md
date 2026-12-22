@@ -165,7 +165,7 @@ A page read for logical page *p* is accepted only if, in this order:
 2. its [reserved bytes](#reserved-bytes) are zero;
 3. its type is one of 1 to 5 and 7;
 4. its owner is not the invalid value `0x8000_0000`;
-5. its format is one this release reads (1);
+5. its format is the one of its type that this release reads (1 for every type);
 6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
 Checks 2 to 4 are rules of the file format, so they hold for pages of every type format and come
@@ -176,9 +176,9 @@ to page ID 1, and the other types to the other IDs. A page of another type at an
 however it came to be, from the file, from an image in the log or by a record that gave it its
 type (broad review A2).
 
-A failure of check 5 with a format above 1 means the page is intact but written by a newer
-release: SQLSTATE `0A000`, with the advice to use a release that supports the format. The same
-holds for a file format above 1 in slot 0. The page size is versioned only through the file
+A failure of check 5 with a format above 0 means the page is intact but written by another
+release, newer or older: SQLSTATE `0A000`, with the advice to use a release that supports the
+format. The same holds for a file format above 1 in slot 0. The page size is versioned only through the file
 format: format 1 has 16384-byte pages, and a release that changes the size raises the format, so
 that the frozen bytes tell older releases (a slot 0 of another length included). Any other
 failure is corruption, SQLSTATE `XX001`; that includes format 0, of a page type or of the file,

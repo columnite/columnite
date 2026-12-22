@@ -225,9 +225,11 @@ impl<'a> PageMut<'a> {
         self.0.copy_within(from, to);
     }
 
-    /// Sets the type and the owner, the first thing to do with an empty page.
+    /// Sets the type, its format and the owner, the first thing to do with an
+    /// empty page.
     pub fn set_kind(&mut self, page_type: PageType, owner: Owner) {
         self.0[4] = page_type as u8;
+        self.0[6..8].copy_from_slice(&page_type.format().to_le_bytes());
         self.0[24..28].copy_from_slice(&owner.raw().to_le_bytes());
     }
 
