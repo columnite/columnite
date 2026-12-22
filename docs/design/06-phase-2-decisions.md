@@ -117,7 +117,7 @@ The newest value is on the page; older values are deltas in memory.
   in Phase 1. The old row's entry records "moved to RowId n". READ COMMITTED re-evaluation follows the link;
   REPEATABLE READ gives `40001` when the mover commits, which reveals a commit that is not yet durable; the client retries, and the error waits for durability like any other result (P2-D5). Indexes get entries for the new RowId; the old ones become
   stale (P2-D7).
-- **Room for rollback**: undo writes old values back with the page's heap path, which needs the whole old value as
+- **Room for rollback** (replaced by P2-A2: no counter, holds in memory, only growth is held): undo writes old values back with the page's heap path, which needs the whole old value as
   gap. Each page of rows gets a *reserved* counter in its header (bytes 50..64 are free). A change by an active
   transaction reserves the **whole old value** of each column it replaces (an update in place included) and the
   whole row it deletes; if the page cannot hold the reservation, the update moves the row instead. Free space
@@ -203,7 +203,7 @@ A transaction is **active**, **committing(ts)** or **durable** (I 1).
   transaction for its compensation records and released when it ends. It is taken or grown as part of the forward
   change's credit request, so a change that could not be undone fails with `53100` before it is made. Per undo step
   it counts the compensation record, one page image (the step may be a page's first change after a checkpoint began,
-  and after recovery every page's is) and a possible `COMPACT`, since `restore` needs gap and may compact first. The
+  and after recovery every page's is) and a possible `COMPACT`, since `restore` needs gap and may compact first (no longer, P2-A2: the record compacts by itself). The
   floor of ordinary requests and the decision to add a segment count the reservations held; compensation records
   have their own lane in the credit, like checkpoints, outside the FIFO of ordinary requests. Recovery computes the
   need of the transactions it undoes during analysis and reserves it before undo (C 2; fourth round).
@@ -333,7 +333,7 @@ index count above 16, the transaction flag); no data exists to migrate (rule S6)
 | Checkpoint record | a body: the next timestamp |
 | Manifest | the anchor gains `undo_from`; the anchor checks of opening (possible, Backwards, Contradiction, log exists) cover it |
 | System root | `drop` (a dropped flag in the top bit of the index count) and `add_index` records; index IDs rising and unique, not in table order |
-| Hot rows | a reserved counter in the header (bytes 50..64); `COMPACT` with a body; `UPDATE` with old values and `DELETE` with the row; `restore` and `undelete`; overflow pages; stable column IDs; every space check and the compaction trigger count reserved |
+| Hot rows (bytes fixed in P2-A2, without the counter and the `COMPACT` body) | a reserved counter in the header (bytes 50..64); `COMPACT` with a body; `UPDATE` with old values and `DELETE` with the row; `restore` and `undelete`; overflow pages; stable column IDs; every space check and the compaction trigger count reserved |
 | Index entries | behaviour: inserting an existing entry is a no-op; `check` accepts stale entries |
 
 Carried from Phase 1:
@@ -406,8 +406,8 @@ simulator must run this sequence with another transaction holding `undo_from` be
 - Undo starts at the transaction's last flagged record. Only that one can be a compensation, which is passed over;
   every record reached through `prev` is a forward one and is reversed. So nothing is reversed twice, also after a crash
   during undo or after ROLLBACK TO SAVEPOINT.
-- The reservations of P2-D2 are rebuilt from the forward records reached this way, not from all flagged ones.
-- **One undo step reverses exactly one flagged record**; a move is two steps. The step is one group: a `COMPACT` if
+- (Dropped by P2-A2: nothing is rebuilt.) The reservations of P2-D2 are rebuilt from the forward records reached this way, not from all flagged ones.
+- **One undo step reverses exactly one flagged record**; a move is two steps. The step is one group (since P2-A2 without the `COMPACT`): a `COMPACT` if
   it needs one, then the page record with bits 1 and 3. Page change and progress are the same record, so nothing
   can separate them. This is the compensation record of P2-D6, and its reservation holds as written there.
 - Unflagged page records are only repeated: splits, index entries, row ID tree entries, compactions.
@@ -472,3 +472,96 @@ flagged record also registers transactions and writes the true `undo_from`**, an
 opening a log with an unfinished transaction is refused with `0A000`. Then also: 16 more bytes of credit for every
 flagged record, "space is short" judged by `undo_from`, and the `wal` and `manifest` scenarios of the simulator with
 `undo_from` below *R*.
+
+### P2-A2. Pages of hot rows with undo, reviewed before implementation
+
+Status: **accepted** after two EGM rounds. Fixes the bytes of the "Hot rows" row of P2-D15 except
+overflow pages, which come in 2B. Where it differs from P2-D2, P2-D6, P2-D15 and P2-A1, it replaces them.
+
+**Versions.** The page format becomes a number per page type; hot rows get 2, all others stay 1. Hot rows format 1 is
+refused as not supported (`0A000`), not as damage. The page file's format stays 1: no page type is new, and the
+manifest's format 2 already keeps Phase 1 builds out. Format 2 is provisional until overflow pages land in 2B.
+The init record sets the format of its page type; an empty page without a type keeps format 1.
+
+**Page.** The header does not change; there is no counter of reserved bytes in it. A column in the directory becomes:
+type (1), zero (1), column ID (2), offset of its null bitmap (2), offset of its values (2). IDs are at least 1 and rise
+from column to column. Until the catalog assigns them (step 6, which starts with the same numbers), a column's ID is its
+position + 1. Records name columns by position, so redo needs no catalog.
+
+**Records.** The *variable bytes* of values are the lengths of the text and bytea values among them; null and other
+types count 0. *Room* = gap + garbage.
+
+| `kind` | Name | Body | Undone by |
+| --- | --- | --- | --- |
+| 1 | init | as before, but per column: type (1), nullable (1), ID (2) | – |
+| 2 | insert | as before | 8 |
+| 3 | delete | slot (2), then the row as in insert | 7 |
+| 4 | update | slot (2), number of columns (2), per column: number (2), new length (2), new bytes, old length (2), old bytes; a length `0xFFFF` is null | 6 |
+| 5 | compact | empty, as before | – |
+| 6 | restore | slot (2), number of columns (2), per column: number (2), length (2), bytes | – |
+| 7 | undelete | as insert, for a deleted slot below the count | – |
+| 8 | remove | slot (2) | – |
+
+- **Records compact by themselves.** If the bytes that 2, 4, 6 or 7 put into the heap do not fit the gap, applying the
+  record first compacts the page, with the values it replaces as garbage, and then writes all its values to the heap.
+  Otherwise a value that is not longer than the one it replaces is written in place, as before. This depends only on
+  the page and the body, so redo repeats it. The plan checks the whole page before anything is written.
+- **Undelete** leaves the count as it is, and counts no garbage for the reference it overwrites: the delete did.
+- **Old values are checked** in 3 and 4, byte by byte (not as values: NaN, −0.0). Another value on the page is damage.
+- Kinds 2, 3 and 4 will carry flag bit 1; 6, 7 and 8 bits 1 and 3; 1 and 5 neither. Until step 3 the log refuses the
+  flags: 2, 3 and 4 are written without, and 6, 7 and 8 are applied and tested but not written by the table.
+- An update of no columns is still one record.
+
+**Room for undo is kept in memory.** With O and N the variable bytes before and after, summed over the record's columns:
+
+| Change | Needs | Holds until undone or committed |
+| --- | --- | --- |
+| insert | its variable bytes | 0 |
+| update | max(0, N − O) | max(0, O − N) |
+| delete | 0 | the row's variable bytes |
+
+*Available* = room − the sum of what unfinished transactions hold on the page, and a forward change is made only if it
+finds what it needs available. An update that does not moves the row, and never into its own page: `place` refuses that
+page by its ID, since a commit between the two checks could have made room there.
+
+- **Why undo always has room.** A forward change lowers *available* by what it needs and by nothing else. A restore or
+  undelete gives back its forward record's hold in the same step, so it never lowers *available*. So
+  held ≤ room always, and a step that must grow the row by O − N finds that much room, since it is held.
+- **When holds change.** A hold begins in the synchronous step that appends the forward record, ends in the step that
+  appends its compensation, and what is left ends in the step that appends the commit. A transaction being rolled back
+  is unfinished. Dropping holds before the commit is appended would let others use room that undo needs after a crash.
+- **Stale checks.** Between a forward change's check and its write there are waits. The table's turn keeps other forward
+  changes out; undo steps and commits may come between, and never lower *available*. The gap may shrink, which does not
+  matter since the record compacts by itself.
+- **Recovery rebuilds nothing.** Pages are repeated from the log, so held ≤ room holds at its end for the transactions
+  without a commit; undo then runs before any new change. If a later phase accepts writes while that undo runs, holds
+  must be rebuilt first.
+- Nothing on the page shows an accounting error. So debug builds and the simulator assert held ≤ room after every
+  change of a page, and the simulator also when recovery starts to undo.
+
+**Freeing a page** requires that no unfinished transaction has a change on it that is not undone, also one that holds
+nothing (rows of integers). This replaces the rule on the counter in P2-D2.
+
+**Long updates.** A change with a page image and the transaction fields has 16,392 bytes for its body. That is the limit
+from the start, also for records without the fields. An update above it is preceded by a compact in its group: the image
+goes to a page's first record, so the update has none, and its limit is 32,712. Old and new values each fit one page
+beside 8 bytes of directory and at least 4 of array per variable column, so the body stays below that. No other
+record can exceed 16,392. The credit counts the compact, the image and the update.
+
+**Costs accepted.** Shrinking a value and growing it again in one transaction needs the difference twice, and may move
+the row; holding only up to a row's largest version would avoid it and can be added without a change of bytes. A redo of
+2, 4, 6 and 7 may rewrite the heap.
+
+**Done when**, besides the usual tests: a property test applies random forward changes and commits of several
+transactions to a page, undoes the unfinished ones in any interleaving, and finds that every step fits and the rows are
+back; the bounds of long updates are tested with 1 and with the most columns; the simulator reaches long updates.
+
+**First round, what was done with it.** Taken: no counter on the page, holds only for growth, records that compact by
+themselves (inventive); the times of holds, the stale check, the limit with transaction fields, the rule for freeing
+(design); a format per type, refusal of format 1, bytewise comparison, undelete's traps (codebase); the file format left
+alone, the property test (zoom-out). Not taken: moving the row when an update is long (zoom-out), since such updates
+are not rare once old values need no room, and the row could be placed into its own page again; splitting them
+(first draft), since a part may lack room when the whole does not.
+
+**Second round** (design, on this text): no blocker and no major finding; the claims on room, stale checks, crashes, redo
+and the limits hold. Taken: who writes format 2, and that a move never takes the row's own page.
