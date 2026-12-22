@@ -213,6 +213,7 @@ impl TestLog {
         let at = SMALL.normalize(end);
         let crc = self.ends.iter().find(|(e, _)| *e == at);
         Anchor {
+            undo_from: redo,
             redo,
             end,
             crc: crc.expect("a record ends there").1,

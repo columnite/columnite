@@ -391,7 +391,7 @@ fn a_first_segment_is_replaced_only_if_it_can_hold_nothing() {
     )
     .unwrap()
     .encode();
-    newer_seg[8..12].copy_from_slice(&2u32.to_le_bytes());
+    newer_seg[8..12].copy_from_slice(&(segment::FORMAT + 1).to_le_bytes());
     let crc = columnite_base::crc32c::crc32c(&newer_seg[..56]);
     newer_seg[56..60].copy_from_slice(&crc.to_le_bytes());
     newer_seg.resize(G.segment_size(), 0);
@@ -414,7 +414,7 @@ fn a_first_segment_is_replaced_only_if_it_can_hold_nothing() {
         ("all-zero", vec![0; G.segment_size()], true),
         ("other-geometry", other_seg, true),
         ("short-4k", newer_seg[..SEGMENT_HEADER].to_vec(), false),
-        ("format-2", newer_seg, false),
+        ("newer-format", newer_seg, false),
         ("segment-2", numbered, false),
     ] {
         let env = fresh(7);
@@ -595,7 +595,7 @@ fn an_unfinished_creation_keeps_what_it_did_not_write() {
         }
     }
 
-    // 1b. `wal/0000000000000001.tmp` holds a Format 2 WAL segment header (left by an
+    // 1b. `wal/0000000000000001.tmp` holds a newer-format WAL segment header (left by an
     // interrupted creation of a newer Columnite release). `create` must not silently
     // delete it and overwrite the directory with a Format 1 database.
     {
@@ -609,7 +609,7 @@ fn an_unfinished_creation_keeps_what_it_did_not_write() {
         )
         .unwrap()
         .encode();
-        newer_tmp[8..12].copy_from_slice(&2u32.to_le_bytes());
+        newer_tmp[8..12].copy_from_slice(&(segment::FORMAT + 1).to_le_bytes());
         let crc = columnite_base::crc32c::crc32c(&newer_tmp[..56]);
         newer_tmp[56..60].copy_from_slice(&crc.to_le_bytes());
         newer_tmp.resize(G.segment_size(), 0);
@@ -622,7 +622,8 @@ fn an_unfinished_creation_keeps_what_it_did_not_write() {
         });
         if try_create(&env).is_ok() {
             bugs.push(
-                "create deleted Format 2 wal/0000000000000001.tmp and overwrote directory".into(),
+                "create deleted newer-format wal/0000000000000001.tmp and overwrote directory"
+                    .into(),
             );
         }
     }

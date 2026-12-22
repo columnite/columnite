@@ -3,7 +3,7 @@
 //! The task that takes every checkpoint of a store, asked for or not
 //! (P1-A26).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::rc::Rc;
@@ -19,6 +19,7 @@ use columnite_wal::scan::Anchor;
 use columnite_wal::writer::Wal;
 
 use super::StoreError;
+use super::analysis::checkpoint_body;
 use crate::manifests::{ManifestError, Manifests};
 
 /// When checkpoints are taken without being asked for (P1-D6, P1-A15).
@@ -69,6 +70,8 @@ pub(crate) struct Shared<E: Env> {
     manifests: RefCell<Option<Manifests<E>>>,
     config: Checkpoints,
     turn: RefCell<Turn>,
+    /// The next value of the counter of transaction IDs and timestamps.
+    next_ts: Cell<u64>,
 }
 
 struct Turn {
@@ -119,6 +122,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
         manifests: Manifests<E>,
         config: Checkpoints,
         redo: Lsn,
+        next_ts: u64,
     ) -> Self {
         let turn = Turn {
             requested: 0,
@@ -141,6 +145,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
             manifests: RefCell::new(Some(manifests)),
             config,
             turn: RefCell::new(turn),
+            next_ts: Cell::new(next_ts),
         }
     }
 
@@ -231,8 +236,13 @@ impl<E: Env + Clone + 'static> Shared<E> {
     async fn advance(&self, manifests: &mut Manifests<E>) -> Result<Anchor, StoreError> {
         let redo = self.pool.begin_checkpoint();
         self.pool.flush_before(redo).await?;
-        let end = self.wal.checkpoint(Vec::new).await?;
+        let end = self
+            .wal
+            .checkpoint(|| checkpoint_body(self.next_ts.get()))
+            .await?;
         let anchor = Anchor {
+            // No transaction writes to the log yet (P2-A1).
+            undo_from: redo,
             redo,
             end: end.end,
             crc: end.crc,

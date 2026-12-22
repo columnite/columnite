@@ -98,12 +98,17 @@ fn write_record(
         " open"
     } else if r.is_checkpoint() {
         " checkpoint"
+    } else if r.commit().is_some() {
+        " commit"
     } else {
         ""
     };
     write!(out, "{name} durable {}", r.durable_claim())?;
     if let Some(t) = h.txn {
         write!(out, " txn {} prev {}", t.txn, t.prev)?;
+        if t.compensation {
+            write!(out, " compensation")?;
+        }
     }
     if h.space != 0 {
         write!(out, " space {}", h.space)?;
@@ -162,6 +167,7 @@ mod tests {
             txn: Some(TxnFields {
                 txn: 77,
                 prev: Lsn::new(9),
+                compensation: false,
             }),
         }
         .append_to(b"body", &mut r)
@@ -190,7 +196,7 @@ mod tests {
              first_lsn: 126976\n\
              segment_size: 131072\n\
              lsn 126976 offset 4096 len 32 rm 0 kind 1 open durable 126976 group-end\n\
-             lsn 127008 offset 4128 len 48 rm 3 kind 2 durable 126976 txn 77 prev 9 space 5 page-images group-end [transaction fields, which this format reserves]\n\
+             lsn 127008 offset 4128 len 48 rm 3 kind 2 durable 126976 txn 77 prev 9 space 5 page-images group-end [missing or impossible transaction fields]\n\
              lsn 127056 offset 4176 len 4016 rm 0 kind 0 filler durable 126976\n\
              offset 8192..131072: zero\n\
              records: 3\n"
@@ -277,13 +283,13 @@ mod tests {
         let text = dump(&hostile);
         assert!(text.contains("note: the file has 4160 bytes\n"), "{text}");
         assert!(
-            text.contains("[transaction fields, which this format reserves]\n"),
+            text.contains("[missing or impossible transaction fields]\n"),
             "{text}"
         );
         assert!(text.ends_with("records: 1\n"), "{text}");
 
         // Also feed a full-sized 128 KiB segment holding the 24-byte `flags::TXN`
-        // record into `LogScanner`: must return `Err(LogError::Rule { rule: ReservedTxn })`.
+        // record into `LogScanner`: must return `Err(LogError::Rule { rule: BadTxn })`.
         let small_hdr = SegmentHeader::new(LOG, 1).unwrap();
         let mut full_seg = small_hdr.encode();
         let s_at0 = small_hdr.first_lsn;
@@ -298,7 +304,7 @@ mod tests {
             err,
             LogError::Rule {
                 at: s_at0,
-                rule: RuleError::ReservedTxn,
+                rule: RuleError::BadTxn,
             }
         );
     }

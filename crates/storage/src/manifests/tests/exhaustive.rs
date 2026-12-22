@@ -476,6 +476,7 @@ fn session(
                 G.segment_start(G.locate(last.redo).0 + stride).unwrap()
             };
             let next = Anchor {
+                undo_from: redo,
                 redo,
                 end: Lsn::new(redo.get() + 64),
                 crc: 100 * (round + 1) + i,

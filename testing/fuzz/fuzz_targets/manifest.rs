@@ -29,6 +29,7 @@ fn valid() -> Vec<u8> {
         },
         sequence: 2,
         anchor: Anchor {
+            undo_from: Lsn::new(start + 64),
             redo: Lsn::new(start + 64),
             end: Lsn::new(start + 4096),
             crc: 5,

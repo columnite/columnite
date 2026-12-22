@@ -658,6 +658,7 @@ impl World {
             self.geometry.segment_start(target)?
         };
         let next = Anchor {
+            undo_from: redo,
             redo,
             end: self.geometry.normalize(Lsn::new(redo.get() + 64)),
             crc: u32::try_from(env.next_u64() >> 32).ok()?,
@@ -1069,6 +1070,7 @@ mod tests {
                 let f = w.env.create("wal/0000000000000002.wal").await.unwrap();
                 w.env.close(f).await.unwrap();
                 m.update(Anchor {
+                    undo_from: next_seg,
                     redo: next_seg,
                     end: Lsn::new(next_seg.get() + 64),
                     crc: 9,
@@ -1176,6 +1178,7 @@ mod tests {
                     }
                     let redo = geometry.segment_start(seg).unwrap();
                     m.update(Anchor {
+                        undo_from: redo,
                         redo,
                         end: Lsn::new(redo.get() + 64),
                         crc: u32::try_from(seg).unwrap(),
@@ -1233,6 +1236,7 @@ mod tests {
                     for i in 1..=3u32 {
                         let prev = m.anchor();
                         let next = Anchor {
+                            undo_from: prev.end,
                             redo: prev.end,
                             end: Lsn::new(prev.end.get() + 64),
                             crc: i,
@@ -1289,6 +1293,7 @@ mod tests {
                     for i in 1..=3u32 {
                         let prev = m.anchor();
                         let next = Anchor {
+                            undo_from: prev.end,
                             redo: prev.end,
                             end: Lsn::new(prev.end.get() + 64),
                             crc: i,

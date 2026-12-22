@@ -12,7 +12,7 @@ use std::ops::Range;
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Lsn;
 
-use crate::record::{RECORD_ALIGN, Record, RuleError, Seed};
+use crate::record::{RECORD_ALIGN, Record, RuleError, Seed, TxnFields};
 use crate::segment::{
     FIRST_SEGMENT, Geometry, LogId, SEGMENT_HEADER, SegmentError, SegmentHeader, file_name,
 };
@@ -37,13 +37,16 @@ pub struct LogEnd {
 /// manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Anchor {
-    /// Position of the first record to read.
+    /// Position of the first record to read: `redo`, or the start of the
+    /// first group of the oldest transaction that was active then.
+    pub undo_from: Lsn,
+    /// Position of the first record to apply.
     pub redo: Lsn,
     /// The end of the checkpoint record: the log reaches at least this far.
     pub end: Lsn,
     /// Checksum of the checkpoint record. It covers the link to the record
-    /// before it, and so on, so it verifies every record from `redo` to
-    /// `end`. Without it, records that an earlier run left at `redo` could be
+    /// before it, and so on, so it verifies every record from `undo_from` to
+    /// `end`. Without it, records that an earlier run left there could be
     /// taken for the log if a write there was lost.
     pub crc: u32,
 }
@@ -54,6 +57,7 @@ impl Anchor {
     #[must_use]
     pub const fn new_log(start: Lsn) -> Self {
         Self {
+            undo_from: start,
             redo: start,
             end: start,
             crc: 0,
@@ -61,8 +65,9 @@ impl Anchor {
     }
 
     /// `true` if a checkpoint, or the creation of the log, can have left this
-    /// anchor: both positions are normal, multiples of 8 and in segments that
-    /// can exist, and the end is above `redo`, except in a new log. The end
+    /// anchor: all positions are normal, multiples of 8 and in segments that
+    /// can exist, `undo_from` is not above `redo`, and the end is above
+    /// `redo`, except in a new log, where all three are its start. The end
     /// may also be the end of the last segment that can exist, where a log
     /// that filled it continues (review 3A).
     #[must_use]
@@ -83,7 +88,11 @@ impl Anchor {
         } else {
             self.redo < self.end
         };
-        ordered && valid(self.redo) && (valid(self.end) || past_last(self.end))
+        ordered
+            && self.undo_from <= self.redo
+            && valid(self.undo_from)
+            && valid(self.redo)
+            && (valid(self.end) || past_last(self.end))
     }
 }
 
@@ -117,7 +126,7 @@ fn records(mut bytes: &[u8], mut at: Lsn) -> impl Iterator<Item = Record<'_>> {
 
 /// Reads the segments of a log from a given position on.
 ///
-/// Feed every existing segment from the one that holds the redo LSN on, in
+/// Feed every existing segment from that of [`Anchor::undo_from`] on, in
 /// order, to [`LogScanner::segment`], then call [`LogScanner::finish`]. The
 /// complete groups reported on the way may be acted upon only after `finish`
 /// has succeeded, because a later segment can still prove corruption.
@@ -147,6 +156,9 @@ pub struct LogScanner {
     crossed: Vec<Piece>,
     /// The highest durable claim read, and the record that makes it.
     group_claim: (Lsn, Lsn),
+    /// The last record of the incomplete group that has transaction fields,
+    /// and its position.
+    group_txn: Option<(TxnFields, Lsn)>,
 }
 
 impl LogScanner {
@@ -162,26 +174,27 @@ impl LogScanner {
         if !anchor.is_possible(log.geometry) {
             return Err(LogError::BadAnchor(anchor));
         }
-        let redo = anchor.redo;
-        let anchored = redo == anchor.end;
+        let from = anchor.undo_from;
+        let anchored = anchor.redo == anchor.end;
         Ok(Self {
             log,
             seed: Seed::new(&log),
             anchor,
             anchored,
-            next_segment: log.geometry.locate(redo).0,
-            next: Some(redo),
+            next_segment: log.geometry.locate(from).0,
+            next: Some(from),
             prev_crc: anchored.then_some(anchor.crc),
             end: LogEnd {
-                end: redo,
+                end: from,
                 prev_crc: anchor.crc,
-                durable: redo,
+                durable: from,
             },
             group: None,
             pending: 0..0,
             held: Vec::new(),
             crossed: Vec::new(),
             group_claim: (Lsn::ZERO, Lsn::ZERO),
+            group_txn: None,
         })
     }
 
@@ -393,6 +406,16 @@ impl LogScanner {
             if record.is_checkpoint() {
                 return Err(broken(RuleError::CheckpointInGroup));
             }
+            if record.commit().is_some() {
+                return Err(broken(RuleError::CommitInGroup));
+            }
+        }
+        self.link(record).map_err(broken)?;
+        // A group that began below the redo LSN has to end there: redo starts
+        // between two groups.
+        let redo = self.anchor.redo;
+        if self.group.is_some() && record.start() >= redo && self.end.end < redo {
+            return Err(broken(RuleError::RedoInGroup));
         }
         if !record.header().group_end {
             self.group.get_or_insert(offset);
@@ -411,6 +434,29 @@ impl LogScanner {
         }
         visit(record);
         self.advance(record);
+        Ok(())
+    }
+
+    /// Checks the transaction fields of a record against its position and
+    /// its group: undo goes backwards, all records to undo in a group follow
+    /// each other in one transaction, and a compensation is the only one.
+    fn link(&mut self, record: &Record<'_>) -> Result<(), RuleError> {
+        let header = record.header();
+        if let Some(t) = header.txn {
+            if t.prev >= record.start() {
+                return Err(RuleError::PrevNotBelow);
+            }
+            if let Some((before, at)) = self.group_txn {
+                let follows = t.txn == before.txn && t.prev == at;
+                if !follows || t.compensation || before.compensation {
+                    return Err(RuleError::TxnInGroup);
+                }
+            }
+            self.group_txn = Some((t, record.start()));
+        }
+        if header.group_end {
+            self.group_txn = None;
+        }
         Ok(())
     }
 
@@ -443,7 +489,7 @@ impl LogScanner {
     /// [`LogError`] if the log ends before the position it is known to have
     /// reached, or its first segment is missing.
     pub fn finish(mut self) -> Result<LogEnd, LogError> {
-        let first = self.log.geometry.locate(self.anchor.redo).0;
+        let first = self.log.geometry.locate(self.anchor.undo_from).0;
         if self.next_segment == first {
             return Err(LogError::MissingSegment(first));
         }
@@ -520,7 +566,8 @@ impl fmt::Display for LogError {
             ),
             Self::BadAnchor(a) => write!(
                 f,
-                "impossible checkpoint in the manifest: redo LSN {}, end LSN {}",
+                "impossible checkpoint in the manifest: undo from LSN {}, redo LSN {}, end LSN {}",
+                a.undo_from.get(),
                 a.redo.get(),
                 a.end.get()
             ),
@@ -553,7 +600,7 @@ impl SqlError for LogError {
 
     fn hint(&self) -> Option<&str> {
         Some(if self.sqlstate() == SqlState::FEATURE_NOT_SUPPORTED {
-            "open the database with the Columnite version that wrote it, or a newer one"
+            "open the database with the Columnite version that wrote it"
         } else {
             "restore the database from a backup; do not delete WAL or manifest files"
         })
@@ -595,6 +642,165 @@ mod tests {
         // From the middle, as after a checkpoint.
         let (end, bodies) = scan(&log, b, c).unwrap();
         assert_eq!((end.end, end.durable, bodies.len()), (c, c, 2));
+    }
+
+    /// Reading starts at `undo_from`, also in an earlier segment than redo,
+    /// and the checkpoint's checksum covers all of it.
+    #[test]
+    fn reads_from_undo_from() {
+        let mut log = TestLog::new();
+        log.open(1);
+        let first = log.flush();
+        log.group(&[b"old"]);
+        log.fill_segment_leaving(4096);
+        log.group(&[&[1; 6000]]);
+        let redo = log.flush();
+        log.group(&[b"new"]);
+        let end = log.flush();
+        assert!(log.segments() == 2 && SMALL.locate(redo).0 == 2);
+        let anchor = Anchor {
+            undo_from: first,
+            ..log.anchor(redo, end)
+        };
+        let run = |log: &TestLog, anchor, from: usize| {
+            let (mut s, mut starts) = (LogScanner::new(LOG, anchor)?, Vec::new());
+            for n in from..log.segments() {
+                let mut visit = |r: &Record<'_>| starts.push(r.start());
+                s.segment(n as u64 + 1, log.file(n), &mut visit)?;
+            }
+            s.finish().map(|end| (end.end, starts))
+        };
+        let (got, starts) = run(&log, anchor, 0).unwrap();
+        assert_eq!((got, starts[0]), (end, first));
+        assert!(starts.contains(&redo));
+        let missing = Err(LogError::MissingSegment(1));
+        assert_eq!(run(&log, anchor, 2), missing);
+        // Damage below the redo LSN counts.
+        let mut hurt = log.clone();
+        hurt.flip(first.get() + 24, 1);
+        assert!(run(&hurt, anchor, 0).is_err());
+        let above = Anchor {
+            undo_from: Lsn::new(redo.get() + 8),
+            ..anchor
+        };
+        assert_eq!(run(&log, above, 0), Err(LogError::BadAnchor(above)));
+        let new = Anchor {
+            undo_from: first,
+            ..Anchor::new_log(TestLog::start())
+        };
+        assert!(!new.is_possible(SMALL));
+    }
+
+    #[test]
+    fn a_group_does_not_reach_across_the_redo_lsn() {
+        let mut log = TestLog::new();
+        log.open(1);
+        let from = log.flush();
+        log.group(&[b"one", b"two"]);
+        let end = log.flush();
+        let redo = Lsn::new(from.get() + 32);
+        let anchor = Anchor {
+            undo_from: from,
+            ..log.anchor(redo, end)
+        };
+        let mut s = LogScanner::new(LOG, anchor).unwrap();
+        let rule = RuleError::RedoInGroup;
+        let broken = Err(LogError::Rule { at: redo, rule });
+        assert_eq!(s.segment(1, log.file(0), &mut |_| {}), broken);
+    }
+
+    /// Transaction fields against the place of the record and its group.
+    #[test]
+    fn transaction_records_belong_together() {
+        const FIRST: u64 = DATA + 32; // after the open record
+        // Transaction (0: none), prev, compensation, end of the group. Each
+        // record has 48 bytes, or 32 without a transaction.
+        type R = (u64, u64, bool, bool);
+        let run = |records: &[R]| {
+            let mut log = TestLog::new();
+            log.open(1);
+            for &(txn, prev, compensation, group_end) in records {
+                let txn = (txn != 0).then_some(TxnFields {
+                    txn,
+                    prev: Lsn::new(prev),
+                    compensation,
+                });
+                let header = RecordHeader {
+                    rm: 9,
+                    kind: 1,
+                    group_end,
+                    txn,
+                    ..RecordHeader::OPEN
+                };
+                let mut r = Vec::new();
+                header.append_to(b"x", &mut r).unwrap();
+                log.raw(r, None);
+            }
+            let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+            match s.segment(1, log.file(0), &mut |_| {}) {
+                Ok(()) => Ok(()),
+                Err(LogError::Rule { rule, .. }) => Err(rule),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let two = FIRST + 48;
+        // A move, with a record between that nobody undoes.
+        assert_eq!(
+            run(&[(5, 0, false, false), (5, FIRST, false, true)]),
+            Ok(())
+        );
+        let split = [
+            (5, 0, false, false),
+            (0, 0, false, false),
+            (5, FIRST, false, true),
+        ];
+        assert_eq!(run(&split), Ok(()));
+        // Groups of several transactions, and a compensation.
+        let groups = [(5, 0, false, true), (6, 0, false, true), (5, 0, true, true)];
+        assert_eq!(run(&groups), Ok(()));
+        for bad in [FIRST, FIRST + 8, two] {
+            let rule = Err(RuleError::PrevNotBelow);
+            assert_eq!(run(&[(5, bad, false, true)]), rule);
+        }
+        for second in [
+            (6, FIRST, false, true), // another transaction
+            (5, 0, false, true),     // does not follow
+            (5, FIRST, true, true),
+        ] {
+            let got = run(&[(5, 0, false, false), second]);
+            assert_eq!(got, Err(RuleError::TxnInGroup), "{second:?}");
+        }
+        let after = [(5, 0, true, false), (5, FIRST, false, true)];
+        assert_eq!(run(&after), Err(RuleError::TxnInGroup));
+    }
+
+    #[test]
+    fn a_commit_is_a_group_of_its_own() {
+        for (inside, want) in [(false, None), (true, Some(RuleError::CommitInGroup))] {
+            let mut log = TestLog::new();
+            log.open(1);
+            log.raw(crate::testlog::rec(b"x", !inside), None);
+            let header = RecordHeader {
+                rm: crate::record::RM_TXN,
+                kind: crate::record::KIND_COMMIT,
+                txn: Some(TxnFields {
+                    txn: 5,
+                    prev: Lsn::ZERO,
+                    compensation: false,
+                }),
+                ..RecordHeader::OPEN
+            };
+            let mut r = Vec::new();
+            header.append_to(&6u64.to_le_bytes(), &mut r).unwrap();
+            log.raw(r, None);
+            let mut s = LogScanner::new(LOG, Anchor::new_log(TestLog::start())).unwrap();
+            let got = s.segment(1, log.file(0), &mut |_| {}).err();
+            let rule = got.map(|e| match e {
+                LogError::Rule { rule, .. } => rule,
+                e => panic!("{e}"),
+            });
+            assert_eq!(rule, want);
+        }
     }
 
     #[test]
@@ -834,7 +1040,7 @@ mod tests {
     fn errors_name_the_place_and_the_class() {
         let unsupported = LogError::Segment {
             number: 26,
-            error: SegmentError::UnknownFormat(2),
+            error: SegmentError::UnknownFormat(3),
         };
         assert_eq!(unsupported.sqlstate(), SqlState::FEATURE_NOT_SUPPORTED);
         assert!(unsupported.hint().unwrap().contains("version"));
@@ -961,7 +1167,16 @@ mod tests {
         let log = LogId { geometry: g, ..LOG };
         let redo = g.segment_start(5).unwrap();
         let end = Lsn::new(redo.get() + 64);
-        let s = LogScanner::new(log, Anchor { redo, end, crc: 1 }).unwrap();
+        let s = LogScanner::new(
+            log,
+            Anchor {
+                undo_from: redo,
+                redo,
+                end,
+                crc: 1,
+            },
+        )
+        .unwrap();
         assert_eq!(s.next_segment(), 5);
     }
 
@@ -1064,7 +1279,12 @@ mod tests {
             (Lsn::new(start.get() - 8), end, good.crc), // not normal
             (a, Lsn::new(2 * DATA - 24), good.crc),
         ] {
-            let bad = Anchor { redo, end, crc };
+            let bad = Anchor {
+                undo_from: redo,
+                redo,
+                end,
+                crc,
+            };
             assert_eq!(run(bad), Err(LogError::BadAnchor(bad)));
         }
     }
@@ -1086,6 +1306,7 @@ mod tests {
             for end in [start + 8, start + 64, beyond - 32] {
                 for redo in [start - g.data_len(), start - 32, start] {
                     let anchor = Anchor {
+                        undo_from: Lsn::new(redo),
                         redo: Lsn::new(redo),
                         end: Lsn::new(end),
                         crc: 1,
@@ -1106,6 +1327,7 @@ mod tests {
                         continue; // the end of a log that filled the last segment
                     }
                     let anchor = Anchor {
+                        undo_from: Lsn::new(redo),
                         redo: Lsn::new(redo),
                         end: Lsn::new(end),
                         crc: 0,
@@ -1138,21 +1360,25 @@ mod tests {
             for good in [
                 Anchor::new_log(start1),
                 Anchor {
+                    undo_from: start1,
                     redo: start1,
                     end: Lsn::new(start1.get() + 32),
                     crc: 0,
                 },
                 Anchor {
+                    undo_from: Lsn::new(2 * d - 32),
                     redo: Lsn::new(2 * d - 32),
                     end: Lsn::new(2 * d),
                     crc: 7,
                 },
                 Anchor {
+                    undo_from: Lsn::new(k_max_start),
                     redo: Lsn::new(k_max_start),
                     end: Lsn::new(last_normal),
                     crc: 0,
                 },
                 Anchor {
+                    undo_from: Lsn::new(last_normal - 32),
                     redo: Lsn::new(last_normal - 32),
                     end: Lsn::new(last_normal),
                     crc: u32::MAX,
@@ -1160,6 +1386,7 @@ mod tests {
                 // A log that filled k_max ends where k_max + 1 would start
                 // (review 3A); only the end may lie there.
                 Anchor {
+                    undo_from: Lsn::new(last_normal - 32),
                     redo: Lsn::new(last_normal - 32),
                     end: Lsn::new(unaddressable_start),
                     crc: 1,
@@ -1187,6 +1414,7 @@ mod tests {
                 (u64::MAX, u64::MAX, 0),
             ] {
                 let bad = Anchor {
+                    undo_from: Lsn::new(r),
                     redo: Lsn::new(r),
                     end: Lsn::new(m),
                     crc: c,
@@ -1238,6 +1466,7 @@ mod tests {
             file[off2..off2 + 32].copy_from_slice(&r2);
 
             let anchor = Anchor {
+                undo_from: Lsn::new(ckpt_at),
                 redo: Lsn::new(ckpt_at),
                 end: Lsn::new(last_normal),
                 crc: c1,
@@ -1654,7 +1883,7 @@ mod tests {
                 let mut b = buf.cut().unwrap();
                 s4_write(&mut files, LOG, &mut b);
                 if let Some(c) = buf.complete(b).first() {
-                    anchor = Anchor { redo, end: c.end, crc: c.crc };
+                    anchor = Anchor { undo_from: redo, redo, end: c.end, crc: c.crc };
                 }
             }
             // Tear: nothing from `cut` on reached the disk.

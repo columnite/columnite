@@ -14,14 +14,16 @@ use columnite_buffer::pool::{self, Pool, PoolError};
 use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
 use columnite_wal::error::WalError;
 use columnite_wal::open::{self, Opening};
-use columnite_wal::record::RM_LOG;
+use columnite_wal::record::{RM_LOG, Record};
 use columnite_wal::segment::{Geometry, LogId};
 use columnite_wal::writer::Wal;
 
 use crate::manifests::{ManifestError, Manifests, PAGE_FILE};
 
+mod analysis;
 mod checkpointer;
 
+use analysis::Analysis;
 pub use checkpointer::Checkpoints;
 use checkpointer::Shared;
 
@@ -162,7 +164,16 @@ impl<E: Env + Clone + 'static> Store<E> {
             budget: config.budget.clone(),
         };
         let (anchor, keep) = (manifests.anchor(), manifests.keep());
-        let opening = Opening::start(env.clone(), log, anchor, keep, &mut |_| {}).await?;
+        let mut analysis = Analysis::new();
+        let mut visit = |record: &Record<'_>| analysis.visit(record);
+        let opening = Opening::start(env.clone(), log, anchor, keep, &mut visit).await?;
+        let next_ts = match analysis.finish() {
+            Ok(next) => next,
+            Err(at) => {
+                opening.close().await;
+                return Err(PoolError::Redo(at, None).into());
+            }
+        };
         let file = match env.disk().open(PAGE_FILE).await {
             Ok(file) => file,
             Err(e) => {
@@ -209,6 +220,7 @@ impl<E: Env + Clone + 'static> Store<E> {
             manifests,
             config.checkpoints,
             anchor.redo,
+            next_ts,
         ));
         let task = env.spawn(checkpointer::run(shared.clone()));
         Ok(Self {
@@ -298,10 +310,6 @@ async fn redo<E: Env + Clone + 'static>(
         for record in groups.records() {
             if record.header().rm != RM_LOG {
                 pool.redo(&permit, &record).await?;
-            } else if record.is_checkpoint() && !record.body().is_empty() {
-                // Format 1 gives the checkpoint record no body; the log
-                // leaves its body to recovery (wal.md, broad review A2).
-                return Err(PoolError::Redo(record.start(), None).into());
             }
         }
     }

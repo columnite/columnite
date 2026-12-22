@@ -136,7 +136,7 @@ mod tests {
         };
         let newer = LogError::Segment {
             number: 1,
-            error: SegmentError::UnknownFormat(2),
+            error: SegmentError::UnknownFormat(3),
         };
         let stopped = WalError::Stopped {
             operation: "fsync",
@@ -156,13 +156,13 @@ mod tests {
             ),
             (WalError::RecordTooLong(70_000), "XX000", "70000", false),
             (
-                WalError::InvalidRecord(RuleError::ReservedTxn),
+                WalError::InvalidRecord(RuleError::BadTxn),
                 "XX000",
                 "transaction",
                 false,
             ),
             (WalError::ReservedManager, "XX000", "manager 0", false),
-            (WalError::Corrupt(newer), "0A000", "format 2", true),
+            (WalError::Corrupt(newer), "0A000", "format 3", true),
         ] {
             assert_eq!(e.sqlstate().as_str(), code, "{e}");
             assert!(e.to_string().contains(text), "{e}");

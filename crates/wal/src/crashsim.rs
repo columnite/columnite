@@ -266,6 +266,7 @@ impl Sim {
         let new = self.cache[f][b * 4096..b * 4096 + 4096].to_vec();
         self.cache[f][b * 4096..b * 4096 + 4096].copy_from_slice(old);
         let anchor = Anchor {
+            undo_from: Lsn::new(self.redo),
             redo: Lsn::new(self.redo),
             end: Lsn::new(self.minimum),
             crc: self.crc,
@@ -370,6 +371,7 @@ impl Sim {
             files[*f][b * 4096..b * 4096 + 4096].copy_from_slice(old);
         }
         let anchor = Anchor {
+            undo_from: Lsn::new(self.redo),
             redo: Lsn::new(self.redo),
             end: Lsn::new(self.minimum),
             crc: self.crc,
@@ -408,6 +410,7 @@ impl Sim {
         let mut s = LogScanner::new(
             LOG,
             Anchor {
+                undo_from: Lsn::new(self.redo),
                 redo: Lsn::new(self.redo),
                 end: Lsn::new(self.minimum),
                 crc: self.crc,

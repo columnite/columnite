@@ -2491,24 +2491,18 @@ async fn setup_with_appended_wal(
 }
 
 #[test]
-fn redo_rejects_foreign_rm_on_space_page_and_nonempty_checkpoint_record() {
+fn redo_rejects_foreign_rm_on_space_page_and_impossible_checkpoint_record() {
     use columnite_buffer::mapping::{SPACE, space_slot};
     use columnite_hot::page::{INIT as HOT_INIT, RM_HOT, init_body};
     use columnite_wal::record::RecordHeader;
 
-    // 1. Non-empty `KIND_CHECKPOINT` (`RM_LOG`, kind 2) body: `docs/format/wal.md:104`
-    //    requires an empty body in format 1, and `wal::record::KIND_CHECKPOINT`
-    //    delegates body validation to recovery, but `store::redo` silently skips `RM_LOG`.
+    // 1. A checkpoint record whose body is no value of the counter: the log leaves the body
+    //    to recovery, which must not skip it.
     let ckpt_env = SimEnv::new(41, SimConfig::default());
     let ckpt = ckpt_env.clone();
     let ckpt_accepted = ckpt_env
         .block_on(async move {
-            setup_with_appended_wal(
-                &ckpt,
-                RecordHeader::CHECKPOINT,
-                vec![0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4],
-            )
-            .await;
+            setup_with_appended_wal(&ckpt, RecordHeader::CHECKPOINT, vec![0; 8]).await;
             match Database::open(ckpt, config()).await {
                 Ok(db) => {
                     let _ = db.close().await;
@@ -2577,7 +2571,7 @@ fn redo_rejects_foreign_rm_on_space_page_and_nonempty_checkpoint_record() {
 
     assert!(
         !ckpt_accepted && !foreign_accepted,
-        "redo accepted forbidden records: nonempty_checkpoint_accepted={ckpt_accepted}, \
+        "redo accepted forbidden records: impossible_checkpoint_accepted={ckpt_accepted}, \
          foreign_hot_on_space_accepted={foreign_accepted} \
          (served_rows={served_rows}, verify_corrupt={verify_corrupt})"
     );

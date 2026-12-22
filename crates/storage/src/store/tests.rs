@@ -436,7 +436,7 @@ fn clean_shutdown_and_idle_checkpoint_after_same_block_write() {
 
         // Slow `main.db` I/O (~20 ms) while starting the checkpoint so `begin_checkpoint()` raises
         // `image_from`, then touch Page 1 once (`333`, with image) and start a slow WAL batch so
-        // the flusher stays busy when `Wal::checkpoint` places its 24-byte checkpoint record.
+        // the flusher stays busy when `Wal::checkpoint` places its 32-byte checkpoint record.
         e.sim_disk().set_faults(DiskFaults {
             slow_io_ppm: 1_000_000,
             ..DiskFaults::default()
@@ -480,8 +480,8 @@ fn clean_shutdown_and_idle_checkpoint_after_same_block_write() {
         e.sleep(Duration::from_micros(5)).await;
         e.sim_disk().set_faults(DiskFaults::default());
 
-        // Wait until `flush_before` finishes and `Wal::checkpoint` places its 24-byte record.
-        while store.wal().insert_position().get() % 4096 != 24 {
+        // Wait until `flush_before` finishes and `Wal::checkpoint` places its 32-byte record.
+        while store.wal().insert_position().get() % 4096 != 32 {
             e.sleep(Duration::from_micros(200)).await;
         }
         let cp_record_end = store.wal().insert_position();
@@ -554,7 +554,7 @@ fn no_checkpoint_while_log_stays_still_after_cross_block_padding() {
         write_cell(&store, 1, 10).await.unwrap();
         store.checkpoint().await.unwrap();
 
-        // Dirty Page 1 so `flush_before` has slow `main.db` I/O while we prepare a 4056-byte group.
+        // Dirty Page 1 so `flush_before` has slow `main.db` I/O while we prepare a 4048-byte group.
         write_cell(&store, 1, 20).await.unwrap();
         e.sim_disk().set_faults(DiskFaults {
             slow_io_ppm: 1_000_000,
@@ -565,7 +565,7 @@ fn no_checkpoint_while_log_stays_still_after_cross_block_padding() {
         e.sleep(Duration::from_micros(5)).await;
         e.sim_disk().set_faults(DiskFaults::default());
 
-        // Log Page 1's image after `begin_checkpoint` so the 4056-byte change below carries no image.
+        // Log Page 1's image after `begin_checkpoint` so the 4048-byte change below carries no image.
         write_cell(&store, 1, 30).await.unwrap();
 
         let permit = store.pool().permit(1).await.unwrap();
@@ -578,10 +578,10 @@ fn no_checkpoint_while_log_stays_still_after_cross_block_padding() {
             .credit(change_len(8).unwrap(), 1)
             .await
             .unwrap();
-        // 24 header + 16 prefix + 4016 body = 4056 bytes; + 24-byte checkpoint record = 4080 bytes
+        // 24 header + 16 prefix + 4008 body = 4048 bytes; + 32-byte checkpoint record = 4080 bytes
         // (16 < 24 bytes left in the block, so `cut` pads by 4112 bytes).
-        assert_eq!(change_len(4016), Some(4056));
-        let c2 = store.pool().credit(4056, 1).await.unwrap();
+        assert_eq!(change_len(4008), Some(4048));
+        let c2 = store.pool().credit(4048, 1).await.unwrap();
 
         e.sim_disk().set_faults(DiskFaults {
             slow_io_ppm: 1_000_000,
@@ -598,7 +598,7 @@ fn no_checkpoint_while_log_stays_still_after_cross_block_padding() {
         e.sleep(Duration::from_micros(5)).await;
         e.sim_disk().set_faults(DiskFaults::default());
 
-        let mut body = vec![0u8; 4016];
+        let mut body = vec![0u8; 4008];
         body[..8].copy_from_slice(&50u64.to_le_bytes());
         let _ = store
             .pool()
@@ -609,7 +609,7 @@ fn no_checkpoint_while_log_stays_still_after_cross_block_padding() {
             .unwrap()
             .unwrap();
         drop((pin, permit));
-        assert_eq!(store.wal().insert_position().get() % 4096, 4056);
+        assert_eq!(store.wal().insert_position().get() % 4096, 4048);
 
         cp.await.unwrap();
         let auto_after_cp = store.automatic_checkpoints();
@@ -1190,7 +1190,7 @@ fn still_log_after_sub_header_block_padding_takes_no_extra_checkpoint() {
 
         // Make batch 1's WAL write slow (100x latency = >= 2 ms) so it stays
         // in flight while `flush_before` completes at normal latency (<= 200 us),
-        // ensuring the 4056B group and the 24B checkpoint record share batch 2.
+        // ensuring the 4048B group and the 32B checkpoint record share batch 2.
         e.sim_disk().set_faults(DiskFaults {
             slow_io_ppm: 1_000_000,
             ..DiskFaults::default()
@@ -1205,13 +1205,13 @@ fn still_log_after_sub_header_block_padding_takes_no_extra_checkpoint() {
         e.sim_disk().set_faults(DiskFaults::default());
         assert_eq!(store.wal().insert_position().get() % 4096, 0);
 
-        let need = 4056usize;
+        let need = 4048usize;
         let pad_body = raw_page_body(2, 4, 1, None, &vec![0u8; need - 24 - 16]);
         let c2 = store.wal().credit(need).await.unwrap();
         let mut g2 = store.wal().begin(c2).unwrap();
         g2.append(&header, &pad_body).unwrap();
         let _ = g2.finish();
-        assert_eq!(store.wal().insert_position().get() % 4096, 4056);
+        assert_eq!(store.wal().insert_position().get() % 4096, 4048);
 
         store.checkpoint().await.unwrap();
         assert_eq!(store.automatic_checkpoints(), 0);
