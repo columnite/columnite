@@ -717,11 +717,17 @@ depends on.
 - **Space is short** if the disk is full, a segment lies below both the present one and that of `undo_from`, and a
   checkpoint fits beside *held*. The log learns `undo_from` from the handles by which transactions hold space, so the
   end of one wakes the checkpointer in that step.
-- If instead `undo_from` is what holds the log, and ordinary requests cannot be granted, the transaction that holds it
-  is failed with `53100` and undone whole, one at a time. Its client gets the error with its next call; a call under way
+- While the disk is full and an open transaction keeps every segment, a checkpoint is granted only if the whole reserve
+  stays beside *held*:
+  it is for checkpoints that free space and for openings. Otherwise checkpoints that somebody asks for would use it up
+  while a transaction holds the log, and then none could free space when that ends.
+- If ordinary requests are refused for want of log space and no checkpoint can free any, the transaction with the
+  first change (`undo_from`) is failed with `53100` and undone whole, one at a time. Its client gets the error with its next call; a call under way
   ends with it. Otherwise one idle client could keep the disk full for ever.
+- One object owns the transaction and its handle, and passes both to the undo task if it is dropped unfinished: a
+  handle that goes alone gives up space that undo still needs.
 - **The cost.** The worst case is far too much for large transactions: a million small rows would need 19 GiB of
-  segments in advance. The first version takes it, in one function. **Before 2A closes** it has to be bounded by the
+  segments in advance, and segments once created stay until the log has passed through them. The first version takes it, in one function. **Before 2A closes** it has to be bounded by the
   distinct pages of the transaction, one image for each, which makes that case a few hundred MB. The difficulty is a
   checkpoint that begins before or during the undo, since every page then needs an image again: it needs a rule and a
   review of its own.
@@ -759,3 +765,8 @@ full disk, waits that end with the engine, moves that begin again at 1, cursors 
 transaction, one call at a time with the mark set at once, pages that cannot be read, freeing by a task, the
 checkpointer after recovery's undo, commits paid from the reservation, and a commit that always tells what to wait for.
 Postponed with a duty: the cost of the reservation.
+
+**Review of the log space's code** (`egm-design`): no blocker; the invariant, the waiting and the return of space held. Taken: the
+rule for checkpoints that free nothing, whom to fail on a full disk, a step takes no more out of *held* than its charge
+until it is placed, one owner for a transaction and its handle. For the table: changes on new pages need their
+own form of the transaction's credit and must return the records' places.

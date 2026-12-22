@@ -28,10 +28,12 @@ use columnite_sys::io::{read_all, write_all};
 use columnite_sys::{Disk, Env, FileId, SysError};
 use columnite_wal::record::{Record, TxnFields};
 use columnite_wal::segment::Geometry;
-use columnite_wal::writer::{Placed, Wal, WalCredit, WalGroup};
+use columnite_wal::writer::{Placed, UndoSpace, Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
-use crate::change::{Apply, Base, Change, Check, IMAGE, decode, encode, header};
+use crate::change::{
+    Apply, Base, Change, Check, IMAGE, decode, encode, header, step_len, undo_len,
+};
 use crate::mapping::{
     COUNTERS, END, FANOUT, INIT, RM_MAPPING, ROOT_LEVEL, SET, SPACE, counters, node, parse_node,
 };
@@ -620,6 +622,47 @@ impl<E: Env> Pool<E> {
     pub async fn credit(&self, bytes: usize, pages: usize) -> Result<WalCredit<E>, PoolError> {
         self.with(State::check)?;
         let credit = self.wal().credit(bytes + pages * IMAGE).await;
+        credit.map_err(PoolError::Log)
+    }
+
+    /// [`Pool::credit`] for changes of a transaction, which reserve the space
+    /// for their undo.
+    ///
+    /// # Arguments
+    /// * `space` - of the transaction.
+    /// * `undo` - the sum of [`crate::change::undo_len`] over its records.
+    ///
+    /// # Errors
+    /// Those of [`UndoSpace::credit`].
+    pub async fn credit_in(
+        &self,
+        space: &UndoSpace<E>,
+        bytes: usize,
+        pages: usize,
+        undo: u64,
+    ) -> Result<WalCredit<E>, PoolError> {
+        self.with(State::check)?;
+        let credit = space.credit(bytes + pages * IMAGE, undo).await;
+        credit.map_err(PoolError::Log)
+    }
+
+    /// Takes space in the log for the step that reverses a change.
+    ///
+    /// # Arguments
+    /// * `space` - of the transaction.
+    /// * `len` - [`crate::change::change_len`] or
+    ///   [`crate::change::later_change_len`] of the change.
+    ///
+    /// # Errors
+    /// Those of [`UndoSpace::step`]. A full disk is none of them if the
+    /// change has reserved space.
+    pub async fn credit_undo(
+        &self,
+        space: &UndoSpace<E>,
+        len: usize,
+    ) -> Result<WalCredit<E>, PoolError> {
+        self.with(State::check)?;
+        let credit = space.step(step_len(len), undo_len(len)).await;
         credit.map_err(PoolError::Log)
     }
 

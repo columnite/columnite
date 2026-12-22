@@ -236,6 +236,8 @@ impl<E: Env + Clone + 'static> Shared<E> {
         let redo = self.pool.begin_checkpoint();
         // In the same step: who logs its first change later is above it.
         let undo_from = self.transactions.undo_from(redo);
+        // The log judges by its own numbers whether space can be freed.
+        debug_assert_eq!(undo_from, self.wal.undo_from(redo));
         self.pool.flush_before(redo).await?;
         let end = self
             .wal

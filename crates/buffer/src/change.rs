@@ -4,6 +4,7 @@
 
 use columnite_base::id::{Lsn, PageId, Slot};
 use columnite_wal::record::{MAX_RECORD, RecordHeader, TXN_FIELDS, TxnFields};
+use columnite_wal::writer::undo_need;
 
 use crate::access::{Page, PageMut};
 use crate::page::BODY;
@@ -83,6 +84,27 @@ pub const fn change_len(body: usize) -> Option<usize> {
 #[must_use]
 pub const fn later_change_len(body: usize) -> Option<usize> {
     len(body, 0)
+}
+
+/// What the undo of a change of a transaction needs in the log at most: a
+/// record that is not longer than the change's own, with an image.
+///
+/// This is far more than undo takes when a transaction changes many rows of
+/// a page; it has to be bounded by the pages before milestone 2A closes
+/// (P2-A3, "Log space").
+///
+/// # Arguments
+/// * `len` - [`change_len`] or [`later_change_len`] of the change.
+#[must_use]
+pub const fn undo_len(len: usize) -> u64 {
+    undo_need(step_len(len))
+}
+
+/// Bytes of the records of an undo step at most, see [`undo_len`].
+#[must_use]
+pub const fn step_len(len: usize) -> usize {
+    let most = len + TXN_LEN + IMAGE;
+    if most < MAX_RECORD { most } else { MAX_RECORD }
 }
 
 const fn len(body: usize, image: usize) -> Option<usize> {
@@ -197,5 +219,9 @@ mod tests {
         assert_eq!(later_change_len(1), Some(48));
         assert_eq!(later_change_len(32_712), Some(40 + 32_712));
         assert_eq!(later_change_len(32_713), None);
+        // The numbers of P2-A3.
+        assert_eq!((step_len(144), undo_len(144)), (16_480, 20_592));
+        assert_eq!(undo_len(16_432), 32_768 + 4_112);
+        assert_eq!(undo_len(32_752), 32_768 + 4_112);
     }
 }

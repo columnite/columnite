@@ -7,13 +7,14 @@ use std::future::Future;
 
 use columnite_base::id::{Lsn, PageId, Ts};
 use columnite_base::memory::Limit;
-use columnite_buffer::change::{Change, TXN_LEN, change_len};
+use columnite_buffer::change::{Change, TXN_LEN, change_len, undo_len};
 use columnite_buffer::page::{Owner, PAGE_SIZE, PageType};
 use columnite_buffer::pool::ALLOCATION_PINS;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_txn::manager::{COMMIT_LEN, Txn};
 use columnite_wal::scan::Anchor;
 use columnite_wal::segment;
+use columnite_wal::writer::UndoSpace;
 
 use super::*;
 use crate::create::create;
@@ -1614,12 +1615,17 @@ fn checkpoint_survives_crash_and_kill_at_every_single_io() {
 }
 
 /// Makes a change of a transaction on page 1.
-async fn change_in(store: &Store<SimEnv>, txn: &Txn, val: u64) -> Lsn {
+async fn change_in(
+    store: &Store<SimEnv>,
+    (txn, space): &(Txn, UndoSpace<SimEnv>),
+    val: u64,
+) -> Result<Lsn, PoolError> {
     let pool = store.pool();
     let permit = pool.permit(1).await.unwrap();
     let pin = permit.page(PageId::new(1)).await.unwrap();
-    let bytes = change_len(8).unwrap() + TXN_LEN;
-    let credit = pool.credit(bytes, 1).await.unwrap();
+    let len = change_len(8).unwrap();
+    let credit = pool.credit_in(space, len + TXN_LEN, 1, undo_len(len));
+    let credit = credit.await?;
     let body = val.to_le_bytes();
     let done = pool.with_transaction(&[&pin], credit, |w| {
         let change = Change {
@@ -1632,12 +1638,36 @@ async fn change_in(store: &Store<SimEnv>, txn: &Txn, val: u64) -> Lsn {
     let (record, placed) = done.unwrap().unwrap();
     let placed = placed.unwrap();
     txn.logged(placed.start(), placed.start_of(record));
-    placed.start()
+    Ok(placed.start())
 }
 
-async fn commit(store: &Store<SimEnv>, txn: Txn) -> Ts {
-    let credit = store.wal().credit(COMMIT_LEN).await.unwrap();
+fn begin(store: &Store<SimEnv>) -> (Txn, UndoSpace<SimEnv>) {
+    (store.transactions().begin(), store.wal().undo_space(None))
+}
+
+/// Reverses the last change of a transaction, whose `prev` was this.
+async fn undo_in(store: &Store<SimEnv>, (txn, space): &(Txn, UndoSpace<SimEnv>), prev: Lsn) {
+    let pool = store.pool();
+    let permit = pool.permit(1).await.unwrap();
+    let pin = permit.page(PageId::new(1)).await.unwrap();
+    let credit = pool.credit_undo(space, change_len(8).unwrap()).await;
+    let done = pool.with_transaction(&[&pin], credit.unwrap(), |w| {
+        let change = Change {
+            rm: 3,
+            kind: 2,
+            body: &[0; 8],
+        };
+        w.change_in(0, change, txn.compensation(prev).unwrap());
+        Ok::<_, ()>(())
+    });
+    done.unwrap().unwrap();
+    txn.compensated(prev);
+}
+
+async fn commit(store: &Store<SimEnv>, (txn, space): (Txn, UndoSpace<SimEnv>)) -> Ts {
+    let credit = space.commit(COMMIT_LEN).await.unwrap();
     let done = txn.commit(store.wal(), Some(credit)).unwrap();
+    drop(space);
     store.wal().wait_durable(done.end).await.unwrap();
     done.ts.unwrap()
 }
@@ -1666,8 +1696,8 @@ fn an_opening_reads_past_commits() {
         allocate(&store).await.unwrap();
         let mut last = Ts::ZERO;
         for n in 1..=3 {
-            let txn = store.transactions().begin();
-            change_in(&store, &txn, n).await;
+            let txn = begin(&store);
+            change_in(&store, &txn, n).await.unwrap();
             last = commit(&store, txn).await;
         }
         last
@@ -1691,8 +1721,8 @@ fn a_checkpoint_keeps_the_log_of_open_transactions() {
     /// the store is closed.
     async fn others(e: &SimEnv, store: Store<SimEnv>) -> (Anchor, bool) {
         for n in 0..24 {
-            let txn = store.transactions().begin();
-            change_in(&store, &txn, n).await;
+            let txn = begin(&store);
+            change_in(&store, &txn, n).await.unwrap();
             commit(&store, txn).await;
             store.checkpoint().await.unwrap();
         }
@@ -1709,8 +1739,8 @@ fn a_checkpoint_keeps_the_log_of_open_transactions() {
             create(e.clone(), c.geometry, &c.budget).await.unwrap();
             let store = Store::open(e.clone(), c).await.unwrap();
             allocate(&store).await.unwrap();
-            let old = store.transactions().begin();
-            let first = change_in(&store, &old, 1).await;
+            let old = begin(&store);
+            let first = change_in(&store, &old, 1).await.unwrap();
             if ends {
                 commit(&store, old).await;
             }
@@ -1738,8 +1768,8 @@ fn transactions_go_on_during_a_checkpoint() {
             let other = Rc::clone(&store);
             let task = e.spawn(async move {
                 for n in 0..10 {
-                    let txn = other.transactions().begin();
-                    change_in(&other, &txn, n).await;
+                    let txn = begin(&other);
+                    change_in(&other, &txn, n).await.unwrap();
                     commit(&other, txn).await;
                 }
             });
@@ -1760,4 +1790,135 @@ fn transactions_go_on_during_a_checkpoint() {
         .unwrap();
     }
     assert!(during > 20, "{during}");
+}
+
+/// An open transaction holds the log of a full disk. Checkpoints that would
+/// free nothing are not taken again and again; it can commit, or undo all it
+/// has done, and then the others go on.
+#[test]
+fn a_transaction_ends_on_a_full_disk() {
+    for commits in [false, true] {
+        run(move |e| async move {
+            let c = Config {
+                log_buffer: 64 << 10,
+                checkpoints: Checkpoints {
+                    wal_bytes: 0,
+                    interval: std::time::Duration::ZERO,
+                    idle: std::time::Duration::ZERO,
+                    enabled: true,
+                },
+                ..transaction_config()
+            };
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            e.sim_disk().set_faults(DiskFaults {
+                capacity: Some(1500 << 10),
+                ..DiskFaults::default()
+            });
+            let store = Store::open(e.clone(), c).await.unwrap();
+            allocate(&store).await.unwrap();
+            let old = begin(&store);
+            // The start of each change is the `prev` of the next one.
+            let mut prevs = vec![Lsn::ZERO];
+            let error = loop {
+                match change_in(&store, &old, 7).await {
+                    Ok(_) => prevs.push(old.0.undo_position()),
+                    Err(e) => break e,
+                }
+            };
+            prevs.pop();
+            assert_eq!(error, PoolError::Log(WalError::DiskFull));
+            assert!(prevs.len() > 10, "{}", prevs.len());
+            let other = begin(&store);
+            let refused = change_in(&store, &other, 9).await;
+            assert_eq!(refused, Err(PoolError::Log(WalError::DiskFull)));
+            let before = store.automatic_checkpoints();
+            e.sleep(std::time::Duration::from_secs(60)).await;
+            let taken = store.automatic_checkpoints() - before;
+            assert!(taken <= 2, "{taken} checkpoints for nothing");
+            // Those that are asked for do not take what undo needs.
+            for _ in 0..50 {
+                let _ = store.checkpoint().await;
+            }
+            if commits {
+                commit(&store, old).await;
+            } else {
+                while let Some(prev) = prevs.pop() {
+                    undo_in(&store, &old, prev).await;
+                }
+                assert_eq!(old.1.reserved(), 0);
+                old.0.end();
+                drop(old.1);
+            }
+            let mut attempts = 0;
+            while let Err(error) = change_in(&store, &other, 9).await {
+                assert_eq!(error, PoolError::Log(WalError::DiskFull));
+                attempts += 1;
+                assert!(attempts < 60, "the disk stays full");
+                e.sleep(std::time::Duration::from_millis(50)).await;
+            }
+            commit(&store, other).await;
+            store.close().await.unwrap();
+        });
+    }
+}
+
+/// Checkpoints that free nothing must leave the reserve alone. Else, when the
+/// transaction that holds the oldest log ends, none could free space any
+/// more, and the others would wait for the next one, which may stay open.
+#[test]
+fn the_reserve_outlasts_checkpoints_that_free_nothing() {
+    run(|e| async move {
+        let c = Config {
+            log_buffer: 64 << 10,
+            ..transaction_config()
+        };
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults {
+            capacity: Some(1500 << 10),
+            ..DiskFaults::default()
+        });
+        let store = Store::open(e.clone(), c).await.unwrap();
+        allocate(&store).await.unwrap();
+        let full = Err(PoolError::Log(WalError::DiskFull));
+        let first = begin(&store);
+        change_in(&store, &first, 1).await.unwrap();
+        // Others fill the log. One of them, halfway, stays open too.
+        let (mut second, mut n) = (None, 0);
+        loop {
+            store.checkpoint().await.unwrap();
+            let txn = begin(&store);
+            match change_in(&store, &txn, 5).await {
+                Ok(at) if second.is_none() && at.get() > 400 << 10 => second = Some(txn),
+                Ok(_) => {
+                    commit(&store, txn).await;
+                }
+                refused => {
+                    assert_eq!(refused, full);
+                    break;
+                }
+            }
+            n += 1;
+            assert!(n < 1000, "the disk is never full");
+        }
+        let second = second.unwrap();
+        let mut refused = 0;
+        for _ in 0..60 {
+            refused += u32::from(store.checkpoint().await.is_err());
+        }
+        assert!(refused > 40, "{refused}");
+        undo_in(&store, &first, Lsn::ZERO).await;
+        first.0.end();
+        drop(first.1);
+        let third = begin(&store);
+        let mut attempts = 0;
+        while let Err(error) = change_in(&store, &third, 9).await {
+            assert_eq!(error, PoolError::Log(WalError::DiskFull));
+            attempts += 1;
+            assert!(attempts < 60, "the disk stays full");
+            e.sleep(std::time::Duration::from_millis(50)).await;
+        }
+        commit(&store, third).await;
+        commit(&store, second).await;
+        store.close().await.unwrap();
+    });
 }

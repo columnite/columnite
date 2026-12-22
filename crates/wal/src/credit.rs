@@ -3,7 +3,9 @@
 //! Space for records: in the log buffer and in the segments (P1-A17, Space).
 //!
 //! An operation asks for credit before it changes anything, so that it can
-//! never fail for lack of log space halfway. No I/O happens here: the writer
+//! never fail for lack of log space halfway. A change that may have to be
+//! undone also reserves the space for that, so that undo and commits, which
+//! have a lane of their own, go on when the disk is full (P2-A3). No I/O happens here: the writer
 //! tells [`Credit::settle`] what is free, and wakes whoever it decided on.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -40,7 +42,7 @@ pub(crate) fn check_limit(limit: u64) {
 
 /// What a request for `bytes` of records is charged: the batch that takes
 /// its group may add padding.
-const fn charge(bytes: usize) -> u64 {
+pub(crate) const fn charge(bytes: usize) -> u64 {
     (bytes as u64).saturating_add(MAX_PADDING as u64)
 }
 
@@ -101,6 +103,8 @@ pub(crate) struct Space {
     pub(crate) headroom: u64,
     /// Bytes placed and not durable, with the padding.
     pub(crate) undurable: u64,
+    /// An open transaction keeps checkpoints from freeing any segment.
+    pub(crate) pinned: bool,
 }
 
 /// Names a request until [`Credit::poll`] returns its outcome.
@@ -111,6 +115,10 @@ pub(crate) struct Ticket(u64);
 struct Waiting {
     ticket: Ticket,
     charge: u64,
+    /// What it reserves for undo.
+    undo: u64,
+    /// What it takes out of a reservation.
+    own: u64,
     waker: Option<Waker>,
 }
 
@@ -122,13 +130,20 @@ pub(crate) struct Credit {
     limit: u64,
     /// Charges granted and not yet released.
     outstanding: u64,
+    /// Reserved for undo and commits, by all transactions.
+    held: u64,
     queue: VecDeque<Waiting>,
+    /// Undo steps and commits.
+    lane: VecDeque<Waiting>,
     checkpoint: Option<Waiting>,
     /// Outcomes not yet fetched; a grant's charge is outstanding already.
     decided: BTreeMap<Ticket, Result<u64, WalError>>,
     next: u64,
     /// The last attempt to create a segment found the disk full.
     full: bool,
+    /// As `full`, but a new request does not reset it: only a new segment or
+    /// a removal does.
+    tight: bool,
     /// The last request made before that attempt failed. Later ones are
     /// not refused before another attempt.
     failed_at: Ticket,
@@ -146,11 +161,14 @@ impl Credit {
             geometry,
             limit,
             outstanding: 0,
+            held: 0,
             queue: VecDeque::new(),
+            lane: VecDeque::new(),
             checkpoint: None,
             decided: BTreeMap::new(),
             next: 0,
             full: false,
+            tight: false,
             failed_at: Ticket(0),
         }
     }
@@ -162,19 +180,61 @@ impl Credit {
 
     /// Queues a request for `bytes` of records.
     ///
+    /// # Arguments
+    /// * `undo` - is reserved with the grant.
+    ///
     /// # Errors
     /// [`WalError::TooLarge`] if it could never be granted.
-    pub(crate) fn request(&mut self, bytes: usize) -> Result<Ticket, WalError> {
+    pub(crate) fn request(&mut self, bytes: usize, undo: u64) -> Result<Ticket, WalError> {
+        self.check_size(bytes)?;
+        let waiting = self.waiting(bytes, undo, 0);
+        let ticket = waiting.ticket;
+        self.queue.push_back(waiting);
+        Ok(ticket)
+    }
+
+    /// Queues a request of an undo step or a commit, in the lane.
+    ///
+    /// # Arguments
+    /// * `own` - what it takes out of the reservation of its transaction.
+    ///   If that is enough for `bytes`, there is log space for it. A grant
+    ///   takes no more than its charge, so that it can be put back; the rest
+    ///   stays held until the caller gives it up.
+    ///
+    /// # Errors
+    /// [`WalError::TooLarge`] if it could never be granted.
+    pub(crate) fn request_lane(&mut self, bytes: usize, own: u64) -> Result<Ticket, WalError> {
+        self.check_size(bytes)?;
+        let waiting = self.waiting(bytes, 0, own.min(charge(bytes)));
+        let ticket = waiting.ticket;
+        self.lane.push_back(waiting);
+        Ok(ticket)
+    }
+
+    fn check_size(&self, bytes: usize) -> Result<(), WalError> {
         if charge(bytes) > self.limit {
             return Err(WalError::TooLarge {
                 bytes,
                 limit: usize::try_from(self.limit).unwrap_or(usize::MAX) - MAX_PADDING,
             });
         }
-        let waiting = self.waiting(bytes);
-        let ticket = waiting.ticket;
-        self.queue.push_back(waiting);
-        Ok(ticket)
+        Ok(())
+    }
+
+    /// Adds to what is reserved for undo.
+    pub(crate) const fn hold(&mut self, bytes: u64) {
+        self.held += bytes;
+    }
+
+    /// Gives up what was reserved.
+    ///
+    /// # Panics
+    /// If that is more than is held.
+    pub(crate) fn unhold(&mut self, bytes: u64) {
+        let Some(rest) = self.held.checked_sub(bytes) else {
+            panic!("WAL space for undo returned twice");
+        };
+        self.held = rest;
     }
 
     /// Requests space for a checkpoint record, outside the queue.
@@ -183,17 +243,19 @@ impl Credit {
     /// If another one waits: checkpoints run one at a time.
     pub(crate) fn request_checkpoint(&mut self) -> Ticket {
         assert!(self.checkpoint.is_none(), "two checkpoints at a time");
-        let waiting = self.waiting(CHECKPOINT_BYTES);
+        let waiting = self.waiting(CHECKPOINT_BYTES, 0, 0);
         let ticket = waiting.ticket;
         self.checkpoint = Some(waiting);
         ticket
     }
 
-    fn waiting(&mut self, bytes: usize) -> Waiting {
+    fn waiting(&mut self, bytes: usize, undo: u64, own: u64) -> Waiting {
         self.next += 1;
         Waiting {
             ticket: Ticket(self.next),
             charge: charge(bytes),
+            undo,
+            own,
             waker: None,
         }
     }
@@ -226,26 +288,40 @@ impl Credit {
             // at most: what is still placed of an earlier one counts
             // (review 3B).
             let room = self.limit + charge(CHECKPOINT_BYTES);
-            let fits = space.headroom >= self.outstanding + c.charge
+            // On a full disk the reserve is for those that free space, and
+            // for openings. Without a transaction that keeps the log, every
+            // checkpoint brings the next segment closer to its removal.
+            let kept = if self.tight && space.pinned {
+                self.held + RESERVE
+            } else {
+                self.held
+            };
+            let fits = space.headroom >= self.outstanding + kept + c.charge
                 && space.undurable + self.outstanding + c.charge <= room;
             // Charges that are placed may still make room for it; a disk
             // that stays full will not.
-            let hopeless = self.full && space.headroom < c.charge;
+            let hopeless = self.full && space.headroom < kept + c.charge;
             if hopeless && c.ticket > self.failed_at {
                 self.full = false;
             } else if (fits || hopeless)
                 && let Some(c) = self.checkpoint.take()
             {
                 let outcome = if fits {
-                    self.grant(c.charge, reserve)
+                    self.grant(&c, reserve)
                 } else {
                     Err(WalError::DiskFull)
                 };
                 self.decide(c, outcome, &mut wake);
             }
         }
-        let enough_log = space.headroom >= self.floor();
-        while let Some(head) = self.queue.front() {
+        self.settle_lane(space, reserve, &mut wake);
+        // While a step of the lane waits, small requests must not take the
+        // room in the buffer again and again.
+        while self.lane.is_empty()
+            && let Some(head) = self.queue.front()
+        {
+            // What is outstanding is within the limit, so within the floor.
+            let enough_log = space.headroom >= self.floor() + self.held + head.undo;
             let fits = enough_log && head.charge + self.outstanding + space.undurable <= self.limit;
             if !fits {
                 if enough_log || !self.full {
@@ -260,7 +336,7 @@ impl Credit {
                 break;
             };
             let outcome = if fits {
-                self.grant(head.charge, reserve)
+                self.grant(&head, reserve)
             } else {
                 Err(WalError::DiskFull)
             };
@@ -269,17 +345,54 @@ impl Credit {
         wake
     }
 
+    /// Decides undo steps and commits. One that pays from its reservation
+    /// finds log space always; recovery's have none and nobody beside them.
+    fn settle_lane(
+        &mut self,
+        space: Space,
+        reserve: &mut dyn FnMut(u64) -> Result<(), OutOfBudget>,
+        wake: &mut Vec<Waker>,
+    ) {
+        while let Some(head) = self.lane.front() {
+            // `own` is part of what is held.
+            let others = self.held - head.own;
+            let enough_log = space.headroom >= self.outstanding + others + head.charge;
+            let buffer = head.charge + self.outstanding + space.undurable;
+            let fits = enough_log && buffer <= self.limit;
+            // What is outstanding may still leave room.
+            let hopeless = self.full && space.headroom < others + head.charge;
+            if hopeless && head.ticket > self.failed_at {
+                self.full = false;
+                return;
+            }
+            if !fits && !hopeless {
+                return;
+            }
+            let Some(head) = self.lane.pop_front() else {
+                return;
+            };
+            let outcome = if fits {
+                self.grant(&head, reserve)
+            } else {
+                Err(WalError::DiskFull)
+            };
+            self.decide(head, outcome, wake);
+        }
+    }
+
     fn grant(
         &mut self,
-        charge: u64,
+        w: &Waiting,
         reserve: &mut dyn FnMut(u64) -> Result<(), OutOfBudget>,
     ) -> Result<u64, WalError> {
-        let outstanding = self.outstanding + charge;
+        let outstanding = self.outstanding + w.charge;
         // The groups being built; their places in the log buffer were
         // reserved when the log opened (`batch_capacity`).
         reserve(outstanding).map_err(WalError::OutOfMemory)?;
         self.outstanding = outstanding;
-        Ok(charge)
+        self.unhold(w.own);
+        self.hold(w.undo);
+        Ok(w.charge)
     }
 
     fn decide(&mut self, w: Waiting, outcome: Result<u64, WalError>, wake: &mut Vec<Waker>) {
@@ -298,7 +411,8 @@ impl Credit {
         if let Some(outcome) = self.decided.remove(&ticket) {
             return Poll::Ready(outcome);
         }
-        let waiting = self.queue.iter_mut().chain(&mut self.checkpoint);
+        let waiting = self.queue.iter_mut().chain(&mut self.lane);
+        let waiting = waiting.chain(&mut self.checkpoint);
         let Some(w) = waiting.into_iter().find(|w| w.ticket == ticket) else {
             panic!("the outcome of {ticket:?} was fetched before");
         };
@@ -306,17 +420,24 @@ impl Credit {
         Poll::Pending
     }
 
-    /// Withdraws a request whose outcome was not fetched. The space it was
+    /// Withdraws a request whose outcome was not fetched. The charge it was
     /// granted is returned.
-    pub(crate) fn cancel(&mut self, ticket: Ticket) {
+    ///
+    /// # Returns
+    /// Whether it was granted. The caller settles what it has reserved, or
+    /// taken out of a reservation, then.
+    pub(crate) fn cancel(&mut self, ticket: Ticket) -> bool {
         if let Some(outcome) = self.decided.remove(&ticket) {
             if let Ok(charge) = outcome {
                 self.release(charge);
+                return true;
             }
-            return;
+            return false;
         }
+        self.lane.retain(|w| w.ticket != ticket);
         self.queue.retain(|w| w.ticket != ticket);
         self.checkpoint.take_if(|w| w.ticket == ticket);
+        false
     }
 
     /// Returns a charge: its group was placed, or will not be written.
@@ -338,11 +459,18 @@ impl Credit {
         let mut wake = Vec::new();
         for w in std::mem::take(&mut self.queue)
             .into_iter()
+            .chain(std::mem::take(&mut self.lane))
             .chain(self.checkpoint.take())
         {
             self.decide(w, Err(error.clone()), &mut wake);
         }
         wake
+    }
+
+    /// Reserved for undo and commits.
+    #[cfg(test)]
+    pub(crate) const fn held(&self) -> u64 {
+        self.held
     }
 
     /// Charges granted and not yet released.
@@ -356,6 +484,7 @@ impl Credit {
     /// [`Credit::wants_segment`] stays `true` and the attempts never end.
     pub(crate) const fn creation_failed(&mut self) {
         self.full = true;
+        self.tight = true;
         self.failed_at = Ticket(self.next);
     }
 
@@ -367,24 +496,49 @@ impl Credit {
     /// Segments were removed: another attempt may succeed.
     pub(crate) const fn space_freed(&mut self) {
         self.full = false;
+        self.tight = false;
+    }
+
+    /// A segment was created: the disk has room again.
+    pub(crate) const fn segment_created(&mut self) {
+        self.tight = false;
     }
 
     /// `true` if another segment should be created now: enough must exist
     /// that the headroom suffices even when the current one is used up.
     pub(crate) fn wants_segment(&self, cut_end: Lsn, ready: u64) -> bool {
-        let spares = self.floor().div_ceil(usable(self.geometry));
+        // The first that waits may need more for its undo than is there. The
+        // floor is enough for any step of the lane.
+        let undo = self.queue.front().map_or(0, |head| head.undo);
+        let need = self.floor() + self.held + undo;
+        let spares = need.div_ceil(usable(self.geometry));
         !self.full && ready < self.geometry.locate(cut_end).0.saturating_add(spares)
     }
 
+    /// `true` if there is a segment that checkpoints make unnecessary: one
+    /// wholly below the current one (the last segment that exists always
+    /// stays) and below the first change of every open transaction.
+    ///
+    /// # Arguments
+    /// * `undo_from` - the least position that undo may need, or `cut_end`.
+    pub(crate) fn can_free(&self, cut_end: Lsn, undo_from: Lsn, oldest: u64, ready: u64) -> bool {
+        oldest < self.geometry.locate(cut_end.min(undo_from)).0.min(ready)
+    }
+
     /// `true` if a checkpoint should be taken to free space: the disk is
-    /// full, a segment that a removal may take lies wholly below the current
-    /// one (the last segment that exists always stays), and the checkpoint
-    /// fits. Otherwise a checkpoint frees nothing, and asking for one again
-    /// and again would only retry the creation of a segment (review 3B).
-    pub(crate) fn space_short(&self, cut_end: Lsn, oldest: u64, ready: u64) -> bool {
+    /// full, [`Credit::can_free`], and the checkpoint fits. Otherwise a
+    /// checkpoint frees nothing, and asking for one again and again would
+    /// only retry the creation of a segment (review 3B).
+    pub(crate) fn space_short(
+        &self,
+        cut_end: Lsn,
+        undo_from: Lsn,
+        oldest: u64,
+        ready: u64,
+    ) -> bool {
         self.full
-            && oldest < self.geometry.locate(cut_end).0.min(ready)
-            && headroom(self.geometry, cut_end, ready) >= charge(CHECKPOINT_BYTES)
+            && self.can_free(cut_end, undo_from, oldest, ready)
+            && headroom(self.geometry, cut_end, ready) >= self.held + charge(CHECKPOINT_BYTES)
     }
 }
 
@@ -399,11 +553,13 @@ mod tests {
     const PLENTY: Space = Space {
         headroom: u64::MAX / 2,
         undurable: 0,
+        pinned: false,
     };
 
     const SHORT: Space = Space {
         headroom: MIN_LIMIT + RESERVE - 1,
         undurable: 0,
+        pinned: false,
     };
 
     fn credit() -> Credit {
@@ -438,9 +594,9 @@ mod tests {
     fn first_in_first_out() {
         let mut c = credit();
         let half = 30_000;
-        let a = c.request(half).unwrap();
-        let big = c.request(half).unwrap();
-        let small = c.request(0).unwrap();
+        let a = c.request(half, 0).unwrap();
+        let big = c.request(half, 0).unwrap();
+        let small = c.request(0, 0).unwrap();
         for t in [a, big, small] {
             assert!(poll(&mut c, t).is_pending());
         }
@@ -466,13 +622,13 @@ mod tests {
         let mut c = credit();
         let limit = usize::try_from(MIN_LIMIT).unwrap() - MAX_PADDING;
         assert_eq!(
-            c.request(limit + 1),
+            c.request(limit + 1, 0),
             Err(WalError::TooLarge {
                 bytes: limit + 1,
                 limit
             })
         );
-        let t = c.request(limit).unwrap();
+        let t = c.request(limit, 0).unwrap();
         settle(&mut c, PLENTY);
         assert_eq!(poll(&mut c, t), Poll::Ready(Ok(MIN_LIMIT)));
     }
@@ -482,31 +638,31 @@ mod tests {
     fn disk_full() {
         let mut c = credit();
         let end = TestLog::start();
-        let t = c.request(100).unwrap();
+        let t = c.request(100, 0).unwrap();
         assert_eq!(settle(&mut c, SHORT), 0);
-        assert!(c.wants_segment(end, 1) && !c.space_short(end, 1, 1));
+        assert!(c.wants_segment(end, 1) && !c.space_short(end, end, 1, 1));
         c.creation_failed();
         assert!(!c.wants_segment(end, 1), "no attempt without a reason");
         settle(&mut c, SHORT);
         assert_eq!(poll(&mut c, t), FULL);
         // Enough headroom: nothing is refused and no attempt is caused.
-        let t = c.request(100).unwrap();
+        let t = c.request(100, 0).unwrap();
         settle(&mut c, PLENTY);
         assert!(matches!(poll(&mut c, t), Poll::Ready(Ok(_))));
         assert!(!c.wants_segment(end, 1));
-        let t = c.request(100).unwrap();
+        let t = c.request(100, 0).unwrap();
         settle(&mut c, SHORT);
         assert!(c.wants_segment(end, 1));
         assert!(poll(&mut c, t).is_pending());
         c.creation_failed();
         // Nothing to free in the first segment, but from the second one on.
-        assert!(!c.space_short(end, 1, 1));
+        assert!(!c.space_short(end, end, 1, 1));
         let later = SMALL.segment_start(2).unwrap();
-        assert!(c.space_short(later, 1, 2) && !c.space_short(later, 2, 2));
+        assert!(c.space_short(later, later, 1, 2) && !c.space_short(later, later, 2, 2));
         // The last segment that exists stays: nothing to free (review 3B).
-        assert!(!c.space_short(later, 1, 1));
+        assert!(!c.space_short(later, later, 1, 1));
         c.space_freed();
-        assert!(c.wants_segment(end, 1) && !c.space_short(later, 1, 2));
+        assert!(c.wants_segment(end, 1) && !c.space_short(later, later, 1, 2));
     }
 
     #[test]
@@ -517,14 +673,15 @@ mod tests {
         let space = |headroom| Space {
             headroom,
             undurable: 0,
+            pinned: false,
         };
-        let t = c.request(1000).unwrap();
+        let t = c.request(1000, 0).unwrap();
         settle(&mut c, PLENTY);
         let Poll::Ready(Ok(ordinary)) = poll(&mut c, t) else {
             panic!("there is plenty");
         };
         // Past waiting requests, but not at the cost of what is granted.
-        let queued = c.request(100).unwrap();
+        let queued = c.request(100, 0).unwrap();
         let cp = c.request_checkpoint();
         c.creation_failed();
         settle(&mut c, space(need + ordinary - 1));
@@ -550,10 +707,10 @@ mod tests {
     fn extreme_parameters() {
         let mut c = Credit::new(Geometry::new(1 << 30).unwrap(), MAX_LIMIT);
         assert!(matches!(
-            c.request(usize::MAX),
+            c.request(usize::MAX, 0),
             Err(WalError::TooLarge { .. })
         ));
-        let t = c.request(1 << 29).unwrap();
+        let t = c.request(1 << 29, 0).unwrap();
         settle(&mut c, PLENTY);
         assert!(matches!(poll(&mut c, t), Poll::Ready(Ok(_))));
         for bad in [0, MIN_LIMIT - 1, MAX_LIMIT + 1, u64::MAX] {
@@ -572,9 +729,9 @@ mod tests {
     #[test]
     fn cancelled_requests_return_everything() {
         let mut c = credit();
-        let waiting = c.request(100).unwrap();
+        let waiting = c.request(100, 0).unwrap();
         c.cancel(waiting);
-        let granted = c.request(100).unwrap();
+        let granted = c.request(100, 0).unwrap();
         let cp = c.request_checkpoint();
         settle(&mut c, PLENTY);
         assert_eq!(c.outstanding(), charge(100) + charge(CHECKPOINT_BYTES));
@@ -583,7 +740,7 @@ mod tests {
         assert_eq!(c.outstanding(), 0);
         let cp = c.request_checkpoint();
         c.cancel(cp);
-        let refused = c.request(100).unwrap();
+        let refused = c.request(100, 0).unwrap();
         c.creation_failed();
         settle(&mut c, SHORT);
         c.cancel(refused);
@@ -601,7 +758,7 @@ mod tests {
     #[should_panic(expected = "was fetched before")]
     fn an_outcome_is_fetched_once() {
         let mut c = credit();
-        let t = c.request(1).unwrap();
+        let t = c.request(1, 0).unwrap();
         settle(&mut c, PLENTY);
         let _ = poll(&mut c, t);
         let _ = poll(&mut c, t);
@@ -610,7 +767,7 @@ mod tests {
     #[test]
     fn refusing_all_and_running_out_of_memory() {
         let mut c = credit();
-        let a = c.request(1).unwrap();
+        let a = c.request(1, 0).unwrap();
         let b = c.request_checkpoint();
         assert!(poll(&mut c, a).is_pending() && poll(&mut c, b).is_pending());
         assert_eq!(c.refuse_all(&WalError::Closed).len(), 2);
@@ -624,8 +781,8 @@ mod tests {
             limit: 1,
             used: 1,
         };
-        let a = c.request(20_000).unwrap();
-        let b = c.request(100).unwrap();
+        let a = c.request(20_000, 0).unwrap();
+        let b = c.request(100, 0).unwrap();
         let mut asked = Vec::new();
         let space = Space {
             undurable: 7,
@@ -688,6 +845,7 @@ mod tests {
             let space = Space {
                 headroom: self.headroom(),
                 undurable: self.buffer.undurable(),
+                pinned: false,
             };
             settle(&mut self.credit, space);
             let mut waiting = std::mem::take(&mut self.waiting);
@@ -711,7 +869,7 @@ mod tests {
         }
 
         fn request(&mut self, n: usize) {
-            let t = self.credit.request(n).unwrap();
+            let t = self.credit.request(n, 0).unwrap();
             self.waiting.push((t, n));
         }
 
@@ -822,7 +980,12 @@ mod tests {
                 m.request(size);
                 m.drain();
             }
-            assert!(m.credit.space_short(m.buffer.cut_end(), m.oldest, m.ready));
+            assert!(m.credit.space_short(
+                m.buffer.cut_end(),
+                m.buffer.cut_end(),
+                m.oldest,
+                m.ready
+            ));
             for _ in 0..2 {
                 m.checkpoint();
                 m.drain();
@@ -875,6 +1038,311 @@ mod tests {
         }
     }
 
+    /// [`Model`] with transactions: what each change has reserved for undo.
+    struct Undoing {
+        m: Model,
+        /// Reserved by the changes that are placed.
+        items: Vec<u64>,
+        /// Changes that wait, and steps, with what they reserve or own.
+        changes: Vec<(Ticket, usize, u64)>,
+        steps: Vec<(Ticket, u64)>,
+        /// The next step that is granted is dropped.
+        drops: bool,
+        refused: usize,
+    }
+
+    /// What a change with a record of `n` bytes needs at most to be undone.
+    fn undo_of(n: usize) -> u64 {
+        charge((n + 16_320).min(MAX_RECORD))
+    }
+
+    impl Undoing {
+        fn new(capacity: u64) -> Self {
+            Self {
+                m: Model::new(capacity),
+                items: Vec::new(),
+                changes: Vec::new(),
+                steps: Vec::new(),
+                drops: false,
+                refused: 0,
+            }
+        }
+
+        fn change(&mut self, n: usize) {
+            let undo = undo_of(n);
+            let t = self.m.credit.request(n, undo).unwrap();
+            self.changes.push((t, n, undo));
+        }
+
+        /// Undoes the last change, or commits with what it has.
+        fn step(&mut self, commits: bool) {
+            if let Some(own) = self.items.pop() {
+                let bytes = if commits {
+                    48
+                } else {
+                    usize::try_from(own).unwrap() - MAX_PADDING
+                };
+                let t = self.m.credit.request_lane(bytes, own).unwrap();
+                self.steps.push((t, own));
+            }
+        }
+
+        /// Settles; whatever is granted is placed as large as it may be.
+        fn settle(&mut self) {
+            self.m.settle();
+            let credit = &mut self.m.credit;
+            let mut placed = Vec::new();
+            let mut dropped = false;
+            self.changes.retain(|&(t, n, undo)| match poll(credit, t) {
+                Poll::Ready(Ok(charge)) => {
+                    placed.push(charge);
+                    assert_eq!(charge, super::charge(n));
+                    self.items.push(undo);
+                    false
+                }
+                Poll::Ready(Err(e)) => {
+                    assert_eq!(e, WalError::DiskFull);
+                    self.refused += 1;
+                    false
+                }
+                Poll::Pending => true,
+            });
+            self.steps.retain(|&(t, own)| match poll(credit, t) {
+                Poll::Ready(Ok(charge)) => {
+                    let moved = own.min(charge);
+                    if std::mem::take(&mut self.drops) {
+                        credit.release(charge);
+                        credit.hold(moved);
+                        self.items.push(own);
+                        dropped = true;
+                    } else {
+                        credit.unhold(own - moved);
+                        placed.push(charge);
+                    }
+                    false
+                }
+                Poll::Ready(Err(e)) => panic!("a step was refused: {e}"),
+                Poll::Pending => true,
+            });
+            self.check();
+            for charge in placed {
+                let n = usize::try_from(charge).unwrap() - MAX_PADDING;
+                self.m.granted.push((charge, n & !7));
+                self.m.place(self.m.granted.len() - 1, 0);
+                self.check();
+            }
+            // The log decides again after every return of space.
+            if dropped {
+                self.settle();
+            }
+        }
+
+        fn check(&self) {
+            let c = &self.m.credit;
+            let waiting: u64 = self.steps.iter().map(|&(_, own)| own).sum();
+            assert_eq!(c.held, self.items.iter().sum::<u64>() + waiting);
+            assert!(self.m.headroom() >= c.outstanding + c.held, "overcommitted");
+        }
+
+        fn drain(&mut self) {
+            loop {
+                self.settle();
+                let moved =
+                    self.m.create() || !self.m.granted.is_empty() || self.m.buffer.undurable() > 0;
+                self.m.place(0, 0);
+                self.m.write();
+                self.m.cut();
+                if !moved {
+                    break;
+                }
+            }
+            self.settle();
+            assert!(self.changes.is_empty() && self.steps.is_empty(), "waits");
+        }
+    }
+
+    /// On a full disk everything can be undone, whatever checkpoints try, and
+    /// a commit goes through as well.
+    #[test]
+    fn a_full_disk_does_not_stop_undo() {
+        for (capacity, size) in [(5, 56), (6, 2000), (8, 16_000), (9, 32_000)] {
+            let mut u = Undoing::new(capacity);
+            while u.refused == 0 {
+                u.change(size);
+                u.drain();
+            }
+            assert!(!u.items.is_empty(), "nothing fits on {capacity} segments");
+            // Those that free nothing may use the reserve and no more.
+            while u.m.refused == 0 {
+                u.m.checkpoint();
+                u.drain();
+            }
+            u.step(true);
+            u.drain();
+            while !u.items.is_empty() {
+                u.step(false);
+                u.drain();
+            }
+            assert_eq!(u.m.credit.held, 0);
+        }
+    }
+
+    /// One that needs more for its undo than there will ever be is refused,
+    /// and those after it go on.
+    #[test]
+    fn a_change_that_could_not_be_undone_is_refused() {
+        let mut u = Undoing::new(4);
+        let t = u.m.credit.request(100, 1 << 30).unwrap();
+        u.changes.push((t, 100, 1 << 30));
+        u.m.request(100);
+        u.drain();
+        assert_eq!((u.refused, u.m.refused), (1, 0));
+        // Not for ever: nobody waits, so nothing is created.
+        assert!(!u.m.create());
+    }
+
+    /// Recovery's steps have reserved nothing, and nobody is beside them.
+    #[test]
+    fn a_step_without_a_reservation_uses_what_is_there() {
+        let mut c = credit();
+        let t = c.request_lane(36_880 - MAX_PADDING, 0).unwrap();
+        let space = |headroom| Space {
+            headroom,
+            undurable: 0,
+            pinned: false,
+        };
+        assert_eq!(settle(&mut c, space(36_879)), 0);
+        assert!(poll(&mut c, t).is_pending());
+        // Refused only after an attempt to create a segment.
+        c.creation_failed();
+        settle(&mut c, space(36_879));
+        assert_eq!(poll(&mut c, t), FULL);
+        let t = c.request_lane(36_880 - MAX_PADDING, 0).unwrap();
+        settle(&mut c, space(36_879));
+        assert!(poll(&mut c, t).is_pending() && !c.is_full());
+        settle(&mut c, space(36_880));
+        assert_eq!(poll(&mut c, t), Poll::Ready(Ok(36_880)));
+    }
+
+    /// Small requests that fit must not pass a step that waits for the
+    /// buffer.
+    #[test]
+    fn the_lane_goes_first() {
+        let mut c = credit();
+        let a = c.request(30_000, 0).unwrap();
+        settle(&mut c, PLENTY);
+        let Poll::Ready(Ok(first)) = poll(&mut c, a) else {
+            panic!("it fits");
+        };
+        c.hold(40_000);
+        let step = c.request_lane(30_000, 40_000).unwrap();
+        let small = c.request(0, 0).unwrap();
+        settle(&mut c, PLENTY);
+        assert!(poll(&mut c, step).is_pending() && poll(&mut c, small).is_pending());
+        c.release(first);
+        settle(&mut c, PLENTY);
+        assert!(poll(&mut c, step).is_ready() && poll(&mut c, small).is_ready());
+        // What it did not need is the caller's to give up.
+        assert_eq!(c.held, 40_000 - charge(30_000));
+    }
+
+    /// Log that an open transaction needs is nothing to free.
+    #[test]
+    fn space_is_judged_by_undo_from() {
+        let mut c = credit();
+        c.creation_failed();
+        let start = |n| SMALL.segment_start(n).unwrap();
+        assert!(c.space_short(start(3), start(3), 1, 5));
+        assert!(!c.space_short(start(3), Lsn::new(start(2).get() - 8), 1, 5));
+        assert!(c.space_short(start(3), start(2), 1, 5));
+        // The checkpoint must not take what undo was promised.
+        let room = headroom(SMALL, start(3), 5) - charge(CHECKPOINT_BYTES);
+        c.hold(room);
+        assert!(c.space_short(start(3), start(3), 1, 5));
+        c.hold(1);
+        assert!(!c.space_short(start(3), start(3), 1, 5));
+    }
+
+    /// While the disk is full the reserve is only for checkpoints that free
+    /// something, also after another request has asked for a segment.
+    #[test]
+    fn a_checkpoint_leaves_the_reserve_of_a_pinned_log() {
+        let mut c = credit();
+        c.hold(50_000);
+        c.creation_failed();
+        let need = 50_000 + charge(CHECKPOINT_BYTES);
+        let space = |headroom, pinned| Space {
+            headroom,
+            undurable: 0,
+            pinned,
+        };
+        let t = c.request_checkpoint();
+        settle(&mut c, space(need + RESERVE - 1, true));
+        assert!(poll(&mut c, t).is_pending() && !c.is_full(), "one attempt");
+        settle(&mut c, space(need + RESERVE - 1, true));
+        assert!(poll(&mut c, t).is_pending());
+        c.creation_failed();
+        settle(&mut c, space(need + RESERVE - 1, true));
+        assert_eq!(poll(&mut c, t), FULL);
+        for (headroom, pinned) in [(need + RESERVE, true), (need, false)] {
+            let t = c.request_checkpoint();
+            settle(&mut c, space(headroom, pinned));
+            let granted = poll(&mut c, t);
+            assert_eq!(granted, Poll::Ready(Ok(charge(CHECKPOINT_BYTES))));
+            c.release(charge(CHECKPOINT_BYTES));
+        }
+        c.segment_created();
+        let t = c.request_checkpoint();
+        settle(&mut c, space(need, true));
+        assert!(poll(&mut c, t).is_ready());
+    }
+
+    proptest! {
+        /// Everything that was changed can be undone at any time, in any
+        /// order of requests, batches, segments, checkpoints and removals.
+        #[test]
+        fn undo_always_finds_space(
+            capacity in 2_u64..12,
+            steps in proptest::collection::vec((0_u8..20, any::<u64>()), 1..200),
+        ) {
+            let mut u = Undoing::new(capacity);
+            for (what, n) in steps {
+                let small = usize::try_from(n % 30_000).unwrap() & !7;
+                match what {
+                    0..=5 => u.change(56 + small),
+                    6 | 7 => u.change(56 + small % 512),
+                    8 => u.m.request(small),
+                    9..=11 => u.step(n % 4 == 0),
+                    12 => u.m.place(small, n),
+                    13 => u.m.cut(),
+                    14 => u.m.write(),
+                    15 | 16 => { u.m.create(); }
+                    17 if !u.m.waiting.iter().any(|w| w.1 == CHECKPOINT_BYTES) => u.m.checkpoint(),
+                    17 | 18 if u.items.is_empty() && u.steps.is_empty() => u.m.remove(),
+                    _ if n % 3 == 0 => u.drops = true,
+                    _ if n % 2 == 0 => {
+                        if let Some((t, _, _)) = u.changes.pop() {
+                            prop_assert!(!u.m.credit.cancel(t));
+                        }
+                    }
+                    _ => {
+                        if let Some((t, own)) = u.steps.pop() {
+                            prop_assert!(!u.m.credit.cancel(t));
+                            u.items.push(own);
+                        }
+                    }
+                }
+                u.settle();
+            }
+            u.drain();
+            while !u.items.is_empty() {
+                u.step(false);
+                u.drain();
+            }
+            prop_assert_eq!((u.m.credit.held, u.m.credit.outstanding()), (0, 0));
+        }
+    }
+
     /// A disk whose room changes for reasons outside the log.
     struct S4Model {
         g: Geometry,
@@ -915,6 +1383,7 @@ mod tests {
             let space = Space {
                 headroom: self.headroom(),
                 undurable: self.buffer.undurable(),
+                pinned: false,
             };
             settle(&mut self.credit, space);
             for (t, n) in std::mem::take(&mut self.waiting) {
@@ -933,7 +1402,7 @@ mod tests {
             let t = if n == CHECKPOINT_BYTES {
                 self.credit.request_checkpoint()
             } else {
-                self.credit.request(n).unwrap()
+                self.credit.request(n, 0).unwrap()
             };
             self.waiting.push((t, n));
             self.settle();
@@ -1205,12 +1674,13 @@ mod tests {
                 // worst-case 4,112 bytes (`MAX_PADDING`) when aligned.
                 let max_req = usize::try_from(limit).unwrap() - MAX_PADDING;
                 let req_bytes = max_req / 8 * 8;
-                let t = c.request(req_bytes).unwrap();
+                let t = c.request(req_bytes, 0).unwrap();
                 settle(
                     &mut c,
                     Space {
                         headroom: h0,
                         undurable: 0,
+                        pinned: false,
                     },
                 );
                 let Poll::Ready(Ok(granted)) = poll(&mut c, t) else {
@@ -1252,13 +1722,14 @@ mod tests {
 
                 // Next ordinary request must now be refused with DiskFull.
                 let h1 = headroom(geom, after_ordinary, ready);
-                let refused = c.request(0).unwrap();
+                let refused = c.request(0, 0).unwrap();
                 c.creation_failed();
                 settle(
                     &mut c,
                     Space {
                         headroom: h1,
                         undurable: 0,
+                        pinned: false,
                     },
                 );
                 assert_eq!(poll(&mut c, refused), FULL);
@@ -1287,6 +1758,7 @@ mod tests {
                                 Space {
                                     headroom: h,
                                     undurable: 0,
+                                    pinned: false,
                                 },
                             );
                             let Poll::Ready(Ok(ch)) = poll(c_ord, cp) else {
@@ -1325,7 +1797,7 @@ mod tests {
             used: 0,
         };
         // 1. Granted but unfetched (ordinary + checkpoint), then cancelled twice.
-        let t_grant = c.request(1000).unwrap();
+        let t_grant = c.request(1000, 0).unwrap();
         let cp_grant = c.request_checkpoint();
         settle(&mut c, PLENTY);
         assert_eq!(c.outstanding(), charge(1000) + charge(CHECKPOINT_BYTES));
@@ -1336,7 +1808,7 @@ mod tests {
         assert_eq!(c.outstanding(), 0);
 
         // 2. OOM-refused but unfetched, then cancelled.
-        let t_oom = c.request(500).unwrap();
+        let t_oom = c.request(500, 0).unwrap();
         let cp_oom = c.request_checkpoint();
         c.settle(PLENTY, &mut |_| Err(oom.clone()));
         assert_eq!(c.outstanding(), 0);
@@ -1344,14 +1816,14 @@ mod tests {
         c.cancel(cp_oom);
 
         // 3. `refuse_all` while waiting, unfetched, then cancelled.
-        let t_ref = c.request(500).unwrap();
+        let t_ref = c.request(500, 0).unwrap();
         let cp_ref = c.request_checkpoint();
         c.refuse_all(&WalError::Closed);
         c.cancel(t_ref);
         c.cancel(cp_ref);
 
         // 4. Granted, fetched via `poll`, then `cancel` (no-op) + `release`.
-        let t_ok = c.request(200).unwrap();
+        let t_ok = c.request(200, 0).unwrap();
         settle(&mut c, PLENTY);
         let Poll::Ready(Ok(ch)) = poll(&mut c, t_ok) else {
             panic!("must grant");
@@ -1403,12 +1875,13 @@ mod tests {
         let r_periodic = buf.position();
         assert_eq!(geom.locate(r_periodic).0, 1);
         let h_floor = headroom(geom, buf.cut_end(), ready);
-        let t_ord = c.request(61_424).unwrap();
+        let t_ord = c.request(61_424, 0).unwrap();
         settle(
             &mut c,
             Space {
                 headroom: h_floor,
                 undurable: 0,
+                pinned: false,
             },
         );
         let Poll::Ready(Ok(ch_ord)) = poll(&mut c, t_ord) else {
@@ -1423,6 +1896,7 @@ mod tests {
             Space {
                 headroom: h_floor,
                 undurable: 0,
+                pinned: false,
             },
         );
         let Poll::Ready(Ok(ch_periodic)) = poll(&mut c, t_periodic) else {
@@ -1463,17 +1937,18 @@ mod tests {
         // Disk is full: the first subsequent ordinary request is now refused.
         c.creation_failed();
         let h_refused = headroom(geom, buf.cut_end(), ready);
-        let t_ref = c.request(100).unwrap();
+        let t_ref = c.request(100, 0).unwrap();
         c.creation_failed();
         settle(
             &mut c,
             Space {
                 headroom: h_refused,
                 undurable: 0,
+                pinned: false,
             },
         );
         assert_eq!(poll(&mut c, t_ref), FULL);
-        assert!(c.space_short(buf.cut_end(), 1, ready));
+        assert!(c.space_short(buf.cut_end(), buf.cut_end(), 1, ready));
 
         // 25 one-block openings occur, followed by the 2 checkpoints needed to
         // advance both manifest copies from Segment 1 (`r_periodic`) to Segment 2.
@@ -1494,6 +1969,7 @@ mod tests {
                 Space {
                     headroom: h,
                     undurable: 0,
+                    pinned: false,
                 },
             );
             let res = poll(&mut c, cp);
@@ -1531,7 +2007,7 @@ mod tests {
             let tail = std::iter::repeat_n([(6u8, 0usize), (4, 0)], 200).flatten();
             for (what, n) in steps.into_iter().chain(tail) {
                 match what {
-                    0..=2 => open.push((c.request(n).unwrap(), attempts, false)),
+                    0..=2 => open.push((c.request(n, 0).unwrap(), attempts, false)),
                     3 if !open.iter().any(|o| o.2) =>
                         open.push((c.request_checkpoint(), attempts, true)),
                     // A group is placed, at its worst.
@@ -1551,7 +2027,7 @@ mod tests {
                     _ => {}
                 }
                 let h = headroom(SMALL, Lsn::new(at), ready);
-                settle(&mut c, Space { headroom: h, undurable: 0 });
+                settle(&mut c, Space { headroom: h, undurable: 0, pinned: false });
                 let mut still = Vec::new();
                 for (t, since, cp) in open {
                     match poll(&mut c, t) {
@@ -1599,7 +2075,7 @@ mod tests {
                 buf.complete(b);
             };
             let grant = |c: &mut Credit, buf: &LogBuffer, t: Ticket| {
-                let space = Space { headroom: headroom(g, buf.cut_end(), ready), undurable: buf.undurable() };
+                let space = Space { headroom: headroom(g, buf.cut_end(), ready), undurable: buf.undurable(), pinned: false };
                 settle(c, space);
                 match poll(c, t) {
                     Poll::Ready(Ok(n)) => n,
@@ -1607,7 +2083,7 @@ mod tests {
                 }
             };
             let header = RecordHeader { rm: 1, ..RecordHeader::OPEN };
-            let t = c.request(61_424).unwrap();
+            let t = c.request(61_424, 0).unwrap();
             let ordinary = grant(&mut c, &buf, t);
             let t = c.request_checkpoint();
             let beside = grant(&mut c, &buf, t);
@@ -1665,7 +2141,11 @@ mod tests {
                     m.drain();
                 }
                 let nothing_to_free = room == 0 && kib < 168;
-                assert!(!m.credit.space_short(m.buffer.cut_end(), 1, m.ready) || !nothing_to_free);
+                assert!(
+                    !m.credit
+                        .space_short(m.buffer.cut_end(), m.buffer.cut_end(), 1, m.ready)
+                        || !nothing_to_free
+                );
                 if opened < want || (m.refused > 0) != nothing_to_free {
                     bad.push((kib, room, opened, m.refused));
                 }
@@ -1759,6 +2239,7 @@ mod tests {
             let space = Space {
                 headroom: headroom(g, buf.cut_end(), ready),
                 undurable: 0,
+                pinned: false,
             };
             settle(&mut c, space);
             let ok = matches!(poll(&mut c, t), Poll::Ready(Ok(_)));
@@ -1815,10 +2296,11 @@ mod tests {
                         at = next;
                     }
                     let most = usize::try_from(limit).unwrap() - MAX_PADDING;
-                    let t = c.request(most).unwrap();
+                    let t = c.request(most, 0).unwrap();
                     let space = Space {
                         headroom: headroom(g, at, ready),
                         undurable: 0,
+                        pinned: false,
                     };
                     settle(&mut c, space);
                     assert_eq!(poll(&mut c, t), Poll::Ready(Ok(limit)));

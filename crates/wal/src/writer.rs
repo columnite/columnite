@@ -7,8 +7,8 @@
 //! shared state in synchronous steps. [`State::update`] follows every change
 //! and wakes whoever can go on, so no other place has to know who waits.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -20,7 +20,7 @@ use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
 
 pub use crate::buffer::CheckpointEnd;
 use crate::buffer::{Batch, Group, LogBuffer, PIECE, Placement};
-use crate::credit::{CHECKPOINT_BYTES, Credit, Space, Ticket, headroom};
+use crate::credit::{CHECKPOINT_BYTES, Credit, Space, Ticket, charge, headroom};
 use crate::error::WalError;
 use crate::files::{create_segment, failed, path, remove_segments};
 use crate::open::{Config, Segments, close_all, io_memory, write_batch};
@@ -45,6 +45,9 @@ struct State {
     buffer: LogBuffer,
     credit: Credit,
     segments: Segments,
+    /// The first group of every [`UndoSpace`] that has one, with its number.
+    firsts: BTreeSet<(Lsn, u64)>,
+    next_space: u64,
     /// For the transfers, and for the records up to the highest need so far.
     memory: MemoryReservation,
     /// Why the log stopped.
@@ -103,10 +106,16 @@ impl State {
         self.oldest() < self.remove_to
     }
 
+    /// Where the first change of an open transaction is, else `cut_end`.
+    fn undo_from(&self, cut_end: Lsn) -> Lsn {
+        self.firsts.first().map_or(cut_end, |&(first, _)| first)
+    }
+
     fn space_short(&self) -> bool {
         let cut_end = self.buffer.cut_end();
+        let first = self.undo_from(cut_end);
         self.credit
-            .space_short(cut_end, self.oldest(), self.ready())
+            .space_short(cut_end, first, self.oldest(), self.ready())
     }
 
     /// Decides requests and finds out who can go on. To be called after
@@ -116,9 +125,15 @@ impl State {
         if let Some(error) = &ending {
             self.wake.extend(self.credit.refuse_all(error));
         } else {
+            let cut_end = self.buffer.cut_end();
+            let first = self.undo_from(cut_end);
             let space = Space {
-                headroom: headroom(self.geometry, self.buffer.cut_end(), self.ready()),
+                headroom: headroom(self.geometry, cut_end, self.ready()),
                 undurable: self.buffer.undurable(),
+                pinned: !self.firsts.is_empty()
+                    && !self
+                        .credit
+                        .can_free(cut_end, first, self.oldest(), self.ready()),
             };
             let memory = &mut self.memory;
             // The I/O buffer and the two record buffers, reserved at open.
@@ -228,14 +243,44 @@ impl<E: Env> Wal<E> {
     pub async fn credit(&self, max_bytes: usize) -> Result<WalCredit<E>, WalError> {
         let ticket = self.change(|state| {
             state.check()?;
-            state.credit.request(max_bytes)
+            state.credit.request(max_bytes, 0)
         })?;
         let charge = Request::new(self, ticket).await?;
         Ok(WalCredit {
             wal: self.clone(),
             charge,
             max_bytes,
+            undo: None,
+            taken: None,
         })
+    }
+
+    /// The log space of a transaction, for its undo and its commit.
+    ///
+    /// # Arguments
+    /// * `first` - the start of its first group, if recovery has found it.
+    pub fn undo_space(&self, first: Option<Lsn>) -> UndoSpace<E> {
+        let number = self.with(|state| {
+            state.next_space += 1;
+            state
+                .firsts
+                .extend(first.map(|first| (first, state.next_space)));
+            state.next_space
+        });
+        UndoSpace(Rc::new(Reservation {
+            wal: self.clone(),
+            number,
+            held: Cell::new(0),
+            first: Cell::new(first),
+            open: Cell::new(true),
+        }))
+    }
+
+    /// Where undo may have to read from: the first group of all that have an
+    /// [`UndoSpace`], or `redo` if that is less.
+    pub fn undo_from(&self, redo: Lsn) -> Lsn {
+        let first = self.with(|state| state.firsts.first().map(|&(first, _)| first));
+        first.map_or(redo, |first| first.min(redo))
     }
 
     /// Starts an atomic group of records. There must be no `.await` between
@@ -343,6 +388,8 @@ impl<E: Env> Wal<E> {
             wal: self.clone(),
             charge,
             max_bytes: CHECKPOINT_BYTES,
+            undo: None,
+            taken: None,
         };
         // The log may have stopped since the grant.
         self.with(|state| state.check())?;
@@ -571,6 +618,7 @@ impl<E: Env> Wal<E> {
                     self.change(|state| match created {
                         Ok(file) => {
                             state.segments.insert(number, Some(file));
+                            state.credit.segment_created();
                         }
                         Err(WalError::DiskFull) => state.credit.creation_failed(),
                         Err(error) => state.stop(error),
@@ -611,6 +659,8 @@ impl<E: Env + Clone + 'static> Wal<E> {
                 buffer,
                 credit: Credit::new(geometry, config.buffer_limit),
                 segments,
+                firsts: BTreeSet::new(),
+                next_space: 0,
                 memory,
                 error: None,
                 phase: Phase::Open,
@@ -671,6 +721,9 @@ async fn remove<D: Disk>(disk: &D, old: &[(u64, Option<FileId>)]) -> Result<(), 
 struct Request<'a, E: Env> {
     wal: &'a Wal<E>,
     ticket: Option<Ticket>,
+    /// What a grant reserves, and what it takes out of a reservation.
+    undo: u64,
+    own: u64,
 }
 
 impl<'a, E: Env> Request<'a, E> {
@@ -678,6 +731,8 @@ impl<'a, E: Env> Request<'a, E> {
         Self {
             wal,
             ticket: Some(ticket),
+            undo: 0,
+            own: 0,
         }
     }
 }
@@ -700,7 +755,12 @@ impl<E: Env> Future for Request<'_, E> {
 impl<E: Env> Drop for Request<'_, E> {
     fn drop(&mut self) {
         if let Some(ticket) = self.ticket {
-            self.wal.change(|state| state.credit.cancel(ticket));
+            self.wal.change(|state| {
+                if state.credit.cancel(ticket) {
+                    state.credit.unhold(self.undo);
+                    state.credit.hold(self.own);
+                }
+            });
         }
     }
 }
@@ -743,28 +803,201 @@ impl<E: Env> Drop for Checkpointing<'_, E> {
     }
 }
 
+/// What a step that reverses a change may need in the log: the most that
+/// [`UndoSpace::credit`] can be asked to reserve for it.
+///
+/// # Arguments
+/// * `bytes` - the most that its records take.
+#[must_use]
+pub const fn undo_need(bytes: usize) -> u64 {
+    charge(bytes)
+}
+
+/// The log space that a transaction has reserved, and the start of its first
+/// group, from which on the log is kept for it.
+///
+/// Dropping it gives up both. That has to happen in the step in which the
+/// commit is placed or the last change is reversed, not before.
+#[must_use = "dropping it gives up the space"]
+pub struct UndoSpace<E: Env>(Rc<Reservation<E>>);
+
+struct Reservation<E: Env> {
+    wal: Wal<E>,
+    number: u64,
+    /// Without what a [`Taken`] has.
+    held: Cell<u64>,
+    first: Cell<Option<Lsn>>,
+    /// The handle exists.
+    open: Cell<bool>,
+}
+
+impl<E: Env> UndoSpace<E> {
+    /// Asks for space for a change, as [`Wal::credit`] does, and reserves
+    /// what its undo needs. The reservation counts once the group is placed.
+    ///
+    /// # Arguments
+    /// * `undo` - the sum of [`undo_need`] over the records that undo has to
+    ///   reverse.
+    ///
+    /// # Errors
+    /// Those of [`Wal::credit`]; [`WalError::DiskFull`] also if there is no
+    /// space for the undo.
+    pub async fn credit(&self, max_bytes: usize, undo: u64) -> Result<WalCredit<E>, WalError> {
+        let wal = &self.0.wal;
+        let ticket = wal.change(|state| {
+            state.check()?;
+            state.credit.request(max_bytes, undo)
+        })?;
+        let request = Request {
+            wal,
+            ticket: Some(ticket),
+            undo,
+            own: 0,
+        };
+        let charge = request.await?;
+        Ok(WalCredit {
+            wal: wal.clone(),
+            charge,
+            max_bytes,
+            undo: Some((Rc::clone(&self.0), undo)),
+            taken: None,
+        })
+    }
+
+    /// Asks for space for a step of undo or for the commit, which goes
+    /// before other requests. If the reservation covers it, a full disk does
+    /// not stop it.
+    ///
+    /// # Arguments
+    /// * `reserved` - what to take out of the reservation: for a step, all
+    ///   that its change has reserved. It is used up when the group is
+    ///   placed, and else returned. If less is there, that is taken.
+    ///
+    /// # Errors
+    /// Those of [`Wal::credit`].
+    pub async fn step(&self, max_bytes: usize, reserved: u64) -> Result<WalCredit<E>, WalError> {
+        let wal = &self.0.wal;
+        let own = reserved.min(self.0.held.get());
+        let ticket = wal.change(|state| {
+            state.check()?;
+            state.credit.request_lane(max_bytes, own)
+        })?;
+        self.0.held.set(self.0.held.get() - own);
+        let taken = Taken(Rc::clone(&self.0), own);
+        let request = Request {
+            wal,
+            ticket: Some(ticket),
+            undo: 0,
+            own: own.min(charge(max_bytes)),
+        };
+        let charge = request.await?;
+        Ok(WalCredit {
+            wal: wal.clone(),
+            charge,
+            max_bytes,
+            undo: None,
+            taken: Some(taken),
+        })
+    }
+
+    /// [`UndoSpace::step`] for a commit record of `bytes`.
+    ///
+    /// # Errors
+    /// Those of [`Wal::credit`].
+    pub async fn commit(&self, bytes: usize) -> Result<WalCredit<E>, WalError> {
+        self.step(bytes, charge(bytes)).await
+    }
+
+    /// What is reserved now.
+    #[must_use]
+    pub fn reserved(&self) -> u64 {
+        self.0.held.get()
+    }
+}
+
+impl<E: Env> Drop for UndoSpace<E> {
+    fn drop(&mut self) {
+        let r = &self.0;
+        r.open.set(false);
+        r.wal.change(|state| {
+            state.credit.unhold(r.held.take());
+            if let Some(first) = r.first.take() {
+                state.firsts.remove(&(first, r.number));
+            }
+        });
+    }
+}
+
+/// A part of a reservation that a request has taken. While it exists the
+/// credit counts it as held, except for what a grant has turned into its
+/// charge. Dropping it puts it back.
+struct Taken<E: Env>(Rc<Reservation<E>>, u64);
+
+impl<E: Env> Drop for Taken<E> {
+    fn drop(&mut self) {
+        let Self(r, own) = self;
+        if r.open.get() {
+            r.held.set(r.held.get() + *own);
+        } else if *own > 0 {
+            r.wal.change(|state| state.credit.unhold(*own));
+        }
+    }
+}
+
 /// Space for the records of one group. Dropping it returns the space.
 #[must_use = "dropping credit returns the space"]
 pub struct WalCredit<E: Env> {
     wal: Wal<E>,
     charge: u64,
     max_bytes: usize,
+    /// What is reserved for the undo of these records.
+    undo: Option<(Rc<Reservation<E>>, u64)>,
+    /// What these records use of a reservation.
+    taken: Option<Taken<E>>,
 }
 
 impl<E: Env> WalCredit<E> {
     /// Gives a group its place in the log; the space is returned after that.
-    fn place(self, group: Group) -> Placed {
-        Placed(self.wal.with(|state| {
+    ///
+    /// # Panics
+    /// If the [`UndoSpace`] is gone for which this reserves.
+    fn place(mut self, group: Group) -> Placed {
+        if let Some((r, _)) = &self.undo {
+            assert!(r.open.get(), "a change of a transaction that has ended");
+        }
+        let placed = Placed(self.wal.with(|state| {
             let ends = state.buffer.place(group);
             state.buffer.check_fixed();
             ends
-        }))
+        }));
+        if let Some((r, undo)) = self.undo.take() {
+            r.held.set(r.held.get() + undo);
+            if r.first.get().is_none() {
+                let first = placed.start();
+                r.first.set(Some(first));
+                self.wal
+                    .with(|state| state.firsts.insert((first, r.number)));
+            }
+        }
+        if let Some(taken) = &mut self.taken {
+            // The grant took no more than the charge.
+            let rest = taken.1.saturating_sub(self.charge);
+            self.wal.with(|state| state.credit.unhold(rest));
+            taken.1 = 0;
+        }
+        placed
     }
 }
 
 impl<E: Env> Drop for WalCredit<E> {
     fn drop(&mut self) {
-        self.wal.change(|state| state.credit.release(self.charge));
+        let undo = self.undo.take().map_or(0, |(_, undo)| undo);
+        let own = self.taken.as_ref().map_or(0, |taken| taken.1);
+        self.wal.change(|state| {
+            state.credit.release(self.charge);
+            state.credit.unhold(undo);
+            state.credit.hold(own.min(self.charge));
+        });
     }
 }
 
@@ -1726,6 +1959,93 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Whatever is dropped, and when: a reservation is neither lost nor
+    /// returned twice, and the handle's own count agrees with the credit's.
+    #[test]
+    fn reservations_survive_dropped_requests() {
+        let env = new_env(1);
+        run(&env, |e| async move {
+            let wal = open_new(&e).await;
+            e.sleep(Duration::from_millis(50)).await;
+            let held = |wal: &Wal<SimEnv>| wal.with(|s| (s.credit.held(), s.credit.outstanding()));
+            let len = HEADER.record_len(100).unwrap();
+            let need = undo_need(1000);
+            let put = |credit: WalCredit<SimEnv>| {
+                let mut group = wal.begin(credit).unwrap();
+                group.append(&HEADER, &[1; 100]).unwrap();
+                group.finish()
+            };
+            let space = wal.undo_space(None);
+            // A change: granted and not fetched, fetched and not placed.
+            let most = usize::try_from(LIMIT).unwrap() - 5000;
+            let blocker = wal.credit(most).await.unwrap();
+            let mut asked = Box::pin(space.credit(len + 1000, need));
+            assert!(poll_once(&mut asked).is_pending());
+            assert_eq!(held(&wal).0, 0);
+            drop(blocker);
+            assert_eq!(held(&wal).0, need, "granted");
+            drop(asked);
+            assert_eq!((held(&wal), space.reserved()), ((0, 0), 0));
+            drop(space.credit(len, need).await.unwrap());
+            assert_eq!((held(&wal), space.reserved()), ((0, 0), 0));
+            assert_eq!(wal.undo_from(Lsn::new(u64::MAX)), Lsn::new(u64::MAX));
+            // Placed: it counts, and the log is kept from its start on.
+            let first = put(space.credit(len, need).await.unwrap()).start();
+            put(space.credit(len, need).await.unwrap());
+            assert_eq!((held(&wal), space.reserved()), ((2 * need, 0), 2 * need));
+            assert_eq!(wal.undo_from(Lsn::new(u64::MAX)), first);
+            // A step: waiting for the buffer, granted, and used.
+            let blocker = wal.credit(most).await.unwrap();
+            let mut step = Box::pin(space.step(1000, need));
+            assert!(poll_once(&mut step).is_pending());
+            assert_eq!((held(&wal).0, space.reserved()), (2 * need, need));
+            drop(step);
+            assert_eq!((held(&wal).0, space.reserved()), (2 * need, 2 * need));
+            let mut step = Box::pin(space.step(1000, need));
+            assert!(poll_once(&mut step).is_pending());
+            drop(blocker);
+            assert_eq!(held(&wal), (need, need), "granted");
+            drop(step);
+            assert_eq!((held(&wal), space.reserved()), ((2 * need, 0), 2 * need));
+            let credit = space.step(1000, need).await.unwrap();
+            drop(credit);
+            assert_eq!((held(&wal), space.reserved()), ((2 * need, 0), 2 * need));
+            put(space.step(1000, need).await.unwrap());
+            assert_eq!((held(&wal), space.reserved()), ((need, 0), need));
+            // A commit takes a part; the rest goes with the handle.
+            let credit = space.commit(48).await.unwrap();
+            assert_eq!(space.reserved(), need - undo_need(48));
+            drop(credit);
+            assert_eq!(space.reserved(), need);
+            // A step that asks for less than it takes out: put back whole, and
+            // used up whole.
+            drop(space.step(48, need).await.unwrap());
+            assert_eq!((held(&wal), space.reserved()), ((need, 0), need));
+            put(space.credit(len, need).await.unwrap());
+            put(space.step(len, need).await.unwrap());
+            assert_eq!((held(&wal), space.reserved()), ((need, 0), need));
+            // A credit that outlives the handle returns what it has taken.
+            let credit = space.commit(48).await.unwrap();
+            drop(space);
+            assert_eq!(wal.undo_from(Lsn::new(u64::MAX)), Lsn::new(u64::MAX));
+            drop(credit);
+            assert_eq!(held(&wal), (0, 0));
+            // One that recovery has found reserves nothing and holds the log.
+            let old = wal.undo_space(Some(first));
+            assert_eq!(wal.undo_from(Lsn::new(u64::MAX)), first);
+            put(old.step(1000, need).await.unwrap());
+            assert_eq!((held(&wal), old.reserved()), ((0, 0), 0));
+            // Refused by a stop, it is back too.
+            put(old.credit(len, need).await.unwrap());
+            wal.stop("write", "f", SysError::Io);
+            assert!(old.step(1000, need).await.is_err());
+            assert_eq!((held(&wal), old.reserved()), ((need, 0), need));
+            drop(old);
+            assert_eq!(held(&wal), (0, 0));
+            assert!(wal.close().await.is_err());
+        });
     }
 
     /// Adversarial test (Q8, Q9, Q10, Q11): drops every cancellable future at
