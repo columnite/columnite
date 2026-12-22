@@ -695,7 +695,12 @@ position (P2-A1). After redo the pool gets its log and the transactions are regi
 one after the other, and only then the checkpointer starts (P2-D6 had it before): so nothing else takes log space, and
 none has to be reserved again. Their rows do not overlap, and holds made room independent of the order. Each record is
 read from the log by its position; only its own checksum can be checked there, the chain was checked by the analysis,
-and what P2-A1 says of undo is checked. Its buffer of 36 KiB comes from the budget. A second crash repeats it.
+and what P2-A1 says of undo is checked. Its two buffers of 36 KiB (one for the transfer) come from the budget. Only blocks below the
+durable end are read, since the flusher may write those after it. A step that would not fit to its page is tried on a
+copy first, so that damage is an error with the record's position and not a panic. A second crash repeats it.
+**Memory of the analysis**: every transaction in the log that is read has an entry, also the committed ones, whose IDs
+show that nothing follows a commit. It is reserved from the budget until undo begins, about 24 bytes for a commit: some
+230 MB for 1 GiB of the smallest transactions. The log that an old transaction holds has no limit, so this has none.
 
 **Commit.** Credit first, then in one step: timestamp, record, status, the undo list joins the queue. If the undo position
 is 0 there is nothing in the log that anyone could see, no record is written and no credit is needed. In any case the
@@ -770,3 +775,9 @@ Postponed with a duty: the cost of the reservation.
 rule for checkpoints that free nothing, whom to fail on a full disk, a step takes no more out of *held* than its charge
 until it is placed, one owner for a transaction and its handle. For the table: changes on new pages need their
 own form of the transaction's credit and must return the records' places.
+
+**Review of recovery's undo** (`egm-design`): no blocker; no healthy log is refused, and nothing is missed or undone twice. Taken: the
+checkpointer counts the records of undo as growth of the log, else every later opening would read the same log again;
+a step gives up what its change reserved, not what its undo needs; reading the record and reversing the change are
+two functions, and the second is for the undo task too; timestamps below the counter and the last value of it are
+damage. Left: a record across the end of the reader's window is read twice.

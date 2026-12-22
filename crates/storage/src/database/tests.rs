@@ -30,6 +30,7 @@ fn config() -> Config {
         grow_by: 1 << 18,
         apply: |_, _| false,
         check: |_| None,
+        undo: |_| None,
         checkpoints: crate::store::Checkpoints::DEFAULT,
     }
 }

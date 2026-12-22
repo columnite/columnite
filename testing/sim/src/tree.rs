@@ -444,6 +444,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |change, page| change.rm == RM_BTREE && apply(change, page),
             check: whole,
+            undo: |_| None,
             checkpoints: crate::checkpoints(&env),
         },
         now: RefCell::default(),
@@ -521,6 +522,7 @@ mod tests {
                 grow_by: 16 * PAGE_SIZE as u64,
                 apply: |change, page| change.rm == RM_BTREE && apply(change, page),
                 check: whole,
+                undo: |_| None,
                 checkpoints: crate::checkpoints(&env),
             },
             now: RefCell::default(),
@@ -611,6 +613,7 @@ mod tests {
             grow_by: 16 * PAGE_SIZE as u64,
             apply: |change, page| change.rm == RM_BTREE && apply(change, page),
             check: whole,
+            undo: |_| None,
             checkpoints: crate::checkpoints(&env),
         };
         let (e, budget) = (env.clone(), config.budget.clone());

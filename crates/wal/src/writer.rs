@@ -25,7 +25,8 @@ use crate::error::WalError;
 use crate::files::{create_segment, failed, path, remove_segments};
 use crate::open::{Config, Segments, close_all, io_memory, write_batch};
 use crate::record::RecordHeader;
-use crate::segment::Geometry;
+use crate::scan::LogError;
+use crate::segment::{Geometry, LogId};
 
 /// How far the log is closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -253,6 +254,21 @@ impl<E: Env> Wal<E> {
             undo: None,
             taken: None,
         })
+    }
+
+    /// Which log it is.
+    pub(crate) fn log(&self) -> LogId {
+        self.0.config.log
+    }
+
+    pub(crate) fn env(&self) -> &E {
+        &self.0.env
+    }
+
+    /// The open file of a segment.
+    pub(crate) fn segment_file(&self, number: u64) -> Result<FileId, WalError> {
+        let file = self.with(|state| state.segments.get(&number).copied().flatten());
+        file.ok_or(WalError::Corrupt(LogError::MissingSegment(number)))
     }
 
     /// The log space of a transaction, for its undo and its commit.

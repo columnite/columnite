@@ -116,6 +116,7 @@ fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
         // The database sets it.
         apply: |_, _| false,
         check: |_| None,
+        undo: |_| None,
         // It changes the overlay, not the files, and only by recovery.
         checkpoints: Checkpoints::OFF,
     };

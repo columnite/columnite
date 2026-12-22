@@ -192,6 +192,7 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
         // The database sets it.
         apply: |_, _| false,
         check: |_| None,
+        undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
     };
     let start = env.now();

@@ -10,6 +10,7 @@ use columnite_base::memory::Limit;
 use columnite_buffer::change::{Change, TXN_LEN, change_len, undo_len};
 use columnite_buffer::page::{Owner, PAGE_SIZE, PageType};
 use columnite_buffer::pool::ALLOCATION_PINS;
+use columnite_sys::rng::Rng as _;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_txn::manager::{COMMIT_LEN, Txn};
 use columnite_wal::scan::Anchor;
@@ -28,6 +29,7 @@ fn config() -> Config {
         grow_by: 1 << 16,
         apply: |_, _| false,
         check: |_| None,
+        undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
     }
 }
@@ -217,6 +219,18 @@ fn cell_apply(
             };
             let v = u64::from_le_bytes(bytes.try_into().unwrap());
             page.put_u64(32, v);
+            true
+        }
+        // Of a transaction: the cell, the new value and the old one.
+        (3, 2) if page.as_page().page_type() == Some(PageType::HotRow) => {
+            let value = |at: usize| {
+                let bytes = change.body.get(at..at + 8)?;
+                Some(u64::from_le_bytes(bytes.try_into().unwrap()))
+            };
+            let (Some(cell @ 0..8), Some(new)) = (value(0), value(8)) else {
+                return false;
+            };
+            page.put_u64(32 + 8 * usize::try_from(cell).unwrap(), new);
             true
         }
         _ => false,
@@ -1615,19 +1629,29 @@ fn checkpoint_survives_crash_and_kill_at_every_single_io() {
 }
 
 /// Makes a change of a transaction on page 1.
-async fn change_in(
+async fn change_in(store: &Store<SimEnv>, txn: &Open, val: u64) -> Result<Lsn, PoolError> {
+    change_cell(store, txn, 0, val).await
+}
+
+/// A transaction with its log space.
+type Open = (Txn, UndoSpace<SimEnv>);
+
+/// Changes one of the cells of page 1.
+async fn change_cell(
     store: &Store<SimEnv>,
-    (txn, space): &(Txn, UndoSpace<SimEnv>),
+    (txn, space): &Open,
+    cell: u64,
     val: u64,
 ) -> Result<Lsn, PoolError> {
     let pool = store.pool();
     let permit = pool.permit(1).await.unwrap();
     let pin = permit.page(PageId::new(1)).await.unwrap();
-    let len = change_len(8).unwrap();
+    let len = change_len(24).unwrap();
     let credit = pool.credit_in(space, len + TXN_LEN, 1, undo_len(len));
     let credit = credit.await?;
-    let body = val.to_le_bytes();
     let done = pool.with_transaction(&[&pin], credit, |w| {
+        let old = w.page(0).u64_at(32 + 8 * usize::try_from(cell).unwrap());
+        let body = [cell, val, old].map(u64::to_le_bytes).concat();
         let change = Change {
             rm: 3,
             kind: 2,
@@ -1641,21 +1665,27 @@ async fn change_in(
     Ok(placed.start())
 }
 
-fn begin(store: &Store<SimEnv>) -> (Txn, UndoSpace<SimEnv>) {
+fn begin(store: &Store<SimEnv>) -> Open {
     (store.transactions().begin(), store.wal().undo_space(None))
 }
 
-/// Reverses the last change of a transaction, whose `prev` was this.
-async fn undo_in(store: &Store<SimEnv>, (txn, space): &(Txn, UndoSpace<SimEnv>), prev: Lsn) {
+/// Reverses the last change of a transaction, of the first cell and from 0,
+/// whose `prev` was this.
+async fn undo_in(store: &Store<SimEnv>, txn: &Open, prev: Lsn) {
+    undo_cell(store, txn, prev, 0, 0).await;
+}
+
+/// Gives a cell its old value back.
+async fn undo_cell(store: &Store<SimEnv>, (txn, space): &Open, prev: Lsn, cell: u64, old: u64) {
     let pool = store.pool();
     let permit = pool.permit(1).await.unwrap();
     let pin = permit.page(PageId::new(1)).await.unwrap();
-    let credit = pool.credit_undo(space, change_len(8).unwrap()).await;
+    let credit = pool.credit_undo(space, change_len(24).unwrap()).await;
     let done = pool.with_transaction(&[&pin], credit.unwrap(), |w| {
         let change = Change {
             rm: 3,
             kind: 2,
-            body: &[0; 8],
+            body: &[cell, old].map(u64::to_le_bytes).concat(),
         };
         w.change_in(0, change, txn.compensation(prev).unwrap());
         Ok::<_, ()>(())
@@ -1664,7 +1694,7 @@ async fn undo_in(store: &Store<SimEnv>, (txn, space): &(Txn, UndoSpace<SimEnv>),
     txn.compensated(prev);
 }
 
-async fn commit(store: &Store<SimEnv>, (txn, space): (Txn, UndoSpace<SimEnv>)) -> Ts {
+async fn commit(store: &Store<SimEnv>, (txn, space): Open) -> Ts {
     let credit = space.commit(COMMIT_LEN).await.unwrap();
     let done = txn.commit(store.wal(), Some(credit)).unwrap();
     drop(space);
@@ -1675,9 +1705,10 @@ async fn commit(store: &Store<SimEnv>, (txn, space): (Txn, UndoSpace<SimEnv>)) -
 fn transaction_config() -> Config {
     Config {
         max_frames: 20,
-        apply: |change, page| {
-            let rm = if change.rm == 3 { 9 } else { change.rm };
-            cell_apply(Change { rm, ..change }, page)
+        apply: cell_apply,
+        undo: |change| {
+            let (cell, old) = (change.body.get(..8)?, change.body.get(16..24)?);
+            Some((2, [cell, old].concat()))
         },
         ..config()
     }
@@ -1921,4 +1952,266 @@ fn the_reserve_outlasts_checkpoints_that_free_nothing() {
         commit(&store, second).await;
         store.close().await.unwrap();
     });
+}
+
+async fn cells(store: &Store<SimEnv>) -> Result<[u64; 4], PoolError> {
+    let permit = store.pool().permit(1).await?;
+    let pin = permit.page(PageId::new(1)).await?;
+    let cells =
+        |page: columnite_buffer::access::Page<'_>| [32, 40, 48, 56].map(|at| page.u64_at(at));
+    pin.read(cells)
+}
+
+/// Of each change of a transaction its `prev` and the old value.
+type Steps = Vec<(Lsn, u64)>;
+
+/// Four transactions at a time change a cell each, commit, go back to
+/// savepoints and to their start, with checkpoints between. Then the process
+/// or the machine dies, and up to four openings die too, at any I/O. In the
+/// end the cells have what was committed.
+#[test]
+fn an_opening_undoes_what_was_not_committed() {
+    let (mut undone, mut cut) = (0, 0);
+    for seed in 0..150_u64 {
+        let env = SimEnv::new(seed, SimConfig::default());
+        let e = env.clone();
+        let (expected, open) = env
+            .block_on(async move {
+                let c = transaction_config();
+                create(e.clone(), c.geometry, &c.budget).await.unwrap();
+                let store = Store::open(e.clone(), c).await.unwrap();
+                allocate(&store).await.unwrap();
+                let mut committed = [0; 4];
+                let mut open: [Option<(Open, Steps)>; 4] = [const { None }; 4];
+                for n in 1..60 {
+                    let what = e.next_u64();
+                    let cell = usize::try_from(what % 4).unwrap();
+                    let now = cells(&store).await.unwrap();
+                    match what >> 8 & 15 {
+                        0..=7 => {
+                            let (txn, steps) =
+                                open[cell].get_or_insert_with(|| (begin(&store), Vec::new()));
+                            steps.push((txn.0.undo_position(), now[cell]));
+                            change_cell(&store, txn, cell as u64, n).await.unwrap();
+                        }
+                        8..=11 => {
+                            let Some((txn, steps)) = &mut open[cell] else {
+                                continue;
+                            };
+                            for _ in 0..=what >> 16 & 1 {
+                                let Some((prev, old)) = steps.pop() else {
+                                    break;
+                                };
+                                undo_cell(&store, txn, prev, cell as u64, old).await;
+                            }
+                        }
+                        12 | 13 => match open[cell].take() {
+                            Some((txn, steps)) if !steps.is_empty() => {
+                                commit(&store, txn).await;
+                                committed[cell] = now[cell];
+                            }
+                            other => open[cell] = other,
+                        },
+                        _ => store.checkpoint().await.unwrap(),
+                    }
+                }
+                store
+                    .wal()
+                    .wait_durable(store.wal().last_group_end())
+                    .await
+                    .unwrap();
+                let left = open.iter().flatten().filter(|(_, steps)| !steps.is_empty());
+                (committed, left.count())
+            })
+            .unwrap();
+        undone += open;
+        for round in 0..=seed % 5 {
+            if (seed + round) % 2 == 0 {
+                env.crash();
+            } else {
+                env.kill();
+            }
+            let e = env.clone();
+            let last = round == seed % 5;
+            let crash = (!last).then(|| e.sim_disk().io_count() + 1 + e.next_u64() % 60);
+            e.sim_disk().set_faults(DiskFaults {
+                crash_after_io: crash,
+                ..DiskFaults::default()
+            });
+            let found = env.block_on(async move {
+                let c = transaction_config();
+                let store = match Store::open(e, c.clone()).await {
+                    Ok(store) => store,
+                    Err(error) => {
+                        assert!(!last, "{error}");
+                        assert_eq!(c.budget.used(), 0, "all is given back");
+                        return None;
+                    }
+                };
+                let redo = Lsn::new(u64::MAX);
+                assert_eq!(store.transactions().undo_from(redo), redo);
+                assert_eq!(store.wal().undo_from(redo), redo);
+                let found = cells(&store).await;
+                // The process may also die right after the opening.
+                assert!(found.is_ok() || !last, "{found:?}");
+                if last {
+                    store.close().await.unwrap();
+                } else {
+                    let _ = store.close().await;
+                }
+                found.ok()
+            });
+            match found.unwrap() {
+                Some(found) => assert_eq!(found, expected, "seed {seed}, opening {round}"),
+                None => cut += 1,
+            }
+        }
+    }
+    assert!(undone > 150 && cut > 60, "{undone} undone, {cut} cut off");
+}
+
+/// The disk is full with the changes of a transaction, and the process dies
+/// again and again while it is undone. What undo needs was reserved.
+#[test]
+fn undo_after_a_crash_needs_no_new_space() {
+    let env = SimEnv::new(5, SimConfig::default());
+    let config = || Config {
+        log_buffer: 64 << 10,
+        ..transaction_config()
+    };
+    let e = env.clone();
+    env.block_on(async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        e.sim_disk().set_faults(DiskFaults {
+            capacity: Some(1500 << 10),
+            ..DiskFaults::default()
+        });
+        let store = Store::open(e.clone(), c).await.unwrap();
+        allocate(&store).await.unwrap();
+        let txn = begin(&store);
+        change_in(&store, &txn, 8).await.unwrap();
+        commit(&store, txn).await;
+        let txn = begin(&store);
+        while change_in(&store, &txn, 7).await.is_ok() {}
+        // Those that free nothing were not allowed to take from the reserve.
+        for _ in 0..50 {
+            let _ = store.checkpoint().await;
+        }
+        store
+            .wal()
+            .wait_durable(store.wal().last_group_end())
+            .await
+            .unwrap();
+    })
+    .unwrap();
+    let mut cut = 0;
+    for round in 0..=25 {
+        if round % 2 == 0 {
+            env.crash();
+        } else {
+            env.kill();
+        }
+        let e = env.clone();
+        let last = round == 25;
+        // An opening takes about forty operations.
+        let crash = (!last).then(|| e.sim_disk().io_count() + 12 + round);
+        e.sim_disk().set_faults(DiskFaults {
+            capacity: Some(1500 << 10),
+            crash_after_io: crash,
+            ..DiskFaults::default()
+        });
+        cut += env
+            .block_on(async move {
+                let store = match Store::open(e.clone(), config()).await {
+                    Ok(store) => store,
+                    Err(error) => {
+                        assert!(!last && error.sqlstate() != SqlState::DISK_FULL, "{error}");
+                        return 1;
+                    }
+                };
+                assert_eq!(read_cell(&store, 1).await.unwrap(), Some(8));
+                if last {
+                    store.close().await.unwrap();
+                } else {
+                    let _ = store.close().await;
+                }
+                0
+            })
+            .unwrap();
+    }
+    assert!(cut > 0, "no opening was cut off");
+}
+
+/// A record that cannot be reversed is told with its position. Everything is
+/// closed, and nothing is lost: a server that can, opens the database.
+#[test]
+fn undo_that_fails_closes_everything() {
+    run(|e| async move {
+        let c = transaction_config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let store = Store::open(e.clone(), c).await.unwrap();
+        allocate(&store).await.unwrap();
+        let txn = begin(&store);
+        change_in(&store, &txn, 7).await.unwrap();
+        let at = txn.0.undo_position();
+        // Held over the closing, whose checkpoint keeps its log.
+        store.close().await.unwrap();
+        drop(txn);
+        let damaged = StoreError::Pages(PoolError::Redo(at, Some(PageId::new(1))));
+        let rules: [columnite_buffer::change::Undo; 3] = [
+            |_| None,
+            // It does not fit to the page, and is longer than a record.
+            |_| Some((9, vec![])),
+            |_| Some((2, vec![0; 40_000])),
+        ];
+        for undo in rules {
+            let c = Config {
+                undo,
+                ..transaction_config()
+            };
+            let error = Store::open(e.clone(), c.clone()).await.err().unwrap();
+            assert_eq!(error, damaged);
+            assert_eq!(c.budget.used(), 0);
+        }
+        let store = Store::open(e.clone(), transaction_config()).await.unwrap();
+        assert_eq!(read_cell(&store, 1).await.unwrap(), Some(0));
+        store.close().await.unwrap();
+    });
+}
+
+/// The records of undo are growth of the log: the closing takes a checkpoint
+/// after them, or every later opening would read all of it again.
+#[test]
+fn a_checkpoint_follows_undo() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let c = transaction_config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let store = Store::open(e, c).await.unwrap();
+        allocate(&store).await.unwrap();
+        let txn = begin(&store);
+        let end = change_in(&store, &txn, 7).await.unwrap();
+        store.checkpoint().await.unwrap();
+        assert!(store.wal().durable() > end);
+    })
+    .unwrap();
+    env.crash();
+    let e = env.clone();
+    env.block_on(async move {
+        let geometry = transaction_config().geometry;
+        let open = |e: SimEnv| async move { Manifests::open(e, geometry).await.unwrap().anchor() };
+        let before = open(e.clone()).await;
+        assert!(before.undo_from < before.redo);
+        for undone in [true, false] {
+            let from = open(e.clone()).await;
+            let store = Store::open(e.clone(), transaction_config()).await.unwrap();
+            store.close().await.unwrap();
+            let after = open(e.clone()).await;
+            assert_eq!(after.redo > from.redo, undone, "and none without growth");
+            assert_eq!(after.undo_from, after.redo);
+        }
+    })
+    .unwrap();
 }

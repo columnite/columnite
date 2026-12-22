@@ -891,6 +891,18 @@ impl Held {
 
     fn forward(&mut self, who: usize, kind: u8, body: &[u8], after: Option<Row>, undo: Step) {
         assert!(self.twin.apply(kind, body), "a change {kind} with room");
+        // Recovery finds the same undo in the record, with its padding.
+        let mut padded = body.to_vec();
+        padded.resize(body.len().next_multiple_of(8), 0);
+        let (reverse, found) = compensation(change(kind, &padded)).unwrap();
+        assert!(found.len() <= padded.len());
+        found[undo.body.len()..]
+            .iter()
+            .for_each(|&b| assert_eq!(b, 0));
+        assert_eq!(
+            (reverse, &found[..undo.body.len()]),
+            (undo.kind, &undo.body[..])
+        );
         if undo.slot == self.rows.len() {
             self.rows.push(None);
             self.committed.push(None);
@@ -1012,4 +1024,29 @@ proptest! {
         }
         prop_assert_eq!(&page.rows, &page.committed);
     }
+}
+
+#[test]
+fn only_whole_forward_records_have_an_undo() {
+    let row = [Datum::Int4(7), Datum::Text("abc".into())];
+    let update = update_body(1, &[(1, Datum::Text("x".into())), (0, Datum::Null)], &row);
+    assert!(compensation(change(UPDATE, &update)).is_some());
+    for len in 0..update.len() {
+        let cut = compensation(change(UPDATE, &update[..len]));
+        assert_eq!(cut, None, "{len} bytes");
+    }
+    assert_eq!(
+        compensation(change(UPDATE, &[&update[..], &[1]].concat())),
+        None
+    );
+    assert_eq!(compensation(change(INSERT, &[1])), None);
+    for kind in [0, INIT, COMPACT, RESTORE, UNDELETE, REMOVE, 9] {
+        assert_eq!(compensation(change(kind, &update)), None);
+    }
+    let other = Change {
+        rm: RM_HOT + 1,
+        kind: INSERT,
+        body: &[0; 8],
+    };
+    assert_eq!(compensation(other), None);
 }

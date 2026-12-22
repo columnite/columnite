@@ -532,6 +532,8 @@ pub enum LogError {
         /// The rule.
         rule: RuleError,
     },
+    /// Undo needs the record at this position, but no intact one is there.
+    NoRecord(Lsn),
     /// Durable records are damaged: the log cannot be read beyond `end`, but
     /// a later record shows that it was durable beyond it.
     Lost {
@@ -556,6 +558,7 @@ impl fmt::Display for LogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Segment { number, error } => write!(f, "wal/{}: {error}", file_name(*number)),
+            Self::NoRecord(at) => write!(f, "no intact WAL record at LSN {}", at.get()),
             Self::MissingSegment(number) => write!(f, "wal/{}: missing", file_name(*number)),
             Self::Rule { at, rule } => write!(f, "WAL record at LSN {}: {rule}", at.get()),
             Self::Lost { end, proof } => write!(

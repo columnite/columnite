@@ -2,7 +2,7 @@
 
 Status: the format, its reader and the writer are implemented in `columnite_wal`. Decided in [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1,
 P1-D4, P1-D6, P1-A15 and P1-A17, and in [Phase 2 decisions](../design/06-phase-2-decisions.md), P2-A1. Transaction
-records are read and checked; nothing writes them yet. Version 2 is provisional until milestone 2A closes. Every integer is
+records are read and checked, and an opening writes compensations; tables do not write any yet. Version 2 is provisional until milestone 2A closes. Every integer is
 little-endian; checksums are CRC32C (see the [README](README.md)).
 
 ## Files

@@ -114,13 +114,17 @@ enum Cause {
 }
 
 impl<E: Env + Clone + 'static> Shared<E> {
+    /// # Arguments
+    /// * `redo`, `end` - the last checkpoint's redo LSN, and the end of the
+    ///   last group that was there when the log was opened. What undo wrote
+    ///   since is growth that a checkpoint has to cover.
     pub(super) fn new(
         env: E,
         wal: Wal<E>,
         pool: Pool<E>,
         manifests: Manifests<E>,
         config: Checkpoints,
-        redo: Lsn,
+        (redo, end): (Lsn, Lsn),
         transactions: Manager,
     ) -> Self {
         let turn = Turn {
@@ -132,7 +136,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
             finished: false,
             task: None,
             waiters: Vec::new(),
-            last_end: wal.last_group_end(),
+            last_end: end,
             last_redo: redo,
             last_at: env.now(),
             automatic: 0,

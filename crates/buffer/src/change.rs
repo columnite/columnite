@@ -3,7 +3,7 @@
 //! The records that change pages (`docs/format/wal.md`, Page records).
 
 use columnite_base::id::{Lsn, PageId, Slot};
-use columnite_wal::record::{MAX_RECORD, RecordHeader, TXN_FIELDS, TxnFields};
+use columnite_wal::record::{MAX_RECORD, Record, RecordHeader, TXN_FIELDS, TxnFields};
 use columnite_wal::writer::undo_need;
 
 use crate::access::{Page, PageMut};
@@ -39,6 +39,14 @@ pub struct Change<'a> {
 /// `false` if there is no such change or it does not fit to the page: a
 /// programming error when it is made, corruption in redo.
 pub type Apply = fn(Change<'_>, &mut PageMut<'_>) -> bool;
+
+/// Finds out what reverses a change that undo has to reverse, from its record
+/// alone. The body it gives must not be longer than the change's (P2-A3).
+///
+/// # Returns
+/// The kind and the body of a change of the same resource manager; `None` if
+/// the record is none that can be reversed.
+pub type Undo = fn(Change<'_>) -> Option<(u8, Vec<u8>)>;
 
 /// Checks the format of a whole page of any type, when it comes into memory
 /// from the file or from an image in the log (broad review B1).
@@ -150,6 +158,18 @@ pub(crate) fn encode(id: PageId, slot: Slot, base: Base<'_>, body: &[u8]) -> Vec
     out.extend(image);
     out.extend(body);
     out
+}
+
+/// The page and the change of a page record.
+///
+/// # Returns
+/// `None` if it is no page record.
+#[must_use]
+pub fn decode_change<'a>(record: &Record<'a>) -> Option<(PageId, Change<'a>)> {
+    let h = record.header();
+    let (id, _, _, body) = decode(h.page_images, record.body())?;
+    let (rm, kind) = (h.rm, h.kind);
+    Some((id, Change { rm, kind, body }))
 }
 
 /// Takes the body of a record apart.

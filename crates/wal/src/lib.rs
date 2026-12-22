@@ -27,6 +27,7 @@ mod credit;
 pub mod error;
 mod files;
 pub mod open;
+pub mod reader;
 pub mod record;
 pub mod scan;
 pub mod segment;

@@ -36,6 +36,7 @@ async fn closed(e: &SimEnv) -> ([u8; 16], Lsn) {
         grow_by: 1 << 18,
         apply: |_, _| false,
         check: |_| None,
+        undo: |_| None,
         checkpoints: crate::store::Checkpoints::DEFAULT,
     };
     let created = create(e.clone(), config.geometry, &config.budget).await;
@@ -221,6 +222,7 @@ fn empty_index_on_nonempty_table_is_rejected() {
             grow_by: 1 << 18,
             apply: |_, _| false,
             check: |_| None,
+            undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -283,6 +285,7 @@ fn index_entry_with_nonempty_value_is_rejected() {
             grow_by: 1 << 18,
             apply: |_, _| false,
             check: |_| None,
+            undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -343,6 +346,7 @@ fn overlapping_hot_row_variable_values_are_rejected() {
             grow_by: 1 << 18,
             apply: |_, _| false,
             check: |_| None,
+            undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -423,6 +427,7 @@ fn index_keys_hold_more_than_the_row_id() {
             grow_by: 1 << 18,
             apply: |_, _| false,
             check: |_| None,
+            undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)
@@ -486,6 +491,7 @@ fn an_empty_index_with_live_rows_is_rejected() {
             grow_by: 1 << 18,
             apply: |_, _| false,
             check: |_| None,
+            undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
         };
         create(e.clone(), config.geometry, &config.budget)

@@ -745,6 +745,38 @@ pub fn remove_body(slot: usize) -> Vec<u8> {
     out
 }
 
+/// What reverses a change, from its record alone
+/// (`columnite_buffer::change::Undo`).
+///
+/// # Returns
+/// The kind and the body of the reversing record, which is not longer.
+/// `None` if this is no [`INSERT`], [`DELETE`] or [`UPDATE`], or a damaged
+/// one. Whether it fits to the page is seen when it is applied.
+#[must_use]
+pub fn compensation(change: Change<'_>) -> Option<(u8, Vec<u8>)> {
+    let mut body = Body(change.body);
+    match (change.rm, change.kind) {
+        (RM_HOT, INSERT) => Some((REMOVE, remove_body(body.u16()?))),
+        // Both have the whole row.
+        (RM_HOT, DELETE) => Some((UNDELETE, change.body.to_vec())),
+        (RM_HOT, UPDATE) => {
+            let (slot, changed) = (body.take(2)?, body.take(2)?);
+            let count = usize::from(u16::from_le_bytes([changed[0], changed[1]]));
+            let mut out = [slot, changed].concat();
+            for _ in 0..count {
+                out.extend(body.take(2)?);
+                body.value()?;
+                let old = body.0;
+                body.value()?;
+                out.extend(&old[..old.len() - body.0.len()]);
+            }
+            body.end()?;
+            Some((RESTORE, out))
+        }
+        _ => None,
+    }
+}
+
 /// A value with its length, or [`NULL`].
 fn push_value(out: &mut Vec<u8>, value: &Datum<'_>) {
     let at = out.len();

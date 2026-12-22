@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::memory::MemoryBudget;
-use columnite_buffer::change::{Apply, Check};
+use columnite_buffer::change::{Apply, Check, Undo};
 use columnite_buffer::page::PageCodec;
 use columnite_buffer::pool::{self, Pool, PoolError};
 use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
@@ -23,6 +23,7 @@ use crate::manifests::{ManifestError, Manifests, PAGE_FILE};
 
 mod analysis;
 mod checkpointer;
+mod undo;
 
 use analysis::Analysis;
 pub use checkpointer::Checkpoints;
@@ -44,6 +45,9 @@ pub struct Config {
     /// Applies the records of all resource managers but the log
     /// and the mapping.
     pub apply: Apply,
+    /// Finds out what reverses a change of a transaction, for those that a
+    /// crash has left unfinished.
+    pub undo: Undo,
     /// Checks a page that comes into memory from the file or from an image.
     pub check: Check,
     /// When checkpoints are taken without being asked for.
@@ -165,14 +169,14 @@ impl<E: Env + Clone + 'static> Store<E> {
             budget: config.budget.clone(),
         };
         let (anchor, keep) = (manifests.anchor(), manifests.keep());
-        let mut analysis = Analysis::new();
+        let mut analysis = Analysis::new(&config.budget);
         let mut visit = |record: &Record<'_>| analysis.visit(record);
         let opening = Opening::start(env.clone(), log, anchor, keep, &mut visit).await?;
-        let next_ts = match analysis.finish() {
-            Ok(next) => next,
-            Err(at) => {
+        let found = match analysis.finish() {
+            Ok(found) => found,
+            Err(e) => {
                 opening.close().await;
-                return Err(PoolError::Redo(at, None).into());
+                return Err(e);
             }
         };
         let file = match env.disk().open(PAGE_FILE).await {
@@ -188,7 +192,7 @@ impl<E: Env + Clone + 'static> Store<E> {
         let pages = pool::Config {
             file,
             codec: PageCodec::new(manifests.log().cluster_id),
-            budget: config.budget,
+            budget: config.budget.clone(),
             max_frames: config.max_frames,
             grow_by: config.grow_by,
             apply: config.apply,
@@ -208,9 +212,32 @@ impl<E: Env + Clone + 'static> Store<E> {
             opening.close().await;
             return Err(e);
         }
-        let transactions = Manager::new(next_ts, opening.end());
+        let transactions = Manager::new(found.next, opening.end());
         let wal = opening.into_wal();
+        let opened = wal.last_group_end();
         pool.attach(wal.clone());
+        // Before the checkpointer runs, which would take log space that undo
+        // may need.
+        let rules = undo::Rules {
+            apply: config.apply,
+            undo: config.undo,
+        };
+        let unfinished = &found.unfinished;
+        let undone = undo::undo_all(
+            &pool,
+            &wal,
+            &transactions,
+            unfinished,
+            rules,
+            &config.budget,
+        );
+        if let Err(e) = undone.await {
+            // The first error counts. The log must outlive the pool.
+            let _ = pool.close().await;
+            let _ = wal.close().await;
+            let _ = env.disk().close(file).await;
+            return Err(e);
+        }
         let repaired = manifests
             .repaired()
             .map(|(file, problem)| format!("{file}: {problem}"));
@@ -221,7 +248,7 @@ impl<E: Env + Clone + 'static> Store<E> {
             pool,
             manifests,
             config.checkpoints,
-            anchor.redo,
+            (anchor.redo, opened),
             transactions,
         ));
         let task = env.spawn(checkpointer::run(shared.clone()));

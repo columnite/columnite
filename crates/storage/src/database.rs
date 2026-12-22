@@ -48,6 +48,11 @@ fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     }
 }
 
+/// What reverses a change of a transaction. Only rows are changed by them.
+fn undo(change: Change<'_>) -> Option<(u8, Vec<u8>)> {
+    hot::compensation(change)
+}
+
 /// Checks a page of any type above the pool as it comes into memory, so
 /// that its owner never meets one that is broken (broad review B1).
 ///
@@ -81,7 +86,7 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// [`Store::open`].
     ///
     /// # Arguments
-    /// * `config` - its `apply` and `check` are replaced.
+    /// * `config` - its `apply`, `undo` and `check` are replaced.
     ///
     /// # Errors
     /// [`TableError::Limits`] if the log buffer or the pool is too small;
@@ -93,6 +98,7 @@ impl<E: Env + Clone + 'static> Database<E> {
         }
         config.apply = apply;
         config.check = check;
+        config.undo = undo;
         let store = Store::open(env, config).await?;
         match Self::prepare(&store).await {
             Ok(()) => Ok(Self {
