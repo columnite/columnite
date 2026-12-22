@@ -1213,6 +1213,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one case after the other
     fn a_fault_loses_at_most_one_update() {
         let mut bugs = Vec::new();
 

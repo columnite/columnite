@@ -1268,7 +1268,7 @@ fn the_manifest_copies_are_judged_in_the_servers_order() {
         seal(bytes);
     };
     let newer = |bytes: &mut Vec<u8>| {
-        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&3_u32.to_le_bytes());
         seal(bytes);
     };
     let damaged_then_newer = database(false);

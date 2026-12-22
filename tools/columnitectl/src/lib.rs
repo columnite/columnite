@@ -991,30 +991,30 @@ mod dump_tests {
             anchor: Anchor::new_log(start),
         };
 
-        // 1. Spy on the exact byte range requested for a huge Format 1 file
-        //    and a huge Format 2 file (whose bytes 12..32 and 36.. are non-v1).
-        let mut huge_v1 = make(1).encode();
-        huge_v1.resize(2 << 20, 0xEE);
+        // 1. Spy on the exact byte range requested for a huge file of this format
+        //    and one of a newer format (whose bytes 12..32 and 36.. differ).
+        let mut huge_ours = make(1).encode();
+        huge_ours.resize(2 << 20, 0xEE);
 
-        let mut huge_v2 = vec![0xCC; 2 << 20];
-        huge_v2[..8].copy_from_slice(b"CLMNMNFT");
-        huge_v2[8..12].copy_from_slice(&2u32.to_le_bytes());
-        huge_v2[12..32].fill(0x99); // redefined in format 2
-        let hcrc = crc32c(&huge_v2[..32]);
-        huge_v2[32..36].copy_from_slice(&hcrc.to_le_bytes());
+        let mut huge_newer = vec![0xCC; 2 << 20];
+        huge_newer[..8].copy_from_slice(b"CLMNMNFT");
+        huge_newer[8..12].copy_from_slice(&3u32.to_le_bytes());
+        huge_newer[12..32].fill(0x99); // redefined in the newer format
+        let hcrc = crc32c(&huge_newer[..32]);
+        huge_newer[32..36].copy_from_slice(&hcrc.to_le_bytes());
 
         for (blob, expected) in [
             (
-                &huge_v1[..],
+                &huge_ours[..],
                 "status: unusable: wrong length: more than 4096 bytes\n",
             ),
             (
-                &huge_v2[..],
-                "status: refused: manifest format 2 is not supported\n",
+                &huge_newer[..],
+                "status: refused: manifest format 3 is not supported\n",
             ),
             (
-                &huge_v2[..36],
-                "status: refused: manifest format 2 is not supported\n",
+                &huge_newer[..36],
+                "status: refused: manifest format 3 is not supported\n",
             ),
         ] {
             let calls = RefCell::new(Vec::new());
