@@ -51,7 +51,7 @@ pub struct Options {
 }
 
 /// Usage text.
-pub const USAGE: &str = "usage: columnite-sim <crash-durability|wal|manifest|pages|tree|table|storage|isolation|determinism|trace> [--from S] [--seeds N] \
+pub const USAGE: &str = "usage: columnite-sim <crash-durability|wal|manifest|pages|tree|table|storage|lists|isolation|determinism|trace> [--from S] [--seeds N] \
 [--threads T] [--cross-process K] [--record FILE] [--rounds R]";
 
 /// Parses arguments (without the program name).
@@ -157,6 +157,7 @@ pub fn execute(o: &Options, out: &mut dyn Write) -> u8 {
         "storage" => "storage",
         "isolation" => "isolation",
         "table" => "table",
+        "lists" => "lists",
         other => {
             let _ = writeln!(out, "unknown command `{other}`\n{USAGE}");
             return 2;

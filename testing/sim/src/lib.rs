@@ -11,6 +11,7 @@
 //! * [`pages`] — pages, log and manifest: concurrent changes, checkpoints, recovery.
 //! * [`tree`] — a B+tree: concurrent operations, splits, crashes, recovery.
 //! * [`table`] — a table with indexes: concurrent operations, crashes, recovery.
+//! * [`lists`] — real tables, judged by [`anomaly`]: transactions, crashes.
 //! * [`determinism`] — the same seed must yield the same trace.
 //! * [`oracle`] — the storage checker's reference model and fault oracle
 //!   (Phase 1, P1-D12).
@@ -27,6 +28,7 @@ pub mod cli;
 pub mod determinism;
 pub mod durability;
 pub mod isolation;
+pub mod lists;
 pub mod manifest;
 pub mod oracle;
 pub mod pages;
@@ -224,6 +226,7 @@ pub fn run_named(scenario: &str, seed: u64) -> Result<(), Failure> {
 /// failure can be shrunk to.
 pub fn rounds_of(scenario: &str, seed: u64) -> Option<u32> {
     Some(match scenario {
+        "lists" => lists::Params::new(seed).rounds,
         "wal" => wal::Params::new(seed).rounds,
         "manifest" => manifest::Params::new(seed).rounds,
         "pages" => pages::Params::new(seed).rounds,
@@ -260,6 +263,11 @@ pub fn run_rounds(scenario: &str, seed: u64, rounds: u32) -> Result<(), Failure>
             let mut p = pages::Params::new(seed);
             p.rounds = cut(p.rounds);
             pages::run(&p)
+        }
+        "lists" => {
+            let mut p = lists::Params::new(seed);
+            p.rounds = cut(p.rounds);
+            lists::run(&p)
         }
         "storage" | "table" => {
             let mut p = if scenario == "storage" {

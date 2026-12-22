@@ -64,6 +64,10 @@ jobs:
         run: >-
           cargo run --locked -q -p columnite-sim --profile sim --
           storage --seeds 500000 --record failures.txt
+      - name: anomalies on real tables, 500,000 seeds
+        run: >-
+          cargo run --locked -q -p columnite-sim --profile sim --
+          lists --seeds 500000 --record failures.txt
       - name: Determinism, one million seeds (1000 across processes)
         run: >-
           cargo run --locked -q -p columnite-sim --profile sim --
