@@ -529,7 +529,8 @@ mod tests {
     fn real_tables_have_no_anomalies() {
         let (mut committed, mut aborted, mut unknown) = ([0, 0], [0, 0], 0);
         let (mut longest, mut survived) = (0, 0);
-        for seed in 0..150 {
+        // Few of the unknown ones survive a crash: 20 here.
+        for seed in 0..300 {
             let history = history(&Params::new(seed)).unwrap_or_else(|f| panic!("{f}"));
             let found = anomaly::check(&history);
             assert!(found.is_empty(), "seed {seed}: {found:?}");
