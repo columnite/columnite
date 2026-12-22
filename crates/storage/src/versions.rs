@@ -397,12 +397,13 @@ impl Versions {
     /// the version before it are noted.
     ///
     /// # Panics
-    /// If it is of another transaction.
-    pub fn free(&mut self, id: RowId, writer: &Writer) {
+    /// If it is another one.
+    pub fn free(&mut self, id: RowId, writer: &Writer, number: usize) {
         let oldest = self.chains.get(&id).and_then(|chain| chain.back());
         assert!(
-            oldest.is_some_and(|e| e.writer.is(writer)) && writer.status() != Status::Active,
-            "row {id} has older versions than that of {writer:?}"
+            oldest.is_some_and(|e| e.writer.is(writer) && e.number == number)
+                && writer.status() != Status::Active,
+            "row {id} has older versions than {number} of {writer:?}"
         );
         match self.remove(id, VecDeque::pop_back) {
             Some(Change::Updated { keys, .. }) => self.note(id, keys),
@@ -412,6 +413,27 @@ impl Versions {
             }
             _ => {}
         }
+    }
+
+    /// Takes a lock of a row away whose transaction has ended. No reader needs
+    /// it, wherever it is in the chain.
+    ///
+    /// # Panics
+    /// If there is no such lock.
+    ///
+    /// # Complexity
+    /// O(newer entries of the row).
+    pub fn unlocked(&mut self, id: RowId, writer: &Writer, number: usize) {
+        let lock = self.remove(id, |chain| {
+            let at = chain
+                .iter()
+                .position(|e| e.writer.is(writer) && e.number == number);
+            chain.remove(at?)
+        });
+        assert!(
+            matches!(lock, Some(Change::Locked(_))) && writer.status() != Status::Active,
+            "{number} of {writer:?} is not a lock of row {id} that has ended"
+        );
     }
 
     fn remove(

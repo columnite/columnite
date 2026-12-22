@@ -148,6 +148,8 @@ struct Model {
     readers: Vec<(Txn, Snapshot, Table)>,
     /// What is to be freed, in the order of the commits.
     queue: VecDeque<(Ts, Writer, Vec<u64>)>,
+    /// Of those that have only locked rows.
+    locks: Vec<(Writer, Vec<u64>)>,
 }
 
 impl Model {
@@ -303,18 +305,26 @@ impl Model {
             self.changed.insert(item.row, (ts, step.moved));
         }
         let rows = old.items.iter().map(|item| item.row).collect();
-        let ts = ts.unwrap_or(self.all.last());
-        self.queue.push_back((ts, writer, rows));
+        match ts {
+            Some(ts) => self.queue.push_back((ts, writer, rows)),
+            None => self.locks.push((writer, rows)),
+        }
         self.sessions[who] = Session::new(&self.all, &self.committed, repeatable);
     }
 
     fn free(&mut self) {
+        // Whatever snapshots there are.
+        for (writer, rows) in self.locks.drain(..) {
+            for (number, id) in rows.into_iter().enumerate() {
+                self.versions.unlocked(id.into(), &writer, number);
+            }
+        }
         while let Some((_, writer, rows)) = self
             .queue
             .pop_front_if(|(ts, ..)| *ts <= self.all.horizon())
         {
-            for id in rows {
-                self.versions.free(id.into(), &writer);
+            for (number, id) in rows.into_iter().enumerate() {
+                self.versions.free(id.into(), &writer, number);
             }
         }
     }
@@ -448,6 +458,7 @@ proptest! {
                 sessions: sessions.into(),
                 readers: Vec::new(),
                 queue: VecDeque::new(),
+                locks: Vec::new(),
             };
             for step in steps {
                 model.step(step).await;
@@ -498,7 +509,7 @@ fn a_lock_does_not_change_a_row() {
 /// A mistake of the caller is found at once, and not by a wrong answer later.
 #[test]
 fn mistakes_are_noticed() {
-    let wrong: [fn(&mut Versions, &Writer, &Writer); 7] = [
+    let wrong: [fn(&mut Versions, &Writer, &Writer); 8] = [
         // A row that is locked by another one.
         |v, _, b| v.push(1.into(), b.clone(), 0, Change::Locked(0)),
         // The same number again.
@@ -506,7 +517,9 @@ fn mistakes_are_noticed() {
         |v, a, _| v.undone(1.into(), a, 2),
         |v, _, b| v.undone(1.into(), b, 3),
         // It has not ended.
-        |v, a, _| v.free(1.into(), a),
+        |v, a, _| v.free(1.into(), a, 3),
+        // Nor is it a lock.
+        |v, a, _| v.unlocked(1.into(), a, 3),
         |v, a, _| v.unhold(9.into(), a, 6),
         // Something is left.
         |v, a, _| v.unhold(9.into(), a, 4),

@@ -632,7 +632,7 @@ version budget stay in step 5.
   all its holds by its status and touches no page. *Available* is the room less all holds, those of the transaction
   itself included.
 - **Freeing.** A commit moves its whole undo list, as one object with its timestamp, to a queue. One that has only
-  locked rows has no timestamp; its list goes in with the last value drawn. While the front is at or below the horizon,
+  locked rows has no timestamp; its list goes to a queue of its own, which is emptied first (P2-A5). While the front is at or below the horizon,
   its items are taken in order: the entry is always the last of its chain. A task of the database does it, woken when a
   transaction or a snapshot ends, in portions with a yield between them, until the front is above the horizon. So the
   end of a long reader stops nobody, and the queue cannot grow faster than it is emptied. Step 5 needs more: rolled back changes and crashes leave stale

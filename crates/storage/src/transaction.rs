@@ -165,8 +165,10 @@ struct Inner<E: Env> {
     broken: RefCell<Option<StoreError>>,
     /// Those who wait for an undo.
     waiting: RefCell<Vec<Waker>>,
-    /// Lists of transactions that have committed, in that order.
+    /// Lists of transactions that have committed changes, in that order.
     ended: RefCell<VecDeque<Ended>>,
+    /// Lists with nothing but row locks, which no snapshot needs.
+    locks: RefCell<VecDeque<Ended>>,
     /// The task that takes them runs.
     freeing: Cell<bool>,
     /// Tasks that remove index entries.
@@ -182,6 +184,16 @@ struct Ended {
     ts: Ts,
     writer: Writer,
     items: std::vec::IntoIter<Item>,
+    /// Number of the next item in the list.
+    number: usize,
+}
+
+impl Ended {
+    fn next(&mut self) -> Option<(usize, Item)> {
+        let item = self.items.next()?;
+        self.number += 1;
+        Some((self.number - 1, item))
+    }
 }
 
 /// Something that a transaction did. The old values are in the versions.
@@ -301,6 +313,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             broken: RefCell::default(),
             waiting: RefCell::default(),
             ended: RefCell::default(),
+            locks: RefCell::default(),
             freeing: Cell::new(false),
             cleaning: Cell::new(0),
             closing: Cell::new(false),
@@ -436,10 +449,21 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         first.is_some_and(|first| first.ts <= self.0.manager.horizon())
     }
 
+    fn has_locks(&self) -> bool {
+        !self.0.locks.borrow().is_empty()
+    }
+
     /// Begins to free versions if there are any that nobody needs. Has to be
     /// called when a snapshot or a transaction ends.
     fn free(&self) {
-        if self.0.freeing.get() || !self.can_free() {
+        if self.0.freeing.get() {
+            // The task may wait for room for keys, which locks do not need.
+            if self.has_locks() {
+                self.wake();
+            }
+            return;
+        }
+        if !self.has_locks() && !self.can_free() {
             return;
         }
         self.0.freeing.set(true);
@@ -448,7 +472,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         drop(self.0.env.spawn(async move {
             while all.free_some() {
                 yield_now().await;
-                all.until(|| all.can_note()).await;
+                all.until(|| all.has_locks() || all.can_note()).await;
             }
             all.wake();
         }));
@@ -464,13 +488,35 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         self.0.closing.get() || next.is_none_or(|item| item.versions.borrow().takes_keys())
     }
 
-    /// Frees a portion of them.
+    /// Takes a row lock of a transaction that has ended out of its chain.
+    ///
+    /// # Returns
+    /// Whether there was anything to do.
+    fn free_lock(&self) -> bool {
+        let mut locks = self.0.locks.borrow_mut();
+        let Some(first) = locks.front_mut() else {
+            return false;
+        };
+        if let Some((number, item)) = first.next() {
+            let mut versions = item.versions.borrow_mut();
+            versions.unlocked(item.row, &first.writer, number);
+        } else {
+            locks.pop_front();
+        }
+        true
+    }
+
+    /// Frees a portion of them. Locks go first: one that is older than a
+    /// change has ended before it, so then the change is the oldest entry.
     ///
     /// # Returns
     /// Whether there are more. If not, the next one to call
     /// [`Transactions::free`] begins again.
     fn free_some(&self) -> bool {
         for _ in 0..PORTION {
+            if self.free_lock() {
+                continue;
+            }
             if !self.can_free() {
                 self.0.freeing.set(false);
                 return false;
@@ -482,9 +528,9 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             let Some(first) = ended.front_mut() else {
                 continue;
             };
-            if let Some(item) = first.items.next() {
+            if let Some((number, item)) = first.next() {
                 let mut versions = item.versions.borrow_mut();
-                versions.free(item.row, &first.writer);
+                versions.free(item.row, &first.writer, number);
                 if let Some(Logged { at, .. }) = item.logged {
                     versions.settle(at.page);
                 }
@@ -996,13 +1042,16 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         let items = core.items.take();
         if !items.is_empty() {
             let writer = core.writer()?;
-            // Without a timestamp it has only locked rows: whatever is below
-            // its entries is at most as old as this.
-            let ts = done.ts.unwrap_or_else(|| core.all.0.manager.last());
-            core.all.0.ended.borrow_mut().push_back(Ended {
+            // Without a timestamp it has only locked rows.
+            let (queue, ts) = match done.ts {
+                Some(ts) => (&core.all.0.ended, ts),
+                None => (&core.all.0.locks, Ts::ZERO),
+            };
+            queue.borrow_mut().push_back(Ended {
                 ts,
                 writer,
                 items: items.into_iter(),
+                number: 0,
             });
         }
         core.all.free();

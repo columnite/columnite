@@ -251,6 +251,7 @@ impl World {
         let versions = self.versions.borrow();
         assert!(versions.is_empty(), "{versions:?}");
         assert!(self.all().ended.borrow().is_empty());
+        assert!(self.all().locks.borrow().is_empty());
         let redo = Lsn::new(1 << 40);
         assert_eq!(self.db.store().transactions().undo_from(redo), redo);
     }
@@ -833,12 +834,36 @@ fn versions_go_when_the_last_snapshot_does() {
         world.change(&mut b, 1, Some(row(1, "b"))).await.unwrap();
         world.commit(b).await;
         world.quiet().await;
-        assert!(world.versions.borrow().any(rows.clone()));
+        // Nobody needs the locks, but the old snapshot needs the change.
+        assert!(!world.versions.borrow().any(rows));
+        let changed = RowId::new(1)..RowId::new(2);
+        assert!(world.versions.borrow().any(changed.clone()));
         let new = reader.snapshot();
         drop(old);
         world.quiet().await;
-        assert!(!world.versions.borrow().any(rows));
+        assert!(!world.versions.borrow().any(changed));
         drop(new);
+        world.check_empty().await;
+        world.db.close().await.unwrap();
+    });
+}
+
+/// A row that was only locked is changed and committed while the locks are
+/// still being freed: the change must not be freed before the lock below it.
+#[test]
+fn a_lock_goes_before_a_later_change() {
+    run(|world| async move {
+        let mut a = world.db.begin(Level::ReadCommitted);
+        for id in 0..20_000 {
+            world.lock(&mut a, 1000 + id);
+        }
+        world.lock(&mut a, 1);
+        world.commit(a).await;
+        let mut b = world.db.begin(Level::ReadCommitted);
+        world.change(&mut b, 1, Some(row(1, "b"))).await.unwrap();
+        b.commit().await.unwrap();
+        assert!(!world.all().locks.borrow().is_empty());
+        assert!(!world.all().ended.borrow().is_empty());
         world.check_empty().await;
         world.db.close().await.unwrap();
     });
