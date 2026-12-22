@@ -342,7 +342,7 @@ Carried from Phase 1:
 | --- | --- | --- |
 | Overflow pages, values over 2 KiB | P1-A11 | 2B |
 | Several tables at once in the simulation | broad reviews A1, A2 | 2A |
-| Log buffer tied to `memory.limit` | broad review B2 | 2A |
+| Log buffer tied to `memory.limit` | broad review B2 | with the server's configuration (P2-A5) |
 | Stable column IDs | P1-A22 (8A) | 2A |
 | Errors that carry the slot as data | P1-A24 | 2B |
 | Criterion benches for B+tree search and insert | broad review B2 | 2B, off the critical path |
@@ -919,3 +919,128 @@ found, by the simulator (S), by tests of the table (T):
 
 The third needs a writer that brings a key back while the task reads the leaf of its entry. The simulator did not meet
 that in 200 seeds, so a test builds it, with 200 different delays.
+
+### P2-A5. Memory for old versions
+
+Status: accepted after two rounds of review. Details P2-D8, "Version budget". Nothing in a file changes.
+
+**The budget.** The storage configuration gets a field `versions`, in bytes. All of it is reserved from the memory
+budget when the database opens, as for the log, and given back when it closes. The pool grows until the budget refuses
+and gives nothing back before it closes; with a plain child budget one large scan would make every later write fail.
+Charges are made against this reservation only, so no other part of the server can refuse one. It is taken before the
+store is opened: recovery lets the pool grow, and could leave too little. If the limits do not fit together, the
+opening fails with `53200`; if `versions` is below what the largest single change and a row lock need (a constant, 128
+KiB), it is refused as a wrong limit.
+
+**The charge** is a number in the entry of the chain, for the entry and its item of the undo list together: a constant
+for the structures, the size of a value for each value that is kept, their text and bytes, and the replaced keys. The
+constant includes what the lists allocate in advance and the page's hold. A test computes the bytes from the
+capacities, for a lock, a narrow update, a wide deletion and many keys: the charge is at least that, and at most
+twice. Chains and undo lists shrink when they are mostly empty, and an undo list when a rollback to a savepoint is
+done. Known deviation: a list that is being freed keeps its buffer until its last item, and that is one list at a
+time. The queue of P2-A4 has its own bound, about 1 MiB for each table, and is not counted here; that is settled with
+the catalog, when the number of tables matters.
+
+**Four sums**, which together are what is used:
+
+| Sum | Holds | Goes when |
+| --- | --- | --- |
+| *granted* | given to a call, change not made yet | the change is made, or the call is dropped |
+| *active* | entries of transactions that are open | the transaction ends or goes back |
+| *undoing* | entries of transactions with an undo under way | soon |
+| *ended* | entries of transactions that have committed | freed, see below |
+
+Each transaction knows its own total and moves it whole, in O(1): to *undoing* when an undo begins, the rest back to
+*active* when it has reached a savepoint, to *ended* with the commit. A new goal of a running undo moves nothing.
+Closing gives back the whole reservation, whatever the entries say; a charge that is returned later does nothing.
+
+**Row locks of ended transactions** are needed by no reader. A list with nothing but locks goes to a second queue that
+is freed without regard to the horizon and to the queue of P2-A4 (this replaces a rule of P2-A3). Entries are freed by
+writer and number, searched from the old end for a change and from the new end for a lock. The task empties the queue
+of locks before each item of the other one, so nothing but locks can be older than a change that is freed, and that is
+asserted.
+
+**Asking.** `write` asks at its start, when the sizes are known, before it takes log space or splits a leaf. A row
+lock has a constant size and is asked for before the turn is taken; what is not used is returned. A call that is
+refused gives up turn, permit and pins, as when it waits for a transaction, and queues for the memory. Who asks while
+others queue goes behind them. The first of the queue gets its bytes as a grant that the call keeps when it begins
+again, so nobody can take them from it. If it then needs more and that does not fit at once, it returns the grant and
+queues again. It also returns it before it waits for a transaction. Undo asks for nothing.
+
+**Making room** is done only for the first of the queue, for its *n* bytes:
+
+1. They fit: granted.
+2. *active* + *n* is over the limit: `53200`, and the transaction fails as after any error. No reader is touched.
+3. *granted* or *undoing* is not zero, or a list can be freed: wait.
+4. Else the first ended list is above the horizon. If the asking transaction holds a protected snapshot below that
+   list, it alone fails, with `72000`. Otherwise all snapshots below it lose their protection, the freeing task is
+   started in the same step, and it goes on with 3.
+
+There is no fifth case: after 2 and 3, something is *ended*. Lists are freed in order of their commits, so every
+snapshot below the first list has to give way before one byte is free; no choice among readers would spare one.
+
+The first of the queue looks again after: a grant that is used or returned, a portion that is freed or undone, an undo
+that has reached its goal, a commit, the end of a snapshot, and when the one before it has left. The wait is one of
+the transaction manager, without an edge for deadlocks, so that a stopped log and closing end it too. It also ends, in
+the same step, if the transaction is evicted or has failed, and if undo has given up.
+
+**Snapshots without protection.** The manager keeps one rising timestamp, *unprotected below*, and drops the snapshots
+under it from the horizon in the same step. No new snapshot can be under it: it is the timestamp of a commit. Such a
+snapshot is not wrong yet. Each table notes the highest commit whose change, not lock, it has freed, in the step of
+the freeing. A statement is asked for its view of a table's versions, in the step in which it looks at a page and
+them; the check before a change is the most important place. If its snapshot is unprotected and the table has freed
+something above it, the answer is *snapshot too old*, `72000`. Else every version that it needs is there, and it reads
+on: a report on quiet tables survives a busy one. An index entry is removed only after its version was freed, and a
+scan of an index asks once more at its end.
+
+**What `72000` does.** It fails the transaction back to its last savepoint, also if it comes from a read, unlike other
+errors of reads. So an `INSERT ... SELECT` cannot leave half a statement. A cursor can be read while a change of the
+same transaction waits; that wait ends in the same step, as with an eviction. In REPEATABLE READ the snapshot stays
+the same after a rollback to a savepoint, so the next read of that table fails again. A transaction that reads nothing
+more can commit: its changes were checked when they were made. The error tells of a commit, so it depends on that
+being durable, as `40001` does.
+
+The savepoints move to the part of the transaction that its statements know. The manager notes the snapshots of each
+transaction; one that ends, or is undone as a whole, gives them up at once, whoever still holds a cursor.
+`Transaction::snapshot` is no longer public: it goes around the view.
+
+**No circle.** Who queues holds row locks and the log space reserved for its undo, but no turn, permit, pin or grant.
+Freeing waits only for room in the queue of P2-A4, and nobody waits for that queue on a full disk. Undo waits for a
+permit and for no row lock, and its log space is reserved. Who holds a grant may wait for turn, permit and log space.
+None of their holders waits for memory, and a full disk refuses instead of letting wait; the eviction that follows
+ends the wait for memory too.
+
+**Limits.**
+
+- One idle transaction can hold most of the budget, and then others fail with `53200` until its client acts. For the
+  disk the largest transaction is evicted in this case. Not here yet: the log space that each change reserves stops a
+  large transaction long before. The work that bounds this space, before 2A closes, removes that protection and has to
+  decide this. The price of evicting is a load of hours lost to one small insert.
+- Versions in the middle of a chain that no snapshot needs stay until the lists before them are freed.
+- Trees of a dropped table (step 6) must wait for reads that are under way, not only for the horizon: an unprotected
+  reader does not hold it.
+- The share of `memory.limit`, and the log buffer that follows it, come with the server's configuration, not in 2A.
+
+**Done when.** The simulator's `table` scenario runs some seeds with a small `versions`; `72000` and `53200` are
+accepted only there, and every read that succeeds equals the model.
+
+- After every operation, with transactions open, the sums equal a new count over all chains; when no transaction is
+  open they are zero.
+- Asserted in the engine: at each `53200`, that rule 2 holds; when protection is taken, that nothing is granted or
+  undoing, that nothing can be freed, and that the asker holds no protected snapshot below the first list.
+- After `72000` a client tries to commit and must be refused, or goes back to its savepoint and reads again.
+- Counts show snapshots that lost protection, reads that went on without it, and writers that went on after waiting.
+- Tests: the pool has filled the budget; opening after a crash with a tight budget; a grant is kept while others ask;
+  an idle cursor; a rollback under way; a lock below a freed change; a cursor that fails while a change waits for a
+  row, with and without a savepoint; the asker holds the oldest snapshot; eviction, a stopped log and closing during
+  the wait; closing with an open transaction.
+- Defects built in and found: a view that is not asked for after a wait; *freed* not noted; freeing not started; a
+  charge not returned by undo; a grant lost by a dropped call; *undoing* counted as *active*; the last question of an
+  index scan left out; changes freed before locks; a failing read that leaves the wait.
+
+**Review.** Four reviews of the first draft, two of the second. Taken from the first: the reservation at opening, the
+queue with grants, *undoing* and *granted*, locks without horizon, one timestamp in place of marks, protection in
+place of cancelling, the charge from allocated bytes. From the second: locks before changes, the end of a wait by a
+failing read, snapshots by transaction, shrinking lists, the reservation before recovery, waiting for grants. Not
+taken: eviction of the largest transaction (see Limits); freeing by the writer itself; dropping values in the middle
+of a chain, for which the charge is kept in the entry.
