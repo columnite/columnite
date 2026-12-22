@@ -137,8 +137,9 @@ impl fmt::Display for ManifestError {
                 for (name, m) in FILES.iter().zip(&**copies) {
                     write!(
                         f,
-                        "; {name}: sequence {}, redo LSN {}, checkpoint end {}, cluster ",
-                        m.sequence, m.anchor.redo, m.anchor.end
+                        "; {name}: sequence {}, undo from LSN {}, redo LSN {}, checkpoint end {}, \
+                         cluster ",
+                        m.sequence, m.anchor.undo_from, m.anchor.redo, m.anchor.end
                     )?;
                     for byte in m.log.cluster_id {
                         write!(f, "{byte:02x}")?;
@@ -185,8 +186,8 @@ impl fmt::Display for ManifestError {
             ),
             Self::Backwards(to) => write!(
                 f,
-                "a checkpoint cannot move the manifest to redo LSN {}, end {}",
-                to.redo, to.end
+                "a checkpoint cannot move the manifest to undo from LSN {}, redo LSN {}, end {}",
+                to.undo_from, to.redo, to.end
             ),
             Self::Exhausted => f.write_str("the manifest has the largest sequence number"),
             Self::Stopped => f.write_str("an earlier update of the manifest failed"),
@@ -382,6 +383,7 @@ impl<E: Env> Manifests<E> {
         }
         let last = self.current.anchor;
         if !anchor.is_possible(self.current.log.geometry)
+            || anchor.undo_from < last.undo_from
             || anchor.redo < last.redo
             || anchor.end < last.end
         {
@@ -405,7 +407,7 @@ impl<E: Env> Manifests<E> {
             verify(disk, FILES[self.at], &own).await?;
         }
         write_file(disk, FILES[1 - self.at], &next.encode(), false).await?;
-        self.keep = last.redo;
+        self.keep = last.undo_from;
         self.current = next;
         self.at = 1 - self.at;
         self.stopped = false;
@@ -536,8 +538,10 @@ fn choose(
                 (0, a, b)
             };
             let same = new.sequence == old.sequence;
-            // An update never lets either position go down.
-            let back = new.anchor.redo < old.anchor.redo || new.anchor.end < old.anchor.end;
+            // An update never lets a position go down.
+            let back = new.anchor.undo_from < old.anchor.undo_from
+                || new.anchor.redo < old.anchor.redo
+                || new.anchor.end < old.anchor.end;
             if new.log != old.log || back || (same && new != old) {
                 return Err(ManifestError::Contradiction(Box::new([a, b])));
             }
@@ -548,7 +552,7 @@ fn choose(
         let size = current.log.geometry.segment_size();
         return Err(ManifestError::SegmentSize(size));
     }
-    let first = |m: &Manifest| geometry.locate(m.anchor.redo).0;
+    let first = |m: &Manifest| geometry.locate(m.anchor.undo_from).0;
     let has_log = |m: &Manifest| segments.contains(&first(m));
     let (fallback, problem) = match other {
         Err(problem) => (None, Some(problem)),
@@ -631,7 +635,7 @@ async fn make_good<D: Disk>(disk: &D, choice: &Choice) -> Result<Lsn, ManifestEr
     verify(disk, FILES[own], &bytes).await?;
     verify(disk, FILES[other], &beside).await?;
     let oldest = choice.fallback.as_ref().unwrap_or(&choice.current);
-    Ok(oldest.anchor.redo)
+    Ok(oldest.anchor.undo_from)
 }
 
 async fn open_file<D: Disk>(disk: &D, name: &'static str) -> Result<FileId, ManifestError> {

@@ -7,7 +7,6 @@
 //! a panic, and a log that is accepted must be accepted again up to its end.
 
 #![forbid(unsafe_code)]
-
 #![no_main]
 
 use columnite_base::id::Lsn;
@@ -37,6 +36,13 @@ fuzz_target!(|data: &[u8]| {
         let mut r = vec![0; len];
         r[..4].copy_from_slice(&u32::try_from(len).expect("small").to_le_bytes());
         r[16..20].copy_from_slice(&c[2..6]); // rm, kind, flags
+        if c[7] & 4 != 0 && len >= RECORD_HEADER + 24 {
+            // Transaction fields, and a timestamp, that can be right.
+            let prev = start.get() - u64::from(c[6] & 15) * 8;
+            r[24] = 1 + (c[7] >> 3 & 1);
+            r[32..40].copy_from_slice(&(if c[6] & 16 == 0 { 0 } else { prev }).to_le_bytes());
+            r[40] = 2 + (c[6] >> 5);
+        }
         let claim = start.get().saturating_sub(u64::from(c[6]) * 512) / 8 * 8;
         let link = if c[7] & 3 == 3 { !prev_crc } else { prev_crc };
         prev_crc = stamp(seed, &mut r, start, link, Lsn::new(claim));
@@ -50,6 +56,7 @@ fuzz_target!(|data: &[u8]| {
     let start = header.first_lsn;
     let scan = |end, crc| {
         let anchor = Anchor {
+            undo_from: start,
             redo: start,
             end,
             crc,

@@ -102,6 +102,11 @@ impl Group {
         if header.rm == crate::record::RM_LOG {
             return Err(WalError::ReservedManager);
         }
+        // Read since format 2, but not written before transactions exist
+        // (P2-A1): nobody would register them for `undo_from`.
+        if header.txn.is_some() {
+            return Err(WalError::InvalidRecord(RuleError::BadTxn));
+        }
         self.push(
             &RecordHeader {
                 group_end: false,
@@ -597,6 +602,7 @@ mod tests {
         let txn = Some(TxnFields {
             txn: 1,
             prev: Lsn::ZERO,
+            compensation: false,
         });
         for (header, body, want) in [
             (RecordHeader::OPEN, 8, WalError::ReservedManager),
@@ -609,7 +615,7 @@ mod tests {
             (
                 RecordHeader { txn, ..HEADER },
                 8,
-                WalError::InvalidRecord(RuleError::ReservedTxn),
+                WalError::InvalidRecord(RuleError::BadTxn),
             ),
             (HEADER, MAX_RECORD, WalError::RecordTooLong(MAX_RECORD)),
         ] {
@@ -681,6 +687,7 @@ mod tests {
         let mut s = crate::scan::LogScanner::new(
             LOG,
             crate::scan::Anchor {
+                undo_from: redo,
                 redo,
                 end,
                 crc: found[0].crc,
@@ -1073,7 +1080,7 @@ mod tests {
                 f.resize(size as usize, 0);
                 f
             }).collect();
-            let all = anchors.iter().map(|(redo, e)| crate::scan::Anchor { redo: *redo, end: e.end, crc: e.crc })
+            let all = anchors.iter().map(|(redo, e)| crate::scan::Anchor { undo_from: *redo, redo: *redo, end: e.end, crc: e.crc })
                 .chain([crate::scan::Anchor::new_log(first)]);
             for anchor in all {
                 let mut s = crate::scan::LogScanner::new(log, anchor).unwrap();

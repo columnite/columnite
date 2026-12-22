@@ -2359,6 +2359,7 @@ fn checkpoint_flushes_concurrent_change_and_logs_boundary_image() {
                 geometry,
             };
             let anchor = Anchor {
+                undo_from: boundary_redo,
                 redo: boundary_redo,
                 end: ckpt.end,
                 crc: ckpt.crc,

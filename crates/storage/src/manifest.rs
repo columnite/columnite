@@ -19,7 +19,7 @@ use columnite_wal::segment::{Geometry, LogId};
 /// Magic number at the start of every copy.
 pub const MAGIC: [u8; 8] = *b"CLMNMNFT";
 /// Format version of the manifest.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 /// Length of a copy, and of its file.
 pub const MANIFEST_SIZE: usize = 4096;
 /// The timeline of every database until a replica can be promoted (Phase 7).
@@ -30,7 +30,7 @@ const HEADER_CRC_AT: usize = 32;
 /// Bytes whose place and meaning no later format changes end here.
 const HEADER_END: usize = HEADER_CRC_AT + 4;
 /// End of the fields; zeros follow.
-const FIELDS_END: usize = 80;
+const FIELDS_END: usize = 88;
 /// The checksum of the copy covers the bytes before this offset.
 const CRC_AT: usize = MANIFEST_SIZE - 4;
 
@@ -94,6 +94,7 @@ impl Manifest {
         put(56, &self.log.timeline.to_le_bytes());
         put(64, &self.anchor.redo.get().to_le_bytes());
         put(72, &self.anchor.end.get().to_le_bytes());
+        put(80, &self.anchor.undo_from.get().to_le_bytes());
         seal(&mut b);
         b
     }
@@ -146,6 +147,7 @@ impl Manifest {
             return Err(CopyError::Padding);
         }
         let anchor = Anchor {
+            undo_from: Lsn::new(u64_at(file, 80)),
             redo: Lsn::new(u64_at(file, 64)),
             end: Lsn::new(u64_at(file, 72)),
             crc: u32_at(file, 36),
@@ -255,8 +257,8 @@ impl CopyError {
     #[must_use]
     pub const fn is_unsupported(&self) -> bool {
         match self {
-            Self::UnknownFormat(v) => *v > FORMAT,
-            // Format 1 fixes the sizes it can hold; others need a new format.
+            Self::UnknownFormat(v) => *v != 0 && *v != FORMAT,
+            // The format fixes the sizes it can hold; others need a new one.
             _ => false,
         }
     }
@@ -283,17 +285,20 @@ impl fmt::Display for CopyError {
             ),
             Self::UnknownFormat(0) => f.write_str("impossible manifest format 0"),
             Self::UnknownFormat(v) => write!(f, "manifest format {v} is not supported"),
-            Self::PageSize(n) => write!(f, "impossible page size {n} in manifest format 1"),
+            Self::PageSize(n) => write!(f, "impossible page size {n} in manifest format {FORMAT}"),
             Self::SegmentSize(n) => {
-                write!(f, "impossible WAL segment size {n} in manifest format 1")
+                write!(
+                    f,
+                    "impossible WAL segment size {n} in manifest format {FORMAT}"
+                )
             }
             Self::Timeline(n) => write!(f, "impossible timeline {n}"),
             Self::Sequence => f.write_str("impossible sequence number 0"),
             Self::Padding => f.write_str("non-zero bytes after the fields"),
             Self::BadAnchor(a) => write!(
                 f,
-                "impossible checkpoint: redo LSN {}, end {}, checksum {:#010x}",
-                a.redo, a.end, a.crc
+                "impossible checkpoint: undo from LSN {}, redo LSN {}, end {}, checksum {:#010x}",
+                a.undo_from, a.redo, a.end, a.crc
             ),
         }
     }
@@ -312,7 +317,7 @@ impl SqlError for CopyError {
 
     fn hint(&self) -> Option<&str> {
         Some(if self.is_unsupported() {
-            "open the database with the Columnite version that wrote it, or a newer one"
+            "open the database with the Columnite version that wrote it"
         } else {
             "restore the database from a backup; do not delete manifest or WAL files"
         })
@@ -340,6 +345,7 @@ mod tests {
             },
             sequence: 2,
             anchor: Anchor {
+                undo_from: Lsn::new(START + 8),
                 redo: Lsn::new(START + 8),
                 end: Lsn::new(START + 800),
                 crc: 0x1234_5678,
@@ -363,11 +369,11 @@ mod tests {
         assert_eq!(b.len(), 4096);
         let mut want = Vec::new();
         want.extend_from_slice(b"CLMNMNFT");
-        want.extend_from_slice(&[1, 0, 0, 0, 0, 0x40, 0, 0]);
+        want.extend_from_slice(&[2, 0, 0, 0, 0, 0x40, 0, 0]);
         want.extend(0..16);
         want.extend_from_slice(&b[32..36]);
         want.extend_from_slice(&[0x78, 0x56, 0x34, 0x12]);
-        for field in [2, 131_072, 1, 126_984, 127_776u64] {
+        for field in [2, 131_072, 1, 126_984, 127_776, 126_984u64] {
             want.extend_from_slice(&field.to_le_bytes());
         }
         want.resize(4092, 0);
@@ -376,7 +382,7 @@ mod tests {
         assert_eq!(u32_at(&b, 4092), crc32c(&b[..4092]));
         assert_eq!(
             (u32_at(&b, 32), u32_at(&b, 4092)),
-            (0xA04A_E63C, 0xCFAF_D239)
+            (0x6B76_D75F, 0x3939_474D)
         );
     }
 
@@ -421,6 +427,7 @@ mod tests {
         let anchor = |redo: u64, end: u64, crc: u32| {
             let mut m = sample();
             m.anchor = Anchor {
+                undo_from: Lsn::new(redo),
                 redo: Lsn::new(redo),
                 end: Lsn::new(end),
                 crc,
@@ -432,7 +439,9 @@ mod tests {
             )
         };
         let cases = [
-            (sealed(8, &[2]), CopyError::UnknownFormat(2), "0A000"),
+            (sealed(8, &[3]), CopyError::UnknownFormat(3), "0A000"),
+            // Phase 1 wrote it: intact, but no longer read.
+            (sealed(8, &[1]), CopyError::UnknownFormat(1), "0A000"),
             (sealed(8, &[0]), CopyError::UnknownFormat(0), "XX001"),
             (sealed(12, &[1]), CopyError::PageSize(16385), "XX001"),
             (sealed(48, &[1]), CopyError::SegmentSize(131_073), "XX001"),
@@ -444,7 +453,7 @@ mod tests {
             (sealed(56, &[2]), CopyError::Timeline(2), "XX001"),
             (sealed(56, &[0]), CopyError::Timeline(0), "XX001"),
             (sealed(40, &[0]), CopyError::Sequence, "XX001"),
-            (sealed(80, &[1]), CopyError::Padding, "XX001"),
+            (sealed(88, &[1]), CopyError::Padding, "XX001"),
             (sealed(4091, &[1]), CopyError::Padding, "XX001"),
             // Equal positions are those of a new log only.
             anchor(START, START, 1),
@@ -493,7 +502,7 @@ mod tests {
                 "checksum mismatch: stored 0x00000001",
                 false,
             ),
-            (CopyError::UnknownFormat(2), "format 2 is not", true),
+            (CopyError::UnknownFormat(3), "format 3 is not", true),
             (
                 CopyError::UnknownFormat(0),
                 "impossible manifest format 0",
@@ -526,6 +535,7 @@ mod tests {
         let mut last = next;
         last.sequence = 6;
         last.anchor = Anchor {
+            undo_from: Lsn::new(START + 8000),
             redo: Lsn::new(START + 8000),
             end: Lsn::new(START + 2 * START), // the start of segment 3
             crc: 0,
@@ -619,6 +629,7 @@ mod tests {
                     let mut m = sample();
                     (m.sequence, m.log.timeline) = (sequence, timeline);
                     m.anchor = Anchor {
+                        undo_from: Lsn::new(redo),
                         redo: Lsn::new(redo),
                         end: Lsn::new(end),
                         crc,
@@ -656,7 +667,7 @@ mod tests {
         ) -> [u8; 4096] {
             let mut buf = [0u8; 4096];
             buf[0..8].copy_from_slice(b"CLMNMNFT");
-            buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+            buf[8..12].copy_from_slice(&2u32.to_le_bytes());
             buf[12..16].copy_from_slice(&16384u32.to_le_bytes());
             buf[16..32].copy_from_slice(&cluster_id);
             let hcrc = crc32c(&buf[0..32]);
@@ -667,6 +678,7 @@ mod tests {
             buf[56..64].copy_from_slice(&timeline.to_le_bytes());
             buf[64..72].copy_from_slice(&redo.to_le_bytes());
             buf[72..80].copy_from_slice(&end.to_le_bytes());
+            buf[80..88].copy_from_slice(&redo.to_le_bytes());
             let fcrc = crc32c(&buf[0..4092]);
             buf[4092..4096].copy_from_slice(&fcrc.to_le_bytes());
             buf
@@ -707,17 +719,17 @@ mod tests {
             Err(CopyError::WrongLength(20))
         );
 
-        // 2 before 3 & 4: wrong magic with format=2 and valid header CRC is BadMagic (unusable).
+        // 2 before 3 & 4: wrong magic with format=3 and valid header CRC is BadMagic (unusable).
         let mut b = [0u8; 36];
         b[0..8].copy_from_slice(b"CLMNPAGE");
-        b[8..12].copy_from_slice(&2u32.to_le_bytes());
+        b[8..12].copy_from_slice(&3u32.to_le_bytes());
         let hcrc = crc32c(&b[..32]);
         b[32..36].copy_from_slice(&hcrc.to_le_bytes());
         let e = Manifest::decode(&b).unwrap_err();
         assert_eq!(e, CopyError::BadMagic);
         assert!(!e.is_refused());
 
-        // 3 before 4: right magic with format=2 and bad header CRC is HeaderChecksum (unusable).
+        // 3 before 4: right magic with format=3 and bad header CRC is HeaderChecksum (unusable).
         b[0..8].copy_from_slice(&MAGIC);
         let e = Manifest::decode(&b).unwrap_err();
         assert!(matches!(e, CopyError::HeaderChecksum { .. }));
@@ -738,13 +750,13 @@ mod tests {
             }
         }
 
-        // 5 before 6 & 7: format=1 with valid header CRC and bad page_size, at wrong lengths.
+        // 5 before 6 & 7: the right format with valid header CRC and bad page_size, at wrong lengths.
         let mut bad7 = sample().encode();
         bad7[12..16].copy_from_slice(&8192u32.to_le_bytes()); // bad page_size
         bad7[48..56].copy_from_slice(&0u64.to_le_bytes()); // bad segment_size
         bad7[56..64].copy_from_slice(&9u64.to_le_bytes()); // bad timeline
         bad7[40..48].copy_from_slice(&0u64.to_le_bytes()); // bad sequence
-        bad7[80] = 1; // bad padding
+        bad7[88] = 1; // bad padding
         bad7[64..72].copy_from_slice(&3u64.to_le_bytes()); // bad anchor
         let hcrc = crc32c(&bad7[..32]);
         bad7[32..36].copy_from_slice(&hcrc.to_le_bytes());
@@ -779,7 +791,7 @@ mod tests {
         bad7[40..48].copy_from_slice(&2u64.to_le_bytes());
         seal(&mut bad7);
         assert_eq!(Manifest::decode(&bad7), Err(CopyError::Padding));
-        bad7[80] = 0;
+        bad7[88] = 0;
         seal(&mut bad7);
         assert!(matches!(
             Manifest::decode(&bad7),
@@ -818,7 +830,7 @@ mod tests {
         for new_len in [512usize, 2048, 4096, 8192] {
             let mut new = vec![0xC3; new_len];
             new[..8].copy_from_slice(&MAGIC);
-            new[8..12].copy_from_slice(&2u32.to_le_bytes());
+            new[8..12].copy_from_slice(&(FORMAT + 1).to_le_bytes());
             let crc = crc32c(&new[..32]);
             new[32..36].copy_from_slice(&crc.to_le_bytes());
             let sectors = new_len / 512;
@@ -845,17 +857,20 @@ mod tests {
         fn round_trip(
             cluster_id: [u8; 16],
             sequence in 1u64..,
-            redo in 0u64..1 << 40,
+            undo in 0u64..1 << 40,
+            above in 0u64..1 << 30,
             len in 4u64..1 << 30,
             crc: u32,
             size in 32u32..=1 << 18,
         ) {
             let geometry = Geometry::new(size * 4096).unwrap();
             let start = geometry.segment_start(1).unwrap().get();
+            let redo = undo + above;
             let m = Manifest {
                 log: LogId { cluster_id, timeline: 1, geometry },
                 sequence,
                 anchor: Anchor {
+                    undo_from: geometry.normalize(Lsn::new(start + undo * 8)),
                     redo: geometry.normalize(Lsn::new(start + redo * 8)),
                     end: geometry.normalize(Lsn::new(start + (redo + len) * 8)),
                     crc,
@@ -867,10 +882,10 @@ mod tests {
         /// Any bytes behind right checksums give a copy that encodes to the
         /// same bytes, or an error.
         #[test]
-        fn any_fields(fields in proptest::collection::vec(any::<u8>(), 72), rest: u8) {
+        fn any_fields(fields in proptest::collection::vec(any::<u8>(), 80), rest: u8) {
             let mut b = vec![0u8; MANIFEST_SIZE];
             b[..8].copy_from_slice(&MAGIC);
-            b[8..80].copy_from_slice(&fields);
+            b[8..88].copy_from_slice(&fields);
             b[500] = rest & 1;
             seal(&mut b);
             if let Ok(m) = Manifest::decode(&b) {

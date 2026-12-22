@@ -1152,6 +1152,7 @@ mod tests {
             append(&wal, 21, 8).await.unwrap();
             wal.close().await.unwrap();
             let anchor = Anchor {
+                undo_from: redo,
                 redo,
                 end: c.end,
                 crc: c.crc,
@@ -1324,6 +1325,7 @@ mod tests {
                                 let redo = wal.insert_position();
                                 let c = wal.checkpoint(|| vec![1; 5000]).await?;
                                 let new = Anchor {
+                                    undo_from: redo,
                                     redo,
                                     end: c.end,
                                     crc: c.crc,

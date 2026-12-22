@@ -33,12 +33,13 @@ pub fn dump_manifest(file: &[u8]) -> String {
         Err(e) => return format!("status: {}: {e}\n", class(&e)),
     };
     let mut out = format!(
-        "cluster_id: {}\nsequence: {}\nsegment_size: {}\ntimeline: {}\nredo_lsn: {}\n\
+        "cluster_id: {}\nsequence: {}\nsegment_size: {}\ntimeline: {}\nundo_from: {}\nredo_lsn: {}\n\
          checkpoint_end: {}\ncheckpoint_crc: {:#010x}\n",
         hex(&m.log.cluster_id),
         m.sequence,
         m.log.geometry.segment_size(),
         m.log.timeline,
+        m.anchor.undo_from,
         m.anchor.redo,
         m.anchor.end,
         m.anchor.crc,
@@ -46,9 +47,15 @@ pub fn dump_manifest(file: &[u8]) -> String {
     if m.anchor.redo == m.anchor.end {
         out.push_str("note: no checkpoint since the creation\n");
     }
-    let (segment, offset) = m.log.geometry.locate(m.anchor.redo);
-    let segment = columnite_wal::segment::file_name(segment);
-    let _ = writeln!(out, "note: redo starts in wal/{segment}, offset {offset}");
+    let mut starts = |what: &str, at| {
+        let (segment, offset) = m.log.geometry.locate(at);
+        let segment = columnite_wal::segment::file_name(segment);
+        let _ = writeln!(out, "note: {what} starts in wal/{segment}, offset {offset}");
+    };
+    if m.anchor.undo_from < m.anchor.redo {
+        starts("reading", m.anchor.undo_from);
+    }
+    starts("redo", m.anchor.redo);
     out.push_str("status: ok\n");
     out
 }
@@ -89,6 +96,7 @@ mod tests {
              sequence: 1\n\
              segment_size: 131072\n\
              timeline: 1\n\
+             undo_from: 126976\n\
              redo_lsn: 126976\n\
              checkpoint_end: 126976\n\
              checkpoint_crc: 0x00000000\n\

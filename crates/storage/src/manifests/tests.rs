@@ -36,6 +36,7 @@ fn copy(n: u64) -> Manifest {
 fn anchor(n: u64) -> Anchor {
     let redo = G.segment_start(n).unwrap();
     Anchor {
+        undo_from: redo,
         redo,
         end: Lsn::new(redo.get() + 64),
         crc: 7,
@@ -252,6 +253,43 @@ fn updates_take_turns_wherever_the_copies_are() {
     }
 }
 
+/// A transaction that stays open holds the log, whatever the redo LSN does.
+#[test]
+fn the_log_is_kept_and_needed_from_undo_from_on() {
+    let held = |n: u64| Anchor {
+        undo_from: anchor(5).redo,
+        ..anchor(n)
+    };
+    let env = pair(1, 4, 5);
+    run(&env, move |e| async move {
+        let mut m = open(&e).await.unwrap();
+        for n in 6..9 {
+            m.update(held(n)).await.unwrap();
+        }
+        assert_eq!((m.anchor(), m.keep()), (held(8), anchor(5).redo));
+        remove_below(&e, m.keep()).await;
+        let m = open(&e).await.unwrap();
+        assert_eq!((m.anchor(), m.keep()), (held(8), anchor(5).redo));
+        assert_eq!(m.repaired(), None);
+        // The segment of the redo LSN alone is not enough.
+        remove_below(&e, anchor(6).redo).await;
+        let error = refused(&e).await;
+        assert!(
+            matches!(error, ManifestError::SegmentMissing { segment: 5, .. }),
+            "{error}"
+        );
+    });
+    // Copies whose `undo_from` goes down contradict each other.
+    let mut newer = copy(6);
+    newer.anchor.undo_from = anchor(4).redo;
+    let env = database(1, Some(newer.encode()), Some(copy(5).encode()));
+    run(&env, |e| async move {
+        let error = refused(&e).await;
+        assert!(matches!(error, ManifestError::Contradiction(_)), "{error}");
+        assert!(error.to_string().contains("undo from LSN"), "{error}");
+    });
+}
+
 #[test]
 fn an_older_copy_without_its_log_is_replaced() {
     for (a, b) in [(4, 5), (3, 5), (5, 2)] {
@@ -275,9 +313,12 @@ fn copies_that_cannot_be_used_stop_the_opening() {
         }
     };
     let mut newer = copy(4).encode();
-    newer[8] = 2;
+    newer[8] = 3;
     seal(&mut newer);
     newer.truncate(512);
+    let mut older = copy(4).encode();
+    older[8] = 1;
+    seal(&mut older);
     let mut zero = copy(4).encode();
     zero[8] = 0;
     seal(&mut zero);
@@ -299,7 +340,8 @@ fn copies_that_cannot_be_used_stop_the_opening() {
     }
     .encode();
     for (a, b, code, text) in [
-        (&newer, &five, "0A000", ": manifest format 2"),
+        (&newer, &five, "0A000", ": manifest format 3"),
+        (&older, &five, "0A000", ": manifest format 1"),
         (&zero, &five, "XX001", ": impossible manifest"),
         (&junk, &vec![], "XX001", ": wrong length"),
         (&other_size, &junk, "0A000", "size 67108864"),
@@ -377,7 +419,7 @@ fn the_page_file_must_belong_to_the_manifest() {
     let mut damaged = header.clone();
     damaged[20] ^= 1;
     let mut newer = header.clone();
-    newer[8] = 2;
+    newer[8] = 3;
     let crc = columnite_base::crc32c::crc32c(&newer[..32]);
     newer[32..36].copy_from_slice(&crc.to_le_bytes());
     let other = FileHeader {
@@ -414,7 +456,15 @@ fn updates_that_are_refused() {
             end: Lsn::new(anchor(5).end.get() - 8),
             ..anchor(5)
         };
-        for bad in [anchor(4), odd, lower_end] {
+        let lower_undo = Anchor {
+            undo_from: Lsn::new(anchor(5).undo_from.get() - 32),
+            ..anchor(6)
+        };
+        let undo_above_redo = Anchor {
+            undo_from: Lsn::new(anchor(6).redo.get() + 8),
+            ..anchor(6)
+        };
+        for bad in [anchor(4), odd, lower_end, lower_undo, undo_above_redo] {
             let error = m.update(bad).await.unwrap_err();
             assert_eq!(error, ManifestError::Backwards(bad));
             assert_eq!(error.sqlstate().as_str(), "XX000");

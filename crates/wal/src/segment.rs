@@ -15,7 +15,7 @@ pub const SEGMENT_HEADER: usize = 4096;
 /// Magic number at the start of every segment.
 pub const MAGIC: [u8; 8] = *b"CLMNWLOG";
 /// Format version of segments and the records in them.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 /// Number of a new database's first segment. Segment 0 does not exist, so
 /// [`Lsn::ZERO`] is never a position.
 pub const FIRST_SEGMENT: u64 = 1;
@@ -316,11 +316,11 @@ pub enum SegmentError {
 }
 
 impl SegmentError {
-    /// `true` if the file is intact but of a newer format. No
+    /// `true` if the file is intact but of another version's format. No
     /// version writes format 0, so a file that claims it is corrupt.
     #[must_use]
     pub const fn is_unsupported(&self) -> bool {
-        matches!(self, Self::UnknownFormat(v) if *v > FORMAT)
+        matches!(self, Self::UnknownFormat(v) if *v != 0 && *v != FORMAT)
     }
 }
 
@@ -450,7 +450,7 @@ mod tests {
     fn header_layout() {
         let f = file();
         assert_eq!(&f[..8], b"CLMNWLOG");
-        assert_eq!(f[8..16], [1, 0, 0, 0, 0, 0, 2, 0]);
+        assert_eq!(f[8..16], [2, 0, 0, 0, 0, 0, 2, 0]);
         assert_eq!(f[16..32], LOG.cluster_id);
         assert_eq!(u64_at(&f, 32), 3);
         assert_eq!(u64_at(&f, 40), 3 * 126_976);
@@ -483,8 +483,11 @@ mod tests {
             reseal(&mut f);
             SegmentHeader::verify(&f, &LOG, 3).unwrap_err()
         };
-        assert_eq!(with(8, &[2]), E::UnknownFormat(2));
-        assert!(with(8, &[2]).is_unsupported());
+        // Format 1 was that of Phase 1: intact, but no longer read.
+        for other in [1, 3] {
+            assert_eq!(with(8, &[other]), E::UnknownFormat(other.into()));
+            assert!(with(8, &[other]).is_unsupported());
+        }
         assert_eq!(with(8, &[0]), E::UnknownFormat(0));
         assert!(!with(8, &[0]).is_unsupported());
         assert!(!E::UnknownFormat(FORMAT).is_unsupported());

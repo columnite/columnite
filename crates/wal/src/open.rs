@@ -139,8 +139,8 @@ const fn span(from: Lsn, to: Lsn) -> usize {
 /// durable claim (or the end of the checkpoint) to the end of the log, as
 /// far as it is known.
 ///
-/// They are the bytes that were verified, with one exception: if the redo
-/// position lies in the first block, what is before it there was read but not
+/// They are the bytes that were verified, with one exception: if the first
+/// position read lies in the first block, what is before it there was read but not
 /// checked. Only the older manifest copy needs those bytes, and the checksums
 /// of their records would show a wrong read when it is used.
 struct Kept {
@@ -206,7 +206,7 @@ impl<E: Env> Opening<E> {
     ///
     /// # Arguments
     /// * `anchor` - the last checkpoint, from the newest manifest.
-    /// * `keep` - the redo LSN of the older manifest copy. Segments wholly
+    /// * `keep` - `undo_from` of the older manifest copy. Segments wholly
     ///   below it are removed.
     /// * `analysis` - called for every record of every complete group. It
     ///   may only collect: if this function fails, nothing it saw counts.
@@ -263,11 +263,13 @@ impl<E: Env> Opening<E> {
     /// [`WalError::OutOfMemory`].
     pub fn replay(&self) -> Result<Replay<'_, E>, WalError> {
         let log = self.config.log;
-        // The last record, which opening wrote, verifies all before it.
+        // The records below `redo` were only to be looked at. The last
+        // record, which opening wrote, verifies all before it.
         let Some(crc) = self.buffer.prev_crc() else {
             return Err(WalError::Closed); // not reached: no batch in flight
         };
         let anchor = Anchor {
+            undo_from: self.redo,
             redo: self.redo,
             end: self.durable(),
             crc,
@@ -844,6 +846,7 @@ mod tests {
             let checkpoint = opening.buffer.complete(batch)[0];
             opening.close().await;
             let anchor = Anchor {
+                undo_from: redo,
                 redo,
                 end: checkpoint.end,
                 crc: checkpoint.crc,
@@ -857,6 +860,41 @@ mod tests {
             let names = e.disk().list(DIR).await.unwrap();
             assert_eq!(names[0], file_name(2));
             assert_eq!(opening.segments.keys().min(), Some(&2));
+            opening.close().await;
+        });
+    }
+
+    /// The first read starts at `undo_from`, the second one at the redo LSN,
+    /// and the segments between them stay.
+    #[test]
+    fn a_log_is_read_from_undo_from_and_applied_from_redo() {
+        run(&new_env(1), |e| async move {
+            let (mut opening, old) = three_segments(&e).await;
+            let redo = opening.buffer.position();
+            let new = [vec![vec![4; 3000]]];
+            write(&e, &mut opening, &new).await.unwrap();
+            opening.buffer.place(Group::checkpoint(&[7; 8]).unwrap());
+            let mut batch = opening.buffer.cut().unwrap();
+            let segments = &opening.segments;
+            let mut io = AlignedBuf::zeroed(PIECE);
+            let file = |n| open_file(segments, n);
+            write_batch(e.disk(), &mut batch, &file, &mut io)
+                .await
+                .unwrap();
+            let checkpoint = opening.buffer.complete(batch)[0];
+            opening.close().await;
+            let undo_from = new_log().redo;
+            let anchor = Anchor {
+                undo_from,
+                redo,
+                end: checkpoint.end,
+                crc: checkpoint.crc,
+            };
+            assert!(SMALL.locate(redo).0 >= 3);
+            let (opening, seen) = start(&e, anchor, undo_from).await;
+            assert_eq!(seen.0, [&old[..], &new[..]].concat());
+            assert_eq!(second_read(&opening).await.0, new);
+            assert_eq!(opening.segments.keys().min(), Some(&1));
             opening.close().await;
         });
     }
@@ -1359,6 +1397,7 @@ mod tests {
                             .unwrap();
                         let c = opening.buffer.complete(batch)[0];
                         anchor = Anchor {
+                            undo_from: redo,
                             redo,
                             end: c.end,
                             crc: c.crc,
@@ -1665,6 +1704,7 @@ mod tests {
             e.disk().sync_dir(DIR).await.unwrap();
 
             let anchor = Anchor {
+                undo_from: Lsn::new(ckpt_at),
                 redo: Lsn::new(ckpt_at),
                 end: Lsn::new(last_normal),
                 crc: ckpt_crc,

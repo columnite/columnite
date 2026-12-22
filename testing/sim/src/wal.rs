@@ -941,6 +941,7 @@ async fn checkpoint(world: &Rc<World>, wal: &Wal<BugEnv>) -> Outcome<()> {
         }
         m.older = m.anchor;
         m.anchor = Anchor {
+            undo_from: redo,
             redo,
             end: end.end,
             crc: end.crc,

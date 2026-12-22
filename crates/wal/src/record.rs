@@ -28,12 +28,16 @@ const TXN_FIELDS: usize = 16;
 pub mod flags {
     /// The record ends its atomic group.
     pub const GROUP_END: u16 = 1;
-    /// Transaction fields follow the header (Phase 2).
+    /// Transaction fields follow the header: undo has to reverse the change,
+    /// or the record is a commit.
     pub const TXN: u16 = 1 << 1;
     /// The body contains full page images.
     pub const PAGE_IMAGES: u16 = 1 << 2;
+    /// The change reverses another one and is never reversed. Only with
+    /// [`TXN`].
+    pub const COMPENSATION: u16 = 1 << 3;
     /// Every flag this format defines.
-    pub const ALL: u16 = GROUP_END | TXN | PAGE_IMAGES;
+    pub const ALL: u16 = GROUP_END | TXN | PAGE_IMAGES | COMPENSATION;
 }
 
 /// Resource manager 0: the log's own records.
@@ -46,6 +50,13 @@ pub const KIND_OPEN: u8 = 1;
 pub const KIND_CHECKPOINT: u8 = 2;
 /// Largest body of a checkpoint record.
 pub const MAX_CHECKPOINT: usize = 8 * 1024;
+
+/// Resource manager 5: transactions.
+pub const RM_TXN: u8 = 5;
+/// [`RM_TXN`] kind: the transaction is committed; the body is its timestamp.
+pub const KIND_COMMIT: u8 = 1;
+/// The largest transaction ID and timestamp. Both come from one counter.
+pub const MAX_TS: u64 = u64::MAX >> 1;
 
 /// Start of every record checksum of one log: the CRC32C of the cluster ID
 /// and the timeline.
@@ -69,13 +80,16 @@ impl Seed {
     }
 }
 
-/// Transaction fields of a record (Phase 2).
+/// Transaction fields of a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxnFields {
     /// The transaction that wrote the record.
     pub txn: u64,
-    /// The transaction's previous record.
+    /// Where undo goes on after this record, 0 for nowhere: always a record
+    /// that is still to be reversed.
     pub prev: Lsn,
+    /// The record reverses another one ([`flags::COMPENSATION`]).
+    pub compensation: bool,
 }
 
 /// The fields of a record that the operation chooses.
@@ -139,6 +153,10 @@ impl RecordHeader {
             (self.group_end, flags::GROUP_END),
             (self.txn.is_some(), flags::TXN),
             (self.page_images, flags::PAGE_IMAGES),
+            (
+                self.txn.is_some_and(|t| t.compensation),
+                flags::COMPENSATION,
+            ),
         ] {
             if on {
                 flag_bits |= bit;
@@ -329,6 +347,20 @@ impl<'a> Record<'a> {
         self.bytes[16] == RM_LOG && self.bytes[17] == KIND_CHECKPOINT
     }
 
+    /// The timestamp of a commit record.
+    ///
+    /// # Returns
+    /// `None` if it is another record or breaks a rule for commits: a group
+    /// of its own, and a timestamp above the transaction's ID.
+    #[must_use]
+    pub fn commit(&self) -> Option<u64> {
+        let h = self.header();
+        let txn = h.txn.filter(|t| !t.compensation)?;
+        let shape = (h.rm, h.kind) == (RM_TXN, KIND_COMMIT) && h.group_end && !h.page_images;
+        let ts = u64::from_le_bytes(self.body().try_into().ok()?);
+        (shape && ts > txn.txn && ts <= MAX_TS).then_some(ts)
+    }
+
     /// The fields the operation chose. Meaningful if [`Record::check`]
     /// passes.
     #[must_use]
@@ -344,6 +376,7 @@ impl<'a> Record<'a> {
             txn: has_txn.then(|| TxnFields {
                 txn: u64_at(self.bytes, 24),
                 prev: Lsn::new(u64_at(self.bytes, 32)),
+                compensation: bits & flags::COMPENSATION != 0,
             }),
         }
     }
@@ -360,7 +393,8 @@ impl<'a> Record<'a> {
         &self.bytes[fixed..]
     }
 
-    /// Checks the rules of the format that an intact record must follow.
+    /// Checks the rules of the format that an intact record must follow,
+    /// wherever it is. The log's reader also checks its place and its group.
     ///
     /// # Errors
     /// The rule it breaks.
@@ -370,11 +404,24 @@ impl<'a> Record<'a> {
         if bits & !flags::ALL != 0 {
             return Err(RuleError::UnknownFlags(bits));
         }
-        if bits & flags::TXN != 0 {
-            return Err(RuleError::ReservedTxn);
+        if bits & (flags::TXN | flags::COMPENSATION) != 0 {
+            // Also `None` if the record is too short for the fields.
+            let valid = h.txn.is_some_and(|t| {
+                (1..=MAX_TS).contains(&t.txn) && t.prev.get().is_multiple_of(RECORD_ALIGN as u64)
+            });
+            if !valid {
+                return Err(RuleError::BadTxn);
+            }
         }
         if h.space != 0 {
             return Err(RuleError::UnknownSpace(h.space));
+        }
+        if h.rm == RM_TXN {
+            return match h.kind {
+                KIND_COMMIT if self.commit().is_some() => Ok(()),
+                KIND_COMMIT => Err(RuleError::BadCommit),
+                k => Err(RuleError::UnknownTxnKind(k)),
+            };
         }
         if h.rm != RM_LOG {
             return Ok(());
@@ -411,10 +458,21 @@ fn framed(bytes: &[u8]) -> Option<&[u8]> {
 /// A rule of the format that an intact record breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleError {
-    /// Flag bits that format 1 does not define.
+    /// Flag bits that the format does not define.
     UnknownFlags(u16),
-    /// Transaction fields, which are reserved until a later format.
-    ReservedTxn,
+    /// Transaction fields that are missing or impossible.
+    BadTxn,
+    /// A commit record with other fields or an impossible timestamp.
+    BadCommit,
+    /// A transaction record of a kind that the format does not define.
+    UnknownTxnKind(u8),
+    /// The record at which undo would go on is not below this one.
+    PrevNotBelow,
+    /// Two records in an atomic group that do not follow each other in one
+    /// transaction, or a compensation beside another record to undo.
+    TxnInGroup,
+    /// A commit record inside an atomic group.
+    CommitInGroup,
     /// A page space other than 0, which this format does not have.
     UnknownSpace(u32),
     /// A filler with flags or a body other than zeros.
@@ -423,7 +481,7 @@ pub enum RuleError {
     BadOpen,
     /// A checkpoint record with other fields or too long a body.
     BadCheckpoint,
-    /// A log record of a kind that format 1 does not define.
+    /// A log record of a kind that the format does not define.
     UnknownLogKind(u8),
     /// A filler inside an atomic group that does not end the segment.
     FillerInGroup,
@@ -431,13 +489,22 @@ pub enum RuleError {
     OpenInGroup,
     /// A checkpoint record inside an atomic group.
     CheckpointInGroup,
+    /// The redo LSN lies inside an atomic group.
+    RedoInGroup,
 }
 
 impl fmt::Display for RuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownFlags(b) => write!(f, "unknown record flags {b:#06x}"),
-            Self::ReservedTxn => f.write_str("transaction fields, which this format reserves"),
+            Self::BadTxn => f.write_str("missing or impossible transaction fields"),
+            Self::BadCommit => f.write_str("malformed commit record"),
+            Self::UnknownTxnKind(k) => write!(f, "unknown transaction record kind {k}"),
+            Self::PrevNotBelow => f.write_str("undo would not go backwards from this record"),
+            Self::TxnInGroup => {
+                f.write_str("the transaction records of an atomic group do not belong together")
+            }
+            Self::CommitInGroup => f.write_str("commit inside an atomic group"),
             Self::UnknownSpace(space) => write!(f, "unknown page space {space}"),
             Self::BadFiller => f.write_str("malformed filler record"),
             Self::BadOpen => f.write_str("malformed open record"),
@@ -446,6 +513,7 @@ impl fmt::Display for RuleError {
             Self::FillerInGroup => f.write_str("filler inside an atomic group"),
             Self::OpenInGroup => f.write_str("the log was opened inside an atomic group"),
             Self::CheckpointInGroup => f.write_str("checkpoint inside an atomic group"),
+            Self::RedoInGroup => f.write_str("the redo LSN lies inside an atomic group"),
         }
     }
 }
@@ -504,7 +572,8 @@ mod tests {
             space: 0x0102_0304,
             txn: Some(TxnFields {
                 txn: 5,
-                prev: Lsn::new(6),
+                prev: Lsn::new(16),
+                compensation: true,
             }),
             ..PLAIN
         };
@@ -513,8 +582,8 @@ mod tests {
         assert_eq!(r[..4], 48u32.to_le_bytes());
         assert_eq!(r[8..12], 0xA1B2_C3D4u32.to_le_bytes());
         assert_eq!(r[12..16], 2u32.to_le_bytes());
-        assert_eq!(r[16..24], [9, 4, 0b111, 0, 4, 3, 2, 1]);
-        assert_eq!(r[24..40], [5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r[16..24], [9, 4, 0b1111, 0, 4, 3, 2, 1]);
+        assert_eq!(r[24..40], [5, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&r[40..], b"abc\0\0\0\0\0");
         let mut covered = LOG.cluster_id.to_vec();
         covered.extend_from_slice(&1u64.to_le_bytes());
@@ -525,7 +594,7 @@ mod tests {
 
         let d = Record::decode(Seed::new(&LOG), &r, Lsn::new(4096)).unwrap();
         assert_eq!(d.header(), h);
-        assert_eq!(d.check(), Err(RuleError::ReservedTxn));
+        assert_eq!(d.check(), Err(RuleError::UnknownSpace(0x0102_0304)));
         assert_eq!(d.body(), b"abc\0\0\0\0\0");
         assert_eq!((d.start().get(), d.end().get()), (4096, 4144));
         assert_eq!(d.prev_crc(), 0xA1B2_C3D4);
@@ -543,7 +612,7 @@ mod tests {
             geometry: crate::segment::Geometry::DEFAULT,
         };
         let header = crate::segment::SegmentHeader::new(log, 1).unwrap();
-        assert_eq!(u32_at(&header.encode(), 56), 0x5fdc_b0d5);
+        assert_eq!(u32_at(&header.encode(), 56), 0x7ba7_97d9);
         assert_eq!(header.first_lsn.get(), 67_104_768);
         let mut r = Vec::new();
         RecordHeader::OPEN
@@ -676,9 +745,11 @@ mod tests {
             ),
             (edit(&open, 18, 0), RuleError::BadOpen),
             (edit(&open, 20, 1), RuleError::UnknownSpace(1)),
-            (edit(&plain, 18, 8), RuleError::UnknownFlags(8)),
+            (edit(&plain, 18, 16), RuleError::UnknownFlags(16)),
+            (edit(&plain, 18, 8), RuleError::BadTxn),
             (edit(&plain, 19, 1), RuleError::UnknownFlags(0x101)),
-            (edit(&plain, 18, 2), RuleError::ReservedTxn),
+            (edit(&plain, 18, 2), RuleError::BadTxn), // too short
+            (edit(&open, 18, 3), RuleError::BadTxn),
             (
                 check(&|r| {
                     RecordHeader::OPEN.append_to(&[7; 9], r).unwrap();
@@ -691,6 +762,74 @@ mod tests {
         }
         assert!(RuleError::FillerInGroup.to_string().contains("filler"));
         assert!(RuleError::OpenInGroup.to_string().contains("opened"));
+    }
+
+    #[test]
+    fn rules_for_transaction_records() {
+        let check = |rm, kind, group_end, page_images, txn, prev, compensation, body: &[u8]| {
+            let txn = Some(TxnFields {
+                txn,
+                prev: Lsn::new(prev),
+                compensation,
+            });
+            let h = RecordHeader {
+                rm,
+                kind,
+                group_end,
+                page_images,
+                space: 0,
+                txn,
+            };
+            let mut r = Vec::new();
+            h.append_to(body, &mut r).unwrap();
+            let r = Record::from_decoded(&r, Lsn::new(8));
+            (r.check(), r.commit())
+        };
+        let ts = |n: u64| n.to_le_bytes();
+        let change = |txn, prev, comp| check(9, 1, false, true, txn, prev, comp, b"x").0;
+        assert_eq!(change(1, 0, false), Ok(()));
+        assert_eq!(change(MAX_TS, 80, true), Ok(()));
+        for (txn, prev) in [(0, 0), (MAX_TS + 1, 0), (1, 4)] {
+            assert_eq!(change(txn, prev, false), Err(RuleError::BadTxn));
+        }
+        let commit = |end, images, comp, body: &[u8]| {
+            check(RM_TXN, KIND_COMMIT, end, images, 5, 0, comp, body)
+        };
+        assert_eq!(commit(true, false, false, &ts(6)), (Ok(()), Some(6)));
+        assert_eq!(commit(true, false, false, &ts(MAX_TS)).0, Ok(()));
+        for (got, _) in [
+            commit(false, false, false, &ts(6)),
+            commit(true, true, false, &ts(6)),
+            commit(true, false, true, &ts(6)),
+            commit(true, false, false, &ts(5)),
+            commit(true, false, false, &ts(MAX_TS + 1)),
+            commit(true, false, false, b""),
+            commit(true, false, false, &[1; 16]),
+        ] {
+            assert_eq!(got, Err(RuleError::BadCommit));
+        }
+        let other = check(RM_TXN, 2, true, false, 5, 0, false, &ts(6));
+        assert_eq!(other, (Err(RuleError::UnknownTxnKind(2)), None));
+        // Without the fields it is no commit, and the log's own records have none.
+        let bare = RecordHeader {
+            rm: RM_TXN,
+            kind: KIND_COMMIT,
+            ..PLAIN
+        };
+        let mut r = Vec::new();
+        bare.append_to(&ts(6), &mut r).unwrap();
+        let r = Record::from_decoded(&r, Lsn::new(8));
+        assert_eq!(r.check(), Err(RuleError::BadCommit));
+        let own = check(RM_LOG, KIND_OPEN, true, false, 5, 0, false, &ts(6));
+        assert_eq!(own.0, Err(RuleError::BadOpen));
+        for rule in [
+            RuleError::PrevNotBelow,
+            RuleError::TxnInGroup,
+            RuleError::CommitInGroup,
+            RuleError::RedoInGroup,
+        ] {
+            assert!(!rule.to_string().is_empty());
+        }
     }
 
     #[test]
@@ -723,20 +862,25 @@ mod tests {
             group_end: bool,
             page_images: bool,
             space: u32,
-            txn in proptest::option::of((any::<u64>(), any::<u64>())),
+            txn in proptest::option::of((any::<u64>(), any::<u64>(), any::<bool>())),
             body in proptest::collection::vec(any::<u8>(), 0..300),
             at in 2u64..1 << 50,
         ) {
-            let txn = txn.map(|(txn, prev)| TxnFields { txn, prev: Lsn::new(prev) });
+            let txn = txn.map(|(txn, prev, compensation)| TxnFields {
+                txn, prev: Lsn::new(prev), compensation,
+            });
+            prop_assume!(rm != RM_TXN);
             let h = RecordHeader { rm, kind, group_end, page_images, space, txn };
             let r = sealed(&h, &body, at * 8);
             prop_assert_eq!(Some(r.len()), h.record_len(body.len()));
             let d = Record::decode(Seed::new(&LOG), &r, Lsn::new(at * 8)).unwrap();
             prop_assert_eq!(d.header(), h);
             let rule = match (txn, space) {
-                (Some(_), _) => Err(RuleError::ReservedTxn),
-                (None, 0) => Ok(()),
-                (None, n) => Err(RuleError::UnknownSpace(n)),
+                (Some(t), _) if t.txn == 0 || t.txn > MAX_TS || t.prev.get() % 8 != 0 => {
+                    Err(RuleError::BadTxn)
+                }
+                (_, 0) => Ok(()),
+                (_, n) => Err(RuleError::UnknownSpace(n)),
             };
             prop_assert_eq!(d.check(), rule);
             prop_assert_eq!(&d.body()[..body.len()], &body[..]);
