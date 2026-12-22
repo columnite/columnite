@@ -861,13 +861,13 @@ async fn append(world: &World, wal: &Wal<BugEnv>) -> Outcome<Option<Lsn>> {
         let appended = group.append(&header, body);
         appended.map_err(|e| format!("append failed: {e}"))?;
     }
-    let ends = group.finish();
-    let end = ends.last();
+    let placed = group.finish();
+    let end = placed.end();
     world.model.borrow_mut().groups.push(Group {
         end,
         records: (0..)
             .zip(bodies)
-            .map(|(i, b)| (ends.of(i), 9, padded(b)))
+            .map(|(i, b)| (placed.end_of(i), 9, padded(b)))
             .collect(),
     });
     Ok(Ok(Some(end)))
@@ -1418,7 +1418,7 @@ mod tests {
         let c1 = wal.credit(header.record_len(100).unwrap()).await.unwrap();
         let mut grp1 = wal.begin(c1).unwrap();
         grp1.append(&header, &[1; 100]).unwrap();
-        let e1 = grp1.finish().last();
+        let e1 = grp1.finish().end();
         wal.wait_durable(e1).await.unwrap();
         world.model.borrow_mut().groups.push(Group {
             end: e1,
@@ -1435,7 +1435,7 @@ mod tests {
         let c2 = wal.credit(header.record_len(100).unwrap()).await.unwrap();
         let mut grp2 = wal.begin(c2).unwrap();
         grp2.append(&header, &[2; 100]).unwrap();
-        let e2 = grp2.finish().last();
+        let e2 = grp2.finish().end();
         wal.wait_durable(e2).await.unwrap();
         world.model.borrow_mut().groups.push(Group {
             end: e2,
@@ -1454,7 +1454,7 @@ mod tests {
         let mut grp3 = wal.begin(c3).unwrap();
         grp3.append(&header, &body).unwrap();
         grp3.append(&header, &body).unwrap();
-        let e3 = grp3.finish().last();
+        let e3 = grp3.finish().end();
         wal.wait_durable(e3).await.unwrap();
     }
 
@@ -1740,7 +1740,7 @@ mod tests {
                     let c1 = wal.credit(header.record_len(64).unwrap()).await.unwrap();
                     let mut grp1 = wal.begin(c1).unwrap();
                     grp1.append(&header, &[0xAB; 64]).unwrap();
-                    let e1 = grp1.finish().last();
+                    let e1 = grp1.finish().end();
                     wal.wait_durable(e1).await.unwrap();
                     world.model.borrow_mut().groups.push(Group {
                         end: e1,
@@ -1845,7 +1845,7 @@ mod tests {
                             let c = wal.credit(hdr.record_len(100).unwrap()).await.unwrap();
                             let mut grp = wal.begin(c).unwrap();
                             grp.append(&hdr, &[tag; 100]).unwrap();
-                            let end = grp.finish().last();
+                            let end = grp.finish().end();
                             wal.wait_durable(end).await.unwrap();
                             world.model.borrow_mut().groups.push(Group {
                                 end,

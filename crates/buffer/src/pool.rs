@@ -759,11 +759,11 @@ impl<E: Env> Pool<E> {
                 // Before `finish`: at or above the redo LSN of every
                 // checkpoint that has begun.
                 let start = wal.insert_position();
-                let ends = group.finish();
-                end = Some(ends.last());
+                let placed = group.finish();
+                end = Some(placed.end());
                 for (page, pin) in pages.iter_mut().zip(&pins) {
                     if let Some(last) = page.last {
-                        PageMut::new(&mut page.buf).set_lsn(ends.of(last));
+                        PageMut::new(&mut page.buf).set_lsn(placed.end_of(last));
                         state.changed(pin.frame, start);
                     }
                 }

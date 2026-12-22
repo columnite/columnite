@@ -288,7 +288,7 @@ fn redo_corrupt_page_image_header_must_be_xx001() {
                 let credit = wal.credit(len).await.unwrap();
                 let mut g = wal.begin(credit).unwrap();
                 g.append(&header, &body).unwrap();
-                let end = g.finish().last();
+                let end = g.finish().end();
                 wal.wait_durable(end).await.unwrap();
             }
         };
@@ -708,7 +708,7 @@ fn redo_does_not_catch_a_broken_log_over_a_later_page() {
             .unwrap();
         let mut group = wal.begin(credit).unwrap();
         group.append(&header, &body).unwrap();
-        let end = group.finish().last();
+        let end = group.finish().end();
         wal.wait_durable(end).await.unwrap();
         wal.close().await.unwrap();
 
@@ -1075,7 +1075,7 @@ fn corrupt_image_header_in_redo_returns_xx001() {
         group.append(&h_img, &b1).unwrap();
         group.append(&h_init, &b2).unwrap();
         group.append(&h_chg, &b3).unwrap();
-        let end = group.finish().last();
+        let end = group.finish().end();
         store.wal().wait_durable(end).await.unwrap();
         store.close().await.unwrap();
 
@@ -1144,7 +1144,7 @@ fn unimaged_first_record_in_redo_when_disk_page_lsn_exceeds_r_is_refused() {
         let credit = store.wal().credit(max_bytes).await.unwrap();
         let mut group = store.wal().begin(credit).unwrap();
         group.append(&header, &body).unwrap();
-        let end = group.finish().last();
+        let end = group.finish().end();
         store.wal().wait_durable(end).await.unwrap();
         store.close().await.unwrap();
 
@@ -1277,7 +1277,7 @@ fn idle_after_disk_full_stops_polling_and_reports_deadlock() {
             let credit = store.wal().credit(len).await.unwrap();
             let mut group = store.wal().begin(credit).unwrap();
             group.append(&header, &body).unwrap();
-            let end = group.finish().last();
+            let end = group.finish().end();
             store.wal().wait_durable(end).await.unwrap();
             e.sleep(std::time::Duration::from_millis(50)).await;
             assert!(store.wal().is_full());

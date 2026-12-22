@@ -561,7 +561,7 @@ mod tests {
             let mut g = crate::buffer::Group::new(8192);
             let body_len = 4096 - RECORD_HEADER - left;
             g.append(&hdr, &vec![0xAA; body_len]).unwrap();
-            let rec_end = *buf.place(g).last().unwrap();
+            let rec_end = *buf.place(g).ends.last().unwrap();
             let mut batch = buf.cut().unwrap();
             while batch.next_piece().is_some() {}
             buf.complete(batch);

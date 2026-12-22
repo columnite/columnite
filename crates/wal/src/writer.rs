@@ -19,7 +19,7 @@ use columnite_sys::buf::AlignedBuf;
 use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
 
 pub use crate::buffer::CheckpointEnd;
-use crate::buffer::{Batch, Group, LogBuffer, PIECE};
+use crate::buffer::{Batch, Group, LogBuffer, PIECE, Placement};
 use crate::credit::{CHECKPOINT_BYTES, Credit, Space, Ticket, headroom};
 use crate::error::WalError;
 use crate::files::{create_segment, failed, path, remove_segments};
@@ -347,7 +347,7 @@ impl<E: Env> Wal<E> {
         // The log may have stopped since the grant.
         self.with(|state| state.check())?;
         let group = Group::checkpoint(&body())?;
-        let end = credit.place(group).last();
+        let end = credit.place(group).end();
         self.wait_durable(end).await?;
         let found = self.with(|state| state.checkpoint);
         match found.filter(|c| c.end == end) {
@@ -753,8 +753,8 @@ pub struct WalCredit<E: Env> {
 
 impl<E: Env> WalCredit<E> {
     /// Gives a group its place in the log; the space is returned after that.
-    fn place(self, group: Group) -> GroupEnds {
-        GroupEnds(self.wal.with(|state| {
+    fn place(self, group: Group) -> Placed {
+        Placed(self.wal.with(|state| {
             let ends = state.buffer.place(group);
             state.buffer.check_fixed();
             ends
@@ -782,7 +782,7 @@ impl<E: Env> WalGroup<E> {
     /// * `header` - its fields; `group_end` is ignored.
     ///
     /// # Returns
-    /// The record's index in the group, for [`GroupEnds::of`].
+    /// The record's index in the group, for [`Placed::end_of`].
     ///
     /// # Errors
     /// [`WalError::RecordTooLong`], [`WalError::InvalidRecord`] or
@@ -800,30 +800,45 @@ impl<E: Env> WalGroup<E> {
     ///
     /// # Panics
     /// If the group has no records.
-    pub fn finish(self) -> GroupEnds {
+    pub fn finish(self) -> Placed {
         self.credit.place(self.group)
     }
 }
 
-/// Where the records of a group ended.
+/// Where the records of a group are in the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GroupEnds(Vec<Lsn>);
+pub struct Placed(Placement);
 
-impl GroupEnds {
+impl Placed {
     /// The end of the record with this index, the `page_lsn` of the page it
     /// describes.
     ///
     /// # Panics
     /// If the group has no such record.
     #[must_use]
-    pub fn of(&self, index: usize) -> Lsn {
-        self.0[index]
+    pub fn end_of(&self, index: usize) -> Lsn {
+        self.0.ends[index]
+    }
+
+    /// The start of the record with this index, by which undo finds it.
+    ///
+    /// # Panics
+    /// If the group has no such record.
+    #[must_use]
+    pub fn start_of(&self, index: usize) -> Lsn {
+        self.0.starts[index]
+    }
+
+    /// The start of the group, where a reader can begin.
+    #[must_use]
+    pub fn start(&self) -> Lsn {
+        self.0.starts[0]
     }
 
     /// The end of the group.
     #[must_use]
-    pub fn last(&self) -> Lsn {
-        self.0[self.0.len() - 1]
+    pub fn end(&self) -> Lsn {
+        self.0.ends[self.0.ends.len() - 1]
     }
 }
 
@@ -905,9 +920,10 @@ mod tests {
         let mut body = vec![0; len];
         body[..8].copy_from_slice(&id.to_le_bytes());
         assert_eq!(group.append(&HEADER, &body)?, 0);
-        let ends = group.finish();
-        assert_eq!(ends.of(0), ends.last());
-        Ok(ends.last())
+        let placed = group.finish();
+        assert_eq!(placed.end_of(0), placed.end());
+        assert_eq!(placed.start_of(0), placed.start());
+        Ok(placed.end())
     }
 
     fn poll_once<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
@@ -1037,7 +1053,7 @@ mod tests {
     fn append_now(wal: &Wal<SimEnv>, credit: WalCredit<SimEnv>) -> Lsn {
         let mut group = wal.begin(credit).unwrap();
         group.append(&HEADER, &vec![2; 30_000]).unwrap();
-        group.finish().last()
+        group.finish().end()
     }
 
     #[test]
@@ -1619,7 +1635,7 @@ mod tests {
                 let mut body = vec![0; 30_000];
                 body[..8].copy_from_slice(&id.to_le_bytes());
                 group.append(&HEADER, &body).unwrap();
-                let end = group.finish().last();
+                let end = group.finish().end();
                 wal.wait_durable(end).await.unwrap();
             }
             let redo = wal.insert_position();
@@ -1867,7 +1883,7 @@ mod tests {
             assert!(matches!(wal.begin(held), Err(WalError::Stopped { .. })));
             let mut begun = begun;
             begun.append(&HEADER, &[1; 500]).unwrap();
-            let late = begun.finish().last();
+            let late = begun.finish().end();
             assert_eq!(wal.wait_durable(late).await, Err(stopped.clone()));
             assert_eq!(wal.remove_below(late).await, Err(stopped.clone()));
             assert_eq!(wal.close().await, Err(stopped));
@@ -1967,7 +1983,7 @@ mod tests {
                         let mut body = vec![0; 28_000];
                         body[..8].copy_from_slice(&id.to_le_bytes());
                         group.append(&HEADER, &body).unwrap();
-                        ends.push(group.finish().last());
+                        ends.push(group.finish().end());
                     }
                     fenv.sleep(Duration::from_nanos(fenv.sim.below(1_500_000)))
                         .await;
@@ -2045,7 +2061,7 @@ mod tests {
                         let mut body = vec![0; 29_000];
                         body[..8].copy_from_slice(&id.to_le_bytes());
                         group.append(&HEADER, &body).unwrap();
-                        ends.push(group.finish().last());
+                        ends.push(group.finish().end());
                     }
                     fenv.sleep(Duration::from_micros(seed * 2)).await;
                     if stop {
@@ -2178,7 +2194,7 @@ mod tests {
             let mut g1 = wal.begin(c1).unwrap();
             g1.append(&HEADER, &vec![0x11; rec_body]).unwrap();
             g1.append(&HEADER, &vec![0x11; rec_body]).unwrap();
-            let end1 = g1.finish().last();
+            let end1 = g1.finish().end();
             wal.wait_durable(end1).await.unwrap();
 
             // Group 2A (48,000 B): obtain credit and place synchronously without yielding

@@ -11,11 +11,11 @@ use columnite_base::id::Lsn;
 
 use crate::error::WalError;
 use crate::record::{
-    MAX_CHECKPOINT, RECORD_HEADER, Record, RecordHeader, RuleError, Seed, append_filler, flags,
-    stamp,
+    MAX_CHECKPOINT, RECORD_HEADER, RM_TXN, Record, RecordHeader, RuleError, Seed, TxnFields,
+    append_filler, flags, stamp,
 };
 use crate::segment::{Geometry, LogId, SEGMENT_HEADER};
-use crate::u32_at;
+use crate::{u32_at, u64_at};
 
 /// Batches start and end at multiples of this.
 pub(crate) const BLOCK: usize = 4096;
@@ -27,6 +27,8 @@ pub(crate) const MAX_PADDING: usize = BLOCK + RECORD_HEADER - 8;
 
 /// Offset of the flags in a record.
 const FLAGS_AT: usize = 18;
+/// Offset of `prev` in a record that has transaction fields.
+const PREV_AT: usize = RECORD_HEADER + 8;
 
 /// The records of one atomic group, not yet in the log.
 #[derive(Debug)]
@@ -36,6 +38,10 @@ pub(crate) struct Group {
     last: usize,
     records: usize,
     limit: usize,
+    /// The transaction fields of its last record that has some.
+    txn: Option<TxnFields>,
+    /// It is a commit, to which nothing can be added.
+    commit: bool,
 }
 
 impl Group {
@@ -46,6 +52,8 @@ impl Group {
             last: 0,
             records: 0,
             limit,
+            txn: None,
+            commit: false,
         }
     }
 
@@ -87,14 +95,19 @@ impl Group {
     ///
     /// # Arguments
     /// * `header` - its fields; `group_end` is ignored, because
-    ///   [`LogBuffer::place`] sets it on the last record.
+    ///   [`LogBuffer::place`] sets it on the last record. The first record
+    ///   with transaction fields says in `prev` where undo goes on; in later
+    ///   ones it is ignored, because each follows the one before, whose
+    ///   position only [`LogBuffer::place`] knows.
     ///
     /// # Returns
     /// The record's index in the group.
     ///
     /// # Errors
-    /// [`WalError`] for a record that the log's reader would refuse; the
-    /// group is unchanged.
+    /// [`WalError`] for a record that the log's reader would refuse, alone or
+    /// in this group: one of another transaction, a compensation beside
+    /// another record to undo, a commit that is not alone. The group is
+    /// unchanged.
     ///
     /// # Panics
     /// If the group would exceed its limit: space for it was not reserved.
@@ -102,18 +115,29 @@ impl Group {
         if header.rm == crate::record::RM_LOG {
             return Err(WalError::ReservedManager);
         }
-        // Read since format 2, but not written before transactions exist
-        // (P2-A1): nobody would register them for `undo_from`.
-        if header.txn.is_some() {
-            return Err(WalError::InvalidRecord(RuleError::BadTxn));
+        let commit = header.rm == RM_TXN;
+        if self.commit || commit && self.records > 0 {
+            return Err(WalError::InvalidRecord(RuleError::CommitInGroup));
         }
-        self.push(
+        let mut txn = header.txn;
+        if let (Some(this), Some(before)) = (&mut txn, self.txn) {
+            if this.txn != before.txn || this.compensation || before.compensation {
+                return Err(WalError::InvalidRecord(RuleError::TxnInGroup));
+            }
+            this.prev = Lsn::ZERO;
+        }
+        let index = self.push(
             &RecordHeader {
-                group_end: false,
+                // A rule of commits; `place` sets it on the others.
+                group_end: commit,
+                txn,
                 ..*header
             },
             body,
-        )
+        )?;
+        self.txn = txn.or(self.txn);
+        self.commit = commit;
+        Ok(index)
     }
 
     fn push(&mut self, header: &RecordHeader, body: &[u8]) -> Result<usize, WalError> {
@@ -136,6 +160,15 @@ impl Group {
         self.records += 1;
         Ok(self.records - 1)
     }
+}
+
+/// Where the records of a group are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Placement {
+    /// The start of each record.
+    pub(crate) starts: Vec<Lsn>,
+    /// The normal end of each record. The last one is the end of the group.
+    pub(crate) ends: Vec<Lsn>,
 }
 
 /// Where a checkpoint record ended, for the manifest.
@@ -290,34 +323,46 @@ impl LogBuffer {
         self.cut_end().get() - self.durable.get()
     }
 
-    /// Gives the records of a group their positions, in one step.
-    ///
-    /// # Returns
-    /// The normal end of each record. The last one is the end of the group.
+    /// Gives the records of a group their positions, in one step, and links
+    /// those with transaction fields to each other.
     ///
     /// # Panics
-    /// If the group has no records.
+    /// If the group has no records, or its first `prev` is not below its
+    /// record: the reader would call that corrupt.
     ///
     /// # Complexity
     /// O(bytes of the group).
-    pub(crate) fn place(&mut self, mut group: Group) -> Vec<Lsn> {
+    pub(crate) fn place(&mut self, mut group: Group) -> Placement {
         assert!(group.records > 0, "a WAL group without records");
         group.bytes[group.last + FLAGS_AT] |= flags::GROUP_END.to_le_bytes()[0];
+        let mut starts = Vec::with_capacity(group.records);
         let mut ends = Vec::with_capacity(group.records);
-        let mut rest = &group.bytes[..];
+        let mut linked: Option<Lsn> = None;
+        let mut rest = &mut group.bytes[..];
         while !rest.is_empty() {
-            let (record, after) = rest.split_at(u32_at(rest, 0) as usize);
+            let (record, after) = rest.split_at_mut(u32_at(rest, 0) as usize);
             rest = after;
             let left = self.geometry.segment_size() - self.geometry.locate(self.at).1;
             if record.len() > left {
                 self.filler(left);
             }
+            if record[FLAGS_AT] & flags::TXN.to_le_bytes()[0] != 0 {
+                let prev = &mut record[PREV_AT..PREV_AT + 8];
+                if let Some(before) = linked {
+                    prev.copy_from_slice(&before.get().to_le_bytes());
+                }
+                // The first one's was given.
+                let below = u64_at(prev, 0) < self.at.get();
+                assert!(below, "undo would not go backwards at {:?}", self.at);
+                linked = Some(self.at);
+            }
+            starts.push(self.at);
             self.bytes.extend_from_slice(record);
             self.advance(record.len());
             ends.push(self.at);
         }
         self.placed = self.at;
-        ends
+        Placement { starts, ends }
     }
 
     /// Takes everything placed as a batch, padded to a block boundary.
@@ -570,7 +615,8 @@ mod tests {
             (buffer.undurable(), buffer.cut_end()),
             (0, TestLog::start())
         );
-        let ends = buffer.place(group(&[b"one", b"two"]));
+        let Placement { starts, ends } = buffer.place(group(&[b"one", b"two"]));
+        assert_eq!(starts, [TestLog::start(), ends[0]]);
         assert_eq!(ends, [Lsn::new(start + 32), Lsn::new(start + 64)]);
         assert_eq!(buffer.position(), ends[1]);
         assert_eq!(buffer.undurable(), 4096);
@@ -599,11 +645,11 @@ mod tests {
     fn refuses_records_that_the_reader_refuses() {
         let mut g = group(&[b"ok"]);
         let before = g.bytes.clone();
-        let txn = Some(TxnFields {
+        let txn = TxnFields {
             txn: 1,
             prev: Lsn::ZERO,
             compensation: false,
-        });
+        };
         for (header, body, want) in [
             (RecordHeader::OPEN, 8, WalError::ReservedManager),
             (RecordHeader::CHECKPOINT, 8, WalError::ReservedManager),
@@ -613,9 +659,17 @@ mod tests {
                 WalError::InvalidRecord(RuleError::UnknownSpace(2)),
             ),
             (
-                RecordHeader { txn, ..HEADER },
+                RecordHeader {
+                    txn: Some(TxnFields { txn: 0, ..txn }),
+                    ..HEADER
+                },
                 8,
                 WalError::InvalidRecord(RuleError::BadTxn),
+            ),
+            (
+                commit(txn),
+                8,
+                WalError::InvalidRecord(RuleError::CommitInGroup),
             ),
             (HEADER, MAX_RECORD, WalError::RecordTooLong(MAX_RECORD)),
         ] {
@@ -633,6 +687,127 @@ mod tests {
         };
         g.append(&h, b"").unwrap();
         assert_eq!(g.bytes[g.last + FLAGS_AT], 0);
+    }
+
+    const fn commit(txn: TxnFields) -> RecordHeader {
+        RecordHeader {
+            rm: RM_TXN,
+            kind: crate::record::KIND_COMMIT,
+            txn: Some(txn),
+            ..HEADER
+        }
+    }
+
+    /// One transaction per group, a compensation without another record to
+    /// undo, and a commit alone; records without the fields go with both of
+    /// the first two.
+    #[test]
+    fn what_a_group_of_a_transaction_may_hold() {
+        let with = |txn, compensation| RecordHeader {
+            txn: Some(TxnFields {
+                txn,
+                prev: Lsn::ZERO,
+                compensation,
+            }),
+            ..HEADER
+        };
+        let end = commit(with(5, false).txn.unwrap());
+        let refuse = |rule| Err(WalError::InvalidRecord(rule));
+        let mut g = Group::new(4096);
+        assert_eq!(g.append(&HEADER, b"a"), Ok(0));
+        assert_eq!(g.append(&with(5, false), b"b"), Ok(1));
+        let other = refuse(RuleError::TxnInGroup);
+        assert_eq!(g.append(&with(6, false), b"c"), other);
+        assert_eq!(g.append(&with(5, true), b"c"), other);
+        assert_eq!(g.append(&HEADER, b"c"), Ok(2));
+        assert_eq!(g.append(&with(5, false), b"d"), Ok(3));
+        let mut g = Group::new(4096);
+        assert_eq!(g.append(&with(5, true), b"a"), Ok(0));
+        assert_eq!(g.append(&with(5, false), b"b"), other);
+        assert_eq!(g.append(&HEADER, b"b"), Ok(1));
+        let mut g = Group::new(4096);
+        let ts = 6_u64.to_le_bytes();
+        // A timestamp that is not above the transaction's ID leaves no trace.
+        assert_eq!(
+            g.append(&end, &5_u64.to_le_bytes()),
+            refuse(RuleError::BadCommit)
+        );
+        assert_eq!(g.append(&end, &ts), Ok(0));
+        for header in [HEADER, with(5, false), end] {
+            assert_eq!(g.append(&header, &ts), refuse(RuleError::CommitInGroup));
+        }
+    }
+
+    /// Each record of a transaction names the one before it, over fillers
+    /// and segments, and the reader finds what [`Placement`] says.
+    #[test]
+    fn records_of_a_transaction_are_linked_when_placed() {
+        let (mut buffer, mut log) = (new_buffer(), TestLog::new());
+        let mut position = Lsn::ZERO;
+        let mut want = Vec::new();
+        for round in 0..12_u8 {
+            // Long ones, so that groups reach across the end of a segment.
+            let mut g = Group::new(1 << 20);
+            let mut linked = Vec::new();
+            for n in 0..5_u8 {
+                let txn = Some(TxnFields {
+                    txn: 7,
+                    // Only the first one's counts.
+                    prev: if linked.is_empty() {
+                        position
+                    } else {
+                        Lsn::new(8)
+                    },
+                    compensation: false,
+                });
+                let flagged = n % 2 == round % 2;
+                if flagged {
+                    linked.push(usize::from(n));
+                }
+                let txn = txn.filter(|_| flagged);
+                let body = vec![round; 9000 + usize::from(n) * 5000];
+                g.append(&RecordHeader { txn, ..HEADER }, &body).unwrap();
+            }
+            let placed = buffer.place(g);
+            assert_eq!(placed.starts.len(), 5);
+            assert_eq!(*placed.ends.last().unwrap(), buffer.placed());
+            for at in linked {
+                want.push((placed.starts[at], position));
+                position = placed.starts[at];
+            }
+            if round % 3 == 2 {
+                flush(&mut buffer, &mut log);
+            }
+        }
+        let anchor = crate::scan::Anchor::new_log(TestLog::start());
+        let mut s = crate::scan::LogScanner::new(LOG, anchor).unwrap();
+        let mut found = Vec::new();
+        for number in 1..=SMALL.locate(Lsn::new(buffer.durable().get() - 1)).0 {
+            let mut visit = |r: &Record<'_>| {
+                if let Some(t) = r.header().txn {
+                    found.push((r.start(), t.prev));
+                }
+            };
+            let at = usize::try_from(number - 1).unwrap();
+            s.segment(number, log.file(at), &mut visit).unwrap();
+        }
+        assert_eq!(s.finish().unwrap().end, buffer.durable());
+        assert_eq!(found, want);
+        assert!(SMALL.locate(position).0 > 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "undo would not go backwards")]
+    fn undo_goes_on_below_the_group() {
+        let mut buffer = new_buffer();
+        let mut g = Group::new(100);
+        let txn = Some(TxnFields {
+            txn: 1,
+            prev: buffer.position(),
+            compensation: false,
+        });
+        g.append(&RecordHeader { txn, ..HEADER }, b"").unwrap();
+        buffer.place(g);
     }
 
     #[test]
@@ -679,7 +854,9 @@ mod tests {
         let mut log = TestLog::new();
         buffer.place(group(&[b"before"]));
         let redo = buffer.position();
-        let end = buffer.place(Group::checkpoint(&[7; MAX_CHECKPOINT]).unwrap())[0];
+        let end = buffer
+            .place(Group::checkpoint(&[7; MAX_CHECKPOINT]).unwrap())
+            .ends[0];
         buffer.place(group(&[b"after"]));
         let found = flush(&mut buffer, &mut log);
         assert_eq!(found.len(), 1);
@@ -784,7 +961,7 @@ mod tests {
                 buffer.place(group(&[&vec![3; n - RECORD_HEADER]]));
             }
             assert_eq!(buffer.position().get(), target);
-            let end = buffer.place(checkpoint)[0];
+            let end = buffer.place(checkpoint).ends[0];
             assert_eq!(end.get(), next.get() - if left < 32 { 0 } else { left });
             let found = flush(&mut buffer, &mut log);
             assert_eq!(found[0].end, end, "{left}");
@@ -859,7 +1036,7 @@ mod tests {
                     let before = buffer.cut_end();
                     let g = group(&bodies);
                     let bytes = g.bytes.len() as u64;
-                    let end = *buffer.place(g).last().unwrap();
+                    let end = *buffer.place(g).ends.last().unwrap();
                     model.group(&bodies);
                     prop_assert_eq!(end, model.position());
                     // Besides one filler below 32 KiB for each segment left.
@@ -1015,7 +1192,7 @@ mod tests {
                             g.append(&HEADER, &body).unwrap();
                             bodies.push((1u8, body));
                         }
-                        ends.extend(buffer.place(g));
+                        ends.extend(buffer.place(g).ends);
                         pending.push(bodies);
                     }
                     6 | 7 => {
@@ -1023,7 +1200,7 @@ mod tests {
                         let left = usize::try_from(data - buffer.position().get() % data).unwrap();
                         let aim = left.checked_sub(24 + many * 8);
                         let body = vec![0xCC; aim.filter(|a| *a <= 8192).unwrap_or(n % 8193)];
-                        ends.extend(buffer.place(Group::checkpoint(&body).unwrap()));
+                        ends.extend(buffer.place(Group::checkpoint(&body).unwrap()).ends);
                         pending.push(vec![(2, body)]);
                     }
                     8 | 10 => {
