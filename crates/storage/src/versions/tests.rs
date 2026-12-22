@@ -549,7 +549,7 @@ fn mistakes_are_noticed() {
 fn allocated(versions: &Versions) -> usize {
     let key = |(_, key): &IndexKey| key.capacity();
     let entry = |entry: &Entry| match &entry.change {
-        Change::Inserted | Change::Locked(_) => 0,
+        Change::Inserted | Change::Locked(_) | Change::Created(_) | Change::Dropped(_) => 0,
         Change::Updated { old, keys } => {
             let texts: usize = old.iter().map(|(_, v)| variable_bytes(v)).sum();
             let keys_there: usize = keys.iter().map(key).sum();

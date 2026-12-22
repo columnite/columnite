@@ -40,6 +40,7 @@ use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal};
 
 use crate::store::undo::{Step, reverse_one};
 use crate::store::{Store, StoreError, yield_now};
+use crate::system::{self, RM_SYSTEM};
 use crate::versions::{self, Versions, View};
 
 mod room;
@@ -938,13 +939,13 @@ impl<E: Env + Clone + 'static> Core<E> {
                     Some((reverse, versions.new_keys(change)))
                 })
             };
-            let Some(((kind, body), indexes)) = reverse else {
+            let Some(((rm, kind, body), indexes)) = reverse else {
                 return Err(PoolError::Redo(position, Some(at.page)).into());
             };
             let step = Step {
                 page: at.page,
                 reverse: Change {
-                    rm: RM_HOT,
+                    rm,
                     kind,
                     body: &body,
                 },
@@ -1029,14 +1030,19 @@ impl<E: Env + Clone + 'static> Core<E> {
     }
 }
 
-/// What reverses a change of a row, from its version.
-fn compensation(change: &versions::Change, slot: usize) -> Option<(u8, Vec<u8>)> {
-    match change {
-        versions::Change::Inserted => Some((REMOVE, remove_body(slot))),
-        versions::Change::Updated { old, .. } => Some((RESTORE, restore_body(slot, old))),
-        versions::Change::Deleted { row, .. } => Some((UNDELETE, undelete_body(slot, row))),
-        versions::Change::Locked(_) => None,
-    }
+/// What reverses a change of a row or of the table, from its version: the
+/// resource manager, the kind and the body of a record.
+fn compensation(change: &versions::Change, slot: usize) -> Option<(u8, u8, Vec<u8>)> {
+    use versions::Change as C;
+    let (rm, (kind, body)) = match change {
+        C::Inserted => (RM_HOT, (REMOVE, remove_body(slot))),
+        C::Updated { old, .. } => (RM_HOT, (RESTORE, restore_body(slot, old))),
+        C::Deleted { row, .. } => (RM_HOT, (UNDELETE, undelete_body(slot, row))),
+        C::Created(table) => (RM_SYSTEM, (system::DROP, system::encode_id(*table))),
+        C::Dropped(table) => (RM_SYSTEM, (system::RESTORE, system::encode_id(*table))),
+        C::Locked(_) => return None,
+    };
+    Some((rm, kind, body))
 }
 
 /// A point to which a transaction can go back.
@@ -1533,11 +1539,54 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         versions: Rc<RefCell<Versions>>,
         row: RowId,
     ) {
+        self.lock(statement.serial, versions, row);
+    }
+
+    /// Locks a table: only transactions that have changed something in it go
+    /// on. It ends like the lock of a row.
+    ///
+    /// # Panics
+    /// As [`Call::locked`].
+    pub(crate) fn locked_table(&mut self, versions: Rc<RefCell<Versions>>) {
+        // No statement has this number.
+        self.lock(0, versions, versions::TABLE);
+    }
+
+    /// Whether the transaction has changed or locked something in a table.
+    ///
+    /// # Complexity
+    /// O(changes of the transaction since the last one in this table).
+    pub(crate) fn uses(&self, versions: &Rc<RefCell<Versions>>) -> bool {
+        let items = self.transaction.core.items.borrow();
+        let mut items = items.iter().rev();
+        items.any(|item| Rc::ptr_eq(&item.versions, versions))
+    }
+
+    /// Whether the snapshot that the transaction keeps has a table, so that
+    /// its next statement would find it again. If the versions are gone that
+    /// could tell, it may.
+    pub(crate) fn keeps_table(&self, versions: &Versions) -> bool {
+        let transaction = &self.transaction;
+        // There is one only in REPEATABLE READ, from the first statement on.
+        let Some(seen) = &transaction.snapshot else {
+            return false;
+        };
+        let view = View {
+            snapshot: seen,
+            txn: &transaction.core.txn,
+            before: transaction.core.items.borrow().len(),
+            // No statement has this number.
+            statement: 0,
+        };
+        versions.freed() > seen.ts() || versions.has_table(view)
+    }
+
+    fn lock(&mut self, statement: u64, versions: Rc<RefCell<Versions>>, row: RowId) {
         let core = &self.transaction.core;
         assert_eq!(core.state.get(), State::Open, "a lock after the end");
         let mut items = core.items.borrow_mut();
         let (writer, number) = (self.writer.clone(), items.len());
-        let lock = versions::Change::Locked(statement.serial);
+        let lock = versions::Change::Locked(statement);
         let bytes = versions.borrow_mut().push(row, writer, number, lock);
         items.push(Item {
             serial: core.next_serial(),

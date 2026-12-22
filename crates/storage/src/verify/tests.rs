@@ -18,11 +18,16 @@ use crate::create::create;
 use crate::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use crate::store::Config;
 use crate::table::{IndexSchema, MAX_PINS, Schema};
+use crate::transaction::Level;
 
 const ID: usize = 16;
 
 fn run<F: Future<Output = ()> + 'static>(f: impl FnOnce(SimEnv) -> F) {
-    let env = SimEnv::new(1, SimConfig::default());
+    run_seed(1, f);
+}
+
+fn run_seed<F: Future<Output = ()> + 'static>(seed: u64, f: impl FnOnce(SimEnv) -> F) {
+    let env = SimEnv::new(seed, SimConfig::default());
     env.block_on(f(env.clone())).unwrap();
 }
 
@@ -669,9 +674,13 @@ fn stale_entries_are_counted() {
             }],
         };
         let table = db.create_table(schema).await.unwrap();
+        let roots = db.tables().await.unwrap().remove(0);
         for n in 0..3 {
             let _ = table.insert(&[Datum::Int8(n)]).await.unwrap();
         }
+        // Its snapshot needs the deleted row, so the entry stays.
+        let mut reader = db.begin(Level::RepeatableRead);
+        drop(reader.statement().unwrap());
         let _ = table.delete(3.into()).await.unwrap();
         let entries = table
             .index_entries(0, &[])
@@ -680,7 +689,6 @@ fn stale_entries_are_counted() {
             .peek()
             .entries
             .clone();
-        let roots = db.tables().await.unwrap().remove(0);
         let (index, root) = roots.indexes[0];
         let pool = db.store().pool();
         let tree = Tree::new(pool.clone(), root, Owner::index(index).unwrap());
@@ -696,6 +704,8 @@ fn stale_entries_are_counted() {
         db.checkpoint().await.unwrap();
         let id = db.store().log().cluster_id;
         let end = db.store().wal().insert_position();
+        // Closing stops the cleaning before it can begin.
+        drop(reader);
         db.close().await.unwrap();
         verify(&e, id, end).await
     }
@@ -715,8 +725,11 @@ fn stale_entries_are_counted() {
         // Nothing may be stored for it.
         (&[(1, u64::MAX)], None, Err(unknown)),
     ];
-    for (more, less, expected) in cases {
-        run(move |e| async move {
+    // The order in which tasks go on must not matter.
+    for ((more, less, expected), seed) in
+        cases.into_iter().flat_map(|c| (1..=4).map(move |n| (c, n)))
+    {
+        run_seed(seed, move |e| async move {
             let found = with(e, more.to_vec(), less).await;
             match (found, expected) {
                 (Ok(found), Ok(stale)) => {

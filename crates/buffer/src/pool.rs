@@ -745,9 +745,36 @@ impl<E: Env> Pool<E> {
         credit: WalCredit<E>,
         f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
     ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
+        let done = self.with_new_in(pins, new, credit, f)?;
+        Ok(done.map(|(result, placed)| (result, placed.map(|placed| placed.end()))))
+    }
+
+    /// Like [`Pool::with_new`], for changes of a transaction, which has to
+    /// note them as after [`Pool::with_transaction`]. The new pages are not
+    /// taken back if the changes are undone.
+    ///
+    /// # Arguments
+    /// * `credit` - of [`Pool::credit_new_in`].
+    ///
+    /// # Returns
+    /// As [`Pool::with_transaction`].
+    ///
+    /// # Errors
+    /// Those of [`Pool::with_write`].
+    ///
+    /// # Panics
+    /// As [`Pool::with_new`].
+    pub fn with_new_in<T, X>(
+        &self,
+        pins: &[&Pin<E>],
+        new: Allocation<E>,
+        credit: WalCredit<E>,
+        f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
+    ) -> Result<Result<(T, Option<Placed>), X>, PoolError> {
         let done = self.write_group(pins, Some(&new), credit, f);
+        // Now others may allocate.
         drop(new);
-        Ok(done?.map(|(result, placed)| (result, placed.map(|placed| placed.end()))))
+        done
     }
 
     fn write_group<T, X>(
@@ -1245,7 +1272,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
     ///
     /// # Errors
     /// [`PoolError::Redo`] if the record contradicts the format, the page or
-    /// the resource manager; those of [`Permit::load`]. Recovery has failed
+    /// the resource manager; those of `Permit::load`. Recovery has failed
     /// then.
     ///
     /// # Panics
@@ -1327,7 +1354,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
     ///
     /// # Errors
     /// [`PoolError::Redo`] for the first record that put a page elsewhere;
-    /// those of [`Permit::mapped`].
+    /// those of `Permit::mapped`.
     ///
     /// # Complexity
     /// One lookup per page changed since the redo LSN, which reads each

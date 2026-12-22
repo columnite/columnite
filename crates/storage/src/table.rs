@@ -40,6 +40,7 @@ use crate::turn::Turns;
 use crate::versions::{self, Versions};
 
 mod clean;
+mod whole;
 pub mod within;
 
 use within::Outcome;
@@ -234,9 +235,9 @@ impl fmt::Display for TableError {
             Self::Unique { index } => write!(f, "index {index} has this key already"),
             Self::Changed => f.write_str("a page was changed out of turn"),
             Self::Transaction(e) => e.fmt(f),
-            Self::Serialization => {
-                f.write_str("the row was changed by another transaction in the meantime")
-            }
+            Self::Serialization => f.write_str(
+                "the row or its table was changed by another transaction in the meantime",
+            ),
         }
     }
 }
@@ -394,6 +395,7 @@ struct Inner<E: Env> {
     wal: Wal<E>,
     transactions: Transactions<E>,
     versions: Rc<RefCell<Versions>>,
+    id: TableId,
     owner: Owner,
     schema: Rc<Schema>,
     rows: Tree<E>,
@@ -451,6 +453,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             indexes: indexes
                 .map(|&(id, root)| tree(root, Owner::index(id)))
                 .collect(),
+            id: roots.table,
             owner: owner.unwrap_or(Owner::SYSTEM),
             pool: pool.clone(),
             wal,
@@ -499,6 +502,12 @@ impl<E: Env + Clone + 'static> Table<E> {
         let base = base.get();
         t.last.set(Some(Last { page, base, count }));
         Ok(())
+    }
+
+    /// Its ID, which no other table ever gets.
+    #[must_use]
+    pub fn id(&self) -> TableId {
+        self.0.id
     }
 
     /// Its schema.
@@ -598,7 +607,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     }
 
     /// Does something in a transaction of its own.
-    async fn alone<T>(
+    pub(crate) async fn alone<T>(
         &self,
         f: impl AsyncFnOnce(&mut Transaction<E>) -> Result<T, TableError>,
     ) -> Result<Unconfirmed<T>, TableError> {
@@ -613,7 +622,9 @@ impl<E: Env + Clone + 'static> Table<E> {
                 let seen = transaction.rollback().await;
                 let tells = matches!(
                     e,
-                    TableError::Unique { .. } | TableError::Transaction(TransactionError::TooOld)
+                    TableError::Unique { .. }
+                        | TableError::NoTable(_)
+                        | TableError::Transaction(TransactionError::TooOld)
                 );
                 if let (Ok(lsn), true) = (seen, tells) {
                     self.confirm(Unconfirmed { value: (), lsn }).await?;

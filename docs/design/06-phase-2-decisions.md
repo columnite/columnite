@@ -1124,9 +1124,9 @@ everybody, whatever the snapshot: so after the undo of a create, and after an op
    *user*), it goes on: whoever waits to drop the table waits for it. It is found by a search from the end of its undo
    list, only in this case. Nobody can have dropped the table then, which is asserted.
 2. If it is no user, it gives up everything, waits for that transaction and begins again.
-3. If the table is gone, the call ends with *gone*, and the last commit is noted. In REPEATABLE READ that is `40001`,
-   as for a row that was changed since: the snapshot would find the same table again. In READ COMMITTED the call has
-   done nothing and does not fail the transaction. If the statement has not changed or locked anything before, in any
+3. If the table is gone, the call ends with *gone*, and the last commit is noted. If the transaction keeps
+   a snapshot (REPEATABLE READ) that has the table, that is `40001`, as for a row that was changed since: it would find
+   the same table again. Otherwise the call has done nothing and does not fail the transaction. If the statement has not changed or locked anything before, in any
    table, the session can bind the name again, with a new statement, and find another table; if there is none the
    client gets `42P01`. Otherwise the session has to fail the transaction, since half a statement must never be
    committed. A transaction that was evicted meanwhile gets that error and not *gone*.
@@ -1157,9 +1157,10 @@ and makes the table known in the step in which the group is logged, not when it 
 whoever changes something afterwards has a later place in the log, and whoever is told something waits for the commits
 that it has met.
 
-- `Database::tables()` and `Database::table(id, schema)` have no transaction. They look at the page and at row 0 in
-  one step, with a snapshot of that step, and answer when all commits in it are durable. The position of the page is
-  not enough: a commit comes later and changes no page.
+- `Database::tables()` has no transaction. It looks at the page and at row 0 in one step, with a snapshot of that step,
+  and answers when all commits in it are durable. The position of the page is not enough: a commit comes later and
+  changes no page. `Database::table(id, schema)` waits like this only before it says that there is no table: a handle
+  promises nothing, and whoever reads or changes something with it is told.
 - A single operation waits before it returns *gone*, as with a unique key.
 
 **Interface.** `Database::create_table_in(&mut Transaction, Schema)` and `Database::drop_table_in(&mut Transaction,
@@ -1176,6 +1177,8 @@ and looks at nothing. On a full disk create and drop make room like changes of r
   it.
 - A drop finds a deadlock through a later user only when it is that one's turn (P2-A3). Each look costs O(rows with
   versions).
+- A create has the turn of the database while it waits for space in the log or for a page. If nobody polls it any more,
+  others cannot create a table, or open one that is not open yet, until it is dropped.
 - Undo of a create undoes every row that was written into the table, one by one, and each has reserved log space for
   it. Neither is needed: nobody can see them then. Planned, with the work that bounds the reserved log space: as long
   as the creating transaction has not set a savepoint since the create, its changes in the table are logged without a
@@ -1214,3 +1217,6 @@ lock in the catalog, since those are only exclusive; freeing before the catalog,
 bytes of index records now, since format 2 is open until 2A closes. Put off: loading without undo. Second round
 (`egm-design`), no blocker: readers of a table that one transaction creates and drops, *gone* after a change of
 another table and in REPEATABLE READ, no wait for memory with the turn.
+
+Review of the code (`egm-design`), no blocker: `40001` only if the kept snapshot has the table; open tables are found
+without the turn of the database.

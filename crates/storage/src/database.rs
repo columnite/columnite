@@ -9,7 +9,7 @@ use columnite_base::id::{IndexId, Lsn, PageId, TableId};
 use columnite_btree::node;
 use columnite_btree::tree::{INIT_LOG, init_root};
 use columnite_buffer::access::{Page, PageMut};
-use columnite_buffer::change::{Change, change_len};
+use columnite_buffer::change::{Change, TXN_LEN, change_len, undo_len};
 use columnite_buffer::page::{Owner, PageType};
 use columnite_buffer::pool::{ALLOCATION_PINS, PoolError};
 use columnite_hot::page as hot;
@@ -18,9 +18,9 @@ use columnite_sys::Env;
 use crate::store::{Config, Store};
 use crate::system::{self, RM_SYSTEM, Roots, SYSTEM_ROOT, System};
 use crate::table::{MAX_PINS, Schema, Table, TableError};
-use crate::transaction::{Level, Transaction, Transactions, VersionCounts};
+use crate::transaction::{Call, Level, Transaction, Transactions, VersionCounts};
 use crate::turn::Turns;
-use crate::versions::MAX_CHARGE;
+use crate::versions::{self, LOCK_CHARGE, MAX_CHARGE};
 
 /// Least `log_buffer`: the records of any operation fit into it. The largest
 /// is an update that moves a row of a table with 16 indexes, which changes 18
@@ -202,114 +202,262 @@ impl<E: Env + Clone + 'static> Database<E> {
         &self.transactions
     }
 
-    /// The tables that there are, when the log of the page that lists them is
-    /// durable: a table that [`Database::create_table`] has not yet returned
-    /// is not listed before it survives a crash.
+    /// The turns of those who create and open tables.
+    #[cfg(test)]
+    pub(crate) const fn turns(&self) -> &Turns {
+        &self.turns
+    }
+
+    /// The tables that are committed, also those that somebody is about to
+    /// drop.
+    ///
+    /// # Returns
+    /// They stay so after a crash.
     ///
     /// # Errors
     /// [`TableError::Store`], [`TableError::Damaged`].
     pub async fn tables(&self) -> Result<Vec<Roots>, TableError> {
         let permit = self.store.pool().permit(1).await?;
         let root = permit.page(SYSTEM_ROOT).await?;
-        let (system, lsn) = root.read(|page| (System::read(page), page.page_lsn()))?;
+        let (there, seen) = {
+            // The page and the versions of the tables, in one step.
+            let system = root.read(System::read)?;
+            let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+            let mut transaction = self.begin(Level::ReadCommitted);
+            let statement = transaction.statement()?;
+            let mut there = Vec::new();
+            for mut roots in system.tables {
+                // Without an object nothing has happened to it since the
+                // opening.
+                let table = self.tables.borrow().get(&roots.table).cloned();
+                if table.map_or(Ok(!roots.dropped), |table| table.is_there(&statement))? {
+                    roots.dropped = false;
+                    there.push(roots);
+                }
+            }
+            (there, transaction.txn().depends_on())
+        };
         drop((root, permit));
-        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
-        let durable = self.store.wal().wait_durable(lsn).await;
-        durable.map_err(PoolError::Log)?;
-        Ok(system.tables)
+        self.durable(seen).await?;
+        Ok(there)
     }
 
-    /// Creates an empty table.
+    async fn durable(&self, end: Lsn) -> Result<(), TableError> {
+        let durable = self.store.wal().wait_durable(end).await;
+        Ok(durable.map_err(PoolError::Log)?)
+    }
+
+    /// Creates an empty table, in a transaction of its own.
     ///
     /// # Returns
     /// The table, when it is durable.
     ///
     /// # Errors
-    /// [`TableError::Schema`]; [`TableError::TooManyTables`];
-    /// [`TableError::Store`].
+    /// Those of [`Database::create_table_in`]. There is no table then, unless
+    /// the log has stopped: nobody knows then what the next opening finds.
     pub async fn create_table(&self, schema: Schema) -> Result<Table<E>, TableError> {
-        let done = self.try_create_table(schema).await;
-        if done.as_ref().is_err_and(TableError::is_disk_full) {
-            self.transactions.make_room();
+        let mut transaction = self.begin(Level::ReadCommitted);
+        match self.create_table_in(&mut transaction, schema).await {
+            Ok(table) => {
+                let end = transaction.commit().await?.end;
+                self.durable(end).await?;
+                Ok(table)
+            }
+            Err(e) => {
+                // The first error counts.
+                let _ = transaction.rollback().await;
+                Err(e)
+            }
         }
-        done
     }
 
-    async fn try_create_table(&self, schema: Schema) -> Result<Table<E>, TableError> {
+    /// Creates an empty table. Others cannot see it before the transaction
+    /// has committed, and wait if they change something in it.
+    ///
+    /// # Errors
+    /// [`TableError::Schema`]; [`TableError::TooManyTables`];
+    /// [`TableError::Transaction`]; [`TableError::Store`],
+    /// [`TableError::Damaged`]. The transaction has failed then.
+    pub async fn create_table_in(
+        &self,
+        transaction: &mut Transaction<E>,
+        schema: Schema,
+    ) -> Result<Table<E>, TableError> {
+        let mut call = transaction.call()?;
+        let done = self.try_create_table(&mut call, schema).await;
+        match done {
+            Ok(table) => {
+                call.done();
+                Ok(table)
+            }
+            Err(e) => {
+                // Rolled back in the meantime, it may have seen anything.
+                call.check()?;
+                if e.is_disk_full() {
+                    self.transactions.make_room();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn try_create_table(
+        &self,
+        call: &mut Call<'_, E>,
+        schema: Schema,
+    ) -> Result<Table<E>, TableError> {
         schema.check()?;
+        // Not with the turn: others may have a grant and wait for that.
+        if !call.has_memory(LOCK_CHARGE) {
+            call.wait_for_memory(LOCK_CHARGE).await?;
+        }
         let _turn = self.turns.take().await;
         let pool = self.store.pool();
         let trees = 1 + schema.indexes.len();
         let permit = pool.permit(1 + trees + ALLOCATION_PINS).await?;
         let pin = permit.page(SYSTEM_ROOT).await?;
+        // Others may set or clear "dropped" meanwhile, which changes neither
+        // the room nor the next IDs.
         let (system, fits, seen) = pin.read(|page| {
             let fits = system::has_room(page, trees - 1);
             (System::read(page), fits, page.page_lsn())
         })?;
         let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
-        let table = TableId::new(system.next_table);
+        let id = TableId::new(system.next_table);
         let first = system.next_index;
         let ids = (0..).take(trees - 1).map(|n| IndexId::new(first + n));
-        let owners = std::iter::once(Owner::table(table)).chain(ids.clone().map(Owner::index));
+        let owners = std::iter::once(Owner::table(id)).chain(ids.clone().map(Owner::index));
         let owners: Option<Vec<Owner>> = owners.collect();
         let Some(owners) = owners.filter(|_| fits) else {
             // The tables that fill the page may not be durable yet, if a
             // caller gave up waiting for its own (broad review A1).
             drop((pin, permit));
-            let durable = self.store.wal().wait_durable(seen).await;
-            durable.map_err(PoolError::Log)?;
+            self.durable(seen).await?;
             return Err(TableError::TooManyTables);
         };
         let new = permit.allocate(trees).await?;
         let mut pages = (new.first().get()..).map(PageId::new);
         let roots = Roots {
-            table,
+            table: id,
             rows: pages.next().unwrap_or_default(),
             indexes: ids.zip(pages).collect(),
             dropped: false,
         };
         let body = roots.encode();
-        let bytes = trees * INIT_LOG + change_len(body.len()).unwrap_or(0);
-        let credit = pool.credit_new(bytes, 1, &new).await?;
-        let done = pool.with_new(&[&pin], new, credit, |w| {
+        let len = change_len(body.len()).ok_or(TableError::Schema)?;
+        let bytes = trees * INIT_LOG + len + TXN_LEN;
+        let credit = pool.credit_new_in(call.space(), bytes, 1, &new, undo_len(len));
+        let credit = credit.await?;
+        // From here on in one step.
+        call.check()?;
+        let fields = call.txn().forward()?;
+        let done = pool.with_new_in(&[&pin], new, credit, |w| {
             for (index, &owner) in owners.iter().enumerate() {
                 init_root(w, 1 + index, owner);
             }
-            w.change(0, RM_SYSTEM, system::ADD, &body);
-            Ok::<_, TableError>(())
+            let change = Change {
+                rm: RM_SYSTEM,
+                kind: system::ADD,
+                body: &body,
+            };
+            Ok::<_, TableError>(w.change_in(0, change, fields))
         })?;
-        let ((), end) = done?;
-        drop((pin, permit));
-        let wal = self.store.wal();
-        let durable = wal.wait_durable(end.unwrap_or(Lsn::ZERO)).await;
-        durable.map_err(PoolError::Log)?;
-        // Only a table that survives a crash is found by others.
-        let opened = Table::new(pool, wal.clone(), &self.transactions, &roots, schema);
-        self.tables.borrow_mut().insert(table, opened.clone());
-        Ok(opened)
+        let (record, placed) = done?;
+        let wal = self.store.wal().clone();
+        let table = Table::new(pool, wal, &self.transactions, &roots, schema);
+        if let Some(placed) = placed {
+            let created = table.whole(versions::Change::Created(id), record, len);
+            call.changed(&placed, vec![created]);
+        }
+        // Now, since its versions count from now on.
+        self.tables.borrow_mut().insert(id, table.clone());
+        Ok(table)
     }
 
-    /// Opens a table.
+    /// Drops a table, in a transaction of its own.
+    ///
+    /// # Returns
+    /// When that is durable.
+    ///
+    /// # Errors
+    /// Those of [`Database::drop_table_in`]. The table is as it was then,
+    /// unless the log has stopped, as for [`Database::create_table`].
+    pub async fn drop_table(&self, table: &Table<E>) -> Result<(), TableError> {
+        let done = table.alone(async |t| table.drop_in(t).await).await?;
+        table.confirm(done).await
+    }
+
+    /// Drops a table. Waits until no other transaction that has changed or
+    /// locked something in it is active; others that want to do so wait from
+    /// now on. Statements that began before can still read it, those of
+    /// others until they see the commit.
+    ///
+    /// Its pages stay in use.
+    ///
+    /// # Errors
+    /// [`TableError::NoTable`] if it was dropped, which does not fail the
+    /// transaction; [`TableError::Serialization`] if somebody else has dropped
+    /// it and the snapshot of the transaction still has it;
+    /// [`TableError::Transaction`], for example
+    /// after a deadlock; [`TableError::Store`], [`TableError::Damaged`].
+    pub async fn drop_table_in(
+        &self,
+        transaction: &mut Transaction<E>,
+        table: &Table<E>,
+    ) -> Result<(), TableError> {
+        table.drop_in(transaction).await
+    }
+
+    /// Opens a table. Whether a transaction can see it is said when that
+    /// reads or changes something: it may be of one that has not committed.
     ///
     /// # Arguments
     /// * `schema` - the one that it was created with. The caller has to know
     ///   it; what the pages tell about it is checked.
     ///
     /// # Errors
-    /// [`TableError::NoTable`]; [`TableError::Schema`] if it has another
-    /// schema; [`TableError::Store`]; [`TableError::Damaged`].
+    /// [`TableError::NoTable`] if nobody can see it any more;
+    /// [`TableError::Schema`] if it has another schema;
+    /// [`TableError::Store`]; [`TableError::Damaged`].
     pub async fn table(&self, id: TableId, schema: &Schema) -> Result<Table<E>, TableError> {
         schema.check()?;
-        let _turn = self.turns.take().await;
-        let open = self.tables.borrow().get(&id).cloned();
-        if let Some(table) = open {
-            if table.schema() != schema {
-                return Err(TableError::Schema);
-            }
-            return Ok(table);
+        match self.find_table(id, schema).await {
+            // Without the turn: this waits for the log.
+            Err(TableError::NoTable(_)) => Err(self.no_table(id).await),
+            found => found,
         }
-        let tables = self.tables().await?;
-        let roots = tables.into_iter().find(|roots| roots.table == id);
+    }
+
+    /// A table that is open already.
+    fn open_table(&self, id: TableId, schema: &Schema) -> Option<Result<Table<E>, TableError>> {
+        let table = self.tables.borrow().get(&id).cloned()?;
+        Some(if table.is_gone() {
+            Err(TableError::NoTable(id))
+        } else if table.schema() != schema {
+            Err(TableError::Schema)
+        } else {
+            Ok(table)
+        })
+    }
+
+    async fn find_table(&self, id: TableId, schema: &Schema) -> Result<Table<E>, TableError> {
+        // Whoever creates a table can have the turn for long.
+        if let Some(found) = self.open_table(id, schema) {
+            return found;
+        }
+        let _turn = self.turns.take().await;
+        if let Some(found) = self.open_table(id, schema) {
+            return found;
+        }
+        // Nothing has happened to it since the opening, or it would be there.
+        let roots = {
+            let permit = self.store.pool().permit(1).await?;
+            let root = permit.page(SYSTEM_ROOT).await?;
+            let system = root.read(System::read)?;
+            let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+            let mut tables = system.tables.into_iter();
+            tables.find(|roots| roots.table == id && !roots.dropped)
+        };
         let roots = roots.ok_or(TableError::NoTable(id))?;
         if roots.indexes.len() != schema.indexes.len() {
             return Err(TableError::Schema);
@@ -320,6 +468,20 @@ impl<E: Env + Clone + 'static> Database<E> {
         table.find_end().await?;
         self.tables.borrow_mut().insert(id, table.clone());
         Ok(table)
+    }
+
+    /// Says that there is no such table, when the last commit is durable: it
+    /// may be the one that has dropped the table.
+    async fn no_table(&self, id: TableId) -> TableError {
+        let seen = {
+            let transaction = self.begin(Level::ReadCommitted);
+            transaction.txn().met_commits();
+            transaction.txn().depends_on()
+        };
+        match self.durable(seen).await {
+            Ok(()) => TableError::NoTable(id),
+            Err(e) => e,
+        }
     }
 
     /// Takes a checkpoint, see [`Store::checkpoint`].

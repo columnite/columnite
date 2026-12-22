@@ -177,6 +177,71 @@ fn changes_of_a_transaction_are_told_apart() {
     });
 }
 
+/// The records of the mapping come first. Undo finds that of the transaction
+/// behind them, and the credit covers all of it exactly.
+#[test]
+fn a_transaction_with_new_pages() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        let old = grow(&pool, 1).await.unwrap();
+        // All pages that exist need images.
+        pool.begin_checkpoint();
+        let space = wal.undo_space(None);
+        let txn = TxnFields {
+            txn: 5,
+            prev: Lsn::ZERO,
+            compensation: false,
+        };
+        let len = change_len(8).unwrap();
+        for ends in ["dropped", "refused", "done"] {
+            let permit = pool.permit(3 + ALLOCATION_PINS).await.unwrap();
+            let pin = permit.page(PageId::new(old)).await.unwrap();
+            let new = permit.allocate(2).await.unwrap();
+            // The pages of those that ended before are free again.
+            assert_eq!(new.first().get(), old + 1, "{ends}");
+            let bytes = 2 * change_len(0).unwrap() + len + TXN_LEN;
+            let credit = pool.credit_new_in(&space, bytes, 1, &new, undo_len(len));
+            let credit = credit.await.unwrap();
+            let start = wal.insert_position();
+            if ends == "dropped" {
+                drop((credit, new));
+                assert_eq!(wal.insert_position(), start);
+                continue;
+            }
+            let done = pool.with_new_in(&[&pin], new, credit, |w| {
+                if ends == "refused" {
+                    return Err(ends);
+                }
+                w.init(1, 9, 1, &[]);
+                w.init(2, 9, 1, &[]);
+                let change = Change {
+                    rm: 9,
+                    kind: 2,
+                    body: &[7; 8],
+                };
+                Ok(w.change_in(0, change, txn))
+            });
+            if ends == "refused" {
+                assert!(matches!(done, Ok(Err("refused"))));
+                assert_eq!(wal.insert_position(), start);
+                continue;
+            }
+            let (record, placed) = done.unwrap().unwrap();
+            let placed = placed.unwrap();
+            assert_eq!(placed.start(), start);
+            let lsn = pin.read(|page| page.page_lsn()).unwrap();
+            assert_eq!(lsn, placed.end_of(record));
+            // It is the last one, behind the images, the mapping and the
+            // new pages.
+            assert_eq!(lsn, placed.end());
+            assert!(placed.start_of(record) > start);
+        }
+        assert_eq!(grow(&pool, 1).await.unwrap(), old + 3);
+        drop(space);
+        close(pool, wal).await;
+    });
+}
+
 /// A page that its creator gave up leaves no trace, not even while others
 /// look for it.
 #[test]

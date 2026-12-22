@@ -17,8 +17,12 @@ use crate::table::{FIRST_ROW, decode_target};
 /// What was found in a database without faults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
-    /// Tables.
+    /// Tables. What is below counts only those that are not dropped, except
+    /// for the pages.
     pub tables: u64,
+    /// Tables that were dropped, or whose creation was undone, and that
+    /// still have their pages.
+    pub dropped: u64,
     /// Indexes.
     pub indexes: u64,
     /// Rows that are not deleted.
@@ -148,10 +152,16 @@ pub async fn check<X>(
             next = (next.get() + hot.count() as u64).into();
             seen(id);
         }
+        let mut stale = 0;
         for &(index, root) in &table.indexes {
             let rows = (&live, FIRST_ROW.get()..next.get());
-            summary.stale += check_index((index, root), rows, &mut read, &mut seen).await?;
+            stale += check_index((index, root), rows, &mut read, &mut seen).await?;
         }
+        if table.dropped {
+            summary.dropped += 1;
+            continue;
+        }
+        summary.stale += stale;
         summary.tables += 1;
         summary.indexes += table.indexes.len() as u64;
         summary.rows += live.len;

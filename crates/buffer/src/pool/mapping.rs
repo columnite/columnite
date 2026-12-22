@@ -8,7 +8,7 @@ use std::task::Poll;
 
 use columnite_base::id::{PageId, Slot};
 use columnite_sys::Env;
-use columnite_wal::writer::WalCredit;
+use columnite_wal::writer::{UndoSpace, WalCredit};
 
 use super::{Permit, Permitted, Pin, Pool, PoolError, Waiter};
 use crate::change::change_len;
@@ -97,6 +97,23 @@ impl<E: Env> Pool<E> {
     ) -> Result<WalCredit<E>, PoolError> {
         let (more, old) = new.cost();
         self.credit(bytes + more, pages + old).await
+    }
+
+    /// Like [`Pool::credit_in`], for an operation that also allocates pages.
+    /// Only the records of the operation itself can be reversed.
+    ///
+    /// # Errors
+    /// Those of [`Pool::credit_in`].
+    pub async fn credit_new_in(
+        &self,
+        space: &UndoSpace<E>,
+        bytes: usize,
+        pages: usize,
+        new: &Allocation<E>,
+        undo: u64,
+    ) -> Result<WalCredit<E>, PoolError> {
+        let (more, old) = new.cost();
+        self.credit_in(space, bytes + more, pages + old, undo).await
     }
 
     /// Makes sure that the file has durable space for this many bytes. Only

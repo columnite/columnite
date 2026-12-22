@@ -9,7 +9,10 @@
 //! row is deleted or gets another key: that is done later, by `clean`.
 //!
 //! An error of anything that changes or locks fails the transaction, and so
-//! does dropping the call before its end.
+//! does dropping the call before its end. Only [`TableError::NoTable`] does
+//! not: the call has done nothing then. If its statement has changed or locked
+//! something before, in any table, the caller has to fail the transaction
+//! ([`Transaction::fail`]), since half a statement must not be committed.
 
 use std::rc::Rc;
 
@@ -24,6 +27,7 @@ use columnite_txn::manager::Writer;
 use columnite_types::Datum;
 use columnite_types::key::decode_row_id;
 
+use super::whole::Entry;
 use super::{FIRST_ROW, HotChange, Row, Rows, Table, TableError, pins, variable, with_row_id};
 use crate::transaction::{Call, Changed, Level, Place, Statement, Transaction, TransactionError};
 use crate::versions::{self, LOCK_CHARGE, Verdict};
@@ -70,12 +74,14 @@ enum Met<E: Env> {
 }
 
 /// What an attempt to change something has led to.
-enum Attempt<T> {
+pub(super) enum Attempt<T> {
     Done(T),
     Wait(Writer),
     At(RowId),
     /// It needs so many bytes for versions.
     Memory(usize),
+    /// The table was dropped.
+    NoTable,
 }
 
 impl<E: Env + Clone + 'static> Table<E> {
@@ -85,6 +91,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// `None` if the statement sees none with this ID.
     ///
     /// # Errors
+    /// [`TableError::NoTable`] if the statement does not see the table;
     /// [`TableError::Transaction`], [`TableError::Store`],
     /// [`TableError::Damaged`]. The transaction has not failed by it, except
     /// for [`TransactionError::TooOld`](crate::transaction::TransactionError).
@@ -105,7 +112,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     ) -> Result<Option<Row>, TableError> {
         let found = self.page_of(permit, id).await?;
         let versions = self.0.versions.borrow();
-        let view = statement.view(&versions)?;
+        let view = self.view(statement, &versions)?;
         let Some((base, pin)) = found else {
             return Ok(None);
         };
@@ -127,7 +134,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         loop {
             let found = self.page_of(&permit, from).await?;
             let Some((base, pin)) = found else {
-                statement.view(&self.0.versions.borrow())?;
+                self.view(statement, &self.0.versions.borrow())?;
                 return Ok(Rows::default());
             };
             let (rows, page) = self.rows_from(&pin, base, from, statement)?;
@@ -150,7 +157,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         statement: &Statement<E>,
     ) -> Result<(Rows, PageId), TableError> {
         let versions = self.0.versions.borrow();
-        let view = statement.view(&versions)?;
+        let view = self.view(statement, &versions)?;
         let last = self.0.last.get().map(|last| last.page);
         self.read(pin, |hot, page| {
             let first = usize::try_from(from.get() - base.get()).ok()?;
@@ -222,7 +229,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         // Also if there was nothing to look at, and if an entry was removed
         // before it could be met.
-        statement.view(&self.0.versions.borrow())?;
+        self.view(statement, &self.0.versions.borrow())?;
         Ok(found)
     }
 
@@ -234,8 +241,13 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// # Errors
     /// [`TableError::Columns`], [`TableError::Null`], [`TableError::TooLong`];
     /// [`TableError::Unique`]; [`TableError::Transaction`];
-    /// [`TableError::Store`], [`TableError::Damaged`]. The transaction has
-    /// failed then.
+    /// [`TableError::Store`], [`TableError::Damaged`];
+    /// [`TableError::Serialization`] if the table was dropped and the
+    /// snapshot of the transaction still has it. The transaction has failed
+    /// then.
+    ///
+    /// [`TableError::NoTable`] if there is no such table any more. The call
+    /// has done nothing then, and the transaction has not failed.
     pub async fn insert_in(
         &self,
         transaction: &mut Transaction<E>,
@@ -260,6 +272,7 @@ impl<E: Env + Clone + 'static> Table<E> {
                 }
                 Attempt::Wait(other) => Self::wait(&mut call, &other).await?,
                 Attempt::Memory(bytes) => call.wait_for_memory(bytes).await?,
+                Attempt::NoTable => return Err(self.no_table(call)),
                 Attempt::At(_) => {}
             }
         }
@@ -273,6 +286,11 @@ impl<E: Env + Clone + 'static> Table<E> {
     ) -> Result<Attempt<RowId>, TableError> {
         let t = &*self.0;
         let _turn = t.turns.take().await;
+        match self.enter(call)? {
+            Entry::Table => {}
+            Entry::Wait(other) => return Ok(Attempt::Wait(other)),
+            Entry::NoTable => return Ok(Attempt::NoTable),
+        }
         let permit = t.pool.permit(pins(t.indexes.len())).await?;
         for (index, key) in keys.iter().enumerate() {
             if let Some(other) = self.probe(call, &permit, index, row, key).await? {
@@ -329,6 +347,7 @@ impl<E: Env + Clone + 'static> Table<E> {
                 }
                 Attempt::Wait(other) => Self::wait(&mut call, &other).await?,
                 Attempt::Memory(bytes) => call.wait_for_memory(bytes).await?,
+                Attempt::NoTable => return Err(self.no_table(call)),
                 Attempt::At(now) => id = now,
             }
         }
@@ -347,6 +366,11 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         let t = &*self.0;
         let _turn = t.turns.take().await;
+        match self.enter(call)? {
+            Entry::Table => {}
+            Entry::Wait(other) => return Ok(Attempt::Wait(other)),
+            Entry::NoTable => return Ok(Attempt::NoTable),
+        }
         let permit = t.pool.permit(pins(t.indexes.len())).await?;
         let (pin, slot, old) = match self.meet(call, statement, &permit, id).await? {
             Met::Row { pin, slot, row } => (pin, slot, row),
@@ -471,6 +495,7 @@ impl<E: Env + Clone + 'static> Table<E> {
                 }
                 Attempt::Wait(other) => Self::wait(&mut call, &other).await?,
                 Attempt::Memory(bytes) => call.wait_for_memory(bytes).await?,
+                Attempt::NoTable => return Err(self.no_table(call)),
                 Attempt::At(now) => id = now,
             }
         }
@@ -489,6 +514,11 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         let t = &*self.0;
         let _turn = t.turns.take().await;
+        match self.enter(call)? {
+            Entry::Table => {}
+            Entry::Wait(other) => return Ok(Attempt::Wait(other)),
+            Entry::NoTable => return Ok(Attempt::NoTable),
+        }
         let permit = t.pool.permit(1).await?;
         let (pin, slot, row) = match self.meet(call, statement, &permit, id).await? {
             Met::Row { pin, slot, row } => (pin, slot, row),
@@ -529,7 +559,11 @@ impl<E: Env + Clone + 'static> Table<E> {
 
     /// Passes on what became of a change. If the disk was full, somebody may
     /// have to make room for the next one.
-    fn heed<T>(&self, done: Result<T, TableError>, call: &Call<'_, E>) -> Result<T, TableError> {
+    pub(super) fn heed<T>(
+        &self,
+        done: Result<T, TableError>,
+        call: &Call<'_, E>,
+    ) -> Result<T, TableError> {
         done.or_else(|e| {
             // This one has failed the transaction itself.
             if e == TableError::Transaction(TransactionError::TooOld) {
@@ -546,7 +580,7 @@ impl<E: Env + Clone + 'static> Table<E> {
 
     /// Waits until another transaction has ended, or gives up locks. The
     /// caller has neither the turn nor a permit.
-    async fn wait(call: &mut Call<'_, E>, other: &Writer) -> Result<(), TableError> {
+    pub(super) async fn wait(call: &mut Call<'_, E>, other: &Writer) -> Result<(), TableError> {
         // That may last, and others can use it.
         call.return_memory();
         // One that was rolled back in the meantime must not begin to wait.

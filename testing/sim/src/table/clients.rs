@@ -77,7 +77,7 @@ fn apply(rows: &mut Rows, writes: &[(RowId, Option<Row>)]) {
 }
 
 /// Polls a future so many times at most, and drops it then.
-async fn cut<T>(polls: u64, future: impl Future<Output = T>) -> Option<T> {
+pub(super) async fn cut<T>(polls: u64, future: impl Future<Output = T>) -> Option<T> {
     let mut future = pin!(future);
     let mut left = polls;
     poll_fn(|cx| match future.as_mut().poll(cx) {
@@ -613,6 +613,7 @@ impl Client<'_> {
             world.since.borrow_mut().push(Change {
                 end: done.end,
                 rows: self.writes,
+                tables: Vec::new(),
             });
         }
         let durable = db.store().wal().wait_durable(done.end).await;

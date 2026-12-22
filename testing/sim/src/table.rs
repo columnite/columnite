@@ -34,13 +34,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use columnite_base::error::{SqlError, SqlState};
-use columnite_base::id::{Lsn, RowId};
+use columnite_base::id::{Lsn, PageId, RowId, TableId};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
 use columnite_buffer::change::change_len;
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::{self as hot, Column};
-use columnite_storage::check::check;
+use columnite_storage::check::{Summary, check};
 use columnite_storage::create::create;
 use columnite_storage::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use columnite_storage::manifest::Manifest;
@@ -60,6 +60,7 @@ use columnite_wal::segment::Geometry;
 use columnite_wal::writer::Wal;
 
 mod clients;
+mod tables;
 
 use crate::Failure;
 use crate::oracle::{FileClass, StateCheck, expect, file_class};
@@ -171,12 +172,22 @@ pub struct Coverage {
     pub too_old: u32,
     /// Times that old snapshots have lost their protection.
     pub unprotected: u32,
+    /// Tables that a transaction has created beside the main one.
+    pub created: u32,
+    /// Those that a transaction has dropped.
+    pub dropped: u32,
+    /// Calls that found their table dropped, or not there yet.
+    pub no_table: u32,
+    /// Changes in REPEATABLE READ of a table that somebody else had dropped.
+    pub table_changed: u32,
 }
 
-/// One operation: rows that were written or removed.
+/// One commit: rows of the main table that were written or removed, or what
+/// was done to the other tables.
 struct Change {
     end: Lsn,
     rows: Vec<(RowId, Option<Row>)>,
+    tables: Vec<(TableId, tables::Step)>,
 }
 
 struct World {
@@ -206,6 +217,8 @@ struct World {
     corrupt: Cell<bool>,
     /// There is little memory for versions.
     tight: bool,
+    /// The other tables.
+    side: tables::Side,
     coverage: Cell<Coverage>,
 }
 
@@ -897,7 +910,11 @@ impl World {
         rows: Vec<(RowId, Option<Row>)>,
     ) -> Result<(), Trouble> {
         let end = answer.lsn();
-        let done = Change { end, rows };
+        let done = Change {
+            end,
+            rows,
+            tables: Vec::new(),
+        };
         change(&mut self.now.borrow_mut(), &done);
         self.since.borrow_mut().push(done);
         table.confirm(answer.clone()).await?;
@@ -991,12 +1008,11 @@ impl World {
         Ok(())
     }
 
-    /// Checks the whole database and compares it.
-    async fn compare(&self, db: &Database<SimEnv>) -> Result<Table<SimEnv>, Trouble> {
-        let table = match db.tables().await?.first() {
-            Some(roots) => db.table(roots.table, &self.schema).await?,
-            None => db.create_table(self.schema.clone()).await?,
-        };
+    /// Checks all pages.
+    ///
+    /// # Returns
+    /// What was found, and the pages in use.
+    async fn check_pages(db: &Database<SimEnv>) -> Result<(Summary, BTreeSet<PageId>), Trouble> {
         let permit = db.store().pool().permit(1).await;
         let permit = permit.map_err(TableError::from)?;
         let read = async |id| {
@@ -1022,6 +1038,18 @@ impl World {
         if let Some(id) = twice {
             return wrong(format!("page {id} is used twice"));
         }
+        Ok((summary, pages))
+    }
+
+    /// Checks the whole database and compares it.
+    async fn compare(&self, db: &Database<SimEnv>) -> Result<Table<SimEnv>, Trouble> {
+        let there = db.tables().await?;
+        // The main one was created before all others.
+        let table = match there.first() {
+            Some(roots) => db.table(roots.table, &self.schema).await?,
+            None => db.create_table(self.schema.clone()).await?,
+        };
+        let (summary, pages) = Self::check_pages(db).await?;
         let (mut found, mut from) = (Rows::new(), Some(FIRST_ROW));
         while let Some(id) = from {
             let part = table.scan(id).await?;
@@ -1029,11 +1057,17 @@ impl World {
             found.extend(part.rows);
             from = part.next;
         }
-        if summary.rows != found.len() as u64 {
+        let others = there.iter().skip(1).map(|roots| roots.table);
+        let others = tables::read_all(db, others).await?;
+        if summary.rows != found.len() as u64 + tables::count_rows(&others) {
             return wrong("a scan misses rows");
+        }
+        if summary.tables != 1 + others.len() as u64 {
+            return wrong(format!("{} tables, not {summary:?}", 1 + others.len()));
         }
         // The state after each prefix that has all that was acknowledged.
         let mut state = self.base.borrow().clone();
+        let mut side = self.side.base.borrow().clone();
         let since = std::mem::take(&mut *self.since.borrow_mut());
         let (faults, opened) = self.injected();
         if expect(&faults, opened).state != StateCheck::Exact {
@@ -1045,13 +1079,15 @@ impl World {
         let acked = acked.count();
         for done in &since[..acked] {
             change(&mut state, done);
+            tables::apply(&mut side, &done.tables);
         }
         let mut lost = since.len() - acked;
         for done in &since[acked..] {
-            if state == found {
+            if state == found && side == others {
                 break;
             }
             change(&mut state, done);
+            tables::apply(&mut side, &done.tables);
             lost -= 1;
         }
         // The shortest prefix that matches: of the others nobody can tell.
@@ -1062,6 +1098,11 @@ impl World {
             return wrong(format!(
                 "{} rows are as after no prefix with the {acked} acknowledged changes",
                 found.len()
+            ));
+        }
+        if side != others {
+            return wrong(format!(
+                "the other tables are {others:?} and not {side:?}, as after the same commit"
             ));
         }
         self.count(|c| {
@@ -1077,6 +1118,8 @@ impl World {
         self.moved.borrow_mut().clear();
         self.base.borrow_mut().clone_from(&found);
         *self.now.borrow_mut() = found;
+        self.side.base.borrow_mut().clone_from(&others);
+        *self.side.now.borrow_mut() = others;
         self.acked.set(Lsn::ZERO);
         for index in 0..self.schema.indexes.len() {
             self.scan_index(db, &table, index).await?;
@@ -1166,6 +1209,8 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
             for _ in 0..ops {
                 let done = if world.env.below(6) == 0 {
                     clients::transaction(&world, &db, &table).await
+                } else if world.env.below(12) == 0 {
+                    tables::transaction(&world, &db).await
                 } else {
                     world.operate(&db, &table).await
                 };
@@ -1250,7 +1295,8 @@ async fn verified(world: &World, db: Rc<Database<SimEnv>>) -> Result<(), String>
                 .map_err(|e| format!("the closed database: {e}"));
         }
     };
-    if report.tables.rows != world.now.borrow().len() as u64 {
+    let others = tables::count_rows(&world.side.now.borrow());
+    if report.tables.rows != world.now.borrow().len() as u64 + others {
         return Err("the closed database has other rows".into());
     }
     world.count(|c| c.verified += 1);
@@ -1308,6 +1354,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         silent: p.silent,
         corrupt: Cell::new(false),
         tight,
+        side: tables::Side::default(),
         coverage: Cell::default(),
     });
     let (e, budget) = (env.clone(), world.config.budget.clone());
@@ -1384,6 +1431,10 @@ mod tests {
             sum.crowded += c.crowded;
             sum.too_old += c.too_old;
             sum.unprotected += c.unprotected;
+            sum.created += c.created;
+            sum.dropped += c.dropped;
+            sum.no_table += c.no_table;
+            sum.table_changed += c.table_changed;
         }
         println!("{sum:?}");
         sum
@@ -1416,6 +1467,8 @@ mod tests {
         );
         // A third of the seeds have little memory for versions.
         assert!(sum.waited > 50 && sum.crowded > 25, "{sum:?}");
+        assert!(sum.created > 500 && sum.dropped > 200, "{sum:?}");
+        assert!(sum.no_table > 100 && sum.table_changed > 5, "{sum:?}");
         assert!(sum.too_old > 40 && sum.unprotected > 40, "{sum:?}");
         // Two rounds of each seed have no faults: the last and the check after it.
         assert!(sum.pages > 3000 && sum.verified == 300, "{sum:?}");
@@ -1451,6 +1504,7 @@ mod tests {
             silent: false,
             corrupt: Cell::new(false),
             tight: false,
+            side: tables::Side::default(),
             coverage: Cell::default(),
         })
     }
@@ -1574,6 +1628,7 @@ mod tests {
             silent: true,
             corrupt: Cell::new(false),
             tight: false,
+            side: tables::Side::default(),
             coverage: Cell::default(),
         }
     }
@@ -1786,6 +1841,7 @@ mod tests {
                     let done = Change {
                         end: u1.lsn(),
                         rows: vec![(r_low, Some(undurable_row.clone()))],
+                        tables: Vec::new(),
                     };
                     change(&mut world.now.borrow_mut(), &done);
                     world.since.borrow_mut().push(done);

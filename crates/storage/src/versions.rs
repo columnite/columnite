@@ -17,7 +17,7 @@ use std::fmt;
 use std::ops::Range;
 use std::rc::Rc;
 
-use columnite_base::id::{PageId, RowId, Ts};
+use columnite_base::id::{PageId, RowId, TableId, Ts};
 use columnite_btree::node::MAX_KEY;
 use columnite_buffer::page::PAGE_SIZE;
 use columnite_hot::page::{MAX_COLUMNS, variable_bytes};
@@ -28,6 +28,10 @@ use crate::stale::{IndexKey, Stale};
 use crate::system::MAX_INDEXES;
 use crate::table::{Row, Schema};
 use crate::transaction::ITEM;
+
+/// The row that stands for the table itself: whether there is one (P2-A6).
+/// The others begin at 1.
+pub(crate) const TABLE: RowId = RowId::ZERO;
 
 /// What an entry takes beside its values: itself, its item in the undo list,
 /// a hold on a page, and their places in two maps. Lists and the nodes of
@@ -71,13 +75,17 @@ pub enum Change {
     /// The row is as it was, but nobody else may change it. With the number
     /// of the statement that has seen it so, or was told of it.
     Locked(u64),
+    /// There was no table. Only of the row `TABLE`, like the next one.
+    Created(TableId),
+    /// There was this table.
+    Dropped(TableId),
 }
 
 impl Change {
     /// Bytes that it takes in memory, with its item in the undo list.
     pub(crate) fn charge(&self) -> usize {
         let kept = match self {
-            Self::Inserted | Self::Locked(_) => 0,
+            Self::Inserted | Self::Locked(_) | Self::Created(_) | Self::Dropped(_) => 0,
             Self::Updated { old, keys } => {
                 let values: usize = old.iter().map(|(_, value)| variable_bytes(value)).sum();
                 let bytes: usize = keys.iter().map(|(_, key)| key.capacity()).sum();
@@ -107,7 +115,8 @@ impl Change {
                 }
             }
             Self::Deleted { row: old, .. } => *row = Some(old.clone()),
-            Self::Locked(_) => {}
+            // The table is no row of a page.
+            Self::Locked(_) | Self::Created(_) | Self::Dropped(_) => {}
         }
     }
 }
@@ -192,6 +201,9 @@ pub struct Versions {
     freed: Ts,
     /// `None` if there are no indexes.
     indexes: Option<Indexes>,
+    /// What the system root says of the table now. For the row [`TABLE`] it
+    /// is what a page is for others.
+    dropped: bool,
 }
 
 /// What a table tells its versions about its indexes.
@@ -384,6 +396,66 @@ impl Versions {
         }
     }
 
+    /// Whether there is a table for a statement, as its snapshot and its
+    /// place in its transaction say.
+    ///
+    /// # Complexity
+    /// O(creates, drops and locks of the table that it does not see).
+    #[must_use]
+    pub fn has_table(&self, view: View<'_>) -> bool {
+        let mut there = !self.dropped;
+        for entry in self.chains.get(&TABLE).into_iter().flatten() {
+            if matches!(entry.change, Change::Locked(_)) {
+                continue;
+            }
+            if view.sees(entry) {
+                break;
+            }
+            there = matches!(entry.change, Change::Dropped(_));
+        }
+        there
+    }
+
+    /// Whether there is a table that a transaction can change now.
+    ///
+    /// # Errors
+    /// The other transaction that has created it, drops it or waits to do so,
+    /// and has not ended.
+    pub fn table_for(&self, txn: &Txn) -> Result<bool, Writer> {
+        let newest = self.chains.get(&TABLE).and_then(|chain| chain.front());
+        match newest {
+            Some(e) if !txn.is(&e.writer) && e.writer.status() == Status::Active => {
+                Err(e.writer.clone())
+            }
+            _ => Ok(!self.dropped),
+        }
+    }
+
+    /// Whether nobody can see the table any more, whatever the snapshot.
+    #[must_use]
+    pub fn is_gone(&self) -> bool {
+        self.dropped && !self.chains.contains_key(&TABLE)
+    }
+
+    /// What the system root says of the table now.
+    #[must_use]
+    pub const fn is_dropped(&self) -> bool {
+        self.dropped
+    }
+
+    /// Another active transaction that has changed or locked a row.
+    ///
+    /// # Complexity
+    /// O(rows with versions).
+    #[must_use]
+    pub fn user(&self, txn: &Txn) -> Option<Writer> {
+        let rows = self.chains.range(RowId::new(TABLE.get() + 1)..);
+        // An active one is always the newest.
+        let mut newest = rows.filter_map(|(_, chain)| chain.front());
+        let is_other = |e: &&Entry| !txn.is(&e.writer) && e.writer.status() == Status::Active;
+        newest.find(is_other).map(|entry| entry.writer.clone())
+    }
+
     /// Whether a transaction has a row locked, by a change or a lock.
     #[must_use]
     pub fn is_locked_by(&self, id: RowId, txn: &Txn) -> bool {
@@ -423,6 +495,9 @@ impl Versions {
                 newest.writer
             );
         }
+        if matches!(change, Change::Dropped(_)) {
+            self.dropped = true;
+        }
         let bytes = change.charge();
         chain.push_front(Entry {
             writer,
@@ -456,8 +531,15 @@ impl Versions {
             self.last(id, writer, number).is_some(),
             "change {number} of row {id} is not the last one of {writer:?}"
         );
-        let entry = self.remove(id, VecDeque::pop_front);
-        entry.map_or(0, |entry| entry.charge)
+        let Some(entry) = self.remove(id, VecDeque::pop_front) else {
+            return 0;
+        };
+        match entry.change {
+            Change::Created(_) => self.dropped = true,
+            Change::Dropped(_) => self.dropped = false,
+            _ => {}
+        }
+        entry.charge
     }
 
     /// Takes the oldest entry of a row away, which nobody needs any more:
@@ -490,7 +572,7 @@ impl Versions {
                 let indexes = self.indexes.as_ref().map_or(0, |i| i.schema.indexes.len());
                 self.gone(id, &row, &(0..indexes).collect::<Vec<_>>());
             }
-            Change::Inserted | Change::Locked(_) => {}
+            Change::Inserted | Change::Locked(_) | Change::Created(_) | Change::Dropped(_) => {}
         }
         entry.charge
     }
