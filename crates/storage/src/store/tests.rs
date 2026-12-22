@@ -5,11 +5,15 @@
 
 use std::future::Future;
 
+use columnite_base::id::{Lsn, PageId, Ts};
 use columnite_base::memory::Limit;
-use columnite_buffer::change::change_len;
+use columnite_buffer::change::{Change, TXN_LEN, change_len};
 use columnite_buffer::page::{Owner, PAGE_SIZE, PageType};
 use columnite_buffer::pool::ALLOCATION_PINS;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+use columnite_txn::manager::{COMMIT_LEN, Txn};
+use columnite_wal::scan::Anchor;
+use columnite_wal::segment;
 
 use super::*;
 use crate::create::create;
@@ -1607,4 +1611,153 @@ fn checkpoint_survives_crash_and_kill_at_every_single_io() {
             .unwrap();
         }
     }
+}
+
+/// Makes a change of a transaction on page 1.
+async fn change_in(store: &Store<SimEnv>, txn: &Txn, val: u64) -> Lsn {
+    let pool = store.pool();
+    let permit = pool.permit(1).await.unwrap();
+    let pin = permit.page(PageId::new(1)).await.unwrap();
+    let bytes = change_len(8).unwrap() + TXN_LEN;
+    let credit = pool.credit(bytes, 1).await.unwrap();
+    let body = val.to_le_bytes();
+    let done = pool.with_transaction(&[&pin], credit, |w| {
+        let change = Change {
+            rm: 3,
+            kind: 2,
+            body: &body,
+        };
+        Ok::<_, ()>(w.change_in(0, change, txn.forward().unwrap()))
+    });
+    let (record, placed) = done.unwrap().unwrap();
+    let placed = placed.unwrap();
+    txn.logged(placed.start(), placed.start_of(record));
+    placed.start()
+}
+
+async fn commit(store: &Store<SimEnv>, txn: Txn) -> Ts {
+    let credit = store.wal().credit(COMMIT_LEN).await.unwrap();
+    let done = txn.commit(store.wal(), Some(credit)).unwrap();
+    store.wal().wait_durable(done.end).await.unwrap();
+    done.ts.unwrap()
+}
+
+fn transaction_config() -> Config {
+    Config {
+        max_frames: 20,
+        apply: |change, page| {
+            let rm = if change.rm == 3 { 9 } else { change.rm };
+            cell_apply(Change { rm, ..change }, page)
+        },
+        ..config()
+    }
+}
+
+/// Commits are in the log that the next opening reads, and the counter goes
+/// on above them.
+#[test]
+fn an_opening_reads_past_commits() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    let before = env.block_on(async move {
+        let c = transaction_config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let store = Store::open(e, c).await.unwrap();
+        allocate(&store).await.unwrap();
+        let mut last = Ts::ZERO;
+        for n in 1..=3 {
+            let txn = store.transactions().begin();
+            change_in(&store, &txn, n).await;
+            last = commit(&store, txn).await;
+        }
+        last
+    });
+    env.crash();
+    let e = env.clone();
+    env.block_on(async move {
+        let store = Store::open(e, transaction_config()).await.unwrap();
+        assert_eq!(store.transactions().last(), before.unwrap());
+        assert_eq!(read_cell(&store, 1).await.unwrap(), Some(3));
+        store.close().await.unwrap();
+    })
+    .unwrap();
+}
+
+/// The log from the first change of an open transaction on is kept, however
+/// many checkpoints follow, and no longer than that.
+#[test]
+fn a_checkpoint_keeps_the_log_of_open_transactions() {
+    /// Others commit, with enough page images to fill some segments. Then
+    /// the store is closed.
+    async fn others(e: &SimEnv, store: Store<SimEnv>) -> (Anchor, bool) {
+        for n in 0..24 {
+            let txn = store.transactions().begin();
+            change_in(&store, &txn, n).await;
+            commit(&store, txn).await;
+            store.checkpoint().await.unwrap();
+        }
+        store.close().await.unwrap();
+        let geometry = transaction_config().geometry;
+        let manifests = Manifests::open(e.clone(), geometry).await.unwrap();
+        let files = e.disk().list(segment::DIRECTORY).await.unwrap();
+        let first = files.contains(&segment::file_name(1));
+        (manifests.anchor(), first)
+    }
+    for ends in [false, true] {
+        run(move |e| async move {
+            let c = transaction_config();
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let store = Store::open(e.clone(), c).await.unwrap();
+            allocate(&store).await.unwrap();
+            let old = store.transactions().begin();
+            let first = change_in(&store, &old, 1).await;
+            if ends {
+                commit(&store, old).await;
+            }
+            let (anchor, kept) = others(&e, store).await;
+            assert!(anchor.redo > first);
+            let undo_from = if ends { anchor.redo } else { first };
+            assert_eq!((anchor.undo_from, kept), (undo_from, !ends));
+        });
+    }
+}
+
+/// The counter in a checkpoint is that of its record's place, not that of
+/// its beginning: the next opening would find it too low.
+#[test]
+fn transactions_go_on_during_a_checkpoint() {
+    let mut during = 0;
+    for seed in 0..20 {
+        let env = SimEnv::new(seed, SimConfig::default());
+        let e = env.clone();
+        let drawn = env.block_on(async move {
+            let c = transaction_config();
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let store = Rc::new(Store::open(e.clone(), c).await.unwrap());
+            allocate(&store).await.unwrap();
+            let other = Rc::clone(&store);
+            let task = e.spawn(async move {
+                for n in 0..10 {
+                    let txn = other.transactions().begin();
+                    change_in(&other, &txn, n).await;
+                    commit(&other, txn).await;
+                }
+            });
+            let before = store.transactions().last();
+            store.checkpoint().await.unwrap();
+            let after = store.transactions().last();
+            task.await;
+            after.get() - before.get()
+        });
+        during += drawn.unwrap();
+        env.crash();
+        let e = env.clone();
+        env.block_on(async move {
+            let store = Store::open(e, transaction_config()).await.unwrap();
+            assert_eq!(store.transactions().last(), Ts::new(20));
+            store.close().await.unwrap();
+        })
+        .unwrap();
+    }
+    assert!(during > 20, "{during}");
 }

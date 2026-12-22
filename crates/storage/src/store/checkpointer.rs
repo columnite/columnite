@@ -3,7 +3,7 @@
 //! The task that takes every checkpoint of a store, asked for or not
 //! (P1-A26).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::rc::Rc;
@@ -14,12 +14,12 @@ use columnite_base::id::Lsn;
 use columnite_buffer::pool::{Pool, PoolError};
 use columnite_sys::time::Instant;
 use columnite_sys::{Env, SysError};
+use columnite_txn::manager::Manager;
 use columnite_wal::error::WalError;
 use columnite_wal::scan::Anchor;
 use columnite_wal::writer::Wal;
 
 use super::StoreError;
-use super::analysis::checkpoint_body;
 use crate::manifests::{ManifestError, Manifests};
 
 /// When checkpoints are taken without being asked for (P1-D6, P1-A15).
@@ -70,8 +70,7 @@ pub(crate) struct Shared<E: Env> {
     manifests: RefCell<Option<Manifests<E>>>,
     config: Checkpoints,
     turn: RefCell<Turn>,
-    /// The next value of the counter of transaction IDs and timestamps.
-    next_ts: Cell<u64>,
+    pub(super) transactions: Manager,
 }
 
 struct Turn {
@@ -122,7 +121,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
         manifests: Manifests<E>,
         config: Checkpoints,
         redo: Lsn,
-        next_ts: u64,
+        transactions: Manager,
     ) -> Self {
         let turn = Turn {
             requested: 0,
@@ -145,7 +144,7 @@ impl<E: Env + Clone + 'static> Shared<E> {
             manifests: RefCell::new(Some(manifests)),
             config,
             turn: RefCell::new(turn),
-            next_ts: Cell::new(next_ts),
+            transactions,
         }
     }
 
@@ -235,14 +234,17 @@ impl<E: Env + Clone + 'static> Shared<E> {
 
     async fn advance(&self, manifests: &mut Manifests<E>) -> Result<Anchor, StoreError> {
         let redo = self.pool.begin_checkpoint();
+        // In the same step: who logs its first change later is above it.
+        let undo_from = self.transactions.undo_from(redo);
         self.pool.flush_before(redo).await?;
         let end = self
             .wal
-            .checkpoint(|| checkpoint_body(self.next_ts.get()))
+            // Asked when the record is placed: it covers all that was drawn
+            // before it, also since the checkpoint began.
+            .checkpoint(|| self.transactions.next().to_le_bytes().to_vec())
             .await?;
         let anchor = Anchor {
-            // No transaction writes to the log yet (P2-A1).
-            undo_from: redo,
+            undo_from,
             redo,
             end: end.end,
             crc: end.crc,

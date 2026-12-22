@@ -3,7 +3,7 @@
 //! The records that change pages (`docs/format/wal.md`, Page records).
 
 use columnite_base::id::{Lsn, PageId, Slot};
-use columnite_wal::record::{MAX_RECORD, RecordHeader, TxnFields};
+use columnite_wal::record::{MAX_RECORD, RecordHeader, TXN_FIELDS, TxnFields};
 
 use crate::access::{Page, PageMut};
 use crate::page::BODY;
@@ -12,6 +12,9 @@ use crate::page::BODY;
 pub const PREFIX: usize = 16;
 /// Bytes of a full page image: the page without its reserved end.
 pub const IMAGE: usize = BODY.end;
+/// Bytes that a change of a transaction takes besides [`change_len`] or
+/// [`later_change_len`].
+pub const TXN_LEN: usize = TXN_FIELDS;
 /// Prefix flag: the change starts from an empty page.
 const INIT: u32 = 1;
 
@@ -98,6 +101,7 @@ const fn len(body: usize, image: usize) -> Option<usize> {
     header(0, 0, false).record_len(PREFIX + body)
 }
 
+/// The header of a change that undo does not see.
 pub(crate) const fn header(rm: u8, kind: u8, page_images: bool) -> RecordHeader {
     RecordHeader {
         rm,

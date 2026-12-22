@@ -22,7 +22,7 @@ pub const MAX_RECORD: usize = 32 * 1024;
 /// Every record length and position is a multiple of this.
 pub const RECORD_ALIGN: usize = 8;
 /// Size of the transaction fields that follow the header with [`flags::TXN`].
-const TXN_FIELDS: usize = 16;
+pub const TXN_FIELDS: usize = 16;
 
 /// Record flags.
 pub mod flags {

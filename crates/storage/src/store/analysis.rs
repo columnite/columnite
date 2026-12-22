@@ -75,15 +75,6 @@ impl Analysis {
     }
 }
 
-/// The body of a checkpoint record.
-///
-/// # Arguments
-/// * `next` - the next value of the counter when the record is appended.
-pub(super) fn checkpoint_body(next: u64) -> Vec<u8> {
-    // At the end of the counter nothing can be drawn any more.
-    next.min(MAX_TS).to_le_bytes().to_vec()
-}
-
 #[cfg(test)]
 mod tests {
     use columnite_wal::record::{KIND_COMMIT, RM_TXN, RecordHeader, Seed, TxnFields, stamp};
@@ -159,11 +150,5 @@ mod tests {
         ] {
             assert_eq!(analyse(&log), Err(at));
         }
-    }
-
-    #[test]
-    fn the_body_stays_in_range_at_the_end_of_the_counter() {
-        assert_eq!(checkpoint_body(258), [2, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(checkpoint_body(MAX_TS + 1), MAX_TS.to_le_bytes());
     }
 }

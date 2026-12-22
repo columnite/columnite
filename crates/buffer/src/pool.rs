@@ -26,9 +26,9 @@ use columnite_base::memory::{MemoryBudget, MemoryReservation, OutOfBudget};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::{read_all, write_all};
 use columnite_sys::{Disk, Env, FileId, SysError};
-use columnite_wal::record::Record;
+use columnite_wal::record::{Record, TxnFields};
 use columnite_wal::segment::Geometry;
-use columnite_wal::writer::{Wal, WalCredit, WalGroup};
+use columnite_wal::writer::{Placed, Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
 use crate::change::{Apply, Base, Change, Check, IMAGE, decode, encode, header};
@@ -607,7 +607,8 @@ impl<E: Env> Pool<E> {
     /// Takes space in the log for an operation's records.
     ///
     /// # Arguments
-    /// * `bytes` - the sum of [`crate::change::change_len`] over the records.
+    /// * `bytes` - the sum of [`crate::change::change_len`] over the records,
+    ///   and [`crate::change::TXN_LEN`] for each of a transaction.
     /// * `pages` - how many pages that exist it may change. Each may need an
     ///   image.
     ///
@@ -653,6 +654,32 @@ impl<E: Env> Pool<E> {
         credit: WalCredit<E>,
         f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
     ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
+        let done = self.write_group(pins, None, credit, f)?;
+        Ok(done.map(|(result, placed)| (result, placed.map(|placed| placed.end()))))
+    }
+
+    /// Like [`Pool::with_write`], for changes of a transaction: tells where
+    /// each record is.
+    ///
+    /// The transaction has to note its records in the same step, without a
+    /// wait after this call: a checkpoint in between would not keep the log
+    /// that undo needs (P2-A1).
+    ///
+    /// # Returns
+    /// What `f` returned, and the records' places if there are any, by the
+    /// numbers that [`Writer::change_in`] gave.
+    ///
+    /// # Errors
+    /// Those of [`Pool::with_write`].
+    ///
+    /// # Panics
+    /// As [`Pool::with_write`].
+    pub fn with_transaction<T, X>(
+        &self,
+        pins: &[&Pin<E>],
+        credit: WalCredit<E>,
+        f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
+    ) -> Result<Result<(T, Option<Placed>), X>, PoolError> {
         self.write_group(pins, None, credit, f)
     }
 
@@ -677,7 +704,7 @@ impl<E: Env> Pool<E> {
     ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
         let done = self.write_group(pins, Some(&new), credit, f);
         drop(new);
-        done
+        Ok(done?.map(|(result, placed)| (result, placed.map(|placed| placed.end()))))
     }
 
     fn write_group<T, X>(
@@ -686,7 +713,7 @@ impl<E: Env> Pool<E> {
         new: Option<&Allocation<E>>,
         credit: WalCredit<E>,
         f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
-    ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
+    ) -> Result<Result<(T, Option<Placed>), X>, PoolError> {
         let wal = self.wal();
         let mut pins = pins.to_vec();
         pins.extend(new.iter().flat_map(|new| &new.pages));
@@ -754,24 +781,24 @@ impl<E: Env> Pool<E> {
                     page.buf = saved;
                 }
             }
-            let mut end = None;
+            let mut records = None;
             if changed {
                 // Before `finish`: at or above the redo LSN of every
                 // checkpoint that has begun.
                 let start = wal.insert_position();
                 let placed = group.finish();
-                end = Some(placed.end());
                 for (page, pin) in pages.iter_mut().zip(&pins) {
                     if let Some(last) = page.last {
                         PageMut::new(&mut page.buf).set_lsn(placed.end_of(last));
                         state.changed(pin.frame, start);
                     }
                 }
+                records = Some(placed);
             }
             for (page, pin) in pages.into_iter().zip(&pins) {
                 state.frames[pin.frame].buf = Some(page.buf);
             }
-            Ok(result.map(|r| (r, end)))
+            Ok(result.map(|r| (r, records)))
         })
     }
 
@@ -1807,7 +1834,7 @@ impl<E: Env> Writer<E> {
     /// [`Writer::init`], also of the mapping.
     fn init_any(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert!(self.pages[index].fresh, "a page is initialised twice");
-        self.record(index, Change { rm, kind, body });
+        self.record(index, Change { rm, kind, body }, None);
         self.pages[index].fresh = false;
         let page_type = Page::new(&self.pages[index].buf).page_type();
         assert!(page_type.is_some(), "a page was initialised without a type");
@@ -1830,10 +1857,33 @@ impl<E: Env> Writer<E> {
         self.change_any(index, rm, kind, body);
     }
 
+    /// [`Writer::change`] by a transaction, which undo has to reverse, or
+    /// which reverses another one.
+    ///
+    /// # Arguments
+    /// * `txn` - the fields that the transaction gives. If the group has a
+    ///   change of it already, the log sets `prev` itself.
+    ///
+    /// # Returns
+    /// The record's number, for [`Placed::start_of`].
+    ///
+    /// # Panics
+    /// As [`Writer::change`], and if the group may not have such a record
+    /// (P2-A1).
+    pub fn change_in(&mut self, index: usize, change: Change<'_>, txn: TxnFields) -> usize {
+        assert_ne!(
+            change.rm, RM_MAPPING,
+            "only an allocation changes the mapping"
+        );
+        assert!(index < self.visible, "page {index} of {}", self.visible);
+        assert!(!self.pages[index].fresh, "a page is not initialised");
+        self.record(index, change, Some(txn))
+    }
+
     /// [`Writer::change`], also of the mapping.
     fn change_any(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
         assert!(!self.pages[index].fresh, "a page is not initialised");
-        self.record(index, Change { rm, kind, body });
+        self.record(index, Change { rm, kind, body }, None);
     }
 
     /// Logs what an allocation changes in the mapping, whose pages are those
@@ -1850,7 +1900,7 @@ impl<E: Env> Writer<E> {
         }
     }
 
-    fn record(&mut self, index: usize, change: Change<'_>) {
+    fn record(&mut self, index: usize, change: Change<'_>, txn: Option<TxnFields>) -> usize {
         let page = &mut self.pages[index];
         let base = if page.fresh {
             Base::Empty
@@ -1860,11 +1910,13 @@ impl<E: Env> Writer<E> {
             Base::Page
         };
         let body = encode(page.id, page.slot, base, change.body);
-        let header = header(change.rm, change.kind, page.image);
-        match self.group.append(&header, &body) {
-            Ok(record) => page.last = Some(record),
+        let mut header = header(change.rm, change.kind, page.image);
+        header.txn = txn;
+        let record = match self.group.append(&header, &body) {
+            Ok(record) => record,
             Err(e) => panic!("a change of {:?} cannot be logged: {e}", page.id),
-        }
+        };
+        page.last = Some(record);
         page.image = false;
         assert!(
             apply(self.apply, change, &mut PageMut::new(&mut page.buf)),
@@ -1873,6 +1925,7 @@ impl<E: Env> Writer<E> {
             change.kind,
             page.id
         );
+        record
     }
 }
 

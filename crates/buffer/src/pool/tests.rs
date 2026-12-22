@@ -16,7 +16,7 @@ use columnite_wal::scan::Anchor;
 use columnite_wal::segment::{Geometry, LogId};
 
 use super::*;
-use crate::change::change_len;
+use crate::change::{TXN_LEN, change_len};
 use crate::page::{Owner, PageError, PageType};
 
 const FILE: &str = "main.db";
@@ -129,6 +129,50 @@ fn more_pages_than_frames() {
             assert_eq!(value(&pool, n).await, Ok(n));
         }
         assert_eq!(pool.0.state.borrow().frames.len(), 3);
+        close(pool, wal).await;
+    });
+}
+
+/// A move changes two pages. Undo finds each record by its place, and the
+/// credit covers the images and the fields exactly.
+#[test]
+fn changes_of_a_transaction_are_told_apart() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        make(&pool, 1).await;
+        make(&pool, 2).await;
+        pool.begin_checkpoint();
+        let permit = pool.permit(2).await.unwrap();
+        let one = permit.load(page(1).0, page(1).1).await.unwrap();
+        let two = permit.load(page(2).0, page(2).1).await.unwrap();
+        let bytes = 2 * (change_len(8).unwrap() + TXN_LEN) + change_len(0).unwrap();
+        let credit = pool.credit(bytes, 2).await.unwrap();
+        let txn = TxnFields {
+            txn: 5,
+            prev: Lsn::ZERO,
+            compensation: false,
+        };
+        let start = wal.insert_position();
+        let done = pool.with_transaction(&[&one, &two], credit, |w| {
+            w.change(0, 3, 3, &[]);
+            let mut change = |at, kind, body| w.change_in(at, Change { rm: 3, kind, body }, txn);
+            Ok::<_, ()>([change(0, 2, &[7; 8]), change(1, 2, &[8; 8])])
+        });
+        let (records, placed) = done.unwrap().unwrap();
+        let placed = placed.unwrap();
+        assert_eq!((records, placed.start()), ([1, 2], start));
+        let starts = records.map(|record| placed.start_of(record));
+        let image = (change_len(0).unwrap() + IMAGE) as u64;
+        assert_eq!(starts[0], Lsn::new(start.get() + image));
+        assert!(starts[0] < starts[1] && starts[1] < placed.end());
+        for (pin, record) in [(&one, 1), (&two, 2)] {
+            assert_eq!(pin.read(|p| p.page_lsn()).unwrap(), placed.end_of(record));
+        }
+        // Nothing changed, nothing logged.
+        let credit = pool.credit(0, 0).await.unwrap();
+        let done = pool.with_transaction(&[&one], credit, |_| Ok::<_, ()>(()));
+        assert!(done.unwrap().unwrap().1.is_none());
+        drop((one, two, permit));
         close(pool, wal).await;
     });
 }

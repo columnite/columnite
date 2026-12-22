@@ -180,7 +180,7 @@ impl Manager {
     #[must_use]
     pub fn new(next: u64, end: Lsn) -> Self {
         Self(Rc::new(RefCell::new(State {
-            next: next.max(1),
+            next: next.clamp(1, MAX_TS),
             order: 0,
             active: BTreeMap::new(),
             snapshots: BTreeMap::new(),

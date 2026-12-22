@@ -12,9 +12,10 @@ use columnite_buffer::change::{Apply, Check};
 use columnite_buffer::page::PageCodec;
 use columnite_buffer::pool::{self, Pool, PoolError};
 use columnite_sys::{Disk, Env, FileId, JoinHandle, SysError};
+use columnite_txn::manager::Manager;
 use columnite_wal::error::WalError;
 use columnite_wal::open::{self, Opening};
-use columnite_wal::record::{RM_LOG, Record};
+use columnite_wal::record::{RM_LOG, RM_TXN, Record};
 use columnite_wal::segment::{Geometry, LogId};
 use columnite_wal::writer::Wal;
 
@@ -207,6 +208,7 @@ impl<E: Env + Clone + 'static> Store<E> {
             opening.close().await;
             return Err(e);
         }
+        let transactions = Manager::new(next_ts, opening.end());
         let wal = opening.into_wal();
         pool.attach(wal.clone());
         let repaired = manifests
@@ -220,7 +222,7 @@ impl<E: Env + Clone + 'static> Store<E> {
             manifests,
             config.checkpoints,
             anchor.redo,
-            next_ts,
+            transactions,
         ));
         let task = env.spawn(checkpointer::run(shared.clone()));
         Ok(Self {
@@ -252,6 +254,11 @@ impl<E: Env + Clone + 'static> Store<E> {
     /// The log.
     pub fn wal(&self) -> &Wal<E> {
         &self.shared.wal
+    }
+
+    /// The transactions. A checkpoint keeps the log that undo of them needs.
+    pub fn transactions(&self) -> &Manager {
+        &self.shared.transactions
     }
 
     /// How many checkpoints were taken without being asked for.
@@ -308,7 +315,8 @@ async fn redo<E: Env + Clone + 'static>(
     let mut replay = opening.replay()?;
     while let Some(groups) = replay.next().await? {
         for record in groups.records() {
-            if record.header().rm != RM_LOG {
+            // The log's own records and commits change no page.
+            if !matches!(record.header().rm, RM_LOG | RM_TXN) {
                 pool.redo(&permit, &record).await?;
             }
         }
