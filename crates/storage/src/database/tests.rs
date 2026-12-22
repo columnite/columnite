@@ -127,7 +127,10 @@ async fn checked(db: &Database<SimEnv>) -> Result<Summary, Stopped<PoolError>> {
             bytes
         })
     };
-    check(read, |id| assert!(seen.insert(id), "{id} is used twice")).await
+    let found = check(read, |id| assert!(seen.insert(id), "{id} is used twice")).await?;
+    // Until changes of tables belong to transactions (P2-A3, part 4).
+    assert_eq!(found.stale, 0, "entries that a table should have removed");
+    Ok(found)
 }
 
 #[test]

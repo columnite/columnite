@@ -3,7 +3,9 @@
 //! Checks a whole database that nobody changes, for tests and for
 //! `columnitectl check`.
 
-use columnite_base::id::PageId;
+use std::ops::Range;
+
+use columnite_base::id::{IndexId, PageId};
 use columnite_btree::check::{Fault, Stopped, check as check_tree};
 use columnite_buffer::access::Page;
 use columnite_buffer::page::Owner;
@@ -21,6 +23,9 @@ pub struct Summary {
     pub indexes: u64,
     /// Rows that are not deleted.
     pub rows: u64,
+    /// Index entries that are left over: of deleted rows, and of keys that
+    /// rows had before (P2-D7).
+    pub stale: u64,
     /// Pages that are in use, without those of the mapping.
     pub pages: u64,
 }
@@ -60,11 +65,12 @@ const fn fault<X>(page: PageId, problem: &'static str) -> Stopped<X> {
 }
 
 /// Checks the system root, all trees and all pages of rows: each one alone,
-/// that the row IDs of a table have no gaps, and that every index has exactly
-/// one entry for each row.
+/// that the row IDs of a table have no gaps, that every index has an entry for
+/// each live row, and that no entry is of a row that never was.
 ///
 /// Whether the key of an entry agrees with its row needs the schema, which is
-/// not known here.
+/// not known here. So a live row whose entry is missing is not noticed if it
+/// has a stale one.
 ///
 /// # Arguments
 /// * `read` - reads a page that was verified.
@@ -143,40 +149,67 @@ pub async fn check<X>(
             seen(id);
         }
         for &(index, root) in &table.indexes {
-            let owner = Owner::index(index).unwrap_or(Owner::SYSTEM);
-            let (mut rows, mut wrong, mut damaged) = (Bits::default(), None, None);
-            let found = check_tree(root, owner, &mut read, |id, node| {
-                seen(id);
-                for index in (0..node.count()).filter(|_| node.level() == 0) {
-                    let Some(entry) = node.entry(index) else {
-                        damaged = Some(id);
-                        continue;
-                    };
-                    // A key of at least one byte and the row ID; no value.
-                    if entry.key.len() <= 8 || !entry.value.is_empty() {
-                        damaged = Some(id);
-                    }
-                    let key = node.bytes(entry.key);
-                    let row = key.last_chunk::<8>().map(|id| u64::from_be_bytes(*id));
-                    if !row.is_some_and(|row| live.contains(row) && rows.insert(row)) {
-                        wrong = Some(id);
-                    }
-                }
-            })
-            .await?;
-            if let Some(id) = damaged {
-                return Err(fault(id, "an entry of the index is damaged"));
-            }
-            if let Some(id) = wrong {
-                return Err(fault(id, "an entry of the index belongs to no row"));
-            }
-            if found.entries != live.len {
-                return Err(fault(root, "the index lacks the entry of a row"));
-            }
+            let rows = (&live, FIRST_ROW.get()..next.get());
+            summary.stale += check_index((index, root), rows, &mut read, &mut seen).await?;
         }
         summary.tables += 1;
         summary.indexes += table.indexes.len() as u64;
         summary.rows += live.len;
     }
     Ok(summary)
+}
+
+/// Checks an index: its tree, and its entries against the rows of the table.
+///
+/// # Arguments
+/// * `live` - the rows that are not deleted.
+/// * `given` - the row IDs that were given out.
+///
+/// # Returns
+/// How many entries are stale.
+async fn check_index<X>(
+    (index, root): (IndexId, PageId),
+    (live, given): (&Bits, Range<u64>),
+    read: &mut impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
+    seen: &mut impl FnMut(PageId),
+) -> Result<u64, Stopped<X>> {
+    let owner = Owner::index(index).unwrap_or(Owner::SYSTEM);
+    let (mut rows, mut wrong, mut damaged) = (Bits::default(), None, None);
+    let found = check_tree(root, owner, read, |id, node| {
+        seen(id);
+        for index in (0..node.count()).filter(|_| node.level() == 0) {
+            let Some(entry) = node.entry(index) else {
+                damaged = Some(id);
+                continue;
+            };
+            // A key of at least one byte and the row ID; no value.
+            if entry.key.len() <= 8 || !entry.value.is_empty() {
+                damaged = Some(id);
+            }
+            let key = node.bytes(entry.key);
+            let row = key.last_chunk::<8>().map(|id| u64::from_be_bytes(*id));
+            match row {
+                // Before anything is stored for it: a damaged one
+                // may be any number.
+                Some(row) if given.contains(&row) => {
+                    if live.contains(row) {
+                        rows.insert(row);
+                    }
+                }
+                _ => wrong = Some(id),
+            }
+        }
+    })
+    .await?;
+    if let Some(id) = damaged {
+        return Err(fault(id, "an entry of the index is damaged"));
+    }
+    if let Some(id) = wrong {
+        return Err(fault(id, "an entry of the index belongs to no row"));
+    }
+    if rows.len != live.len {
+        return Err(fault(root, "the index lacks the entry of a row"));
+    }
+    // Each live row needs one.
+    Ok(found.entries - live.len)
 }

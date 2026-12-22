@@ -1048,6 +1048,10 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     if report.tables.rows != world.now.borrow().len() as u64 {
         return Err("the closed database has other rows".into());
     }
+    // Until changes of tables belong to transactions (P2-A3, part 4).
+    if report.tables.stale != 0 {
+        return Err(format!("{} index entries are stale", report.tables.stale));
+    }
     world.count(|c| c.verified += 1);
     Ok(())
 }

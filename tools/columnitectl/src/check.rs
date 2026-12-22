@@ -210,13 +210,14 @@ fn render(manifest: &Manifest, notes: &[String], found: &Found) -> String {
     let _ = write!(
         out,
         "cluster_id: {}\nredo_lsn: {}\nlog_end: {}\ntables: {}\nindexes: {}\nrows: {}\n\
-         pages: {}\n",
+         stale_index_entries: {}\npages: {}\n",
         crate::hex(&manifest.log.cluster_id),
         manifest.anchor.redo,
         found.end,
         tables.tables,
         tables.indexes,
         tables.rows,
+        tables.stale,
         tables.pages + mapping,
     );
     for note in notes {

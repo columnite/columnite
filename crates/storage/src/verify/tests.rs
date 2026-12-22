@@ -620,3 +620,103 @@ fn single_checksum_error_scans_all_file_slots_and_detects_tail_misdirect() {
         assert_eq!(verify(&e, id, end).await.unwrap().tables.rows, 3000);
     });
 }
+
+/// Entries of deleted rows and of earlier keys are no damage and are counted
+/// (P2-D7). They do not make up for the entry of another live row, and a row
+/// that never was has none.
+#[test]
+fn stale_entries_are_counted() {
+    use columnite_btree::tree::{SPLIT_PINS, Tree};
+
+    /// Gives the index of three rows, of which the last is deleted, these
+    /// entries more, and takes that of a row away.
+    async fn with(
+        e: SimEnv,
+        more: Vec<(u8, u64)>,
+        less: Option<usize>,
+    ) -> Result<Report, VerifyError> {
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            budget: MemoryBudget::root("test", Limit::Unlimited),
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            check: |_| None,
+            undo: |_| None,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        create(e.clone(), config.geometry, &config.budget)
+            .await
+            .unwrap();
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let schema = Schema {
+            version: 1,
+            columns: vec![Column {
+                data_type: DataType::Int8,
+                nullable: false,
+            }],
+            indexes: vec![IndexSchema {
+                columns: vec![(0, false)],
+                unique: true,
+            }],
+        };
+        let table = db.create_table(schema).await.unwrap();
+        for n in 0..3 {
+            let _ = table.insert(&[Datum::Int8(n)]).await.unwrap();
+        }
+        let _ = table.delete(3.into()).await.unwrap();
+        let entries = table
+            .scan_index(0, &[])
+            .await
+            .unwrap()
+            .peek()
+            .entries
+            .clone();
+        let roots = db.tables().await.unwrap().remove(0);
+        let (index, root) = roots.indexes[0];
+        let pool = db.store().pool();
+        let tree = Tree::new(pool.clone(), root, Owner::index(index).unwrap());
+        let permit = pool.permit(SPLIT_PINS).await.unwrap();
+        for (key, row) in more {
+            let key = [&[key][..], &row.to_be_bytes()].concat();
+            tree.put(&permit, &key, b"").await.unwrap();
+        }
+        if let Some(less) = less {
+            assert!(tree.delete(&permit, &entries[less].0).await.unwrap().0);
+        }
+        drop(permit);
+        db.checkpoint().await.unwrap();
+        let id = db.store().log().cluster_id;
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+        verify(&e, id, end).await
+    }
+
+    let lacks = "the index lacks the entry of a row";
+    let unknown = "an entry of the index belongs to no row";
+    let cases: [(&[_], _, _); 8] = [
+        (&[], None, Ok(0)),
+        // Of the deleted row, and of two earlier keys of a live one.
+        (&[(1, 3)], None, Ok(1)),
+        (&[(1, 3), (1, 1), (2, 1)], None, Ok(3)),
+        (&[(1, 3)], Some(0), Err(lacks)),
+        (&[(1, 1)], Some(1), Err(lacks)),
+        (&[(1, 0)], None, Err(unknown)),
+        (&[(1, 4)], None, Err(unknown)),
+        // Nothing may be stored for it.
+        (&[(1, u64::MAX)], None, Err(unknown)),
+    ];
+    for (more, less, expected) in cases {
+        run(move |e| async move {
+            let found = with(e, more.to_vec(), less).await;
+            match (found, expected) {
+                (Ok(found), Ok(stale)) => {
+                    assert_eq!((found.tables.stale, found.tables.rows), (stale, 2));
+                }
+                (Err(e), Err(text)) => assert!(e.to_string().contains(text), "{e}"),
+                (found, _) => panic!("{more:?}: {found:?}, not {expected:?}"),
+            }
+        });
+    }
+}
