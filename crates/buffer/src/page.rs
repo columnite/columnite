@@ -97,10 +97,8 @@ impl PageType {
     #[must_use]
     pub const fn format(self) -> u16 {
         match self {
-            Self::Mapping | Self::Space | Self::BtreeInner | Self::BtreeLeaf | Self::SystemRoot => {
-                1
-            }
-            Self::HotRow => 2,
+            Self::Mapping | Self::Space | Self::BtreeInner | Self::BtreeLeaf => 1,
+            Self::HotRow | Self::SystemRoot => 2,
         }
     }
 
@@ -1254,7 +1252,7 @@ mod tests {
         for t in 0u8..=255 {
             let mut p = sealed(&sample());
             p[4] = t;
-            p[6] = if t == 5 { 2 } else { 1 };
+            p[6] = if matches!(t, 5 | 7) { 2 } else { 1 };
             codec().seal(SLOT, &mut p);
             let res = codec().verify(SLOT, &p, sample().page_id);
             if matches!(t, 1..=5 | 7) {
@@ -1838,10 +1836,10 @@ mod tests {
         if u32::from_le_bytes([page[24], page[25], page[26], page[27]]) == 0x8000_0000 {
             return Err(("BadOwner", SqlState::DATA_CORRUPTED));
         }
-        // Hot rows have format 2, every other type format 1.
+        // Hot rows and the system root have format 2, every other type 1.
         match (page[4], u16::from_le_bytes([page[6], page[7]])) {
             (_, 0) => return Err(("UnknownFormat", SqlState::DATA_CORRUPTED)),
-            (5, 2) | (1..=4 | 7, 1) => {}
+            (5 | 7, 2) | (1..=4, 1) => {}
             _ => return Err(("UnknownFormat", SqlState::FEATURE_NOT_SUPPORTED)),
         }
         let found_id = u64::from_le_bytes(page[16..24].try_into().unwrap());
@@ -2049,7 +2047,7 @@ mod tests {
                                 Some(("invalid owner", "XX001"))
                             } else if format == 0 {
                                 Some(("unknown", "XX001"))
-                            } else if format != if t == 5 { 2 } else { 1 } {
+                            } else if format != if matches!(t, 5 | 7) { 2 } else { 1 } {
                                 Some(("unknown", "0A000"))
                             } else if id != 77 {
                                 Some(("slot holds page 77", "XX001"))
@@ -2341,7 +2339,8 @@ mod tests {
         let mut raw_page = vec![0u8; 16_384];
         raw_page[4] = raw_type;
         raw_page[5] = 0x5C;
-        raw_page[6..8].copy_from_slice(&if raw_type == 5 { 2u16 } else { 1 }.to_le_bytes());
+        raw_page[6..8]
+            .copy_from_slice(&if matches!(raw_type, 5 | 7) { 2u16 } else { 1 }.to_le_bytes());
         raw_page[8..16].copy_from_slice(&0xFEDC_BA98_7654_3210u64.to_le_bytes());
         raw_page[16..24].copy_from_slice(&0x0123_4567_89AB_CDEFu64.to_le_bytes());
         raw_page[24..28].copy_from_slice(&0x8000_0007u32.to_le_bytes());
@@ -2399,7 +2398,11 @@ mod tests {
                     .unwrap();
                 assert_eq!(
                     (decoded.page_type as u8, decoded.flags, decoded.format),
-                    (raw_type, 0x5C, if raw_type == 5 { 2 } else { 1 })
+                    (
+                        raw_type,
+                        0x5C,
+                        if matches!(raw_type, 5 | 7) { 2 } else { 1 }
+                    )
                 );
                 assert_eq!(decoded.page_lsn.get(), 0xFEDC_BA98_7654_3210);
                 assert_eq!(decoded.owner.kind(), OwnerKind::Index(IndexId::new(7)));

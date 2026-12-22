@@ -171,6 +171,8 @@ fn prelude(choice: u8) -> Vec<(u8, u8, Vec<u8>)> {
             vec![
                 (system::RM_SYSTEM, 1, Vec::new()),
                 (system::RM_SYSTEM, 2, add),
+                (system::RM_SYSTEM, 3, 1_u64.to_le_bytes().to_vec()),
+                (system::RM_SYSTEM, 4, 1_u64.to_le_bytes().to_vec()),
             ]
         }
         _ => Vec::new(),

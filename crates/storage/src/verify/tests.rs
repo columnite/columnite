@@ -562,13 +562,13 @@ fn a_newer_page_format_is_unsupported() {
         let (id, end) = closed(&e).await;
         let codec = PageCodec::new(id);
         let mut page = read(&e, 3).await;
-        page[6..8].copy_from_slice(&2_u16.to_le_bytes());
+        page[6..8].copy_from_slice(&9_u16.to_le_bytes());
         codec.seal(columnite_base::id::Slot::new(3).unwrap(), &mut page);
         write(&e, 3, &page).await;
         let error = verify(&e, id, end).await.unwrap_err();
         assert!(matches!(error, VerifyError::Unsupported { .. }), "{error}");
         assert_eq!(error.sqlstate(), SqlState::FEATURE_NOT_SUPPORTED);
-        assert!(error.to_string().contains("format 2"), "{error}");
+        assert!(error.to_string().contains("format 9"), "{error}");
     });
 }
 

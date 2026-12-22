@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The system root, page 1: where the trees of the tables are (P1-A22,
+//! The system root, page 1: where the trees of the tables are (P1-A22, P2-A6,
 //! `docs/format/system.md`).
 //!
 //! It knows no names and no columns. Those are in the catalog, whose own
@@ -23,6 +23,13 @@ pub const MAX_INDEXES: usize = 16;
 pub(crate) const INIT: u8 = 1;
 /// Record: one more table.
 pub(crate) const ADD: u8 = 2;
+/// Record: a table is dropped. Reverses [`ADD`].
+pub(crate) const DROP: u8 = 3;
+/// Record: it is not dropped any more. Reverses [`DROP`].
+pub(crate) const RESTORE: u8 = 4;
+
+/// Beside the number of indexes of a table: it is dropped.
+const DROPPED: u32 = 1 << 31;
 
 const NEXT_TABLE: usize = 32;
 const NEXT_INDEX: usize = 36;
@@ -39,6 +46,9 @@ pub struct Roots {
     pub rows: PageId,
     /// Its indexes and their roots.
     pub indexes: Vec<(IndexId, PageId)>,
+    /// It was dropped, or its creation was undone. After an opening nobody
+    /// can see it any more; only its pages are still there.
+    pub dropped: bool,
 }
 
 impl Roots {
@@ -50,7 +60,8 @@ impl Roots {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = self.table.get().to_le_bytes().to_vec();
         let count = u32::try_from(self.indexes.len()).unwrap_or(u32::MAX);
-        out.extend(count.to_le_bytes());
+        let dropped = if self.dropped { DROPPED } else { 0 };
+        out.extend((count | dropped).to_le_bytes());
         out.extend(self.rows.get().to_le_bytes());
         for (id, root) in &self.indexes {
             out.extend(u64::from(id.get()).to_le_bytes());
@@ -74,7 +85,9 @@ impl Roots {
             Some(bytes.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)))
         };
         let table = TableId::new(u32::try_from(number(0, 4)?).ok()?);
-        let count = usize::try_from(number(4, 4)?).ok()?;
+        let count = u32::try_from(number(4, 4)?).ok()?;
+        let dropped = count & DROPPED != 0;
+        let count = usize::try_from(count & !DROPPED).ok()?;
         if count > MAX_INDEXES || bytes.len() != Self::len(count) {
             return None;
         }
@@ -93,18 +106,45 @@ impl Roots {
             table,
             rows,
             indexes,
+            dropped,
         })
+    }
+}
+
+/// The body of a [`DROP`] or [`RESTORE`] record. Its length is that of a
+/// record, so redo gives it back as it is.
+pub(crate) fn encode_id(table: TableId) -> Vec<u8> {
+    u64::from(table.get()).to_le_bytes().to_vec()
+}
+
+fn decode_id(body: &[u8]) -> Option<TableId> {
+    let id = u64::from_le_bytes(body.try_into().ok()?);
+    Some(TableId::new(u32::try_from(id).ok()?))
+}
+
+/// What reverses a change, from its record alone
+/// (`columnite_buffer::change::Undo`).
+///
+/// # Returns
+/// The kind and the body of the reversing record. `None` if this is no change
+/// of a transaction, or a damaged one.
+#[must_use]
+pub fn compensation(change: Change<'_>) -> Option<(u8, Vec<u8>)> {
+    match (change.rm, change.kind) {
+        (RM_SYSTEM, ADD) => Some((DROP, encode_id(Roots::decode(change.body)?.table))),
+        (RM_SYSTEM, DROP) => Some((RESTORE, encode_id(decode_id(change.body)?))),
+        _ => None,
     }
 }
 
 /// What the page says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct System {
-    /// The tables, in the order of their IDs.
+    /// The tables, in the order of their IDs, with those that are dropped.
     pub tables: Vec<Roots>,
-    /// ID of the next table.
+    /// ID of the next table, above all that there are.
     pub next_table: u32,
-    /// ID of the next index.
+    /// ID of the next index, above all that there are.
     pub next_index: u32,
 }
 
@@ -139,7 +179,7 @@ impl System {
             if at + 8 > end {
                 return None;
             }
-            let count = usize::try_from(page.u32_at(at + 4)).ok()?;
+            let count = usize::try_from(page.u32_at(at + 4) & !DROPPED).ok()?;
             let next = at + Roots::len(count.min(MAX_INDEXES));
             if next > end {
                 return None;
@@ -149,18 +189,23 @@ impl System {
             this.add(Roots::decode(&bytes)?)?;
             at = next;
         }
-        let next = (page.u32_at(NEXT_TABLE), page.u32_at(NEXT_INDEX));
-        (at == end && next == (this.next_table, this.next_index)).then_some(this)
+        let (table, index) = (page.u32_at(NEXT_TABLE), page.u32_at(NEXT_INDEX));
+        if at != end || table < this.next_table || index < this.next_index {
+            return None;
+        }
+        (this.next_table, this.next_index) = (table, index);
+        Some(this)
     }
 
-    /// Adds a table. The IDs rise without gaps, and no two trees have one
-    /// root.
+    /// Adds a table. The IDs of tables rise, those of indexes are unique,
+    /// and no two trees have one root.
     ///
     /// # Complexity
     /// O(r) for r roots of all tables; reading a page is O(r²), at most
-    /// about 500² comparisons, and done only when tables are listed or added.
+    /// about 1000² comparisons, and done only when tables are listed, added
+    /// or dropped.
     fn add(&mut self, roots: Roots) -> Option<()> {
-        if roots.table.get() != self.next_table {
+        if roots.table.get() < self.next_table {
             return None;
         }
         let new: Vec<_> = roots.roots().collect();
@@ -178,13 +223,15 @@ impl System {
             return None;
         }
         Owner::table(roots.table)?;
-        self.next_table += 1;
-        for (id, _) in &roots.indexes {
-            if id.get() != self.next_index {
+        self.next_table = roots.table.get() + 1;
+        for (n, (id, _)) in roots.indexes.iter().enumerate() {
+            let others = self.tables.iter().flat_map(|table| &table.indexes);
+            let mut others = others.chain(&roots.indexes[..n]);
+            if others.any(|(other, _)| other == id) {
                 return None;
             }
             Owner::index(*id)?;
-            self.next_index += 1;
+            self.next_index = self.next_index.max(id.get() + 1);
         }
         self.tables.push(roots);
         Some(())
@@ -220,6 +267,8 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
             true
         }
         (RM_SYSTEM, ADD) => add(change.body, page).is_some(),
+        (RM_SYSTEM, DROP) => mark(change.body, true, page).is_some(),
+        (RM_SYSTEM, RESTORE) => mark(change.body, false, page).is_some(),
         _ => false,
     }
 }
@@ -227,7 +276,11 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
 fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
     let mut system = System::read(page.as_page())?;
     let roots = Roots::decode(body)?;
-    if !has_room(page.as_page(), roots.indexes.len()) {
+    // It gets the next IDs, all of them.
+    let next = (system.next_index..).zip(&roots.indexes);
+    let given = roots.table.get() == system.next_table
+        && next.into_iter().all(|(next, (id, _))| id.get() == next);
+    if !given || roots.dropped || !has_room(page.as_page(), roots.indexes.len()) {
         return None;
     }
     system.add(roots)?;
@@ -237,6 +290,21 @@ fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
     page.put_u32(NEXT_INDEX, system.next_index);
     page.set_count(count + 1);
     page.set_free(at + u16::try_from(body.len()).ok()?);
+    Some(())
+}
+
+/// Drops a table that is there, or restores one that is dropped.
+fn mark(body: &[u8], dropped: bool, page: &mut PageMut<'_>) -> Option<()> {
+    let id = decode_id(body)?;
+    let system = System::read(page.as_page())?;
+    let place = system.tables.iter().position(|roots| roots.table == id)?;
+    let (before, roots) = (&system.tables[..place], &system.tables[place]);
+    if roots.dropped == dropped {
+        return None;
+    }
+    let lengths = before.iter().map(|roots| Roots::len(roots.indexes.len()));
+    let at = TABLES + lengths.sum::<usize>() + 4;
+    page.put_u32(at, page.as_page().u32_at(at) ^ DROPPED);
     Some(())
 }
 
@@ -261,6 +329,7 @@ mod tests {
             indexes: (first_index..first_index + indexes)
                 .map(|n| (IndexId::new(n), PageId::new(u64::from(n) + 200)))
                 .collect(),
+            dropped: false,
         }
     }
 
@@ -306,9 +375,17 @@ mod tests {
         assert!(apply(change(INIT, &[]), &mut page));
         assert!(apply(change(ADD, &roots(1, 1, 2).encode()), &mut page));
         assert_eq!(page.as_page().free(), 64 + 48);
-        // Type, flags, owner, count, end, next IDs, reserved, table ID,
+        // The next IDs may be higher than needed, not lower.
+        for at in [32, 36] {
+            let mut bytes = bytes.clone();
+            bytes[at] += 1;
+            assert!(System::read(Page::from_bytes(&bytes).unwrap()).is_some());
+            bytes[at] = 1;
+            assert_eq!(System::read(Page::from_bytes(&bytes).unwrap()), None);
+        }
+        // Type, flags, owner, count, end, reserved, table ID,
         // number of indexes, index ID, a byte after the end.
-        for at in [4, 5, 24, 28, 30, 31, 32, 36, 44, 64, 68, 71, 80, 84, 112] {
+        for at in [4, 5, 24, 28, 30, 31, 44, 64, 68, 71, 80, 84, 112] {
             let mut bytes = bytes.clone();
             bytes[at] ^= 0x41;
             assert_eq!(
@@ -317,6 +394,83 @@ mod tests {
                 "{at}"
             );
         }
+    }
+
+    /// Dropping and restoring change one bit, in any order of the tables, and
+    /// a record that does not fit changes nothing.
+    #[test]
+    fn tables_are_dropped_and_restored() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut page));
+        let mut tables = vec![roots(1, 1, 2), roots(2, 3, 0), roots(3, 3, 16)];
+        for table in &tables {
+            assert!(apply(change(ADD, &table.encode()), &mut page));
+        }
+        let free = page.as_page().free();
+        let id = |table: u32| encode_id(TableId::new(table));
+        for (table, kind) in [(3, DROP), (1, DROP), (3, RESTORE), (2, DROP), (1, RESTORE)] {
+            let other = if kind == DROP { RESTORE } else { DROP };
+            assert!(!apply(change(other, &id(table)), &mut page));
+            assert!(apply(change(kind, &id(table)), &mut page));
+            assert!(!apply(change(kind, &id(table)), &mut page));
+            tables[table as usize - 1].dropped = kind == DROP;
+            assert_eq!(System::read(page.as_page()).unwrap().tables, tables);
+        }
+        assert_eq!(page.as_page().free(), free);
+        // No such table; a wrong length; no ID.
+        for wrong in [id(0), id(4), id(1)[..4].to_vec(), vec![1; 8]] {
+            assert!(!apply(change(DROP, &wrong), &mut page));
+        }
+        // A dropped table takes part in all checks, and none is added so.
+        let mut shared = roots(4, 19, 0);
+        shared.rows = tables[1].rows;
+        assert!(!apply(change(ADD, &shared.encode()), &mut page));
+        let mut dropped = roots(4, 19, 0);
+        dropped.dropped = true;
+        assert!(!apply(change(ADD, &dropped.encode()), &mut page));
+        assert!(apply(change(ADD, &roots(4, 19, 0).encode()), &mut page));
+    }
+
+    /// What undo makes of a record as it is in the log.
+    #[test]
+    fn records_are_reversed() {
+        let table = roots(7, 1, 3);
+        let id = encode_id(table.table);
+        // Redo and undo see bodies with the padding of a record.
+        assert_eq!((id.len() % 8, table.encode().len() % 8), (0, 0));
+        let add = table.encode();
+        assert_eq!(compensation(change(ADD, &add)), Some((DROP, id.clone())));
+        assert_eq!(compensation(change(DROP, &id)), Some((RESTORE, id.clone())));
+        for (kind, body) in [(INIT, &id), (RESTORE, &id), (ADD, &id), (DROP, &add)] {
+            assert_eq!(compensation(change(kind, body)), None);
+        }
+        let mut other = change(DROP, &id);
+        other.rm = 3;
+        assert_eq!(compensation(other), None);
+    }
+
+    /// IDs may have gaps: tables will leave the page.
+    #[test]
+    fn ids_have_gaps_but_come_once() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut page));
+        page.put_u32(NEXT_TABLE, 5);
+        page.put_u32(NEXT_INDEX, 9);
+        assert!(!apply(change(ADD, &roots(1, 9, 2).encode()), &mut page));
+        assert!(!apply(change(ADD, &roots(5, 1, 2).encode()), &mut page));
+        assert!(apply(change(ADD, &roots(5, 9, 2).encode()), &mut page));
+        assert!(apply(change(ADD, &roots(6, 11, 1).encode()), &mut page));
+        let system = System::read(page.as_page()).unwrap();
+        assert_eq!((system.next_table, system.next_index), (7, 12));
+        // The second table gets the ID of the first one, then an index of it.
+        let second = TABLES + 48;
+        page.put_u32(second, 5);
+        assert_eq!(System::read(page.as_page()), None);
+        page.put_u32(second, 6);
+        page.put_u32(second + 16, 10);
+        assert_eq!(System::read(page.as_page()), None);
     }
 
     #[test]
@@ -405,6 +559,7 @@ mod tests {
             table: TableId::new(1),
             rows: PageId::ZERO,
             indexes: vec![(IndexId::new(1), PageId::ZERO)],
+            dropped: false,
         };
         assert!(
             !apply(change(ADD, &zero_root.encode()), &mut sys),

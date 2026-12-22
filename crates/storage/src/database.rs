@@ -56,9 +56,12 @@ fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
     }
 }
 
-/// What reverses a change of a transaction. Only rows are changed by them.
+/// What reverses a change of a transaction: of rows or of tables.
 fn undo(change: Change<'_>) -> Option<(u8, Vec<u8>)> {
-    hot::compensation(change)
+    match change.rm {
+        RM_SYSTEM => system::compensation(change),
+        _ => hot::compensation(change),
+    }
 }
 
 /// Checks a page of any type above the pool as it comes into memory, so
@@ -263,6 +266,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             table,
             rows: pages.next().unwrap_or_default(),
             indexes: ids.zip(pages).collect(),
+            dropped: false,
         };
         let body = roots.encode();
         let bytes = trees * INIT_LOG + change_len(body.len()).unwrap_or(0);

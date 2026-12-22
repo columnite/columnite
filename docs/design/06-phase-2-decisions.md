@@ -242,6 +242,8 @@ A transaction is **active**, **committing(ts)** or **durable** (I 1).
 
 ## P2-D9. Catalog and DDL
 
+(P2-A6 replaces what is said here about the system root, the locks and the order of work.)
+
 - The catalog is ordinary tables (`sys.tables`, `sys.columns`, `sys.indexes`, `sys.roles`, `sys.privileges`), created
   first at bootstrap so that they get table IDs 1 to 5 from the system root in a fixed order (C W4); read through
   the same MVCC as data. Their schemas live in code.
@@ -1052,3 +1054,163 @@ taken: eviction of the largest transaction (see Limits); freeing by the writer i
 of a chain, for which the charge is kept in the entry. The review of the code found that a transaction that has to go
 kept its grant and its place until its client went on, that rule 4 could take protection in vain, and that single
 operations told of a commit before it was durable.
+
+### P2-A6. Tables in transactions
+
+Status: **accepted after two rounds of EGM review** (Dec 22, 2026). Fixes how a transaction creates and drops tables
+at the storage level. Where it differs from P2-D4, P2-D5, P2-D9 and P2-D15, it replaces them.
+
+**Four parts.** Step 6 is built in this order, each with its own review:
+
+1. Tables in transactions: create, drop, table locks, undo, recovery (this amendment).
+2. Indexes on an existing table: create and drop, with records that name them by ID, and the queue of P2-A4 by ID too.
+   Their undo does not change the length of the page either. An index that is new must not be read by an older
+   snapshot, nor one that is dropped by a statement that begins later.
+3. The catalog: names, columns, which tables a statement finds, and the memory of the queues of P2-A4. It keeps the
+   storage ID of a table apart from its own identity, so that TRUNCATE can be a create, a drop and an update of one
+   column.
+4. Giving back what a dropped table or index used: its pages, and its entry in the system root. No page is freed today
+   (P1-A6), so this changes the format of the mapping and the rules of redo. The freezer of Phase 3 needs the same. 2A
+   does not close before it.
+
+Until part 4 a dropped table keeps its pages, and its entry keeps the roots. That is why the flag below is on the page
+and not only in the catalog: after a crash it still names what has to be freed. P2-D9 kept the entry for ever; the
+system root is one page, so tables created and dropped again and again would fill it.
+
+**What is in the log.** The entry of a table in the system root gets a bit: bit 31 of its number of indexes,
+*dropped*.
+
+| `kind` | Body | Change |
+| --- | --- | --- |
+| 2 `add` | the table, as before | it is added at the end, not dropped |
+| 3 `drop` | ID of the table (4), zero (4) | *dropped* is set; it must not be set before |
+| 4 `restore` | ID of the table (4), zero (4) | *dropped* is cleared; it must be set before |
+
+- In a transaction `add` and `drop` are flagged records. What reverses `add` is `drop`, what reverses `drop` is
+  `restore`. No undo changes the length of the page, so none can lack room, and those of different transactions can
+  come in any order.
+- A create is one group: the new pages and their mapping, the empty roots, and `add` as its only flagged record. The
+  empty roots are not undone. They belong to the entry, which says *dropped* after the undo. The pool needs a new form
+  of writing for that: an allocation with the credit of a transaction, which reserves the undo of `add` and returns
+  the places of the records.
+- As for rows, the transaction notes the group in the step in which it is logged.
+- So after an opening, when undo is done, *dropped* means one thing: nobody can ever see this table again. A create
+  that was rolled back and a drop that was committed look the same.
+- IDs are used up by a create that is rolled back. From now on IDs of tables rise and those of all trees are unique,
+  but neither needs to be without gaps; the next IDs on the page are above all of them. Parts 2 and 4 need that.
+- The type format of the system root becomes 2. `check` and `verify` still walk the pages of dropped tables, because
+  these are given out, but count neither the tables nor their rows and indexes.
+
+**The table is a row.** Row IDs begin at 1. Row 0 of the versions of a table stands for the table itself, and its
+*dropped* bit, copied in memory in the step in which it changes, is what the page is for other rows. Two kinds of
+entries are new, *created* and *dropped*; *locked* is there already. They are charged, freed and undone like those of
+rows, so savepoints, errors, dropped futures, deadlocks and evictions need no rules of their own.
+
+| Newest entry of row 0 | For changes of its own transaction | For changes of others | For readers |
+| --- | --- | --- | --- |
+| none, or its writer has committed | as the bit says | as the bit says | as their snapshot says |
+| *created*, active | there | wait | not there |
+| *locked*, active | as the bit says | wait, unless they are users | as the entries below say |
+| *dropped*, active | gone | wait | as the entries below say |
+
+A reader, also one of the same transaction, walks along the chain with its snapshot and its place in the undo list, as
+for any row. So a statement that began before the own drop still sees the table, and a table that one transaction
+creates and drops is never there for anybody else. When the bit is set and there is no entry, the table is gone for
+everybody, whatever the snapshot: so after the undo of a create, and after an opening.
+
+**Who changes something** looks at row 0 at the start of each attempt, when it has the turn of the table:
+
+1. If the newest entry is of another active transaction and its own has an entry in this table already (it is a
+   *user*), it goes on: whoever waits to drop the table waits for it. It is found by a search from the end of its undo
+   list, only in this case. Nobody can have dropped the table then, which is asserted.
+2. If it is no user, it gives up everything, waits for that transaction and begins again.
+3. If the table is gone, the call ends with *gone*, and the last commit is noted. In REPEATABLE READ that is `40001`,
+   as for a row that was changed since: the snapshot would find the same table again. In READ COMMITTED the call has
+   done nothing and does not fail the transaction. If the statement has not changed or locked anything before, in any
+   table, the session can bind the name again, with a new statement, and find another table; if there is none the
+   client gets `42P01`. Otherwise the session has to fail the transaction, since half a statement must never be
+   committed. A transaction that was evicted meanwhile gets that error and not *gone*.
+
+**A drop**
+
+1. takes the turn, looks at row 0 like the others, but waits also as a user, and puts a *locked* entry there. From
+   then on nobody becomes a user;
+2. looks whether any row has an active newest entry of another transaction. If so, it gives up the turn, waits for
+   that one, takes the turn again and looks again;
+3. if there is none, logs the drop with the turn and puts the *dropped* entry there in the same step. The memory for
+   that entry was granted before the turn was taken; if it is not to be had at once, the drop waits for it without the
+   turn and goes on at 2.
+
+- An attempt holds the turn from its look at row 0 until its change is logged. So with the turn a drop knows that no
+  change is under way, also none of a call whose transaction was evicted meanwhile and that nobody polls.
+- Two users that both want to drop: the second waits for the first and the first for the second, a circle, so the
+  youngest gets `40P01`.
+- A transaction that is being undone is active until its undo is over, so nobody drops a table on whose pages undo
+  still works.
+- A transaction that goes back to a savepoint is no user any more if nothing of it is left in the table. Those who
+  wait look again then, as for rows.
+
+**A create** asks for its memory before it takes its place among those who create, and puts the *created* entry there
+and makes the table known in the step in which the group is logged, not when it is durable.
+
+**The end of the exclusive lock.** P2-D5 kept it until the drop is durable. It ends with the commit like all locks:
+whoever changes something afterwards has a later place in the log, and whoever is told something waits for the commits
+that it has met.
+
+- `Database::tables()` and `Database::table(id, schema)` have no transaction. They look at the page and at row 0 in
+  one step, with a snapshot of that step, and answer when all commits in it are durable. The position of the page is
+  not enough: a commit comes later and changes no page.
+- A single operation waits before it returns *gone*, as with a unique key.
+
+**Interface.** `Database::create_table_in(&mut Transaction, Schema)` and `Database::drop_table_in(&mut Transaction,
+&Table)`. `create_table` and a new `drop_table` do it in a transaction of their own and return when it is durable; a
+`create_table` whose future is dropped is rolled back or complete. `table(id, schema)` opens a table unless it is gone
+for everybody. `tables()` lists what is committed, also a table whose drop is not. `index_entries` reads raw entries
+and looks at nothing. On a full disk create and drop make room like changes of rows.
+
+**Limits.**
+
+- 1,016 trees in one database (338 tables with two indexes), those of dropped tables included until part 4, and those
+  of rolled back creates. More live tables need a second page; bytes 40 to 64 of the first have room for a link.
+- A waiting drop stops all new writers of the table, also when it waits for a long transaction. The client can cancel
+  it.
+- A drop finds a deadlock through a later user only when it is that one's turn (P2-A3). Each look costs O(rows with
+  versions).
+- Undo of a create undoes every row that was written into the table, one by one, and each has reserved log space for
+  it. Neither is needed: nobody can see them then. Planned, with the work that bounds the reserved log space: as long
+  as the creating transaction has not set a savepoint since the create, its changes in the table are logged without a
+  flag. The first savepoint ends that for good, also if it is released.
+
+**For part 4.** The pages can be freed when the bit is set and the table has no versions any more: the lists of ended
+transactions are freed in the order of their commits, so the *dropped* entry goes after all others. The freeing of
+that entry raises the table's *freed*, so an old unprotected statement gets `72000`. The one who frees takes the turn
+and stops the task that removes index entries and its queue. Reads under way have to be counted, `index_entries` and
+the opening of a table included, and a read has to ask for its view before it goes down a tree. The entry goes no
+later than its roots are given out again.
+
+**Done when.**
+
+- The simulator has several tables, created and dropped in transactions of several statements with savepoints, by
+  clients that change and read them at the same time, with crashes and a full disk. Its model knows which tables there
+  are; every opening lists exactly the committed ones, or those of a commit whose answer was lost.
+- Tests: each row of the table above, by commit, rollback, rollback to a savepoint, a dropped future at every wait,
+  eviction and a crash after each record; the records with their padding; create and drop in one transaction, undone
+  at each point, with others and `tables()` looking on; *gone* at both levels; two droppers; a second drop with an old
+  handle, and one of an undone create; a user that changes something while a drop waits; a drop that waits for a user
+  which goes back to a savepoint; a reader before, during and after the drop, at both levels; `tables()` before the
+  commit is durable, then a crash.
+- Defects to be built in: undo of a create leaves the entry; a user waits for the dropper; a drop does not look again
+  after a wait; the *locked* entry comes only after the wait; *gone* notes no commit; `tables()` waits for the page
+  only; a drop does not take the turn; an opening lists a dropped table; the group is not noted; readers see a table
+  that is created and dropped in one transaction.
+
+**Review.** Four reviews of the first draft (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`,
+`egm-codebase-details`), no blocker in the design. The draft had a set of users, an owner and a state of its own for
+each table. Taken: row 0 in their place; users go on while a drop waits; a second drop is refused; `tables()` and
+single operations wait for commits; the turn; IDs with gaps; bodies of 8 bytes; the write form of the pool; indexes as
+a part, and freeing as the last one; *gone* does not fail the transaction; the right number of trees. Not taken: the
+roots as rows of the catalog, since a deleted row may be compacted away before its trees are freed; the lock as a row
+lock in the catalog, since those are only exclusive; freeing before the catalog, which does not need it; fixing the
+bytes of index records now, since format 2 is open until 2A closes. Put off: loading without undo. Second round
+(`egm-design`), no blocker: readers of a table that one transaction creates and drops, *gone* after a change of
+another table and in REPEATABLE READ, no wait for memory with the turn.
