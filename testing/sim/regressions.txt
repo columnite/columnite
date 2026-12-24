@@ -8,3 +8,41 @@ wal seed=5537396 ops=12 rng=1
 storage seed=336969 rounds=3 rng=1
 storage seed=561628 rounds=2 rng=1
 storage seed=659261 rounds=1 rng=1
+manifest seed=133172 rounds=9 rng=1 commit=2f29ea616d9c
+manifest seed=310031 rounds=4 rng=1 commit=2f29ea616d9c
+manifest seed=315352 rounds=10 rng=1 commit=2f29ea616d9c
+manifest seed=356364 rounds=6 rng=1 commit=2f29ea616d9c
+manifest seed=471709 rounds=5 rng=1 commit=2f29ea616d9c
+manifest seed=526001 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=555592 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=555687 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=587488 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=640554 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=643085 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=778048 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=968640 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1000767 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1062555 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1171555 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1258326 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1364231 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1368216 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1506453 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1530051 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1719566 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1746648 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1827486 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1843441 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=1884974 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2141088 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2144353 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2223975 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2262911 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2450678 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2571582 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2625737 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2702745 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2781047 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2851312 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2852161 rounds=0 rng=1 commit=2f29ea616d9c
+manifest seed=2854792 rounds=0 rng=1 commit=2f29ea616d9c

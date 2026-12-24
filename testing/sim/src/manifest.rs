@@ -1215,8 +1215,9 @@ mod tests {
         );
     }
 
-    /// Seeds 555592 and 526001 of the nightly run: the checker took an anchor
-    /// that a rollback had given up for the one that the older file holds.
+    /// The `manifest` seeds with a commit in `regressions.txt`: the checker
+    /// took an anchor that a rollback had given up for the one that the older
+    /// file holds.
     #[test]
     fn an_anchor_given_up_is_not_the_previous_one() {
         let (_, _, world) = test_world(41, Trouble::Io, Bug::None, None);
@@ -1234,10 +1235,6 @@ mod tests {
         world.ack(later(64));
         world.ack(later(192));
         assert_eq!(world.previous_ack(later(192)), Some(later(64).end));
-
-        for seed in [555_592, 526_001] {
-            run(&Params::new(seed)).unwrap_or_else(|f| panic!("{f}"));
-        }
     }
 
     #[test]
