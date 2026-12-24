@@ -602,11 +602,14 @@ impl World {
     }
 
     /// Notes an acknowledged anchor.
+    ///
+    /// After a rollback that is allowed, the anchors above it are given up:
+    /// no file holds them, so none is the one before the next.
     fn ack(&self, anchor: Anchor) {
         self.acked.set(anchor);
-        self.acks
-            .borrow_mut()
-            .push((anchor.end, self.faults_so_far()));
+        let mut acks = self.acks.borrow_mut();
+        acks.retain(|&(end, _)| end <= anchor.end);
+        acks.push((anchor.end, self.faults_so_far()));
     }
 
     /// Faults so far, a damaged copy included.
@@ -1210,6 +1213,31 @@ mod tests {
             bugs.is_empty(),
             "World::explain accepted violations: {bugs:#?}"
         );
+    }
+
+    /// Seeds 555592 and 526001 of the nightly run: the checker took an anchor
+    /// that a rollback had given up for the one that the older file holds.
+    #[test]
+    fn an_anchor_given_up_is_not_the_previous_one() {
+        let (_, _, world) = test_world(41, Trouble::Io, Bug::None, None);
+        let first = world.acked.get();
+        let later = |by: u64| Anchor {
+            end: Lsn::new(first.end.get() + by),
+            ..first
+        };
+        world.ack(first);
+        world.ack(later(64));
+        world.ack(later(128));
+        assert_eq!(world.previous_ack(later(128)), Some(later(64).end));
+        // The newest copy is unreadable, and the update after that goes on
+        // from the older one.
+        world.ack(later(64));
+        world.ack(later(192));
+        assert_eq!(world.previous_ack(later(192)), Some(later(64).end));
+
+        for seed in [555_592, 526_001] {
+            run(&Params::new(seed)).unwrap_or_else(|f| panic!("{f}"));
+        }
     }
 
     #[test]
