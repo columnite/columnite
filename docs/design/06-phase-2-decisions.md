@@ -1394,3 +1394,37 @@ looks before the lock; errors that wait for commits; the queue of every table; t
 bit in memory. Put off: a drop that lets writers go on; sorting before the filling. Second round (`egm-design`), no
 blocker: the question before each entry, no grant during the filling, *since* from the entries of the rows again, since
 the last commit of the database would keep the creator from its own index.
+
+### P2-A8. Pages ahead of a log whose end was lost
+
+Status: **accepted after one round of EGM review** (Dec 25, 2026). Corrects what the simulator expects after P1-D12's
+loss of the last durable batch. The engine and the formats stay.
+
+**Found by** the nightly run: `storage`, seed 174584, one of 500,000. A write to the log was lost after its fsync. In
+between, page 41 had been written with a change from there, as it may be: its log was durable. Recovery ended the log
+below the `page_lsn` of the page, had no record for it from the redo LSN on and so did not read it, and then undid
+other transactions, which took the log past that LSN. The page was accepted, with a change that is neither committed nor
+undone.
+
+P1-D12 leaves the loss out of scope, and review 11A of Phase 1 knew that the server serves such pages. But the oracle
+still expected the state after *some* prefix of the commits. That is wrong: the state may never have existed.
+
+**The oracle.**
+
+- Before each opening, also one that fails, the scenario reads the page file and the log from the disk. Its evidence is
+  a page with a valid checksum and a `page_lsn` above the end of the log, after a fault in the log since the last
+  good opening. It is kept, because an opening that fails may already have made the log longer.
+- With that evidence any wrong answer is excused, not only wrong rows: the page can be one of an index or of the system.
+  The seed ends there also if nothing is wrong, and is counted (`ahead`).
+- A page above the highest position that was ever durable is a violation with any fault, and also in `table`: it was
+  written before its log. After an opening that failed nobody knows that position, and the check rests.
+
+**Not now: detection by the engine.** Phase 3, with lost writes of pages (P1-A7). Candidates: fillers behind the open
+record after an unclean end, so that the log continues above every page that can be ahead, and a refusal of pages in
+between; or the number of the opening in every page. Rejected: reading all pages at each opening; a bit per slot for
+pages written since the opening, which forgets a page that nobody reads before the next one.
+
+**Review.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details` agreed that the oracle
+changes and not the engine. Their blockers in the draft: it excused only wrong rows; it lost the evidence with a failed
+opening; it asked for the faults after the opening had been noted as good. Also taken: the upper bound; the end of the
+log from the scanner in place of a new accessor.

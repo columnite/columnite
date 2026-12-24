@@ -213,7 +213,9 @@ pub enum StateCheck {
     Exact,
     /// Every operation must be wholly present or absent, but acknowledged
     /// ones may be missing: the fault is outside what Phase 1 detects
-    /// (P1-D12: a lost write of the last durable WAL batch).
+    /// (P1-D12: a lost write of the last durable WAL batch). A page written
+    /// after that batch can hold a part of it, so a scenario with pages has
+    /// to look for one that is ahead of the log (P2-A8).
     AnyPrefix,
     /// Not checked: the fault is out of scope in Phase 1 (a lost write in
     /// the page file, P1-A7).

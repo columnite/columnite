@@ -34,11 +34,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use columnite_base::error::{SqlError, SqlState};
-use columnite_base::id::{IndexId, Lsn, PageId, RowId, TableId};
+use columnite_base::id::{IndexId, Lsn, PageId, RowId, Slot, TableId};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
 use columnite_buffer::change::change_len;
-use columnite_buffer::page::PAGE_SIZE;
+use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageHeader};
 use columnite_hot::page::{self as hot, Column};
 use columnite_storage::check::{Summary, check};
 use columnite_storage::create::create;
@@ -56,7 +56,8 @@ use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimConfig, SimEnv};
 use columnite_types::key::{KeyColumn, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
-use columnite_wal::segment::Geometry;
+use columnite_wal::scan::LogScanner;
+use columnite_wal::segment::{DIRECTORY, Geometry, file_name};
 use columnite_wal::writer::Wal;
 
 mod clients;
@@ -135,6 +136,9 @@ pub struct Coverage {
     pub corrupt: u32,
     /// Those of them where only bits in the page file had been flipped.
     pub rotten: u32,
+    /// Databases given up because the end of the log was lost and a page
+    /// holds a change from there (P2-A8).
+    pub ahead: u32,
     /// Openings with the right rows although a fault had hit the page file.
     pub survived: u32,
     /// Transactions of several statements that were committed.
@@ -225,6 +229,16 @@ struct World {
     silent: bool,
     /// The database is damaged, and rightly refused.
     corrupt: Cell<bool>,
+    /// The log of the open database.
+    log: RefCell<Option<Wal<SimEnv>>>,
+    /// The highest position that was durable in any log so far. No page may
+    /// lie above it. The highest there is if an opening has failed, which
+    /// does not tell how far it came.
+    durable: Cell<Lsn>,
+    /// A fault took the end of the log, and before an opening a page lay
+    /// above what was left (P2-A8). It stays: the opening that finds the page
+    /// may fail, and the log be longer than the page at the next one.
+    ahead: Cell<bool>,
     /// There is little memory for versions.
     tight: bool,
     /// The other tables.
@@ -502,10 +516,6 @@ impl World {
         unique && rows.any(|(other, r)| Some(*other) != id && self.key(index, r).0 == key)
     }
 
-    /// Decides whether the faults explain why something ended.
-    ///
-    /// # Errors
-    /// The violation.
     /// The faults injected so far, and how many of them came before the last
     /// successful opening. A lost write counts only from the crash that
     /// loses it: until then it reads back.
@@ -528,6 +538,75 @@ impl World {
         (faults, opened)
     }
 
+    /// Ends the scenario for a page that is ahead of the log.
+    fn give_up(&self) {
+        self.count(|c| c.ahead += 1);
+        self.corrupt.set(true);
+    }
+
+    /// Notes how far the log came that was open, and which one is now.
+    fn follow(&self, log: Option<Wal<SimEnv>>) {
+        if let Some(before) = self.log.replace(log) {
+            self.durable.set(self.durable.get().max(before.durable()));
+        }
+    }
+
+    /// Looks at the files before an opening changes them: is a page ahead of
+    /// the log (P2-A8)?
+    ///
+    /// # Errors
+    /// A page was written before its log was durable. No fault explains that.
+    fn look(&self) -> Result<(), String> {
+        let disk = self.env.sim_disk();
+        let file = disk.contents(PAGE_FILE).unwrap_or_default();
+        let mut slots = file.as_chunks::<PAGE_SIZE>().0.iter().zip(0..);
+        let Some(Ok(header)) = slots.next().map(|(slot, _)| FileHeader::decode(slot)) else {
+            return Ok(()); // the opening will refuse it
+        };
+        let codec = PageCodec::new(header.cluster_id);
+        let lsns = slots.filter_map(|(page, n)| {
+            codec.verify_checksum(Slot::new(n)?, page).ok()?;
+            Some(PageHeader::read_from(page).ok()?.page_lsn)
+        });
+        let highest = lsns.max().unwrap_or(Lsn::ZERO);
+        let durable = self.durable.get();
+        if highest > durable {
+            return Err(format!(
+                "a page has the LSN {highest}, but the log was durable up to {durable}"
+            ));
+        }
+        let (faults, opened) = self.injected();
+        if expect(&faults, opened).state == StateCheck::AnyPrefix
+            && self.log_end().is_some_and(|end| highest > end)
+        {
+            self.ahead.set(true);
+        }
+        Ok(())
+    }
+
+    /// Where an opening will find the end of the log. `None` if it will
+    /// refuse the log or the manifest.
+    fn log_end(&self) -> Option<Lsn> {
+        let disk = self.env.sim_disk();
+        let copies = FILES.iter().filter_map(|copy| disk.contents(copy));
+        let copies = copies.filter_map(|bytes| Manifest::decode(&bytes).ok());
+        let newest = copies.max_by_key(|copy| copy.sequence)?;
+        let mut scanner = LogScanner::new(newest.log, newest.anchor).ok()?;
+        loop {
+            let number = scanner.next_segment();
+            let path = format!("{DIRECTORY}/{}", file_name(number));
+            let Some(segment) = disk.contents(&path) else {
+                break;
+            };
+            scanner.segment(number, &segment, &mut |_| {}).ok()?;
+        }
+        Some(scanner.finish().ok()?.end)
+    }
+
+    /// Decides whether the faults explain why something ended.
+    ///
+    /// # Errors
+    /// The violation.
     fn explain(&self, trouble: Trouble, may_fail: bool) -> Result<(), String> {
         let (faults, opened) = self.injected();
         let expected = expect(&faults, opened);
@@ -538,6 +617,10 @@ impl World {
             Trouble::Deadlock => Err("a deadlock of nobody".into()),
             Trouble::TooOld => Err("a snapshot is too old without need".into()),
             Trouble::Crowded => Err("there is no memory for versions".into()),
+            Trouble::Wrong(_) if self.ahead.get() => {
+                self.give_up();
+                Ok(())
+            }
             Trouble::Wrong(_) if expected.state == StateCheck::Skip => {
                 self.corrupt.set(true);
                 Ok(())
@@ -1212,10 +1295,15 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let may_fail = faults.is_some();
     env.sim_disk().set_faults(faults.unwrap_or_default());
     let explain = |e: Trouble| world.explain(e, may_fail);
+    world.look()?;
     let db = match Database::open(env.clone(), world.config.clone()).await {
         Ok(db) => Rc::new(db),
-        Err(e) => return explain(e.into()).map_err(|e| format!("opening: {e}")),
+        Err(e) => {
+            world.durable.set(Lsn::new(u64::MAX));
+            return explain(e.into()).map_err(|e| format!("opening: {e}"));
+        }
     };
+    world.follow(Some(db.store().wal().clone()));
     let table = match world.compare(&db).await {
         Ok(table) => table,
         Err(e) => {
@@ -1224,6 +1312,14 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
             return explain(e);
         }
     };
+    if world.ahead.get() {
+        // The rows are right, but the log will not have an image of that page
+        // before its next change, and older faults no longer count.
+        world.give_up();
+        drop(table);
+        let _ = close(db).await;
+        return Ok(());
+    }
     let is_sound = || !may_fail && !world.corrupt.get();
     if is_sound() {
         let done = world.exact(&db, &table, true).await;
@@ -1310,6 +1406,7 @@ async fn verified(world: &World, db: Rc<Database<SimEnv>>) -> Result<(), String>
         Ok(db) => Rc::new(db),
         Err(e) => return explain(e.into()).map_err(|e| format!("opening again: {e}")),
     };
+    world.follow(Some(db.store().wal().clone()));
     let done = db.checkpoint().await;
     let id = db.store().log().cluster_id;
     let end = db.store().wal().insert_position();
@@ -1381,6 +1478,9 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         kept: Cell::new(RowId::ZERO),
         silent: p.silent,
         corrupt: Cell::new(false),
+        log: RefCell::default(),
+        durable: Cell::new(geometry.segment_start(1).unwrap_or(Lsn::ZERO)),
+        ahead: Cell::new(false),
         tight,
         side: tables::Side::default(),
         coverage: Cell::default(),
@@ -1394,6 +1494,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         ended
             .map_err(stuck)?
             .map_err(|e| fail(format!("round {n}: {e}")))?;
+        world.follow(None);
         if world.corrupt.get() {
             break;
         }
@@ -1422,6 +1523,9 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
 
 #[cfg(test)]
 mod tests {
+    use columnite_sys::Disk;
+    use columnite_sys::buf::AlignedBuf;
+
     use super::*;
 
     fn sum(params: impl Fn(u64) -> Params) -> Coverage {
@@ -1441,6 +1545,7 @@ mod tests {
             sum.full += c.full;
             sum.corrupt += c.corrupt;
             sum.rotten += c.rotten;
+            sum.ahead += c.ahead;
             sum.survived += c.survived;
             sum.committed += c.committed;
             sum.undone += c.undone;
@@ -1539,6 +1644,9 @@ mod tests {
             kept: Cell::new(RowId::ZERO),
             silent: false,
             corrupt: Cell::new(false),
+            log: RefCell::default(),
+            durable: Cell::new(Lsn::new(u64::MAX)),
+            ahead: Cell::new(false),
             tight: false,
             side: tables::Side::default(),
             coverage: Cell::default(),
@@ -1663,6 +1771,9 @@ mod tests {
             kept: Cell::new(RowId::ZERO),
             silent: true,
             corrupt: Cell::new(false),
+            log: RefCell::default(),
+            durable: Cell::new(Lsn::new(u64::MAX)),
+            ahead: Cell::new(false),
             tight: false,
             side: tables::Side::default(),
             coverage: Cell::default(),
@@ -1700,6 +1811,61 @@ mod tests {
             }
         }
         panic!("expected a seed hitting slot >= 1");
+    }
+
+    /// P2-A8: wrong rows are excused only by a page above the end of a log
+    /// that a fault has hit, and never by one that was written too early.
+    #[test]
+    fn a_page_ahead_of_the_log_needs_a_lost_end() {
+        let world = test_world(1);
+        let disk = world.env.sim_disk();
+        world.look().unwrap();
+        let end = world.log_end().unwrap();
+        // The first page as if a record behind the end had changed it.
+        let ahead = Lsn::new(end.get() + 64);
+        let mut file = disk.contents(PAGE_FILE).unwrap();
+        let codec = PageCodec::new(FileHeader::decode(&file[..PAGE_SIZE]).unwrap().cluster_id);
+        let page = &mut file[PAGE_SIZE..2 * PAGE_SIZE];
+        let mut header = PageHeader::read_from(page).unwrap();
+        header.page_lsn = ahead;
+        header.write_to(page);
+        codec.seal(Slot::new(1).unwrap(), page);
+        let page = AlignedBuf::from_slice(page);
+        let env = world.env.clone();
+        world
+            .env
+            .block_on(async move {
+                let disk = env.disk();
+                let file = disk.open(PAGE_FILE).await.unwrap();
+                let written = disk.write_at(file, PAGE_SIZE as u64, page).await.0;
+                assert_eq!(written, Ok(PAGE_SIZE));
+                disk.fsync(file).await.unwrap();
+                disk.close(file).await.unwrap();
+            })
+            .unwrap();
+        let wrong = || world.explain(Trouble::Wrong("a row changed".into()), false);
+
+        world.look().unwrap();
+        assert!(
+            !world.ahead.get() && wrong().is_err(),
+            "no fault hit the log"
+        );
+
+        disk.set_faults(DiskFaults {
+            bit_rot_ppm: 1_000_000,
+            bit_rot_in: DIRECTORY,
+            ..DiskFaults::default()
+        });
+        world.env.crash();
+        disk.set_faults(DiskFaults::default());
+        world.crashed.set(disk.injected().len());
+        assert!(wrong().is_err(), "nobody has looked for a page");
+        world.durable.set(end);
+        assert!(world.look().is_err(), "it was written before its log");
+        world.durable.set(ahead);
+        world.look().unwrap();
+        assert!(world.ahead.get() && wrong().is_ok());
+        assert_eq!(world.coverage.get().ahead, 1);
     }
 
     #[test]

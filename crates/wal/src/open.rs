@@ -246,7 +246,9 @@ impl<E: Env> Opening<E> {
         }
     }
 
-    /// Where the log ended: no page can have a higher `page_lsn`.
+    /// Where the log ended. No page has a higher `page_lsn`, unless the
+    /// device has lost the end of the log (`docs/format/wal.md`, "What is
+    /// detected").
     pub const fn end(&self) -> Lsn {
         self.end
     }

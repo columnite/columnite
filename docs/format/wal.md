@@ -269,7 +269,11 @@ and the open record of an earlier, interrupted opening could follow it.
 | a segment of another database, or in the wrong place | corruption |
 | damage after *M* in the last durable batch, or loss of the newest segment files after *M* | **not told apart from a torn tail**: acknowledged operations are lost silently |
 
-The last row is the known limit of the design. Such a loss may still show later: a crash can bring
+The last row is the known limit of the design. The result need not be an earlier state of the database:
+a page that was written after the lost batch can hold changes from it, of a transaction that the log no longer
+knows. Redo refuses such a page if it reads it. Otherwise the page is accepted once the log has grown past its
+`page_lsn`; its next change then has no image, although one is needed (P2-A8 in
+`docs/design/06-phase-2-decisions.md`). Such a loss may still show later: a crash can bring
 back older sectors with records that claim more, and from then on the log is refused as corrupt.
 A checkpoint at clean shutdown, and one when the
 database becomes idle, keep *M* at the end of the log, so that the gap exists only while the
