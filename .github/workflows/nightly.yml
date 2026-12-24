@@ -21,63 +21,48 @@ env:
   NIGHTLY: nightly-2026-12-10
 
 jobs:
+  # One job for each scenario, and two for the slowest: one after the other
+  # they take longer than a job may. The seeds of two parts do not overlap.
   simulation:
-    name: simulation (${{ matrix.arch }})
+    name: ${{ matrix.scenario }}${{ matrix.part }} (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86-64, aarch64]
+        scenario: [crash-durability, wal, manifest, pages, tree, lists, determinism]
         include:
-          - { arch: x86-64, runner: ubuntu-24.04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+          - { scenario: crash-durability, seeds: "--seeds 1000000" }
+          - { scenario: wal, seeds: "--seeds 1000000" }
+          - { scenario: manifest, seeds: "--seeds 3000000" }
+          - { scenario: pages, seeds: "--seeds 1000000" }
+          - { scenario: tree, seeds: "--seeds 500000" }
+          - { scenario: lists, seeds: "--seeds 500000" }
+          - { scenario: determinism, seeds: "--seeds 1000000 --cross-process 1000" }
+          - { arch: x86-64, scenario: table, part: " 1", seeds: "--seeds 250000" }
+          - { arch: x86-64, scenario: table, part: " 2", seeds: "--from 250000 --seeds 250000" }
+          - { arch: aarch64, scenario: table, part: " 1", seeds: "--seeds 250000" }
+          - { arch: aarch64, scenario: table, part: " 2", seeds: "--from 250000 --seeds 250000" }
+          - { arch: x86-64, scenario: storage, part: " 1", seeds: "--seeds 250000" }
+          - { arch: x86-64, scenario: storage, part: " 2", seeds: "--from 250000 --seeds 250000" }
+          - { arch: aarch64, scenario: storage, part: " 1", seeds: "--seeds 250000" }
+          - { arch: aarch64, scenario: storage, part: " 2", seeds: "--from 250000 --seeds 250000" }
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - name: Crash durability, one million seeds
+      - name: Simulate
         run: >-
           cargo run --locked -q -p columnite-sim --profile sim --
-          crash-durability --seeds 1000000 --record failures.txt
-      - name: Write-ahead log, one million seeds
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          wal --seeds 1000000 --record failures.txt
-      - name: Manifest, three million seeds
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          manifest --seeds 3000000 --record failures.txt
-      - name: Pages, one million seeds
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          pages --seeds 1000000 --record failures.txt
-      - name: B+trees, 500,000 seeds
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          tree --seeds 500000 --record failures.txt
-      - name: tables, 500,000 seeds
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          table --seeds 500000 --record failures.txt
-      - name: tables on a bad disk, 500,000 seeds
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          storage --seeds 500000 --record failures.txt
-      - name: anomalies on real tables, 500,000 seeds
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          lists --seeds 500000 --record failures.txt
-      - name: Determinism, one million seeds (1000 across processes)
-        run: >-
-          cargo run --locked -q -p columnite-sim --profile sim --
-          determinism --seeds 1000000 --cross-process 1000 --record failures.txt
+          ${{ matrix.scenario }} ${{ matrix.seeds }} --record failures.txt
       # Rule T2: a failing seed goes into testing/sim/regressions.txt; this
       # artifact carries the lines to add.
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: failing-seeds-${{ matrix.arch }}
+          name: failing-seeds-${{ matrix.scenario }}${{ matrix.part }}-${{ matrix.arch }}
           path: failures.txt
           if-no-files-found: ignore
 
@@ -237,7 +222,8 @@ jobs:
           path: target/criterion
 
   report:
-    if: failure() && github.event_name == 'schedule'
+    # A job that runs out of time is cancelled, not failed.
+    if: (failure() || contains(needs.*.result, 'cancelled')) && github.event_name == 'schedule'
     needs: [simulation, miri, loom, fuzz, lock, advisories, bench]
     runs-on: ubuntu-24.04
     permissions:
