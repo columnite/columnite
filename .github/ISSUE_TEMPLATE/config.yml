@@ -2,8 +2,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Questions and ideas
-    url: https://github.com/columnite/columnite/discussions
+    url: https://github.com/columnite/columnite-db/discussions
     about: Ask questions and propose features in Discussions; accepted ideas become issues.
   - name: Report a vulnerability
-    url: https://github.com/columnite/columnite/security/advisories/new
+    url: https://github.com/columnite/columnite-db/security/advisories/new
     about: Report security problems privately, never in a public issue.

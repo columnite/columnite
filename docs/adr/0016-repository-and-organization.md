@@ -18,9 +18,10 @@ names, the merge model, tag and version schemes, and what history becomes public
 
 ### 1. One repository
 
-- **`columnite/columnite` is a monorepo:** server crates, official gems (`gems/`), tools,
-  testing and documentation, with one CI and one review process. Moving a directory out later
-  is cheap; merging histories back is not.
+- **`columnite/columnite-db` is a monorepo** (named `columnite/columnite` until 2026-12-24,
+  renamed by the maintainer's decision; GitHub redirects the old URLs): server crates, official
+  gems (`gems/`), tools, testing and documentation, with one CI and one review process. Moving a
+  directory out later is cheap; merging histories back is not.
 - **A new repository is created only for contents with their own audience and release cycle
   and no build dependency on the engine** (a website, a packaging tap, published benchmark
   data). The Apache-2.0 gem interface stays here: its license is per crate.

@@ -38,17 +38,17 @@ rulesets are stored in
 [`.github/rulesets/`](.github/rulesets/) and applied with:
 
 ```sh
-gh api -X POST repos/columnite/columnite/rulesets --input .github/rulesets/main.json
-gh api -X POST repos/columnite/columnite/rulesets --input .github/rulesets/cla-signatures.json
-gh api -X POST repos/columnite/columnite/rulesets --input .github/rulesets/tags.json
+gh api -X POST repos/columnite/columnite-db/rulesets --input .github/rulesets/main.json
+gh api -X POST repos/columnite/columnite-db/rulesets --input .github/rulesets/cla-signatures.json
+gh api -X POST repos/columnite/columnite-db/rulesets --input .github/rulesets/tags.json
 ```
 
-(`PUT repos/columnite/columnite/rulesets/<id>` updates an existing one.) The Actions policy
+(`PUT repos/columnite/columnite-db/rulesets/<id>` updates an existing one.) The Actions policy
 that lets the CLA workflow use `pull_request_target` ([ADR 0017](docs/adr/0017-cla-check-on-public-repository.md))
 is stored next to them and applied the same way:
 
 ```sh
-gh api -X POST repos/columnite/columnite/actions/policies \
+gh api -X POST repos/columnite/columnite-db/actions/policies \
   --input .github/actions-policies/cla-pull-request-target.json
 ```
 

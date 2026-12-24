@@ -13,7 +13,7 @@ exclude = ["testing/fuzz"]
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.98"
-repository = "https://github.com/columnite/columnite"
+repository = "https://github.com/columnite/columnite-db"
 
 [workspace.dependencies]
 # Internal crates (layer order, see docs/design/02-architecture-and-rules.md).

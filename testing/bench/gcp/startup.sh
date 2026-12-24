@@ -58,7 +58,7 @@ Host $driver
   StrictHostKeyChecking accept-new
 EOF
 
-git clone -q https://github.com/columnite/columnite.git /opt/columnite
+git clone -q https://github.com/columnite/columnite-db.git /opt/columnite
 git -C /opt/columnite checkout -q "$commit"
 cd /opt/columnite/testing/bench
 

@@ -11,7 +11,7 @@ External contributions require the [CLA](CLA.md). Everyone follows the
 Columnite is pre-alpha: there is no SQL yet (see the [phase plan](docs/design/03-phase-plan.md)).
 Most useful today are bug reports with a reproduction, reviews of the design documents and
 ADRs, and fixes to the foundation crates. Please discuss larger features in
-[Discussions](https://github.com/columnite/columnite/discussions) before writing code: the
+[Discussions](https://github.com/columnite/columnite-db/discussions) before writing code: the
 design of later phases may already be decided in `docs/design/`.
 
 ## Workflow
