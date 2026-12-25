@@ -350,6 +350,10 @@ Carried from Phase 1:
 | Criterion benches for B+tree search and insert | broad review B2 | 2B, off the critical path |
 | The rig round of the Phase 1 gate | Phase 1 gate report | with the first TPC-C measurement |
 
+Carried from 2A to 2C, by P2-A11: a time limit for idle transactions, in the engine, so that the embedded face has it too (gate: an idle
+transaction that fills `versions`, or keeps old log while the page file is full, ends by itself); loads without undo into a table that
+the same transaction created.
+
 Deferred as amendments: the plan cache on normalized text; SCRAM channel binding until a driver needs it; the
 eight drivers on every pull request.
 
@@ -738,14 +742,10 @@ depends on.
   needed. A transaction that waits for the space of its commit record is left alone, since its end is near and is paid for.
 - Two limits of this. Without automatic checkpoints nobody is failed while a checkpoint could free a segment: it has to
   be asked for. And it is about the log: if the page file cannot grow, that alone ends no transaction, though old log
-  that one keeps may be what fills the disk. That belongs to the work on the cost of the reservation, before 2A closes.
+  that one keeps may be what fills the disk. Carried to 2C (P2-A11).
 - One object owns the transaction and its handle, and passes both to the undo task if it is dropped unfinished: a
   handle that goes alone gives up space that undo still needs.
-- **The cost.** The worst case is far too much for large transactions: a million small rows would need 19 GiB of
-  segments in advance, and segments once created stay until the log has passed through them. The first version takes it, in one function. **Before 2A closes** it has to be bounded by the
-  distinct pages of the transaction, one image for each, which makes that case a few hundred MB. The difficulty is a
-  checkpoint that begins before or during the undo, since every page then needs an image again: it needs a rule and a
-  review of its own.
+- **The cost.** One image and one padding for each run of neighbours on a page: P2-A11.
 
 **Done when**, besides the usual tests:
 
@@ -1018,9 +1018,8 @@ ends the wait for memory too.
 **Limits.**
 
 - One idle transaction can hold most of the budget, and then others fail with `53200` until its client acts. For the
-  disk the largest transaction is evicted in this case. Not here yet: the log space that each change reserves stops a
-  large transaction long before. The work that bounds this space, before 2A closes, removes that protection and has to
-  decide this. The price of evicting is a load of hours lost to one small insert.
+  disk the largest transaction is evicted in this case. Not so for memory (P2-A11): the
+  price would be a load of hours lost to one small insert. A time limit for idle transactions is carried to 2C.
 - A client that holds a grant or is the first of the queue, and does not go on with its call, lets all others wait, as
   it does with the turn of a table. So the server has to run each change in a task of its own, or drop it.
 - Versions in the middle of a chain that no snapshot needs stay until the lists before them are freed.
@@ -1181,7 +1180,7 @@ and looks at nothing. On a full disk create and drop make room like changes of r
 - A create has the turn of the database while it waits for space in the log or for a page. If nobody polls it any more,
   others cannot create a table, or open one that is not open yet, until it is dropped.
 - Undo of a create undoes every row that was written into the table, one by one, and each has reserved log space for
-  it. Neither is needed: nobody can see them then. Planned, with the work that bounds the reserved log space: as long
+  it. Neither is needed: nobody can see them then. Planned for 2C (P2-A11): as long
   as the creating transaction has not set a savepoint since the create, its changes in the table are logged without a
   flag. The first savepoint ends that for good, also if it is released.
 
@@ -1771,3 +1770,86 @@ Of 22 defects that were built in, tests catch 19. The other three change nothing
 looked at again anyway: the rows not taken out of the table object, the last page used without looking the rows up, and one handle for a whole filling. The scenarios alone do not
 notice that permits are not waited for; only directed tests do. Not tested: an eviction of all pages after each group, and an eviction at each wait of a filling
 (only its future is dropped at each wait).
+
+### P2-A11. A bound on the log space reserved for undo
+
+Status: **accepted** after two EGM rounds. Replaces "The cost" of P2-A3, "Log space".
+
+**The problem.** Each forward record reserves min(32,768, its length + 16,320) + 4,112 bytes, so that undo can never lack log space. A million rows of 60 bytes in one
+transaction reserve 20.6 GB (19 GiB): 16.3 GB for images, 4.1 GB for padding and 0.13 GB for records. It is hardly ever written, but the segments are created for it in advance.
+Undo writes far less: an image only for a page that was not changed since the last checkpoint began, and padding only where a batch is cut.
+
+**Runs.** Undo reverses neighbours in the undo list that are on the same page in one synchronous step. No checkpoint can begin and no batch can be cut inside it. So the whole
+run takes one image and one padding at most, whatever happens before and after.
+
+- The *size* of an item is `change_len` or `later_change_len` of its record + 16 bytes for the fields of the transaction. A *run* is a stretch of logged items on one page
+  that follow each other in the undo list, with no savepoint between them, whose sizes add up to 32,768 at most. Locks between them do not end it.
+- What a run has paid is what its undo asks for: the sum of the sizes + 16,320 + 4,112. The first item reserves its size and both constants, the others their size only. There is no
+  cap at the longest record any more: with one, a long update as the first item would have paid less than is asked for. Recovery uses the same formula.
+- An item that begins a run has a mark. Undo goes by the marks and does not look for runs itself: it could cross the savepoint where it has to stop. The transaction knows page and
+  size of its present run; a savepoint and every undo end it.
+- The largest credit is 32,768 + 16,320 + 4,112 = 53,200 bytes, which the smallest log buffer (64 KiB) grants.
+
+**One step.** First, with waits: the run is chosen by its marks, then permit, pin and credit. Then without a wait, for each item from the last to the first: the compensation and the
+new keys from the front of the row's versions, the row from the page, the group, and at once the undo position, the version, the stale entries, the room held on the page, the memory, the item. Locks in
+between go in the same step. Nothing of this can be fetched before: the second change of a row hides the first one until it is undone.
+
+- Each compensation stays a group of its own (P2-A1), so the format stays. The credit serves several groups placed in one step. From the first one on the reservation of the run counts as used, and
+  the charge is given back at the end. A group gets memory for its own record, not for the whole credit.
+- If an item does not fit to its page, those reversed before it stay so, with page, versions and list in agreement. The database stops, as today.
+- Undo lets others go on after a number of items, not of runs.
+
+**The commit.** `UndoSpace::commit` takes 48 + 4,112 bytes from what the transaction has reserved. Today any item has enough for it, later the last one may have 100
+bytes left. So the first logged item of a transaction also reserves 4,160 bytes, which no undo step takes, until the transaction ends. It counts when the group is placed, not when it is asked for.
+
+**Openings.** Recovery does not know the savepoints. It takes the longest runs from the end that the size allows. That gives no more runs than were paid for: no
+other way to cut a list into neighbours with a largest size has fewer pieces, and a shorter list never needs more. It reads and copies the records of a run, and one beyond it, before
+  permit and credit; the memory for that is reserved before undo begins.
+
+- *R* is that of the manifest, not above that of the last checkpoint that began. A page changed since the later one was changed since the earlier one, so no more images are
+  needed than at the crash.
+- A crash can leave the first groups of a run durable. The rest of it takes its records, and an image only if the durable part had none. The padding of the batch
+  that was cut short was not written.
+- Space that was given back and used by others before the crash: their records lie behind the step that gave it back, so if they are durable, it is too.
+- An opening costs one padded record from the reserve; as today, that is enough for 25.
+
+**What it does not bound.** Changes that jump between pages stay at about 20 KB each: updates in random order of the pages, loads that fill two tables in turn, updates that move a row to another
+page. Also changes with a savepoint before each, even if it is released: tools that guard single statements do that. The release could give the image and the padding back, since undo cannot stop there any more. P2-A3 promised a bound by the distinct pages of the transaction; this is weaker, and it is what 2A closes with. Trigger for more: a workload of the Phase 2 gate, or a
+user, that is refused for reserved space.
+
+| A million rows of 60 bytes, 150 to a page | |
+| --- | --- |
+| records, 128 bytes each | 128 MB |
+| 6,667 runs × (16,320 + 4,112) | 136 MB |
+| **sum** | **264 MB** |
+
+**Decisions that were left to this work.**
+
+- *A transaction that fills the memory for versions* (P2-A5) is not evicted. The versions of a million rows take more memory than this log space, so
+  `versions` is what stops a large transaction in page order, with `53200` for itself. **Known limit of 2A:** others get `53200` too while it is idle, without a limit in time. A time limit for idle
+  transactions, in the engine and so for the embedded face too, is carried to 2C (P2-D15).
+- *A page file that cannot grow* while a transaction keeps old log (P2-A3): carried to 2C with the time limit, which ends the usual cause, an idle transaction. Until then others get `53100`.
+- *Loading a table without undo in the transaction that creates it* (P2-A6): carried to 2C, where loads are
+  measured. It would need no log space; its versions would still be charged.
+
+**Not taken.**
+
+- *One image for each distinct page*, with a refill when a checkpoint begins. It bounds images for any order, but a checkpoint could then be refused at its beginning, needs a request of
+  its own, and an idle transaction after a rollback to a savepoint could keep all from beginning. And it leaves the padding.
+- *Fewer cuts while space is tight.* With few free frames each step can wait for an eviction and that for a cut: either 4 KiB for each step or a deadlock.
+- *A deposit that each group pays for the next cut.* Covers any order, but changes the flusher, the eviction and the smallest pool.
+- *Undo batches without padding, whose last block is written again.* P1-D4 excludes it: it relies on the atomicity of sectors.
+
+**Done when.**
+
+- A million small rows in one transaction reserve less than 300 MB, measured once; a test asserts the bytes for each row with 10,000 rows.
+- Tests: a savepoint inside a would-be run; a run at the size limit with the smallest log buffer; a long update alone and as the first of a run, with no space beside what is reserved; an insert, an update and a delete of one row in a run; a crash that leaves part of a run durable; 25 openings cut off during
+  undo, and the durable compensations, images and padding of undo batches over all of them ≤ what was reserved at the crash; 40 commits after a rollback to a savepoint on a full disk; undo that alternates between two pages with the smallest pool.
+- Simulator: `table` with runs of all sizes; what a run writes ≤ what it had reserved, asserted at each run.
+- Defects to be built in: a run that goes on over a savepoint; a wait inside a run; recovery that takes smaller runs than were paid for; the commit without its 4,160 bytes; an image reserved for no item of a run; the cap at the longest record; the values of the row read before the step.
+
+**EGM review, first version** (images for each distinct page, padding undecided). `egm-zoom-out` proposed the runs. `egm-inventive-catalyst` and `egm-design` both found that a commit
+would lose its space. `egm-design` showed that the ways to save padding deadlock with a small pool, and that a refill at a checkpoint can fail for the checkpoint's own record.
+
+**Second version.** `egm-design` found no blocker and could not break the count of recovery's runs. Changed: one formula for what is paid and asked for; the order inside the step; savepoints among
+the limits; the limit in time for idle transactions, which no document had.
