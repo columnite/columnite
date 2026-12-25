@@ -958,7 +958,7 @@ fn review_million() {
             runs(&t).len(),
             t.core.charged.get()
         );
-        assert!(bytes < 300 * rows as u64, "{bytes}");
+        assert!(bytes < 300 * u64::from(rows.unsigned_abs()), "{bytes}");
         t.commit().await.unwrap();
         db.quiet().await;
         db.close().await.unwrap();
