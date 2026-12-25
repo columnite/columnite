@@ -4650,3 +4650,47 @@ fn review4_a_page_wanted_from_two_slots_is_an_error() {
         close(pool, wal).await;
     });
 }
+
+/// Follow-up B2g (Q14): what an allocation costs while the last page on the list
+/// is torn. Every one reads it again, and only one that is torn.
+#[test]
+fn b2g_a_torn_free_page_costs_one_read_each_time() {
+    for torn in [false, true] {
+        run(1, move |e| async move {
+            let (pool, wal) = start(&e, 60, unlimited()).await;
+            grow(&pool, 40).await.unwrap();
+            let free: Vec<_> = (2..=31).collect();
+            give_back(&pool, &free).await;
+            forget_all(&pool).await;
+            if torn {
+                let last = *free_pages(&pool).await.last().unwrap();
+                tear(&e, &pool, last).await;
+            }
+            // The space page, the mapping and the list come into memory.
+            grow(&pool, 1).await.unwrap();
+            // The log is written, so what follows are reads.
+            wal.wait_durable(wal.insert_position()).await.unwrap();
+            e.sleep(Duration::from_millis(50)).await;
+            let mut reads = Vec::new();
+            for _ in 0..8 {
+                let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
+                let before = e.sim_disk().io_count();
+                let new = permit.allocate(1).await.unwrap();
+                reads.push(e.sim_disk().io_count() - before);
+                drop(new);
+            }
+            println!(
+                "torn={torn} reads={reads:?} distrusted={}",
+                pool.distrusted()
+            );
+            let wanted = if torn {
+                [1; 8]
+            } else {
+                [1, 0, 0, 0, 0, 0, 0, 0]
+            };
+            assert_eq!(reads, wanted);
+            assert_eq!(pool.distrusted(), if torn { 9 } else { 0 });
+            close(pool, wal).await;
+        });
+    }
+}
