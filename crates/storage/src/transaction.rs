@@ -38,6 +38,7 @@ use columnite_txn::manager::{COMMIT_LEN, Committed, Manager, Snapshot, Txn, TxnE
 use columnite_wal::error::WalError;
 use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal};
 
+use crate::stale::{self, Queues};
 use crate::store::undo::{Step, reverse_one};
 use crate::store::{Store, StoreError, yield_now};
 use crate::system::{self, RM_SYSTEM};
@@ -190,7 +191,9 @@ struct Inner<E: Env> {
     apply: Apply,
     /// Undo tries its changes on it, within one step.
     copy: RefCell<Vec<u8>>,
-    /// For `copy` and the versions, until the database closes.
+    /// Of old index entries, one for each table.
+    queues: Rc<Queues>,
+    /// For `copy`, `queues` and the versions, until the database closes.
     memory: Cell<Option<MemoryReservation>>,
     /// Tasks that undo.
     undoing: Cell<usize>,
@@ -344,7 +347,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     /// * `apply` - how the pages are changed.
     /// * `memory` - from [`Transactions::reserve`].
     pub(crate) fn new(env: E, store: &Store<E>, apply: Apply, memory: MemoryReservation) -> Self {
-        let room = Room::new(memory.size().saturating_sub(PAGE_SIZE));
+        let room = Room::new(memory.size().saturating_sub(PAGE_SIZE + stale::LIMIT));
         Self(Rc::new(Inner {
             env,
             pool: store.pool().clone(),
@@ -352,6 +355,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             manager: store.transactions().clone(),
             apply,
             copy: RefCell::new(vec![0; PAGE_SIZE]),
+            queues: Rc::default(),
             memory: Cell::new(Some(memory)),
             undoing: Cell::new(0),
             broken: RefCell::default(),
@@ -366,7 +370,8 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         }))
     }
 
-    /// Reserves the memory for versions and for the page that undo needs. Has
+    /// Reserves the memory for versions, for the queues of old index entries
+    /// and for the page that undo needs. Has
     /// to happen before the store is opened: the pool takes what it can get,
     /// in recovery already.
     ///
@@ -379,7 +384,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         budget: &MemoryBudget,
         versions: usize,
     ) -> Result<MemoryReservation, StoreError> {
-        let memory = budget.try_reserve(versions.saturating_add(PAGE_SIZE));
+        let memory = budget.try_reserve(versions.saturating_add(PAGE_SIZE + stale::LIMIT));
         Ok(memory.map_err(PoolError::OutOfMemory)?)
     }
 
@@ -398,6 +403,10 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         Err(format!(
             "{active} and {ended} bytes of versions, but {room:?}"
         ))
+    }
+
+    pub(crate) fn queues(&self) -> Rc<Queues> {
+        Rc::clone(&self.0.queues)
     }
 
     pub(crate) fn env(&self) -> &E {

@@ -42,7 +42,8 @@ pub struct Config {
     /// Where all memory is reserved.
     pub budget: MemoryBudget,
     /// Bytes for the old versions of rows, reserved when a
-    /// [`Database`](crate::database::Database) opens. The store below needs none.
+    /// [`Database`](crate::database::Database) opens, with 1 MiB more for old
+    /// index entries. The store below needs none.
     pub versions: usize,
     /// The most pages in memory.
     pub max_frames: usize,

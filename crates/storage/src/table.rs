@@ -489,7 +489,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         ids: &[IndexId],
     ) -> Self {
         let owner = Owner::table(roots.table);
-        let mut versions = Versions::default();
+        let mut versions = Versions::new(transactions.queues());
         for index in roots.indexes.iter().filter(|index| !index.dropped) {
             // The caller has checked that each is there.
             let mut given = ids.iter().zip(&schema.indexes);

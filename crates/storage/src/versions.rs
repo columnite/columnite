@@ -24,7 +24,7 @@ use columnite_hot::page::{MAX_COLUMNS, variable_bytes};
 use columnite_txn::manager::{Snapshot, Status, Txn, Writer};
 use columnite_types::Datum;
 
-use crate::stale::{IndexKey, Stale};
+use crate::stale::{IndexKey, Queues, Stale};
 use crate::system::{MAX_INDEXES, TreeId};
 use crate::table::{IndexSchema, Row, Schema};
 use crate::transaction::ITEM;
@@ -239,6 +239,18 @@ impl fmt::Debug for Columns {
 }
 
 impl Versions {
+    /// Those of a table that has none yet.
+    ///
+    /// # Arguments
+    /// * `queues` - of its database.
+    #[must_use]
+    pub fn new(queues: Rc<Queues>) -> Self {
+        Self {
+            stale: Stale::new(queues),
+            ..Self::default()
+        }
+    }
+
     /// Lets index entries be noted that may be stale from now on.
     ///
     /// # Arguments
@@ -303,7 +315,7 @@ impl Versions {
     /// Whether the oldest version of a row may be freed now, or the queue
     /// is too full for its keys.
     #[must_use]
-    pub const fn takes_keys(&self) -> bool {
+    pub fn takes_keys(&self) -> bool {
         self.stale.takes()
     }
 

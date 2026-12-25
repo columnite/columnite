@@ -1524,7 +1524,11 @@ all queues of a database share one limit of 1 MiB, reserved from the budget in a
   table with entries is not stuck. The bytes and the number of such tables are in one shared cell, so the question costs O(1).
 - Undo and readers do not wait, so they can miss entries because of another table's queue. So does freeing while all tables with entries are
   stuck. They stay as after a crash.
-- The charge of an entry has to cover what the maps take. A test computes it, as for versions.
+- The charge of an entry covers the worst case of the tree that has them, computed from the size of its nodes. For that all entries of a
+  table are in one set. A key is cut to its length first, since the room that it was made with can be twice that. One node for each table
+  with entries is not counted, less than 0.5 KiB.
+- A table counts as one that can make room only while a task works on its queue. Part 4, which lets the objects of tables go, has to keep
+  that: such a queue is given up, and those who wait are woken.
 - What a task has in its hand, and the last row taken, can be above the limit: one entry for each table, one row.
 - The objects of open tables stay uncounted; the system root limits their number.
 
