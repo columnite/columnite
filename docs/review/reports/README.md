@@ -270,8 +270,8 @@ Codex, another model family (ADR 0015, item 4). Milestone 2A does not close whil
 **A1.** No defect in the engine; three gaps in the evidence. F1 (nothing tested the second look of the index cleaner): closed by
 the reviewer's test. F3 (the simulator checked only for unique keys that an error waits for the commits it has
 seen): it does now for `40001` and for changes of tables and indexes that are gone. The two calls that the reviewer thinks are redundant
-stay, since that is not proven. F2 (the simulator accepts any deadlock and does not notice a lost wake): open; directed tests cover
-the three defects that the reviewer tried.
+stay, since that is not proven. F2 (the simulator accepts any deadlock and does not notice a lost wake): fixed for
+waits for rows and keys in `lists` (P2-A15), which catches the three defects that the reviewer tried; `table` and `catalog` still accept any deadlock.
 
 **A2.** F1 (blocking): a damaged list of free pages could name the root of a live tree, and the next `CREATE TABLE` stopped the
 server. Creating a table or an index now asks whether the record fits before anything is changed, and answers `XX001`.
