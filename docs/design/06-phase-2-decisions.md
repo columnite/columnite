@@ -1349,14 +1349,19 @@ Transaction, &Table, IndexId)`, and both in a transaction of their own.
 
 - Others cannot change the table while an index is filled. There is no `CREATE INDEX CONCURRENTLY` in Phase 2.
 - An index is filled key by key in the order of the rows: a record for each key, and an image of each leaf that is
-  touched after a checkpoint. Before 2A closes, one filling of a table that is larger than the pool is measured (time,
-  log written), and the numbers are written here. If they are not good enough for the tables of Phase 2, the keys are
+  touched after a checkpoint. Measured with `columnite-bench index` (below): not good enough for keys in random order, so the keys are
   sorted first, in portions that fit into memory; that changes neither a format nor the interface. Writing whole pages
   comes with bulk loading (P1-A10, Phase 3).
+  | 2 million rows, `uring` in Docker on arm64 | time | log | page misses |
+  | --- | --- | --- | --- |
+  | rising keys, pool of 1 GiB | 2.7 s | 164 MiB | 3,098 |
+  | rising keys, pool of 16 MiB | 3.8 s | 167 MiB | 16,593 |
+  | random keys, pool of 1 GiB | 3.1 s | 176 MiB | 0 |
+  | random keys, pool of 16 MiB | **492 s** | **3,857 MiB** | 5,673,038 |
+
 - An old index entry can stay until a reader meets it, as after a crash, if an update that is older than the index has
   a version in memory with the same key. Reads compare each entry with the row, so they are right.
-- The tree of a filling that has ended early is dead, but keeps its pages and its entry in the system root until part
-  4. So does each `CREATE UNIQUE INDEX` that finds a key twice.
+- The tree of a filling that has ended early is dead, as after each `CREATE UNIQUE INDEX` that finds a key twice. Its pages are given back (P2-A10).
 
 **For part 4.** While the server runs, *dropped* on the page alone does not say that a tree may be freed: an index that
 is filled has the bit too. A tree is handed over by the end of the filling, by the undo of its *created* entry or by

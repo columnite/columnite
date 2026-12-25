@@ -12,7 +12,10 @@
 
 use std::cell::Cell;
 use std::fmt::Write as _;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use columnite_base::id::RowId;
@@ -37,6 +40,8 @@ COMMANDS:
     load     Insert --rows rows in ascending order into a new database
     verify   Read all rows, compare them with what `load` inserted, then look
              --lookups random keys up
+    index    Fill an index in the order of the rows, then one in random order, of
+             what `load` inserted, and drop them again
     commit   Let --clients clients insert single rows for --seconds seconds,
              each waiting until its row is durable
     empty    Open an empty database and show the memory of the process
@@ -53,6 +58,8 @@ pub enum Command {
     Load,
     /// Checks what `Load` left.
     Verify,
+    /// Measures how indexes are filled.
+    Index,
     /// Measures commits.
     Commit,
     /// Measures memory.
@@ -94,6 +101,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> 
     let command = match args.next().as_deref() {
         Some("load") => Command::Load,
         Some("verify") => Command::Verify,
+        Some("index") => Command::Index,
         Some("commit") => Command::Commit,
         Some("empty") => Command::Empty,
         other => return Err(format!("unknown command `{}`", other.unwrap_or(""))),
@@ -177,7 +185,7 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
         Limit::Bytes(usize::try_from(bytes).unwrap_or(usize::MAX)),
     );
     match options.command {
-        Command::Verify if !there => return Err("there is no database".into()),
+        Command::Verify | Command::Index if !there => return Err("there is no database".into()),
         Command::Load | Command::Empty if there => {
             return Err("there is a database already".into());
         }
@@ -227,6 +235,7 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
             }
             Err(e) => Err(e),
         },
+        Command::Index => index(&env, &db, &options).await,
         Command::Commit => commit(&env, &db, &options).await,
     };
     let start = env.now();
@@ -322,6 +331,72 @@ async fn load<E: Env + Clone + 'static>(
         log / rows,
         memory()
     ))
+}
+
+/// Fills an index on each column and drops it.
+async fn index<E: Env + Clone + 'static>(
+    env: &E,
+    db: &Database<E>,
+    options: &Options,
+) -> Result<String, String> {
+    let table = table(db).await?;
+    let mut report = String::new();
+    // The key rises with the rows; the value is as good as random.
+    for (name, column) in [("ascending", 0), ("random", 1)] {
+        let (wal, pool) = (db.store().wal(), db.store().pool());
+        let (log, misses) = (wal.insert_position().get(), pool.misses());
+        let (start, running) = (env.now(), Rc::new(Cell::new(1)));
+        let schema = IndexSchema {
+            columns: vec![(column, false)],
+            unique: false,
+        };
+        let filling = async {
+            let done = db.create_index(&table, schema).await;
+            running.set(0);
+            done.map_err(text)
+        };
+        let taking = checkpoints(env, db, options.checkpoint_mib << 20, &running);
+        let (id, taken) = both(filling, taking).await;
+        let (id, taken, seconds) = (id?, taken?, since(env, start));
+        let _ = writeln!(
+            report,
+            "{name}_seconds: {seconds:.3}\n{name}_log_mib: {}\n{name}_page_misses: {}\n\
+             {name}_checkpoints: {taken}",
+            (wal.insert_position().get() - log) >> 20,
+            pool.misses() - misses,
+        );
+        let start = env.now();
+        db.drop_index(&table, id).await.map_err(text)?;
+        db.quiet().await;
+        let _ = writeln!(report, "{name}_drop_seconds: {:.3}", since(env, start));
+    }
+    Ok(report + &memory())
+}
+
+/// Waits for both.
+async fn both<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
+    let (mut a, mut b) = (pin!(a), pin!(b));
+    let (mut first, mut second) = (None, None);
+    poll_fn(|cx| {
+        if first.is_none()
+            && let Poll::Ready(done) = a.as_mut().poll(cx)
+        {
+            first = Some(done);
+        }
+        if second.is_none()
+            && let Poll::Ready(done) = b.as_mut().poll(cx)
+        {
+            second = Some(done);
+        }
+        match (first.take(), second.take()) {
+            (Some(a), Some(b)) => Poll::Ready((a, b)),
+            (a, b) => {
+                (first, second) = (a, b);
+                Poll::Pending
+            }
+        }
+    })
+    .await
 }
 
 async fn check<E: Env + Clone + 'static>(
@@ -543,6 +618,15 @@ mod tests {
         assert!(!report.contains("checkpoints: 0\n"), "{report}");
         assert!(bench("load d").unwrap_err().contains("already"));
         assert!(bench("empty d").unwrap_err().contains("already"));
+        let report = bench("index d --checkpoint-mib 1 --pool-mib 1").unwrap();
+        for name in [
+            "ascending_seconds: ",
+            "random_page_misses: ",
+            "random_drop_seconds: ",
+        ] {
+            assert!(report.contains(name), "{report}");
+        }
+        // Verified without them.
         let report = bench("verify d --rows 30000 --lookups 5000 --pool-mib 1").unwrap();
         // The lookups run on a cold pool and miss (broad review B2).
         let misses = report
