@@ -268,7 +268,12 @@ fn inner_nodes() {
     assert!(twin.put(&[200; MAX_KEY], &child(7)));
     assert!(!twin.put(b"z", b"short"), "no child");
     assert!(!twin.put(b"y", &child(0)), "child 0 (broad review B1)");
-    assert!(!twin.apply(REMOVE, &remove_body(1)), "no merges");
+    // An inner node is never without a child (P2-A10).
+    assert!(!twin.apply(REMOVE, &remove_body(0)));
+    assert!(twin.apply(REMOVE, &remove_body(1)));
+    assert_eq!((twin.node().count(), twin.node().problem()), (2, None));
+    assert!(twin.apply(REMOVE, &remove_body(1)));
+    assert!(!twin.apply(REMOVE, &remove_body(0)));
     // The first child must begin at the low fence, and there must be one.
     for entries in [vec![], vec![encode_entry(b"a", &child(5))]] {
         root.entries = entries;

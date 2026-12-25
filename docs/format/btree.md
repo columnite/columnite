@@ -30,6 +30,8 @@ start of the heap.
 
 - The low fence is the smallest key that may be in the node, and is empty in the first one of a level. The high fence is the smallest key
   that is too great, and equals the low fence of the sibling. Without a sibling there is none. An empty fence has offset 0.
+- A dead tree is given back from its right end ([system.md](system.md)). Until it is gone, the last node of a level may
+  have a sibling, which is not part of the tree any more, and a high fence, and an inner node may have a single child.
 - An entry is key length (2), value length (2), key, value. Keys are strictly ascending and at most 2,040 bytes
   long; key and value together at most 2,048.
 - In an inner node the value is the page ID (8) of a child one level below. The key is the child's low fence, and the first one is the
@@ -45,7 +47,7 @@ start of the heap.
 | --- | --- | --- |
 | 1 | owner (4), level (2), count (2), sibling (8), length of the low (2) and the high fence (2), zero (4), low fence, high fence, entries | the page becomes this node: a new page, or the root when it is split |
 | 2 | index (2), zero (2), entry | a new entry at this index. If the free bytes are not in one piece, the heap is laid out again first |
-| 3 | index (2), zero (6) | the entry goes; its bytes stay as garbage; only in leaves |
+| 3 | index (2), zero (6) | the entry goes; its bytes stay as garbage. Not the first one of an inner node; of inner nodes only the last one goes, when a [dead tree](system.md) is given back |
 | 4 | count (2), length of the fence (2), zero (4), sibling (8), high fence | only the first entries stay; the fence is the key of the first one that goes |
 
 Laying out means: low fence, high fence and the entries in order, from 16,320 downwards; everything else zero.

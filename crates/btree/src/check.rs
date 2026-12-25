@@ -51,6 +51,8 @@ struct Expected {
     level: Option<u16>,
     low: Vec<u8>,
     high: Option<Vec<u8>>,
+    /// It is the last one of its level.
+    is_last: bool,
 }
 
 /// Checks every node of a tree that nobody changes: what [`Node::problem`]
@@ -70,6 +72,29 @@ struct Expected {
 pub async fn check<X>(
     root: PageId,
     owner: Owner,
+    read: impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
+    visit: impl FnMut(PageId, &Node<'_>),
+) -> Result<Summary, Stopped<X>> {
+    walk((root, owner, false), read, visit).await
+}
+
+/// [`check`] for a tree that is being given back from its right end on
+/// (P2-A10): the last node of each level may name a sibling and a high fence
+/// of nodes that are gone.
+///
+/// # Errors
+/// Those of [`check`].
+pub async fn check_cut<X>(
+    root: PageId,
+    owner: Owner,
+    read: impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
+    visit: impl FnMut(PageId, &Node<'_>),
+) -> Result<Summary, Stopped<X>> {
+    walk((root, owner, true), read, visit).await
+}
+
+async fn walk<X>(
+    (root, owner, is_cut): (PageId, Owner, bool),
     mut read: impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
     mut visit: impl FnMut(PageId, &Node<'_>),
 ) -> Result<Summary, Stopped<X>> {
@@ -81,6 +106,7 @@ pub async fn check<X>(
         level: None,
         low: Vec::new(),
         high: None,
+        is_last: true,
     }];
     while let Some(next) = stack.pop() {
         let fault = |problem| {
@@ -102,7 +128,8 @@ pub async fn check<X>(
         if next.level.is_some_and(|expected| expected != level) {
             return Err(fault("it has the wrong level"));
         }
-        if node.low() != next.low || node.high() != next.high {
+        let has_high = node.high() == next.high || is_cut && next.is_last;
+        if node.low() != next.low || !has_high {
             return Err(fault("its fences are not those of its parent"));
         }
         if next.level.is_none() {
@@ -123,6 +150,7 @@ pub async fn check<X>(
         }
         // From right to left, because the stack turns them around.
         let mut high = next.high.clone();
+        let mut is_last = next.is_last;
         for index in (0..node.count()).rev() {
             let (Some(entry), Some(id)) = (node.entry(index), node.child(index)) else {
                 return Err(fault("an entry has no child"));
@@ -133,6 +161,7 @@ pub async fn check<X>(
                 level: Some(level - 1),
                 low: low.clone(),
                 high: high.replace(low),
+                is_last: std::mem::take(&mut is_last),
             });
         }
     }

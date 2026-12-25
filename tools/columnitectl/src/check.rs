@@ -120,6 +120,7 @@ fn check_with(root: &Path, limit: u64) -> Result<String, CheckError> {
         undo: |_| None,
         // It changes the overlay, not the files, and only by recovery.
         checkpoints: Checkpoints::OFF,
+        free_trees: false,
     };
     let found = env.run(open_and_verify(env.clone(), config));
     let found = found.map_err(CheckError::Unable)?;

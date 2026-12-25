@@ -514,10 +514,10 @@ fn mistakes_are_noticed() {
         |v, _, b| v.push(1.into(), b.clone(), 0, Change::Locked(0)),
         // The same number again.
         |v, a, _| v.push(1.into(), a.clone(), 3, Change::Locked(0)),
-        |v, a, _| v.undone(1.into(), a, 2),
-        |v, _, b| v.undone(1.into(), b, 3),
+        |v, a, _| v.undone(1.into(), a, 2).0,
+        |v, _, b| v.undone(1.into(), b, 3).0,
         // It has not ended.
-        |v, a, _| v.free(1.into(), a, 3),
+        |v, a, _| v.free(1.into(), a, 3).0,
         // Nor is it a lock.
         |v, a, _| v.unlocked(1.into(), a, 3),
         |v, a, _| {

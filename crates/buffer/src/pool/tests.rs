@@ -312,6 +312,46 @@ fn permits_are_given_in_order_and_never_exceed_the_frames() {
     });
 }
 
+/// A permit counts from when it is granted until its last pin is gone, and
+/// later ones do not matter.
+#[test]
+fn permits_pass() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        make(&pool, 1).await;
+        pool.passed(pool.newest_permit()).await.unwrap();
+        let old = pool.permit(1).await.unwrap();
+        let pin = old.page(PageId::new(1)).await.unwrap();
+        let second = pool.permit(1).await.unwrap();
+        let mut waits = Box::pin(pool.passed(pool.newest_permit()));
+        let mut look = async || poll_fn(|cx| Poll::Ready(waits.as_mut().poll(cx))).await;
+        assert!(look().await.is_pending());
+        let later = pool.permit(1).await.unwrap();
+        // Not in the order in which they were granted.
+        drop(second);
+        assert!(look().await.is_pending());
+        drop(old);
+        assert!(look().await.is_pending(), "a pin is left");
+        drop(pin);
+        assert_eq!(look().await, Poll::Ready(Ok(())));
+        // It is woken, also if the pool stops.
+        let (p, number) = (pool.clone(), pool.newest_permit());
+        let task = e.spawn(async move { p.passed(number).await });
+        e.sleep(Duration::from_millis(1)).await;
+        drop(later);
+        assert_eq!(task.await, Ok(()));
+        let held = pool.permit(1).await.unwrap();
+        let (p, number) = (pool.clone(), pool.newest_permit());
+        let task = e.spawn(async move { p.passed(number).await });
+        e.sleep(Duration::from_millis(1)).await;
+        pool.stop(PoolError::Closed);
+        assert_eq!(task.await, Err(PoolError::Closed));
+        drop(held);
+        let _ = pool.close().await;
+        let _ = wal.close().await;
+    });
+}
+
 #[test]
 fn memory_is_reserved_before_it_is_used() {
     run(1, |e| async move {

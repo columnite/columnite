@@ -112,12 +112,12 @@ impl<E: Env + Clone + 'static> Table<E> {
         key: &[u8],
     ) -> Result<(), TableError> {
         let pool = &self.0.pool;
-        // Of one that is gone nothing is needed.
-        let Ok(tree) = self.tree(index) else {
-            return Ok(());
-        };
         let entry = with_row_id(key.to_vec(), id);
         let permit = pool.permit(2).await?;
+        // Of one that is gone nothing is needed.
+        let Ok(tree) = self.tree(&permit, index) else {
+            return Ok(());
+        };
         let Some((base, pin)) = self.page_of(&permit, id).await? else {
             return Ok(());
         };

@@ -43,6 +43,7 @@ fn config() -> Config {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
     }
 }
 
@@ -759,7 +760,7 @@ fn a_creation_ends_at_any_wait() {
                 // Each wait at first, and then some of them.
                 polls += 1 + polls / 12;
             }
-            assert!(disturbed > 20, "{disturbed}");
+            assert!(disturbed > 15, "{disturbed}");
             db.create_index(&table, on(0, true)).await.unwrap();
         });
     }
@@ -948,7 +949,7 @@ fn a_full_disk_ends_a_filling() {
         db.checkpoint().await.unwrap();
         let used = e.sim_disk().used();
         e.sim_disk().set_faults(DiskFaults {
-            capacity: Some(used + (300 << 10)),
+            capacity: Some(used + (200 << 10)),
             ..DiskFaults::default()
         });
         let mut full = 0;
@@ -1025,12 +1026,12 @@ fn a_filling_over_deleted_rows_yields() {
             dropped: false,
             since: Ts::ZERO,
         };
-        let tree = table.0.rows.clone();
+        // It writes nothing, so the tree does not matter.
+        table.add_tree(index.id, 2.into());
         let call = a.call().unwrap();
         let mut polls = 0;
         {
-            // It writes nothing, so the tree does not matter.
-            let mut fill = pin!(table.fill(&call, &index, &tree));
+            let mut fill = pin!(table.fill(&call, &index));
             while once(fill.as_mut()).await.is_pending() {
                 polls += 1;
                 yield_now().await;

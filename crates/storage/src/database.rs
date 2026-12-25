@@ -2,8 +2,6 @@
 
 //! An open database with its tables.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use columnite_base::id::{IndexId, Lsn, PageId, TableId, Ts};
@@ -12,15 +10,15 @@ use columnite_btree::tree::{INIT_LOG, init_root};
 use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::{Change, TXN_LEN, change_len, undo_len};
 use columnite_buffer::page::{Owner, PageType};
-use columnite_buffer::pool::{ALLOCATION_PINS, PoolError};
+use columnite_buffer::pool::{ALLOCATION_PINS, Permit, Pin, PoolError};
 use columnite_hot::page as hot;
 use columnite_sys::Env;
 
 use crate::store::{Config, Store};
 use crate::system::{self, IndexRoot, RM_SYSTEM, Roots, SYSTEM_ROOT, System, TreeId};
 use crate::table::{IndexSchema, MAX_PINS, Schema, Table, TableError};
-use crate::transaction::{Call, Level, Transaction, Transactions, VersionCounts};
-use crate::turn::Turns;
+use crate::transaction::{Call, Filling, Level, Tables, Transaction, Transactions, VersionCounts};
+use crate::turn::{Turn, Turns};
 use crate::versions::{self, Index, LOCK_CHARGE, MAX_CHARGE};
 
 /// Least `log_buffer`: the records of any operation fit into it. The largest
@@ -42,9 +40,24 @@ pub struct Database<E: Env> {
     transactions: Transactions<E>,
     /// One object per table, because it knows the next row ID and gives the
     /// turns of those who change it.
-    tables: RefCell<BTreeMap<TableId, Table<E>>>,
+    tables: Rc<Tables<E>>,
     /// For creating and opening tables.
     turns: Turns,
+}
+
+/// What the page file is used for, without the pages of the mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpaceCounts {
+    /// Pages that were given out once, with those that are free.
+    pub pages: u64,
+    /// Pages that are free and will be used before the file grows.
+    pub free: u64,
+    /// Dropped trees whose pages are still to be given back. A table counts
+    /// as one, with its indexes.
+    pub dead_trees: usize,
+    /// Dropped trees that are damaged or cannot be read. They stay until the next opening tries
+    /// again.
+    pub damaged_trees: usize,
 }
 
 /// Applies the records of all resource managers above the pool.
@@ -159,14 +172,20 @@ impl<E: Env + Clone + 'static> Database<E> {
         config.check = check;
         config.undo = undo;
         let memory = Transactions::<E>::reserve(&config.budget, config.versions)?;
+        let free_trees = config.free_trees;
         let store = Store::open(env.clone(), config).await?;
         match Self::prepare(&store, system).await {
-            Ok(()) => Ok(Self {
-                transactions: Transactions::new(env, &store, apply, memory),
-                store,
-                tables: RefCell::default(),
-                turns: Turns::default(),
-            }),
+            Ok(dead) => {
+                let transactions = Transactions::new(env, &store, apply, memory);
+                let tables = Rc::default();
+                transactions.inherit(&tables, dead, free_trees);
+                Ok(Self {
+                    store,
+                    transactions,
+                    tables,
+                    turns: Turns::default(),
+                })
+            }
             Err(e) => {
                 // The first error counts.
                 let _ = store.close().await;
@@ -177,7 +196,10 @@ impl<E: Env + Clone + 'static> Database<E> {
 
     /// Makes the system root in a new database, and the first tables with
     /// it. In another one they have to be there.
-    async fn prepare(store: &Store<E>, system: &[usize]) -> Result<(), TableError> {
+    ///
+    /// # Returns
+    /// The trees that are dropped.
+    async fn prepare(store: &Store<E>, system: &[usize]) -> Result<Vec<TreeId>, TableError> {
         let pool = store.pool();
         let first = first_tables(system);
         let trees: usize = first.iter().map(|roots| 1 + roots.indexes.len()).sum();
@@ -194,7 +216,8 @@ impl<E: Env + Clone + 'static> Database<E> {
                         })
                     })
                 });
-                return there.map(|_| ()).ok_or(TableError::Damaged(SYSTEM_ROOT));
+                let there = there.map(|there| there.dead());
+                return there.ok_or(TableError::Damaged(SYSTEM_ROOT));
             }
             Err(PoolError::Unmapped(_)) => {}
             Err(e) => return Err(e.into()),
@@ -230,7 +253,8 @@ impl<E: Env + Clone + 'static> Database<E> {
         })?;
         let ((), end) = done?;
         let durable = store.wal().wait_durable(end.unwrap_or_default()).await;
-        Ok(durable.map_err(PoolError::Log)?)
+        durable.map_err(PoolError::Log)?;
+        Ok(Vec::new())
     }
 
     /// What is below the tables.
@@ -244,7 +268,8 @@ impl<E: Env + Clone + 'static> Database<E> {
     }
 
     /// Waits until nothing is done in the background any more: no rollback,
-    /// no old version to be freed, no index entry to be removed. For checks;
+    /// no old version to be freed, no index entry to be removed, no tree to
+    /// be given back. For checks;
     /// on a full disk it may never return.
     pub async fn quiet(&self) {
         self.transactions.quiet().await;
@@ -268,6 +293,23 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// What the bounded memory for old versions has led to since the opening.
     pub fn version_counts(&self) -> VersionCounts {
         self.transactions.version_counts()
+    }
+
+    /// What the page file is used for.
+    ///
+    /// # Errors
+    /// [`TableError::Store`].
+    pub async fn space(&self) -> Result<SpaceCounts, TableError> {
+        let permit = self.store.pool().permit(1).await?;
+        let (next, _) = permit.counters().await?;
+        let free = permit.free_count().await?;
+        let (dead_trees, damaged_trees) = self.transactions.dead_trees();
+        Ok(SpaceCounts {
+            pages: next - 1,
+            free,
+            dead_trees,
+            damaged_trees,
+        })
     }
 
     /// All transactions.
@@ -384,40 +426,74 @@ impl<E: Env + Clone + 'static> Database<E> {
         }
     }
 
+    /// Goes to the system root when it has room for more trees. If it is
+    /// full, this waits for trees that are being given back, but not for
+    /// those that somebody can still see.
+    ///
+    /// # Arguments
+    /// * `memory` - for versions, that the call has then; 0 for none.
+    ///
+    /// # Returns
+    /// The turn, a permit with pins for as many new pages, the pinned page
+    /// and what it says. While it is this one's turn, others may set or clear
+    /// "dropped" and take entries away, which leaves the room and the next
+    /// IDs.
+    ///
+    /// # Errors
+    /// [`TableError::TooManyTables`]; those of [`Call::check`].
+    async fn system_root(
+        &self,
+        call: &mut Call<'_, E>,
+        trees: usize,
+        memory: usize,
+    ) -> Result<(Turn<'_>, Permit<E>, Pin<E>, System), TableError> {
+        loop {
+            // Not with the turn: others may have a grant and wait for that.
+            if memory > 0 && !call.has_memory(memory) {
+                call.wait_for_memory(memory).await?;
+            }
+            let before = self.transactions.removed_trees();
+            let seen = {
+                let turn = self.turns.take().await;
+                let pool = self.store.pool();
+                let permit = pool.permit(1 + trees + ALLOCATION_PINS).await?;
+                let pin = permit.page(SYSTEM_ROOT).await?;
+                let (system, fits, seen) = pin.read(|page| {
+                    let fits = system::has_room(page, trees);
+                    (System::read(page), fits, page.page_lsn())
+                })?;
+                let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+                if fits {
+                    return Ok((turn, permit, pin, system));
+                }
+                seen
+            };
+            // That may last, and others can use it.
+            call.return_memory();
+            if !self.transactions.wait_for_room(call, before).await? {
+                // The tables that fill the page may not be durable yet, if a
+                // caller gave up waiting for its own (broad review A1).
+                self.durable(seen).await?;
+                return Err(TableError::TooManyTables);
+            }
+        }
+    }
+
     async fn try_create_table(
         &self,
         call: &mut Call<'_, E>,
         schema: Schema,
     ) -> Result<Table<E>, TableError> {
         schema.check()?;
-        // Not with the turn: others may have a grant and wait for that.
-        if !call.has_memory(LOCK_CHARGE) {
-            call.wait_for_memory(LOCK_CHARGE).await?;
-        }
-        let _turn = self.turns.take().await;
         let pool = self.store.pool();
         let trees = 1 + schema.indexes.len();
-        let permit = pool.permit(1 + trees + ALLOCATION_PINS).await?;
-        let pin = permit.page(SYSTEM_ROOT).await?;
-        // Others may set or clear "dropped" meanwhile, which changes neither
-        // the room nor the next IDs.
-        let (system, fits, seen) = pin.read(|page| {
-            let fits = system::has_room(page, trees);
-            (System::read(page), fits, page.page_lsn())
-        })?;
-        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let (_turn, permit, pin, system) = self.system_root(call, trees, LOCK_CHARGE).await?;
         let id = TableId::new(system.next_table);
         let first = system.next_index;
         let ids = (0..).take(trees - 1).map(|n| IndexId::new(first + n));
         let owners = std::iter::once(Owner::table(id)).chain(ids.clone().map(Owner::index));
         let owners: Option<Vec<Owner>> = owners.collect();
-        let Some(owners) = owners.filter(|_| fits) else {
-            // The tables that fill the page may not be durable yet, if a
-            // caller gave up waiting for its own (broad review A1).
-            drop((pin, permit));
-            self.durable(seen).await?;
-            return Err(TableError::TooManyTables);
-        };
+        let owners = owners.ok_or(TableError::TooManyTables)?;
         let new = permit.allocate(trees).await?;
         let mut pages = new.ids().iter().copied();
         let roots = Roots {
@@ -490,7 +566,8 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// now on. Statements that began before can still read it, those of
     /// others until they see the commit.
     ///
-    /// Its pages stay in use.
+    /// Its pages are given back in the background, when nobody can see it any
+    /// more.
     ///
     /// # Errors
     /// [`TableError::NoTable`] if it was dropped, which does not fail the
@@ -580,38 +657,31 @@ impl<E: Env + Clone + 'static> Database<E> {
         schema: IndexSchema,
         since: Ts,
     ) -> Result<IndexId, TableError> {
-        let IndexRoot { id, root, .. } = self.new_tree(call, table.id()).await?;
+        // Whatever ends this early hands the tree over.
+        let (IndexRoot { id, root, .. }, filling) = self.new_tree(call, table.id()).await?;
         let index = Index {
             id,
             schema: Rc::new(schema),
             dropped: false,
             since,
         };
-        let tree = table.add_tree(id, root);
-        table.fill(call, &index, &tree).await?;
-        table.switch_on(call, index).await?;
+        table.add_tree(id, root);
+        table.fill(call, &index).await?;
+        table.switch_on(call, index, filling).await?;
         Ok(id)
     }
 
     /// Adds an empty tree for an index, which is dropped until it is filled.
     /// This is no change of the transaction.
-    async fn new_tree(&self, call: &Call<'_, E>, table: TableId) -> Result<IndexRoot, TableError> {
-        let _turn = self.turns.take().await;
+    async fn new_tree(
+        &self,
+        call: &mut Call<'_, E>,
+        table: TableId,
+    ) -> Result<(IndexRoot, Filling<E>), TableError> {
         let pool = self.store.pool();
-        let permit = pool.permit(2 + ALLOCATION_PINS).await?;
-        let pin = permit.page(SYSTEM_ROOT).await?;
-        let (system, fits, seen) = pin.read(|page| {
-            let fits = system::has_room(page, 1);
-            (System::read(page), fits, page.page_lsn())
-        })?;
-        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let (_turn, permit, pin, system) = self.system_root(call, 1, 0).await?;
         let id = IndexId::new(system.next_index);
-        let Some(owner) = Owner::index(id).filter(|_| fits) else {
-            // As in `try_create_table`.
-            drop((pin, permit));
-            self.durable(seen).await?;
-            return Err(TableError::TooManyTables);
-        };
+        let owner = Owner::index(id).ok_or(TableError::TooManyTables)?;
         let new = permit.allocate(1).await?;
         let index = IndexRoot {
             id,
@@ -635,7 +705,11 @@ impl<E: Env + Clone + 'static> Database<E> {
             Ok(())
         })?;
         done?;
-        Ok(index)
+        let tree = TreeId {
+            table,
+            index: Some(id),
+        };
+        Ok((index, self.transactions.filling(tree)))
     }
 
     /// Drops an index, in a transaction of its own.
@@ -654,7 +728,8 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// Drops an index. Waits as [`Database::drop_table_in`]. Statements that
     /// began before can still use it, as [`Table::indexes`] says.
     ///
-    /// Its pages stay in use.
+    /// Its pages are given back in the background, when nobody can see it any
+    /// more.
     ///
     /// # Errors
     /// [`TableError::NoIndex`] and [`TableError::NoTable`] if it or the table
@@ -742,6 +817,17 @@ impl<E: Env + Clone + 'static> Database<E> {
         })
     }
 
+    /// The trees of a table, unless it is dropped on the system root. Has to
+    /// be compared with the open tables in the same step.
+    async fn find_roots(&self, id: TableId) -> Result<Option<Roots>, TableError> {
+        let permit = self.store.pool().permit(1).await?;
+        let root = permit.page(SYSTEM_ROOT).await?;
+        let system = root.read(System::read)?;
+        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let mut tables = system.tables.into_iter();
+        Ok(tables.find(|roots| roots.table == id && !roots.dropped))
+    }
+
     async fn find_table(
         &self,
         id: TableId,
@@ -752,19 +838,20 @@ impl<E: Env + Clone + 'static> Database<E> {
         if let Some(found) = self.open_table(id, schema, indexes) {
             return found;
         }
+        // One that is gone has no object any more, so this looks first.
+        let there = self.find_roots(id).await?;
+        if let Some(found) = self.open_table(id, schema, indexes) {
+            return found;
+        }
+        if there.is_none() {
+            return Err(TableError::NoTable(id));
+        }
         let _turn = self.turns.take().await;
+        let roots = self.find_roots(id).await?;
         if let Some(found) = self.open_table(id, schema, indexes) {
             return found;
         }
         // Nothing has happened to it since the opening, or it would be there.
-        let roots = {
-            let permit = self.store.pool().permit(1).await?;
-            let root = permit.page(SYSTEM_ROOT).await?;
-            let system = root.read(System::read)?;
-            let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
-            let mut tables = system.tables.into_iter();
-            tables.find(|roots| roots.table == id && !roots.dropped)
-        };
         let roots = roots.ok_or(TableError::NoTable(id))?;
         let mut there = roots.indexes.iter().filter(|index| !index.dropped);
         if !there.all(|index| indexes.contains(&index.id)) {

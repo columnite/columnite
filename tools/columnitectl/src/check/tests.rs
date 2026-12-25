@@ -102,6 +102,7 @@ fn config() -> Config {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
     }
 }
 
@@ -563,6 +564,7 @@ fn page_ahead_of_log_refused_by_server_but_passed_by_check() {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::OFF,
+        free_trees: true,
     };
     let server_open_end = probe_env
         .run({
@@ -603,6 +605,7 @@ fn page_ahead_of_log_refused_by_server_but_passed_by_check() {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
     };
     let schema = Schema {
         version: 1,
@@ -668,6 +671,7 @@ fn both_manifests_corrupt_must_exit_damaged_like_engine() {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::OFF,
+        free_trees: true,
     };
     let err = env
         .run({
@@ -965,6 +969,7 @@ fn review_newer_page_format_must_exit_unable_not_damaged() {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::OFF,
+        free_trees: true,
     };
     let schema = Schema {
         version: 1,

@@ -42,6 +42,7 @@ fn config() -> Config {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
     }
 }
 

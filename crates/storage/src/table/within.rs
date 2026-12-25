@@ -124,10 +124,11 @@ impl<E: Env + Clone + 'static> Table<E> {
         statement: &Statement<E>,
         id: RowId,
     ) -> Result<Option<Row>, TableError> {
-        let found = self.page_of(permit, id).await?;
+        let found = self.page_of(permit, id).await;
         let versions = self.0.versions.borrow();
+        // First: it knows why there is no table.
         let view = self.view(statement, &versions)?;
-        let Some((base, pin)) = found else {
+        let Some((base, pin)) = found? else {
             return Ok(None);
         };
         let (_, row) = self.newest(&pin, base, id)?;
@@ -146,9 +147,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         let from = from.max(FIRST_ROW);
         let mut before = None;
         loop {
-            let found = self.page_of(&permit, from).await?;
-            let Some((base, pin)) = found else {
-                self.view(statement, &self.0.versions.borrow())?;
+            let found = self.page_of(&permit, from).await;
+            // First: it knows why there is no table.
+            self.view(statement, &self.0.versions.borrow())?;
+            let Some((base, pin)) = found? else {
                 return Ok(Rows::default());
             };
             let (rows, page) = self.rows_from(&pin, base, from, statement)?;
@@ -214,9 +216,9 @@ impl<E: Env + Clone + 'static> Table<E> {
         from: &[u8],
         to: Option<&[u8]>,
     ) -> Result<Found, TableError> {
-        let index = self.index_for(statement, id)?;
-        let tree = self.tree(id)?;
         let permit = self.0.pool.permit(1).await?;
+        let index = self.index_for(statement, id)?;
+        let tree = self.tree(&permit, id)?;
         let batch = tree.scan(&permit, from).await?;
         let wanted = |key: &[u8]| to.is_none_or(|to| key < to);
         let mut found = Found {
@@ -680,7 +682,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         if !schema.unique || schema.columns.iter().any(|&(c, _)| row[c].is_null()) {
             return Ok(None);
         }
-        let tree = self.tree(index.id)?;
+        let tree = self.tree(permit, index.id)?;
         let mut from = key.to_vec();
         loop {
             let (found, _) = tree.ceiling(permit, &from).await?;
@@ -754,7 +756,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         let (mut leaves, mut keys) = (Vec::new(), Vec::new());
         for (index, key) in entries {
-            let tree = self.tree(index)?;
+            let tree = self.tree(permit, index)?;
             leaves.push(tree.leaf_with_room(permit, &key, 0).await?);
             bytes += write_log(key.len(), 0);
             keys.push((tree, key));

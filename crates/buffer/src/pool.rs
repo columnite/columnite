@@ -219,6 +219,12 @@ struct State<E: Env> {
     /// Pins that permits allow, at most the number of frames.
     permitted: usize,
     permits: Queue,
+    /// Number of the newest permit (P2-A10).
+    newest_permit: u64,
+    /// The numbers of the permits that are held.
+    held_permits: BTreeSet<u64>,
+    /// Tasks waiting in [`Pool::passed`].
+    passing: Vec<Waker>,
     frames_wanted: Queue,
     writers: Vec<Waker>,
     flush: Option<Flush>,
@@ -450,6 +456,7 @@ impl<E: Env> State<E> {
             .extend(self.flush.as_mut().and_then(|f| f.waiting.take()));
         self.wake.extend(self.growth.waiting.take());
         self.wake.append(&mut self.closers);
+        self.wake.append(&mut self.passing);
     }
 
     fn begin_fsync(&mut self) {
@@ -585,7 +592,7 @@ impl<E: Env> Pool<E> {
     /// can never hold so many; [`PoolError`] of a pool that has stopped.
     pub async fn permit(&self, pins: usize) -> Result<Permit<E>, PoolError> {
         let mut waiter = Waiter::new(self, |state| &mut state.permits);
-        poll_fn(|cx| {
+        let number = poll_fn(|cx| {
             waiter.poll(cx, |state, config| {
                 while state.permitted + pins > state.frames.len() {
                     match state.grow(&config.budget, config.max_frames) {
@@ -600,16 +607,52 @@ impl<E: Env> Pool<E> {
                     }
                 }
                 state.permitted += pins;
-                Some(Ok(()))
+                state.newest_permit += 1;
+                state.held_permits.insert(state.newest_permit);
+                Some(Ok(state.newest_permit))
             })
         })
         .await?;
         Ok(Permit(Rc::new(Permitted {
             pool: self.clone(),
             pins,
+            number,
             used: Cell::new(0),
             allocating: Cell::new(false),
         })))
+    }
+
+    /// Number of the newest permit that was granted. Requests that still wait
+    /// get higher ones.
+    #[must_use]
+    pub fn newest_permit(&self) -> u64 {
+        self.with(|state| state.newest_permit)
+    }
+
+    /// Waits until no permit up to a number is held any more, nor a pin of
+    /// one. Whoever looks something up only with a permit has forgotten by
+    /// then what was there when that number was the newest.
+    ///
+    /// The caller must not hold such a permit itself.
+    ///
+    /// # Errors
+    /// [`PoolError`] of a pool that has stopped.
+    pub async fn passed(&self, number: u64) -> Result<(), PoolError> {
+        poll_fn(|cx| {
+            self.with(|state| {
+                if let Err(e) = state.check() {
+                    return Poll::Ready(Err(e));
+                }
+                if state.held_permits.first().is_none_or(|&n| n > number) {
+                    return Poll::Ready(Ok(()));
+                }
+                if !state.passing.iter().any(|w| w.will_wake(cx.waker())) {
+                    state.passing.push(cx.waker().clone());
+                }
+                Poll::Pending
+            })
+        })
+        .await
     }
 
     /// Takes space in the log for an operation's records.
@@ -1253,6 +1296,9 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 image_from: redo,
                 permitted: 0,
                 permits: Queue::default(),
+                newest_permit: 0,
+                held_permits: BTreeSet::new(),
+                passing: Vec::new(),
                 frames_wanted: Queue::default(),
                 writers: Vec::new(),
                 flush: None,
@@ -1722,6 +1768,8 @@ impl<E: Env> Drop for Waiter<'_, E> {
 struct Permitted<E: Env> {
     pool: Pool<E>,
     pins: usize,
+    /// See [`Pool::newest_permit`].
+    number: u64,
     used: Cell<usize>,
     /// Whether an allocation of this permit holds the turn (review 7B).
     allocating: Cell<bool>,
@@ -1731,6 +1779,10 @@ impl<E: Env> Drop for Permitted<E> {
     fn drop(&mut self) {
         self.pool.with(|state| {
             state.permitted -= self.pins;
+            if state.held_permits.first() == Some(&self.number) {
+                state.wake.append(&mut state.passing);
+            }
+            state.held_permits.remove(&self.number);
             state.wake.extend(state.permits.first());
             state.release_all();
         });

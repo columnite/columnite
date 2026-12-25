@@ -47,8 +47,7 @@ pub(super) enum Step {
     IndexDropped(IndexId),
 }
 
-/// The most that one seed creates: a dropped table keeps its place in the
-/// system root.
+/// The most that one seed creates.
 const MOST: u32 = 60;
 /// The most that a client wants to see. With few of them clients meet.
 const FEW: usize = 3;

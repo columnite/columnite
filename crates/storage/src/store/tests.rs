@@ -32,6 +32,7 @@ fn config() -> Config {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
     }
 }
 
@@ -281,6 +282,7 @@ fn redo_corrupt_page_image_header_must_be_xx001() {
             apply: cell_apply,
             check: |_| None,
             checkpoints: Checkpoints::OFF,
+            free_trees: true,
             ..config()
         };
         create(e.clone(), c.geometry, &c.budget).await.unwrap();
@@ -667,6 +669,7 @@ fn redo_does_not_catch_a_broken_log_over_a_later_page() {
             apply: cell_apply,
             check: |_| None,
             checkpoints: Checkpoints::OFF,
+            free_trees: true,
             ..config()
         };
         create(e.clone(), c.geometry, &c.budget).await.unwrap();
@@ -755,6 +758,7 @@ fn checkpoint_crash_and_kill_at_every_io_and_after_failed_fsync() {
         apply: cell_apply,
         check: |_| None,
         checkpoints: Checkpoints::OFF,
+        free_trees: true,
         ..config()
     };
 
@@ -1055,6 +1059,7 @@ fn corrupt_image_header_in_redo_returns_xx001() {
             apply: test_apply,
             check: |_| None,
             checkpoints: Checkpoints::OFF,
+            free_trees: true,
             ..config()
         };
         create(e.clone(), c.geometry, &c.budget).await.unwrap();
@@ -1124,6 +1129,7 @@ fn unimaged_first_record_in_redo_when_disk_page_lsn_exceeds_r_is_refused() {
         apply: test_apply,
         check: |_| None,
         checkpoints: Checkpoints::OFF,
+        free_trees: true,
         ..config()
     };
     let (e, cfg) = (env.clone(), c.clone());
@@ -1269,6 +1275,7 @@ fn idle_after_disk_full_stops_polling_and_reports_deadlock() {
         apply: test_apply,
         check: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
         ..config()
     };
     let (e, cfg) = (env.clone(), c.clone());
@@ -1400,6 +1407,7 @@ fn checkpoint_survives_crash_and_kill_at_every_single_io() {
         apply: test_apply,
         check: |_| None,
         checkpoints: Checkpoints::OFF,
+        free_trees: true,
         ..config()
     };
 

@@ -4,7 +4,7 @@
 //!
 //! A descent holds one page at a time. While it waits for the next one,
 //! nodes may be split, but a split only moves keys to the right, and no page
-//! is ever freed: it follows the siblings until the key belongs into the
+//! of a tree in use is ever freed: it follows the siblings until the key belongs into the
 //! node. The root keeps its page ID for ever.
 //!
 //! A split is an atomic group of its own, made before the insert that needs
@@ -171,6 +171,9 @@ const fn log_len(body: usize) -> usize {
 /// Log space of [`init_root`].
 pub const INIT_LOG: usize = log_len(REBUILD_HEAD);
 
+/// Log space of [`Tree::cut_end`].
+pub const CUT_LOG: usize = log_len(8);
+
 /// Log space of [`Tree::write`] and [`Tree::erase`] for an entry.
 #[must_use]
 pub const fn write_log(key: usize, value: usize) -> usize {
@@ -315,6 +318,36 @@ impl<E: Env> Tree<E> {
             assert_eq!(node.search(key), Some(at), "the place is of another key");
         }
     }
+}
+
+/// The page that an entry of a leaf refers to, or `None` if it is damaged.
+pub type Target = fn(&[u8], &[u8]) -> Option<PageId>;
+
+/// The right end of a tree that nobody uses any more (P2-A10).
+pub struct RightEnd<E: Env> {
+    /// The lowest right node, all its children, and the nodes above that had
+    /// nothing else. Each is there once.
+    pub pages: Vec<PageId>,
+    /// The node that stays, and where it has the entry of the end; `None` if
+    /// the root is one of the pages.
+    parent: Option<(Pin<E>, usize)>,
+}
+
+impl<E: Env> RightEnd<E> {
+    /// The node that stays, to be changed by [`Tree::cut_end`]; `None` if
+    /// nothing is left of the tree.
+    #[must_use]
+    pub fn parent(&self) -> Option<&Pin<E>> {
+        self.parent.as_ref().map(|(pin, _)| pin)
+    }
+}
+
+/// What a node on the way to the right end says.
+enum Last {
+    /// The number of its children, and the last one.
+    Down(usize, PageId),
+    /// All pages that it refers to.
+    End(Vec<PageId>),
 }
 
 /// What to do next in a descent.
@@ -573,6 +606,118 @@ impl<E: Env + Clone + 'static> Tree<E> {
         w.change(0, RM_BTREE, CUT, &cut);
         let entry = insert_body(at, separator, &first.to_le_bytes());
         w.change(1, RM_BTREE, INSERT, &entry);
+        Ok(())
+    }
+
+    /// Finds the right end of a tree that nobody uses any more, so that its
+    /// pages can be given back. Needs one pin.
+    ///
+    /// # Arguments
+    /// * `target` - if the entries of the leaves refer to pages, which are of
+    ///   the same owner. These are given back with their leaf.
+    ///
+    /// # Errors
+    /// [`TreeError`], except [`TreeError::TooLong`]. The pages at the end are
+    /// only looked at if they are in memory.
+    ///
+    /// # Complexity
+    /// Reads one node of each level.
+    pub async fn right_end(
+        &self,
+        permit: &Permit<E>,
+        target: Option<Target>,
+    ) -> Result<RightEnd<E>, TreeError> {
+        // Leaves without targets are not read: their parent names them.
+        let lowest = u16::from(target.is_none());
+        let (mut path, mut id, mut expected) = (Vec::new(), self.root, None);
+        let mut pages = loop {
+            let pin = permit.page(id).await?;
+            let found = pin.read(|page| {
+                let node = self.node(page).ok()?;
+                let level = node.level();
+                if expected.is_some_and(|expected| expected != level) {
+                    return None;
+                }
+                expected = level.checked_sub(1);
+                let last = if level > lowest {
+                    let last = node.count().checked_sub(1)?;
+                    Last::Down(node.count(), node.child(last)?)
+                } else {
+                    let refers = |index| match target {
+                        _ if level > 0 => node.child(index),
+                        None => None,
+                        Some(target) => {
+                            let entry = node.entry(index)?;
+                            target(&node.bytes(entry.key), &node.bytes(entry.value))
+                        }
+                    };
+                    let count = if level == 0 && target.is_none() {
+                        0
+                    } else {
+                        node.count()
+                    };
+                    Last::End((0..count).map(refers).collect::<Option<_>>()?)
+                };
+                Some(last)
+            })?;
+            match found.ok_or(TreeError::Damaged(id))? {
+                Last::Down(count, next) => {
+                    path.push((id, count));
+                    id = next;
+                }
+                Last::End(pages) => break pages,
+            }
+        };
+        for &page in &pages {
+            // One that is not in memory is believed.
+            if let Some(pin) = permit.try_pin(page)
+                && pin.read(|page| page.owner())? != self.owner.raw()
+            {
+                return Err(TreeError::Damaged(id));
+            }
+        }
+        pages.push(id);
+        let mut parent = None;
+        while let Some((id, count)) = path.pop() {
+            if count > 1 {
+                parent = Some((permit.page(id).await?, count - 1));
+                break;
+            }
+            pages.push(id);
+        }
+        let kept = path.iter().map(|&(id, _)| id);
+        let mut all: Vec<u64> = kept.chain(pages.iter().copied()).map(PageId::get).collect();
+        all.sort_unstable();
+        // Page 1 is no page of a tree.
+        if all[0] <= 1 || all.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(TreeError::Damaged(id));
+        }
+        Ok(RightEnd { pages, parent })
+    }
+
+    /// Takes the right end off the node that stays, in the group that gives
+    /// the pages back.
+    ///
+    /// # Arguments
+    /// * `index` - the number of [`RightEnd::parent`] in `w`.
+    ///
+    /// # Errors
+    /// [`TreeError::Damaged`] if the end is not there. Nothing is logged then.
+    pub fn cut_end(
+        &self,
+        w: &mut Writer<E>,
+        index: usize,
+        end: &RightEnd<E>,
+    ) -> Result<(), TreeError> {
+        let Some((_, at)) = end.parent else {
+            return Ok(());
+        };
+        let page = w.page(index);
+        let node = self.node(page).map_err(TreeError::Damaged)?;
+        if at == 0 || node.count() != at + 1 || node.removable(at).is_none() {
+            return Err(TreeError::Damaged(page.page_id()));
+        }
+        w.change(index, RM_BTREE, REMOVE, &remove_body(at));
         Ok(())
     }
 

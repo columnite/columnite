@@ -1127,3 +1127,130 @@ fn a_place_used_by_another_tree_panics() {
         });
     });
 }
+
+/// Gives a tree back from its right end on.
+///
+/// # Returns
+/// How many groups it took.
+async fn free(tree: &Tree<SimEnv>, target: Option<Target>) -> Result<usize, TreeError> {
+    for groups in 1.. {
+        let permit = tree.pool.permit(1 + pool::RELEASE_PINS).await?;
+        let end = tree.right_end(&permit, target).await?;
+        let release = permit.give_back(&end.pages).await?;
+        let pins: Vec<_> = end.parent().into_iter().collect();
+        let credit = tree.pool.credit_release(CUT_LOG, pins.len(), &release);
+        let credit = credit.await?;
+        let done = tree
+            .pool
+            .with_release(&pins, release, credit, |w| tree.cut_end(w, 0, &end))?;
+        done?;
+        if end.parent().is_none() {
+            return Ok(groups);
+        }
+    }
+    unreachable!()
+}
+
+/// Trees of one to four levels go from the right; after each group the rest
+/// can be read, and in the end all pages can be used again.
+#[test]
+fn a_tree_is_freed_from_its_right_end() {
+    for (entries, levels) in [(0u64, 1), (5, 1), (40, 2), (320, 4)] {
+        run(move |e| async move {
+            let (first, wal) = start(&e, 2 * SPLIT_PINS).await;
+            // Page 1 is never one of a tree outside of these tests.
+            let tree = Tree::new(first.pool.clone(), create(&first.pool).await, OWNER);
+            let key = |n: u64| [vec![b'x'; MAX_KEY - 8], n.to_be_bytes().to_vec()].concat();
+            let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+            for n in 0..entries {
+                tree.put(&permit, &key(n), &[]).await.unwrap();
+            }
+            let before = permit.counters().await.unwrap();
+            drop(permit);
+            let summary = checked(&tree).await;
+            assert!(summary.levels >= levels, "{summary:?}");
+            // One step by hand: what is left of it is there.
+            if summary.levels > 2 {
+                let permit = tree.pool.permit(1 + pool::RELEASE_PINS).await.unwrap();
+                let end = tree.right_end(&permit, None).await.unwrap();
+                assert!(end.pages.len() > 1 && end.parent().is_some());
+                assert!(!end.pages.contains(&tree.root));
+                drop((end, permit));
+            }
+            let groups = free(&tree, None).await.unwrap();
+            assert!((groups > 1) == (summary.levels > 2), "{groups} {summary:?}");
+            // As many pages again, without the file getting longer.
+            let mut left = summary.nodes;
+            while left > 0 {
+                let count = left.min(4);
+                let permit = tree.pool.permit(4 + ALLOCATION_PINS).await.unwrap();
+                let new = permit
+                    .allocate(usize::try_from(count).unwrap())
+                    .await
+                    .unwrap();
+                let credit = tree.pool.credit_new(4 * INIT_LOG, 0, &new).await.unwrap();
+                let count = new.len();
+                let made = tree.pool.with_new(&[], new, credit, |w| {
+                    (0..count).for_each(|n| init_root(w, n, OWNER));
+                    Ok::<_, ()>(())
+                });
+                made.unwrap().unwrap();
+                left -= count as u64;
+            }
+            let permit = tree.pool.permit(1).await.unwrap();
+            assert_eq!(permit.counters().await.unwrap(), before);
+            drop(permit);
+            close(tree, wal).await;
+        });
+    }
+}
+
+/// The pages that the leaves refer to go with their leaf. A wrong one stops
+/// it before anything is given back.
+#[test]
+fn targets_are_freed_with_their_leaf() {
+    fn target(_: &[u8], value: &[u8]) -> Option<PageId> {
+        Some(PageId::new(u64::from_le_bytes(value.try_into().ok()?)))
+    }
+    run(|e| async move {
+        let (first, wal) = start(&e, 2 * SPLIT_PINS).await;
+        // Page 1 is never one of a tree outside of these tests.
+        let tree = Tree::new(first.pool.clone(), create(&first.pool).await, OWNER);
+        let mut pages = Vec::new();
+        for n in 0..3u64 {
+            let page = create(&tree.pool).await;
+            let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+            let value = page.get().to_le_bytes();
+            tree.put(&permit, &n.to_be_bytes(), &value).await.unwrap();
+            pages.push(page);
+        }
+        let permit = tree.pool.permit(SPLIT_PINS).await.unwrap();
+        let end = tree.right_end(&permit, Some(target)).await.unwrap();
+        pages.push(tree.root);
+        assert_eq!(end.pages, pages);
+        // A page twice; the system root; the root itself; no page ID; a page
+        // of somebody else.
+        let other = {
+            let new = permit.allocate(1).await.unwrap();
+            let id = new.id(0);
+            let credit = tree.pool.credit_new(INIT_LOG, 0, &new).await.unwrap();
+            let made = tree.pool.with_new(&[], new, credit, |w| {
+                init_root(w, 0, Owner::SYSTEM);
+                Ok::<_, ()>(())
+            });
+            made.unwrap().unwrap();
+            id
+        };
+        for wrong in [pages[0].get(), 1, tree.root.get(), other.get()] {
+            let value = wrong.to_le_bytes();
+            tree.put(&permit, &[9; 8], &value).await.unwrap();
+            let found = tree.right_end(&permit, Some(target)).await.err();
+            assert_eq!(found, Some(TreeError::Damaged(tree.root)), "{wrong}");
+        }
+        tree.put(&permit, &[9; 8], b"short").await.unwrap();
+        let found = tree.right_end(&permit, Some(target)).await.err();
+        assert_eq!(found, Some(TreeError::Damaged(tree.root)));
+        drop((end, permit));
+        close(tree, wal).await;
+    });
+}

@@ -6,7 +6,8 @@
 use std::ops::Range;
 
 use columnite_base::id::PageId;
-use columnite_btree::check::{Fault, Stopped, check as check_tree};
+use columnite_btree::check::{Fault, Stopped, Summary as Tree, check as check_whole, check_cut};
+use columnite_btree::node::Node;
 use columnite_buffer::access::Page;
 use columnite_buffer::page::Owner;
 use columnite_hot::page::{HotPage, State};
@@ -106,7 +107,8 @@ pub async fn check<X>(
         let owner = Owner::table(table.table).unwrap_or(Owner::SYSTEM);
         let mut targets = Vec::new();
         let mut unknown = None;
-        check_tree(table.rows, owner, &mut read, |id, node| {
+        let rows = (table.rows, owner, table.dropped);
+        check_tree(rows, &mut read, |id, node| {
             seen(id);
             for index in (0..node.count()).filter(|_| node.level() == 0) {
                 let target = node.entry(index).and_then(|entry| {
@@ -173,6 +175,19 @@ pub async fn check<X>(
     Ok(summary)
 }
 
+/// Checks a tree. One that nobody uses any more may lack its right end.
+async fn check_tree<X>(
+    (root, owner, is_dead): (PageId, Owner, bool),
+    read: impl AsyncFnMut(PageId) -> Result<Vec<u8>, X>,
+    visit: impl FnMut(PageId, &Node<'_>),
+) -> Result<Tree, Stopped<X>> {
+    if is_dead {
+        check_cut(root, owner, read, visit).await
+    } else {
+        check_whole(root, owner, read, visit).await
+    }
+}
+
 /// Checks an index: its tree, and its entries against the rows of the table.
 ///
 /// # Arguments
@@ -192,7 +207,7 @@ async fn check_index<X>(
 ) -> Result<u64, Stopped<X>> {
     let owner = Owner::index(index.id).unwrap_or(Owner::SYSTEM);
     let (mut rows, mut wrong, mut damaged) = (Bits::default(), None, None);
-    let found = check_tree(index.root, owner, read, |id, node| {
+    let found = check_tree((index.root, owner, is_dead), read, |id, node| {
         seen(id);
         for index in (0..node.count()).filter(|_| node.level() == 0) {
             let Some(entry) = node.entry(index) else {

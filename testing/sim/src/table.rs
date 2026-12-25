@@ -130,6 +130,12 @@ pub struct Coverage {
     pub automatic: u32,
     /// Pages of all databases at their openings.
     pub pages: u32,
+    /// Openings that found dropped trees with pages.
+    pub dead: u32,
+    /// Those of them where some pages were free already.
+    pub partly: u32,
+    /// Closed databases with free pages.
+    pub free: u32,
     /// Databases whose files were checked after the last round.
     pub verified: u32,
     /// Operations refused because the disk was full.
@@ -243,6 +249,8 @@ struct World {
     ahead: Cell<bool>,
     /// There is little memory for versions.
     tight: bool,
+    /// The database gives the pages of dropped trees back in this round.
+    frees: Cell<bool>,
     /// The other tables.
     side: tables::Side,
     coverage: Cell<Coverage>,
@@ -866,6 +874,19 @@ impl World {
                 ));
             }
         }
+        if self.frees.get() {
+            // All that was dropped or undone since the opening has gone, and
+            // every page is used or free.
+            let (summary, pages) = Self::check_pages(db).await?;
+            let space = db.space().await?;
+            if (summary.dropped, summary.dropped_indexes) != (0, 0) {
+                return wrong(format!("dropped trees are left: {summary:?}"));
+            }
+            if pages.len() as u64 + space.free != space.pages {
+                let used = pages.len();
+                return wrong(format!("{used} pages are in use, and {space:?}"));
+            }
+        }
         if table.missed_entries() > 0 {
             return wrong("index entries were not looked at");
         }
@@ -1164,7 +1185,21 @@ impl World {
             }
             None => db.create_table(self.schema.clone()).await?,
         };
-        let (summary, pages) = Self::check_pages(db).await?;
+        let space = db.space().await?;
+        if space.damaged_trees > 0 && !self.silent && !self.corrupt.get() {
+            return wrong("a dropped tree is damaged");
+        }
+        self.count(|c| {
+            c.dead += u32::from(space.dead_trees > 0);
+            c.partly += u32::from(space.dead_trees > 0 && space.free > 0);
+        });
+        // The pages of dead trees must not go while they are looked at. Half
+        // of a tree can be there in the rounds that leave them alone.
+        let checked = if self.frees.get() && space.dead_trees > 0 {
+            None
+        } else {
+            Some(Self::check_pages(db).await?)
+        };
         let (mut found, mut from) = (Rows::new(), Some(FIRST_ROW));
         while let Some(id) = from {
             let part = table.scan(id).await?;
@@ -1173,11 +1208,13 @@ impl World {
             from = part.next;
         }
         let others = tables::read_all(self, db, &there[there.len().min(1)..]).await?;
-        if summary.rows != found.len() as u64 + tables::count_rows(&others) {
-            return wrong("a scan misses rows");
-        }
-        if summary.tables != 1 + others.len() as u64 {
-            return wrong(format!("{} tables, not {summary:?}", 1 + others.len()));
+        if let Some((summary, _)) = &checked {
+            if summary.rows != found.len() as u64 + tables::count_rows(&others) {
+                return wrong("a scan misses rows");
+            }
+            if summary.tables != 1 + others.len() as u64 {
+                return wrong(format!("{} tables, not {summary:?}", 1 + others.len()));
+            }
         }
         // The state after each prefix that has all that was acknowledged.
         let mut state = self.base.borrow().clone();
@@ -1225,7 +1262,8 @@ impl World {
                 f.kind != FaultKind::DiskFull && file_class(f.path.as_deref()) == FileClass::Pages
             }));
             c.lost += u32::try_from(lost).unwrap_or(0);
-            c.pages += u32::try_from(pages.len()).unwrap_or(0);
+            let pages = checked.map_or(0, |(_, pages)| pages.len());
+            c.pages += u32::try_from(pages).unwrap_or(0);
         });
         self.highest.set(self.kept.get());
         self.given.borrow_mut().clear();
@@ -1293,13 +1331,19 @@ async fn close(db: Rc<Database<SimEnv>>) -> Result<(), TableError> {
 }
 
 /// Opens the database, works with it and closes it.
+#[expect(clippy::too_many_lines, reason = "one round, step by step")]
 async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Result<(), String> {
     let env = world.env.clone();
     let may_fail = faults.is_some();
     env.sim_disk().set_faults(faults.unwrap_or_default());
     let explain = |e: Trouble| world.explain(e, may_fail);
     world.look()?;
-    let db = match Database::open(env.clone(), world.config.clone()).await {
+    world.frees.set(env.below(4) > 0);
+    let config = Config {
+        free_trees: world.frees.get(),
+        ..world.config.clone()
+    };
+    let db = match Database::open(env.clone(), config).await {
         Ok(db) => Rc::new(db),
         Err(e) => {
             world.durable.set(Lsn::new(u64::MAX));
@@ -1410,6 +1454,8 @@ async fn verified(world: &World, db: Rc<Database<SimEnv>>) -> Result<(), String>
         Err(e) => return explain(e.into()).map_err(|e| format!("opening again: {e}")),
     };
     world.follow(Some(db.store().wal().clone()));
+    // The opening gives back what a crash or the closing has left.
+    db.quiet().await;
     let done = db.checkpoint().await;
     let id = db.store().log().cluster_id;
     let end = db.store().wal().insert_position();
@@ -1427,7 +1473,13 @@ async fn verified(world: &World, db: Rc<Database<SimEnv>>) -> Result<(), String>
     if report.tables.rows != world.now.borrow().len() as u64 + others {
         return Err("the closed database has other rows".into());
     }
-    world.count(|c| c.verified += 1);
+    if (report.tables.dropped, report.tables.dropped_indexes) != (0, 0) {
+        return Err("dropped trees are left in the closed database".into());
+    }
+    world.count(|c| {
+        c.verified += 1;
+        c.free += u32::from(report.free > 0);
+    });
     Ok(())
 }
 
@@ -1467,6 +1519,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::checkpoints(&env),
+            free_trees: true,
         },
         schema: schema(&env),
         now: RefCell::default(),
@@ -1485,6 +1538,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         durable: Cell::new(geometry.segment_start(1).unwrap_or(Lsn::ZERO)),
         ahead: Cell::new(false),
         tight,
+        frees: Cell::new(true),
         side: tables::Side::default(),
         coverage: Cell::default(),
     });
@@ -1567,6 +1621,9 @@ mod tests {
             sum.crowded += c.crowded;
             sum.too_old += c.too_old;
             sum.unprotected += c.unprotected;
+            sum.dead += c.dead;
+            sum.partly += c.partly;
+            sum.free += c.free;
             sum.created += c.created;
             sum.dropped += c.dropped;
             sum.no_table += c.no_table;
@@ -1609,6 +1666,10 @@ mod tests {
         // A third of the seeds have little memory for versions.
         assert!(sum.waited > 50 && sum.crowded > 25, "{sum:?}");
         assert!(sum.created > 500 && sum.dropped > 200, "{sum:?}");
+        assert!(
+            sum.dead > 50 && sum.partly > 20 && sum.free > 100,
+            "{sum:?}"
+        );
         assert!(sum.no_table > 100 && sum.table_changed > 5, "{sum:?}");
         assert!(sum.indexed > 200 && sum.index_dropped > 100, "{sum:?}");
         assert!(sum.by_index > 500 && sum.no_index > 10, "{sum:?}");
@@ -1633,6 +1694,7 @@ mod tests {
                 check: |_| None,
                 undo: |_| None,
                 checkpoints: crate::checkpoints(env),
+                free_trees: true,
             },
             schema,
             now: RefCell::default(),
@@ -1651,6 +1713,7 @@ mod tests {
             durable: Cell::new(Lsn::new(u64::MAX)),
             ahead: Cell::new(false),
             tight: false,
+            frees: Cell::new(true),
             side: tables::Side::default(),
             coverage: Cell::default(),
         })
@@ -1760,6 +1823,7 @@ mod tests {
                 check: |_| None,
                 undo: |_| None,
                 checkpoints: crate::checkpoints(&env),
+                free_trees: true,
             },
             schema: schema(&env),
             now: RefCell::default(),
@@ -1778,6 +1842,7 @@ mod tests {
             durable: Cell::new(Lsn::new(u64::MAX)),
             ahead: Cell::new(false),
             tight: false,
+            frees: Cell::new(true),
             side: tables::Side::default(),
             coverage: Cell::default(),
         }

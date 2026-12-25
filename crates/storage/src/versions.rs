@@ -655,25 +655,30 @@ impl Versions {
     /// was reversed.
     ///
     /// # Returns
-    /// The bytes that it took.
+    /// The bytes that it took, and the tree whose creation it was: nobody can
+    /// see that any more.
     ///
     /// # Panics
     /// If it is another one.
-    pub fn undone(&mut self, id: RowId, writer: &Writer, number: usize) -> usize {
+    pub fn undone(&mut self, id: RowId, writer: &Writer, number: usize) -> (usize, Option<TreeId>) {
         assert!(
             self.last(id, writer, number).is_some(),
             "change {number} of row {id} is not the last one of {writer:?}"
         );
         let Some(entry) = self.remove(id, VecDeque::pop_front) else {
-            return 0;
+            return (0, None);
         };
+        let mut dead = None;
         match entry.change {
-            Change::Created(tree) if tree.index.is_none() => self.dropped = true,
-            Change::Created(tree) => self.forget(tree),
+            Change::Created(tree) => {
+                self.dropped |= tree.index.is_none();
+                self.forget(tree);
+                dead = Some(tree);
+            }
             Change::Dropped(tree) => self.set_dropped(tree, false),
             _ => {}
         }
-        entry.charge
+        (entry.charge, dead)
     }
 
     /// Takes the oldest entry of a row away, which nobody needs any more:
@@ -681,11 +686,12 @@ impl Versions {
     /// the version before it are noted.
     ///
     /// # Returns
-    /// The bytes that it took.
+    /// The bytes that it took, and the tree that was dropped by it: nobody can
+    /// see that any more.
     ///
     /// # Panics
     /// If it is another one.
-    pub fn free(&mut self, id: RowId, writer: &Writer, number: usize) -> usize {
+    pub fn free(&mut self, id: RowId, writer: &Writer, number: usize) -> (usize, Option<TreeId>) {
         let oldest = self.chains.get(&id).and_then(|chain| chain.back());
         assert!(
             oldest.is_some_and(|e| e.writer.is(writer) && e.number == number)
@@ -693,8 +699,9 @@ impl Versions {
             "row {id} has older versions than {number} of {writer:?}"
         );
         let Some(entry) = self.remove(id, VecDeque::pop_back) else {
-            return 0;
+            return (0, None);
         };
+        let mut dead = None;
         if let Status::Committed { ts } = writer.status()
             && !matches!(entry.change, Change::Locked(_))
         {
@@ -707,10 +714,13 @@ impl Versions {
                 self.gone(id, &row, &indexes);
             }
             // Nobody sees it any more, and nobody can go back to it.
-            Change::Dropped(tree) => self.forget(tree),
+            Change::Dropped(tree) => {
+                self.forget(tree);
+                dead = Some(tree);
+            }
             Change::Inserted | Change::Locked(_) | Change::Created(_) => {}
         }
-        entry.charge
+        (entry.charge, dead)
     }
 
     fn set_dropped(&mut self, tree: TreeId, dropped: bool) {

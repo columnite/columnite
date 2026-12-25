@@ -9,7 +9,6 @@
 use std::rc::Rc;
 
 use columnite_base::id::{IndexId, RowId, Ts};
-use columnite_btree::tree::Tree;
 use columnite_buffer::pool::Pin;
 use columnite_hot::page::State;
 use columnite_sys::Env;
@@ -18,7 +17,7 @@ use super::within::Attempt;
 use super::{FIRST_ROW, IndexSchema, Row, Table, TableError, pins, with_row_id};
 use crate::store::yield_now;
 use crate::system::{DROP, MAX_INDEXES, RESTORE, TreeId};
-use crate::transaction::{Call, Statement, Transaction};
+use crate::transaction::{Call, Filling, Statement, Transaction};
 use crate::versions::{self, Index, LOCK_CHARGE};
 
 /// Rows that are handled without letting others run, if nothing waits.
@@ -109,7 +108,8 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
     }
 
-    /// Puts the keys of all rows into the tree of a new index, as they are on
+    /// Puts the keys of all rows into the tree of a new index, see
+    /// [`Table::add_tree`], as they are on
     /// the pages. The table is locked, so each is committed or of this
     /// transaction.
     ///
@@ -122,12 +122,7 @@ impl<E: Env + Clone + 'static> Table<E> {
     ///
     /// # Complexity
     /// O(n log n) for n rows.
-    pub(crate) async fn fill(
-        &self,
-        call: &Call<'_, E>,
-        index: &Index,
-        tree: &Tree<E>,
-    ) -> Result<(), TableError> {
+    pub(crate) async fn fill(&self, call: &Call<'_, E>, index: &Index) -> Result<(), TableError> {
         let mut next = Some(FIRST_ROW);
         let mut handled = 0;
         while let Some(from) = next {
@@ -135,6 +130,9 @@ impl<E: Env + Clone + 'static> Table<E> {
             (rows, next) = self.newest_from(from).await?;
             for portion in rows.chunks(PORTION) {
                 let permit = self.0.pool.permit(pins(1)).await?;
+                // Rolled back meanwhile, the table may be gone.
+                call.check()?;
+                let tree = self.tree(&permit, index.id)?;
                 for (id, row) in portion {
                     let key = self.0.schema.index_key(&index.schema, row)?;
                     let other = self.probe(call, &permit, index, row, &key).await?;
@@ -219,6 +217,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         &self,
         call: &mut Call<'_, E>,
         index: Index,
+        filling: Filling<E>,
     ) -> Result<(), TableError> {
         while !call.has_memory(LOCK_CHARGE) {
             call.wait_for_memory(LOCK_CHARGE).await?;
@@ -228,6 +227,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         // No wait since the record was placed.
         if self.log_whole(call, RESTORE, id, created).await? {
             self.0.versions.borrow_mut().add_index(index);
+            filling.done();
         }
         Ok(())
     }

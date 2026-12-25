@@ -56,6 +56,8 @@ pub struct Stale {
     stuck: bool,
     /// It is one of [`Queues::working`].
     working: bool,
+    /// The table is gone, and nothing is noted any more.
+    closed: bool,
 }
 
 impl Stale {
@@ -69,6 +71,9 @@ impl Stale {
 
     /// Adds entries of one row, all of them unless the queues are full.
     pub fn add(&mut self, id: RowId, keys: Vec<IndexKey>) {
+        if self.closed {
+            return;
+        }
         if self.all.bytes.get() >= LIMIT {
             let new = keys.into_iter().map(|key| (id, key));
             let new = new.filter(|entry| !self.entries.contains(entry));
@@ -82,6 +87,9 @@ impl Stale {
 
     /// Adds an entry that was taken out, also if the queues are full.
     pub fn put_back(&mut self, id: RowId, mut key: IndexKey) {
+        if self.closed {
+            return;
+        }
         // It was made by appending, and can have room for twice as much.
         key.1.shrink_to_fit();
         let bytes = key.1.capacity() + OVERHEAD;
@@ -106,10 +114,20 @@ impl Stale {
         Some((id, key))
     }
 
-    /// See [`Queues::takes`].
+    /// See [`Queues::takes`]. A closed one takes everything, and forgets it.
     #[must_use]
     pub fn takes(&self) -> bool {
-        self.all.takes()
+        self.closed || self.all.takes()
+    }
+
+    /// Forgets all entries, and those to come: the indexes are gone. Whoever
+    /// waits for room has to be woken.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.entries = BTreeSet::new();
+        self.tell();
+        self.all.bytes.set(self.all.bytes.get() - self.bytes);
+        self.bytes = 0;
     }
 
     /// Notes whether nothing can be removed from this table now, because the
@@ -151,9 +169,7 @@ impl Stale {
 
 impl Drop for Stale {
     fn drop(&mut self) {
-        self.entries.clear();
-        self.tell();
-        self.all.bytes.set(self.all.bytes.get() - self.bytes);
+        self.close();
     }
 }
 

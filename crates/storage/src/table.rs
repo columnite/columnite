@@ -441,9 +441,10 @@ struct Inner<E: Env> {
     id: TableId,
     owner: Owner,
     schema: Rc<Schema>,
-    rows: Tree<E>,
-    /// Of its indexes, also of those that are dropped. Those that are there
-    /// are in the list of the versions.
+    /// `None` when the table was handed over (P2-A10).
+    rows: RefCell<Option<Tree<E>>>,
+    /// Of its indexes, also of those that are dropped, until they are handed
+    /// over. Those that are there are in the list of the versions.
     trees: RefCell<BTreeMap<IndexId, Tree<E>>>,
     turns: Turns,
     last: Cell<Option<Last>>,
@@ -504,7 +505,11 @@ impl<E: Env + Clone + 'static> Table<E> {
         }
         let table = Self(Rc::new(Inner {
             // The IDs were checked when the system root was read.
-            rows: Tree::new(pool.clone(), roots.rows, owner.unwrap_or(Owner::SYSTEM)),
+            rows: RefCell::new(Some(Tree::new(
+                pool.clone(),
+                roots.rows,
+                owner.unwrap_or(Owner::SYSTEM),
+            ))),
             trees: RefCell::default(),
             id: roots.table,
             owner: owner.unwrap_or(Owner::SYSTEM),
@@ -517,7 +522,8 @@ impl<E: Env + Clone + 'static> Table<E> {
             last: Cell::new(None),
             cleaning: Cell::new(false),
         }));
-        for index in &roots.indexes {
+        // One that is dropped is handed over already.
+        for index in roots.indexes.iter().filter(|index| !index.dropped) {
             table.add_tree(index.id, index.root);
         }
         table.watch();
@@ -525,14 +531,48 @@ impl<E: Env + Clone + 'static> Table<E> {
     }
 
     /// Notes where an index is. Its ID was checked.
-    pub(crate) fn add_tree(&self, id: IndexId, root: PageId) -> Tree<E> {
+    pub(crate) fn add_tree(&self, id: IndexId, root: PageId) {
         let owner = Owner::index(id).unwrap_or(Owner::SYSTEM);
         let tree = Tree::new(self.0.pool.clone(), root, owner);
-        self.0.trees.borrow_mut().insert(id, tree.clone());
-        tree
+        self.0.trees.borrow_mut().insert(id, tree);
     }
 
-    fn tree(&self, id: IndexId) -> Result<Tree<E>, TableError> {
+    /// Forgets a tree that nobody can see any more, or all of them. Whoever
+    /// got a permit before may still use it.
+    ///
+    /// # Arguments
+    /// * `index` - `None` for the whole table.
+    pub(crate) fn give_up(&self, index: Option<IndexId>) {
+        if let Some(index) = index {
+            self.0.trees.borrow_mut().remove(&index);
+            return;
+        }
+        self.0.rows.take();
+        self.0.trees.take();
+        self.0.last.set(None);
+        self.0.versions.borrow_mut().stale().close();
+    }
+
+    /// The tree of the row IDs.
+    ///
+    /// # Arguments
+    /// * `_permit` - with which it is used. The pages of a tree stay until
+    ///   the permits are gone with which it was found, so every permit needs
+    ///   a look of its own.
+    ///
+    /// # Errors
+    /// [`TableError::NoTable`] if it was handed over. The caller knows better
+    /// what that means.
+    fn rows(&self, _permit: &Permit<E>) -> Result<Tree<E>, TableError> {
+        let rows = self.0.rows.borrow().clone();
+        rows.ok_or(TableError::NoTable(self.0.id))
+    }
+
+    /// The tree of an index, like [`Table::rows`].
+    ///
+    /// # Errors
+    /// [`TableError::NoIndex`] if it was handed over.
+    pub(crate) fn tree(&self, _permit: &Permit<E>, id: IndexId) -> Result<Tree<E>, TableError> {
         let tree = self.0.trees.borrow().get(&id).cloned();
         tree.ok_or(TableError::NoIndex(id))
     }
@@ -561,6 +601,16 @@ impl<E: Env + Clone + 'static> Table<E> {
         let indexes = self.0.versions.borrow().current_indexes();
         let index = |index: Index| (index.id, (*index.schema).clone());
         indexes.into_iter().map(index).collect()
+    }
+
+    /// Whether the queue of old index entries is closed.
+    #[cfg(test)]
+    pub(crate) fn takes_no_entries(&self) -> bool {
+        let mut versions = self.0.versions.borrow_mut();
+        versions
+            .stale()
+            .add(FIRST_ROW, vec![(IndexId::new(1), vec![1])]);
+        versions.stale().is_empty()
     }
 
     /// See [`Versions::charges`].
@@ -672,12 +722,13 @@ impl<E: Env + Clone + 'static> Table<E> {
         id: RowId,
     ) -> Result<Option<(RowId, Pin<E>)>, TableError> {
         let key = id.get().to_be_bytes();
-        let (found, _) = self.0.rows.floor(permit, &key).await?;
+        let rows = self.rows(permit)?;
+        let (found, _) = rows.floor(permit, &key).await?;
         let Some((key, value)) = found else {
             return Ok(None);
         };
         let Some((base, page)) = decode_target(&key, &value) else {
-            return Err(TableError::Damaged(self.0.rows.root()));
+            return Err(TableError::Damaged(rows.root()));
         };
         let pin = permit.page(page).await?;
         if self.read_any(&pin, |hot, _| Some(hot.base()))? != base {
@@ -768,7 +819,8 @@ impl<E: Env + Clone + 'static> Table<E> {
     /// about to give it one: [`Table::scan_index_in`] finds rows.
     ///
     /// # Arguments
-    /// * `index` - one that is there now, or was dropped since the opening.
+    /// * `index` - one that is there now, or was dropped and somebody can
+    ///   still see it.
     /// * `from` - the first key, or [`Batch::next`] of the last call.
     ///
     /// # Returns
@@ -784,7 +836,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         from: &[u8],
     ) -> Result<Unconfirmed<Batch>, TableError> {
         let permit = self.0.pool.permit(1).await?;
-        let value = self.tree(index)?.scan(&permit, from).await?;
+        let value = self.tree(&permit, index)?.scan(&permit, from).await?;
         let lsn = value.lsn;
         Ok(Unconfirmed { value, lsn })
     }
@@ -878,6 +930,8 @@ impl<E: Env + Clone + 'static> Table<E> {
         row: &[Datum<'_>],
         from: Option<PageId>,
     ) -> Result<(RowId, HotChange<E>), TableError> {
+        // The last page is one of a tree too.
+        self.rows(permit)?;
         let need = variable(row);
         let mut used = (0, 0);
         if let Some(last) = self.0.last.get() {
@@ -936,6 +990,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         first: usize,
     ) -> Result<Pin<E>, TableError> {
         let t = &*self.0;
+        let rows = self.rows(permit)?;
         let columns = &t.schema.columns;
         let capacity = hot::capacity(columns, average, first).ok_or(TableError::TooLong)?;
         let base = t.last.get().map_or(FIRST_ROW.get(), |last| {
@@ -965,7 +1020,7 @@ impl<E: Env + Clone + 'static> Table<E> {
             return Ok(pin);
         }
         let key = base.to_be_bytes();
-        let leaf = t.rows.leaf_with_room(permit, &key, TARGET).await?;
+        let leaf = rows.leaf_with_room(permit, &key, TARGET).await?;
         let new = permit.allocate(1).await?;
         let page = new.id(0);
         let target = [HOT.to_le_bytes(), page.get().to_le_bytes()].concat();
@@ -973,9 +1028,9 @@ impl<E: Env + Clone + 'static> Table<E> {
         let credit = t.pool.credit_new(bytes, 1, &new).await?;
         let done = t.pool.with_new(&[&leaf], new, credit, |w| {
             let space = entry_space(key.len(), TARGET);
-            let place = t.rows.place(w.page(0), &key, space)?;
+            let place = rows.place(w.page(0), &key, space)?;
             w.init(1, RM_HOT, INIT, &body);
-            t.rows.write(w, 0, place, &key, &target);
+            rows.write(w, 0, place, &key, &target);
             Ok::<_, TableError>(())
         })?;
         done?;

@@ -34,6 +34,9 @@ pub(crate) const DROP: u8 = 3;
 /// Record: it is not dropped any more. Reverses [`DROP`], and is the last step
 /// of creating an index.
 pub(crate) const RESTORE: u8 = 4;
+/// Record: a dropped tree has no pages any more, and its entry goes. Of a
+/// table the rows go last. Never reversed.
+pub(crate) const REMOVE: u8 = 5;
 
 /// Beside the ID of the index: the tree is dropped.
 const DROPPED: u32 = 1 << 31;
@@ -276,6 +279,47 @@ impl System {
         self.tables.get(place.ok()?)
     }
 
+    /// The trees whose pages are to be given back: dropped tables, each for
+    /// all of its trees, and dropped indexes of the others.
+    pub(crate) fn dead(&self) -> Vec<TreeId> {
+        let mut dead = Vec::new();
+        for roots in &self.tables {
+            let id = |index| TreeId {
+                table: roots.table,
+                index,
+            };
+            if roots.dropped {
+                dead.push(id(None));
+                continue;
+            }
+            let indexes = roots.indexes.iter().filter(|index| index.dropped);
+            dead.extend(indexes.map(|index| id(Some(index.id))));
+        }
+        dead
+    }
+
+    /// The root of a tree that is there.
+    pub(crate) fn root(&self, id: TreeId) -> Option<PageId> {
+        let roots = self.table(id.table)?;
+        let Some(id) = id.index else {
+            return Some(roots.rows);
+        };
+        let index = roots.indexes.iter().find(|index| index.id == id)?;
+        Some(index.root)
+    }
+
+    /// Whether nobody can use a tree that is there, and it is not the rows
+    /// of a table that still has an index.
+    pub(crate) fn can_remove(&self, id: TreeId) -> bool {
+        self.table(id.table).is_some_and(|roots| match id.index {
+            None => roots.dropped && roots.indexes.is_empty(),
+            Some(id) => {
+                let mut indexes = roots.indexes.iter();
+                indexes.any(|index| index.id == id && roots.is_dead(index))
+            }
+        })
+    }
+
     /// Adds a tree of the page. The IDs of tables rise, and a table comes
     /// before its indexes.
     fn add(&mut self, tree: Entry) -> Option<()> {
@@ -336,6 +380,7 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
         (RM_SYSTEM, ADD) => add(change.body, page).is_some(),
         (RM_SYSTEM, DROP) => mark(change.body, true, page).is_some(),
         (RM_SYSTEM, RESTORE) => mark(change.body, false, page).is_some(),
+        (RM_SYSTEM, REMOVE) => remove(change.body, page).is_some(),
         _ => false,
     }
 }
@@ -384,17 +429,36 @@ fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
     Some(())
 }
 
+/// Where a tree is on the page.
+fn find(id: TreeId, page: Page<'_>) -> Option<usize> {
+    let index = id.index.map_or(0, IndexId::get);
+    let mut trees = (TABLES..page.free().into()).step_by(TREE);
+    trees.find(|&at| page.u32_at(at) == id.table.get() && page.u32_at(at + 4) & !DROPPED == index)
+}
+
+/// Takes the entry of a dropped tree away. The next IDs stay.
+fn remove(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
+    let id = TreeId::decode(body)?;
+    if !System::read(page.as_page())?.can_remove(id) {
+        return None;
+    }
+    let (at, end) = (
+        find(id, page.as_page())?,
+        usize::from(page.as_page().free()),
+    );
+    let last: usize = end - TREE;
+    let free = last.try_into().ok()?;
+    page.copy_within(at + TREE..end, at);
+    page.fill(last..end, 0);
+    page.set_count(page.as_page().count() - 1);
+    page.set_free(free);
+    Some(())
+}
+
 /// Drops a tree that is there, or restores one that is dropped.
 fn mark(body: &[u8], dropped: bool, page: &mut PageMut<'_>) -> Option<()> {
-    let id = TreeId::decode(body)?;
     System::read(page.as_page())?;
-    let index = id.index.map_or(0, IndexId::get);
-    let place = |at: &usize| {
-        let page = page.as_page();
-        page.u32_at(*at) == id.table.get() && page.u32_at(at + 4) & !DROPPED == index
-    };
-    let mut trees = (TABLES..page.as_page().free().into()).step_by(TREE);
-    let at = trees.find(place)? + 4;
+    let at = find(TreeId::decode(body)?, page.as_page())? + 4;
     let old = page.as_page().u32_at(at);
     if (old & DROPPED != 0) == dropped {
         return None;
@@ -653,6 +717,47 @@ mod tests {
         let other = system.table(TableId::new(2)).unwrap();
         assert!(!other.is_dead(&index(1, false)) && other.is_dead(&index(1, true)));
         assert_eq!(system.table(TableId::new(3)), None);
+    }
+
+    /// Dead trees leave the page, the rows of a table after its indexes. The
+    /// IDs are not used again.
+    #[test]
+    fn dead_trees_are_removed() {
+        let mut bytes = vec![0; PAGE_SIZE];
+        let mut page = PageMut::empty(&mut bytes, SYSTEM_ROOT).unwrap();
+        assert!(apply(change(INIT, &[]), &mut page));
+        let mut tables = vec![roots(1, 1, 2), roots(2, 3, 1), roots(3, 4, 0)];
+        for table in &tables {
+            assert!(apply(change(ADD, &table.encode()), &mut page));
+        }
+        let tree = |table: u32, index: u32| TreeId {
+            table: TableId::new(table),
+            index: (index > 0).then(|| IndexId::new(index)),
+        };
+        let mut step = |kind, id: TreeId| apply(change(kind, &id.encode()), &mut page);
+        // They are in use, or not there.
+        for id in [tree(1, 1), tree(1, 0), tree(3, 0), tree(4, 0), tree(2, 1)] {
+            assert!(!step(REMOVE, id));
+        }
+        // An index alone.
+        assert!(step(DROP, tree(1, 1)) && step(REMOVE, tree(1, 1)));
+        assert!(!step(REMOVE, tree(1, 1)) && !step(RESTORE, tree(1, 1)));
+        // A table: its index is dead with it, and goes first.
+        assert!(step(DROP, tree(2, 0)) && !step(REMOVE, tree(2, 0)));
+        assert!(step(REMOVE, tree(2, 3)) && step(REMOVE, tree(2, 0)));
+        tables[0].indexes.remove(0);
+        tables.remove(1);
+        let system = System::read(page.as_page()).unwrap();
+        assert_eq!(system.tables, tables);
+        assert_eq!((system.next_table, system.next_index), (4, 4));
+        assert_eq!(system.root(tree(1, 2)), Some(PageId::new(202)));
+        assert_eq!(system.root(tree(3, 0)), Some(PageId::new(100_003)));
+        assert_eq!(
+            (system.root(tree(1, 1)), system.root(tree(2, 0))),
+            (None, None)
+        );
+        assert!(apply(change(ADD, &roots(4, 4, 1).encode()), &mut page));
+        assert_eq!(compensation(change(REMOVE, &tree(1, 2).encode())), None);
     }
 
     #[test]

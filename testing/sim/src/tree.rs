@@ -447,6 +447,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             check: whole,
             undo: |_| None,
             checkpoints: crate::checkpoints(&env),
+            free_trees: true,
         },
         now: RefCell::default(),
         base: RefCell::default(),
@@ -526,6 +527,7 @@ mod tests {
                 check: whole,
                 undo: |_| None,
                 checkpoints: crate::checkpoints(&env),
+                free_trees: true,
             },
             now: RefCell::default(),
             base: RefCell::default(),
@@ -618,6 +620,7 @@ mod tests {
             check: whole,
             undo: |_| None,
             checkpoints: crate::checkpoints(&env),
+            free_trees: true,
         };
         let (e, budget) = (env.clone(), config.budget.clone());
         env.block_on(async move { create(e, geometry, &budget).await })

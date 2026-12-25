@@ -1629,7 +1629,7 @@ each page, a few records and at most three images for each group, and one read f
 
 - *Order:* permit, turn of those who allocate, credit; as for all others. It never takes the turn of the database.
 - *It cannot go on* (no log space, no memory): it gives everything back and tries again after a second, like the task of P2-A4. No transaction is ended for it.
-- *A damaged tree* stays as it is, is counted, and the next one is done. The next opening tries again.
+- *A damaged tree*, or one that cannot be read, stays as it is, is counted, and the next one is done. The next opening tries again.
 - *Checks:* owner and level of each node that is read. Each ID that is given back is a mapped one, not page 1, and there once in the group; if the page is in
   memory, its owner must fit. Pages that are not in memory are believed: a wrong ID under a right checksum would put a used page on the list. Reading each page
   would find that, at the price of reading the whole table. We accept the gap; `check` finds it.
@@ -1691,8 +1691,8 @@ handle: it is closed: it no longer counts as one that can make room (P2-A9), tak
 **What others see.**
 
 - A create that finds no room on the system root waits while the task can go on with a tree that was handed over, holding nothing, and looks again. It does not wait for
-  trees that a snapshot holds, nor for a task that cannot go on. If the task waits for permits, the create waits for a
-  second at most: a client may wait for its own call that it does not poll. An entry *dropped* that can be freed now counts as handed over. The lock of the table stays during the
+  trees that a snapshot holds, nor for a task that cannot go on. The create gives up after a second in
+  which the task has given nothing back: a client may hold a permit in a call that it does not poll, and wait for the create. An entry *dropped* that can be freed now counts as handed over. The lock of the table stays during the
   wait of a CREATE INDEX.
 - `Database` tells: pages given out, pages free, trees to be freed, damaged trees left alone. `columnitectl check` prints the free pages.
 
@@ -1762,3 +1762,12 @@ from the counters; layouts, limits and interfaces; the wait of a create ends.
 was only noticed when an allocation used one frame for two pages, which stops the server; now *give* and the allocation refuse it, as far as the first list page tells.
 A page that a later list page names is found by `verify` only. The documents still had format 1 in places. Of the 14 defects that were built in, the three about a log that no
 server writes (a permission used twice, in the next group, or for another slot) needed a test of their own. `pages` ran 100,000 seeds before the review.
+
+**Review of the code, change 2** (dead trees, the handing over, permits, the task). `egm-codebase-details` found no blocker. One major, changed: every error but
+damage was tried again for ever, so one tree with an unreadable page would have kept all others from going; now only a lack of log space or memory is. Also
+changed: a create that waits gives its memory for versions back, and gives up after a second without progress whatever the task waits for.
+
+Of 22 defects that were built in, tests catch 19. The other three change nothing that can be seen today, because the system root or the permit is
+looked at again anyway: the rows not taken out of the table object, the last page used without looking the rows up, and one handle for a whole filling. The scenarios alone do not
+notice that permits are not waited for; only directed tests do. Not tested: an eviction of all pages after each group, and an eviction at each wait of a filling
+(only its future is dropped at each wait).

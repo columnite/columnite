@@ -196,6 +196,7 @@ pub async fn run<E: Env + Clone + 'static>(env: E, options: Options) -> Result<S
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
     };
     let start = env.now();
     let mut db = Database::open(env.clone(), config.clone())

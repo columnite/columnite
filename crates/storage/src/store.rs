@@ -59,6 +59,10 @@ pub struct Config {
     pub check: Check,
     /// When checkpoints are taken without being asked for.
     pub checkpoints: Checkpoints,
+    /// Whether a [`Database`](crate::database::Database) gives the pages of
+    /// dropped trees back. Only for those who look at the pages of an open
+    /// one, or want nothing to be changed, it is `false`.
+    pub free_trees: bool,
 }
 
 /// Why a database cannot be opened or go on.

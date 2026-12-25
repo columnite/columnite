@@ -37,6 +37,7 @@ fn config() -> Config {
         check: |_| None,
         undo: |_| None,
         checkpoints: Checkpoints::DEFAULT,
+        free_trees: true,
     }
 }
 
@@ -1360,7 +1361,7 @@ fn readers_find_stale_entries() {
             let permit = table.0.pool.permit(columnite_btree::tree::SPLIT_PINS);
             let permit = permit.await.unwrap();
             let entry = with_row_id(key, 2.into());
-            let tree = table.tree(table.nth(index)).unwrap();
+            let tree = table.tree(&permit, table.nth(index)).unwrap();
             tree.put(&permit, &entry, b"").await.unwrap();
         };
         stale(0, 40).await;

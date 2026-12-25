@@ -485,6 +485,7 @@ pub fn history(p: &Params) -> Result<History, Failure> {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::checkpoints(&env),
+            free_trees: true,
         },
         keys: p.keys,
         now: Cell::new(0),

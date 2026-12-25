@@ -30,6 +30,7 @@ use columnite_storage::database::{MIN_LOG_BUFFER, MIN_VERSIONS};
 use columnite_storage::store::Config;
 use columnite_storage::table::{FIRST_ROW, MAX_PINS, TableError};
 use columnite_storage::transaction::{Level, Savepoint, Statement, Transaction, TransactionError};
+use columnite_storage::verify::verify;
 use columnite_sys::Env;
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
@@ -110,6 +111,8 @@ pub struct Coverage {
     pub memory: u32,
     /// Deadlocks.
     pub deadlocks: u32,
+    /// Closed databases whose files were checked, with free pages.
+    pub verified: u32,
 }
 
 /// A table with its number.
@@ -161,8 +164,7 @@ fn owner<'a>(model: &'a Model, index: &str) -> Option<&'a Entry> {
 
 /// With so few names clients meet, and indexes meet tables.
 const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
-/// The most tables that one seed creates: a dropped one keeps its place in the
-/// system root.
+/// The most tables that one seed creates.
 const MOST: u32 = 200;
 /// The same for later indexes.
 const MOST_INDEXES: u32 = 200;
@@ -922,12 +924,31 @@ async fn round(world: Rc<World>, p: Params, may_fail: bool) -> Result<(), String
             };
         }
     }
+    let mut files = None;
+    if !may_fail && done.is_ok() {
+        // Reading may have found old index entries.
+        let db = catalog.database();
+        db.quiet().await;
+        done = db.checkpoint().await.map_err(Trouble::from);
+        let store = db.store();
+        files = Some((store.log().cluster_id, store.wal().insert_position()));
+    }
     let closed = match Rc::into_inner(catalog) {
         Some(catalog) => catalog.close().await,
         None => return Err("a client still uses the catalog".into()),
     };
     done.or_else(|e| world.explain(e, may_fail))?;
-    closed.or_else(|e| world.explain(e.into(), may_fail))
+    closed.or_else(|e| world.explain(e.into(), may_fail))?;
+    if let Some((id, end)) = files {
+        let report = verify(&env, id, end).await;
+        let report = report.map_err(|e| format!("the closed database: {e}"))?;
+        let tables = report.tables;
+        if (tables.dropped, tables.dropped_indexes) != (0, 0) {
+            return Err("dropped trees are left in the closed database".into());
+        }
+        world.count(|c| c.verified += u32::from(report.free > 0));
+    }
+    Ok(())
 }
 
 /// Runs the scenario for one seed.
@@ -966,6 +987,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::checkpoints(&env),
+            free_trees: true,
         },
         tight,
         states: RefCell::new(vec![(Lsn::ZERO, Model::new())]),
@@ -1037,6 +1059,7 @@ mod tests {
             ("full", sum(|c| c.full)),
             ("memory", sum(|c| c.memory)),
             ("deadlocks", sum(|c| c.deadlocks)),
+            ("verified", sum(|c| c.verified)),
         ];
         println!("{sums:?}");
         for (what, n) in sums {

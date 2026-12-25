@@ -330,6 +330,36 @@ impl<E: Env + Clone + 'static> Permit<E> {
         }
     }
 
+    /// How many pages are free. Holds one pin at a time.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if the space page or the first list page is
+    /// damaged; those of reading.
+    ///
+    /// # Panics
+    /// If the permit has no pin left.
+    pub async fn free_count(&self) -> Result<u64, PoolError> {
+        // Others may use the list meanwhile, and the first page of it for
+        // something else.
+        loop {
+            let first = self.space().await?.read(first_list)?;
+            let Some(id) = first.map(PageId::new) else {
+                return Ok(0);
+            };
+            let count = match self.list_page(id).await {
+                Ok(list) => list.read(|page| {
+                    let list = FreeList::open(page)?;
+                    Some(1 + list.count() as u64 + list.behind())
+                })?,
+                Err(PoolError::Mapping(_) | PoolError::InUse(_)) => None,
+                Err(e) => return Err(e),
+            };
+            if self.space().await?.read(first_list)? == first {
+                return count.ok_or(PoolError::Mapping(id));
+            }
+        }
+    }
+
     /// The IDs of all free pages, for tests and tools. Nobody may allocate or
     /// give back meanwhile. Holds one pin at a time.
     ///

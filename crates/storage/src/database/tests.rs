@@ -3,6 +3,7 @@
 //! Directed tests. The scenario `table` of `testing/sim` covers concurrent
 //! operations and crashes.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
 use columnite_base::error::{SqlError, SqlState};
@@ -33,6 +34,7 @@ fn config() -> Config {
         check: |_| None,
         undo: |_| None,
         checkpoints: crate::store::Checkpoints::DEFAULT,
+        free_trees: true,
     }
 }
 
@@ -665,6 +667,7 @@ fn closing_takes_the_last_checkpoint() {
         run(move |e| async move {
             let c = Config {
                 checkpoints,
+                free_trees: true,
                 ..config()
             };
             create(e.clone(), c.geometry, &c.budget).await.unwrap();
@@ -913,6 +916,7 @@ fn tables_does_not_expose_unconfirmed_table() {
         .block_on(async move {
             let c = Config {
                 checkpoints: crate::store::Checkpoints::OFF,
+                free_trees: true,
                 ..config()
             };
             create(e.clone(), c.geometry, &c.budget).await.unwrap();
@@ -1606,6 +1610,7 @@ fn a_refused_table_waits_for_the_tables_that_fill_the_page() {
     env.block_on(async move {
         let c = Config {
             checkpoints: crate::store::Checkpoints::OFF,
+            free_trees: true,
             ..config()
         };
         create(e.clone(), c.geometry, &c.budget).await.unwrap();
@@ -2836,6 +2841,7 @@ fn pool_growth_starves_shared_wal_budget() {
                 budget: probe_budget.clone(),
                 max_frames: 512,
                 checkpoints: crate::store::Checkpoints::OFF,
+                free_trees: true,
                 ..config()
             },
         )
@@ -2857,6 +2863,7 @@ fn pool_growth_starves_shared_wal_budget() {
                 budget: budget.clone(),
                 max_frames: 512,
                 checkpoints: crate::store::Checkpoints::OFF,
+                free_trees: true,
                 ..config()
             },
         )
@@ -3024,6 +3031,7 @@ fn recovery_leaves_the_memory_for_versions() {
         budget: MemoryBudget::root("tight", limit),
         // So recovery needs more pages than the pool begins with.
         checkpoints: crate::store::Checkpoints::OFF,
+        free_trees: true,
         ..config()
     };
     let e = env.clone();
@@ -3286,4 +3294,21 @@ fn a_crash_in_the_first_opening() {
         found[usize::from(made.unwrap())] += 1;
     }
     assert!(found[0] > 0 && found[1] > 0, "{found:?}");
+}
+
+/// Nothing of a dropped table stays in memory but what its clients hold, and
+/// a handle takes no more index entries.
+#[test]
+fn a_dropped_table_is_forgotten() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        insert(&table, &row(1, "a", None)).await.unwrap();
+        assert_eq!(db.tables.borrow().len(), 1);
+        db.drop_table(&table).await.unwrap();
+        db.quiet().await;
+        assert!(db.tables.borrow().is_empty());
+        assert!(table.takes_no_entries());
+        db.close().await.unwrap();
+    });
 }

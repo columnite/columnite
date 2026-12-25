@@ -44,6 +44,7 @@ async fn closed(e: &SimEnv) -> ([u8; 16], Lsn) {
         check: |_| None,
         undo: |_| None,
         checkpoints: crate::store::Checkpoints::DEFAULT,
+        free_trees: true,
     };
     let created = create(e.clone(), config.geometry, &config.budget).await;
     created.unwrap();
@@ -232,6 +233,7 @@ fn empty_index_on_nonempty_table_is_rejected() {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
+            free_trees: true,
         };
         create(e.clone(), config.geometry, &config.budget)
             .await
@@ -302,6 +304,7 @@ fn index_entry_with_nonempty_value_is_rejected() {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
+            free_trees: true,
         };
         create(e.clone(), config.geometry, &config.budget)
             .await
@@ -370,6 +373,7 @@ fn overlapping_hot_row_variable_values_are_rejected() {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
+            free_trees: true,
         };
         create(e.clone(), config.geometry, &config.budget)
             .await
@@ -453,6 +457,7 @@ fn index_keys_hold_more_than_the_row_id() {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
+            free_trees: true,
         };
         create(e.clone(), config.geometry, &config.budget)
             .await
@@ -524,6 +529,7 @@ fn an_empty_index_with_live_rows_is_rejected() {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
+            free_trees: true,
         };
         create(e.clone(), config.geometry, &config.budget)
             .await
@@ -679,6 +685,7 @@ fn stale_entries_are_counted() {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
+            free_trees: true,
         };
         create(e.clone(), config.geometry, &config.budget)
             .await
@@ -784,6 +791,7 @@ fn free_pages() {
             check: |_| None,
             undo: |_| None,
             checkpoints: crate::store::Checkpoints::DEFAULT,
+            free_trees: true,
         };
         let db = Database::open(e.clone(), config).await.unwrap();
         let pool = db.store().pool();

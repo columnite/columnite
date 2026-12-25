@@ -41,11 +41,13 @@ use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal};
 use crate::stale::{self, Queues};
 use crate::store::undo::{Step, reverse_one};
 use crate::store::{Store, StoreError, yield_now};
-use crate::system::{self, RM_SYSTEM, SYSTEM_ROOT};
+use crate::system::{self, RM_SYSTEM, SYSTEM_ROOT, TreeId};
 use crate::table::TableError;
 use crate::versions::{self, Versions, View};
 
+mod dead;
 mod room;
+pub(crate) use dead::{Filling, Tables};
 use room::Room;
 pub use room::VersionCounts;
 
@@ -211,8 +213,10 @@ struct Inner<E: Env> {
     room: Room,
     /// The task that takes them runs.
     freeing: Cell<bool>,
-    /// Tasks that remove index entries.
+    /// Tasks that remove index entries or trees.
     cleaning: Cell<usize>,
+    /// Trees whose pages are given back.
+    dead: dead::Dead<E>,
     /// The database is being closed.
     closing: Cell<bool>,
     /// Those that keep log, by the group of their first change.
@@ -366,6 +370,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             room,
             freeing: Cell::new(false),
             cleaning: Cell::new(0),
+            dead: dead::Dead::default(),
             closing: Cell::new(false),
             keepers: RefCell::default(),
         }))
@@ -459,8 +464,8 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     }
 
     /// Waits until nothing is done in the background any more: no undo, no
-    /// version to be freed, no index entry to be removed. On a full disk that
-    /// may be never.
+    /// version to be freed, no index entry to be removed, no tree to be given
+    /// back. On a full disk that may be never.
     pub(crate) async fn quiet(&self) {
         self.until(|| {
             self.0.undoing.get() == 0 && !self.0.freeing.get() && self.0.cleaning.get() == 0
@@ -468,7 +473,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         .await;
     }
 
-    /// Lets a task begin that removes index entries.
+    /// Lets a task begin that removes index entries or trees.
     ///
     /// # Returns
     /// What it has to hold while it runs, or `None` if the database is being
@@ -702,26 +707,36 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             if !self.can_note() {
                 return true;
             }
-            let mut ended = self.0.ended.borrow_mut();
-            let Some(first) = ended.front_mut() else {
-                continue;
-            };
-            if let Some((number, item)) = first.next() {
-                let mut versions = item.versions.borrow_mut();
-                let bytes = versions.free(item.row, &first.writer, number);
-                self.0.room.ended.sub(bytes);
-                if let Some(Logged { at, .. }) = item.logged {
-                    versions.settle(at.page);
-                }
-            } else {
-                ended.pop_front();
+            if let Some(tree) = self.free_version() {
+                self.bury(tree);
             }
         }
         true
     }
+
+    /// Frees the oldest version, or takes an empty list away.
+    ///
+    /// # Returns
+    /// The tree that nobody can see any more without it.
+    fn free_version(&self) -> Option<TreeId> {
+        let mut ended = self.0.ended.borrow_mut();
+        let first = ended.front_mut()?;
+        let Some((number, item)) = first.next() else {
+            ended.pop_front();
+            return None;
+        };
+        let mut versions = item.versions.borrow_mut();
+        let (bytes, tree) = versions.free(item.row, &first.writer, number);
+        self.0.room.ended.sub(bytes);
+        if let Some(Logged { at, .. }) = item.logged {
+            versions.settle(at.page);
+        }
+        tree
+    }
 }
 
-/// A task that removes index entries. Closing waits until it is dropped.
+/// A task that removes index entries or trees. Closing waits until it is
+/// dropped.
 pub(crate) struct Cleaning<E: Env + Clone + 'static>(Transactions<E>);
 
 impl<E: Env + Clone + 'static> Cleaning<E> {
@@ -977,7 +992,7 @@ impl<E: Env + Clone + 'static> Core<E> {
         }
         // No wait since the page has changed.
         let mut versions = versions.borrow_mut();
-        let bytes = versions.undone(row, &writer, number);
+        let (bytes, tree) = versions.undone(row, &writer, number);
         self.all.0.room.undoing.sub(bytes);
         self.charged.set(self.charged.get() - bytes);
         match gone {
@@ -988,6 +1003,10 @@ impl<E: Env + Clone + 'static> Core<E> {
         }
         if let Some(Logged { at, .. }) = logged {
             versions.unhold(at.page, &writer, at.hold);
+        }
+        drop(versions);
+        if let Some(tree) = tree {
+            self.all.bury(tree);
         }
         let mut items = self.items.borrow_mut();
         items.pop();

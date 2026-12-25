@@ -35,7 +35,7 @@ pub const MAX_KEY: usize = 2040;
 pub const MAX_ENTRY: usize = 2048;
 
 /// The highest level. No tree gets there, because every node has two children
-/// at least.
+/// at least, except while a dead tree is cut from its right end.
 const MAX_LEVEL: u16 = 63;
 
 const SIBLING: usize = 32;
@@ -285,7 +285,8 @@ impl<'a> Node<'a> {
         Some(self.room() >= space)
     }
 
-    /// The entry at `index` of a leaf, if removing it keeps the page whole.
+    /// The entry at `index`, if removing it keeps the page whole. An inner
+    /// node keeps its first one, so it is never empty.
     ///
     /// A removal leaves the bytes of the entry as they are, as garbage, so
     /// that a damaged page whose parts share bytes loses no other part.
@@ -293,7 +294,7 @@ impl<'a> Node<'a> {
     pub fn removable(&self, index: usize) -> Option<Entry> {
         let entry = self.entry(index)?;
         let garbage = usize::from(self.page.u16_at(GARBAGE)) + entry.all().len();
-        (self.level() == 0 && garbage <= END - self.heap).then_some(entry)
+        ((self.level() == 0 || index > 0) && garbage <= END - self.heap).then_some(entry)
     }
 
     /// Space for more entries, see [`entry_space`].
