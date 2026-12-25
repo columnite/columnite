@@ -306,7 +306,8 @@ a whole page. Left to 2C: the listing of the catalog. The follow-up review has t
 | Lens | Part | Status | Reviewed diff | Verdict | Report |
 | --- | --- | --- | --- | --- | --- |
 | A | 1 and 2 | done, by Claude Opus 5.6 | `0e9ec20..2966195` | approve with findings; the simulator extended | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-follow-up.md) |
-| B | 1 | **review pending** | | | |
+| B | 1 | done, by Claude Opus 5.6 | `0e9ec20..08f207e` | **reject**; fixed with P2-A14; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-follow-up.md) |
+| B | 1, P2-A14 | **review pending** | | | |
 | B | 2 | **review pending**: cut off, see below | `0e9ec20..2ca72a7` | | |
 
 **A.** No defect in the engine. F1 (no scenario filled an index from a page with more than one portion of rows) and F2 (none released a
@@ -314,6 +315,10 @@ savepoint): the scenario `table` does both now, also with older savepoints, and 
 seen by it. The scenario `catalog` still fills no such index. In 4,000 seeds the longer scenario then failed twice, for a
 rule of the model: a dropped tree that cannot be read because of an injected I/O error stays until the next opening, as designed. F3 (a threshold that was lowered): raised from 10 to 15, but the case still
 comes by chance. F4 (the handle of a released savepoint can work again): 2B must not rely on `NoSavepoint` for names of savepoints.
+
+**B1.** F1 (a listed page that an open transaction has changed stops the server or the next opening) shows that the limit accepted after B1 was
+worse than its text said: fixed with P2-A14. F2 (an undo position before the first change; a panic with debug assertions only): refused with
+`XX001`. F3 (no test sees that the check of `prev` is missing): stays, two checks end the same loop, and the note says so.
 
 **B2.** The provider's filter stopped Codex again before a report was written. It left two tests that failed on `2ca72a7`, both confirmed by the
 author and fixed: cancelled rollbacks to a savepoint left wakers behind without a bound, and a queue that had become shorter took more
