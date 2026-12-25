@@ -1932,3 +1932,61 @@ bulk loading (P1-A10, Phase 3). What its reviews found:
 All 9 defects that were built in are caught by the directed tests: never short; without evictions; a page that is not durable; early before the flush; nobody woken; pages in use counted as spare; a written page that stays marked; no limit for the allowance; one write for each eviction.
 
 **Review of the code.** `egm-codebase-details` found no defect. Three tests proved less than they said and were made stricter; one for the number of writes that evictions allow is new.
+
+### P2-A13. Memory and work that clients can make grow
+
+Status: **proposed**, before EGM review. Answers broad reviews B1 (cut off) and B2 of milestone 2A.
+
+**Problem.** P2-A5 bounds the versions of rows. Beside them, some things grow without being counted, or cost work that
+grows with what other clients do:
+
+| # | What | Shown by |
+| --- | --- | --- |
+| 1 | savepoints of one transaction, 16 bytes each, without a change of a row | test: 32 MiB under a budget of 16 MiB |
+| 2 | open transactions, and the snapshots of statements that are still held | reading |
+| 3 | undo lists of transactions with one row lock: a list allocates four slots, and its place in the queue is not charged | test: 2,130,312 bytes for a charge of 2,032,112 |
+| 4 | the end of a transaction looks at every other one for waiters; freeing locks oldest first searches a chain from its newest end | test: 7 times as long beside 4,096 idle transactions |
+| 5 | recovery gives its reservation for unfinished transactions back before undo uses the list | reading |
+| 6 | filling an index decodes all rows of a page at once; listing the catalog gathers all columns | reading |
+| 7 | recovery accepts a compensation that skips a change, if the one before it was a compensation too | test with a log written wrongly on purpose |
+
+**1. Savepoints.** A savepoint becomes its depth in the stack, and the stack keeps one entry for each *length of the undo
+list*: the length, and how many savepoints were set there. A savepoint without a change since the one before only raises
+a number. Every further entry has at least one item of the undo list below it, whose charge pays for it: `ENTRY` grows by
+two entries of the stack. So there is no new sum, wait or error. Finding a savepoint is a binary search. The stack shrinks
+like the undo list. The price: a handle that was released can name a later savepoint of the same depth. The caller must
+drop handles when it releases or goes back; the session keeps the names in a stack anyway, and has to bound that itself (2B).
+
+**2. Transactions and statements.** The configuration gets `max_transactions`. Its memory is reserved at the opening, as for
+versions. `begin` can fail then, with `53300`. A transaction may hold a fixed number of statements at a time; one more is
+refused with `53200`. The snapshot times of a transaction are at most its statements, so they are bounded too.
+
+**3. Row locks.** At its commit a transaction shrinks its undo list to its length if most of it is empty. The place in
+the queue and the shared writer are charged with the first entry of a transaction.
+
+**4. Work.** Each transaction keeps a list of those that wait for it, so its end costs only those. The queue of locks is
+emptied from its newest end: the lock searched for is then near the newest end of its chain. The rule that locks go before
+changes stays, since it asks only that the queue is empty.
+
+**5. Recovery** keeps the reservation until undo has ended, and counts in it what the manager and the log keep for each
+unfinished transaction.
+
+**6. Index filling and catalog.** Rows of a page are decoded in portions of 32, the present size of a step. The listing
+reserves its memory and pauses between tables.
+
+**7. The chain.** No change of the engine or of the format. Whoever can write a log with valid checksums can also write
+any change of a row into it, so an exact check would not keep a crafted log from changing data; it would only find defects
+of our own undo. An exact check needs a position for each change (memory that grows with the transaction) or a read of the
+log for each compensation. So the simulator and the tests check it: after each run they read the log and compare each
+compensation with the record it reverses. `wal.md` and P2-A1 say what recovery checks and what not.
+
+**Rejected.** Charging savepoints to the versions with a wait: `savepoint` would wait for memory and could be refused, for
+16 bytes. A fixed limit of savepoints: PostgreSQL has none, and tools set one for each statement.
+
+**Done when**
+
+- The reviewers' tests pass: `review_savepoint_budget`, `review_savepoints_fit_the_database_budget`, `review_lock_burst`.
+- The same work beside 4,096 idle transactions takes at most 1.5 times as long as alone.
+- A model test compares savepoints with a plain stack over random sets, releases, rollbacks and changes.
+- An opening with 10,000 unfinished transactions stays within its budget, and is refused with `53200` if that is too small.
+- The simulator compares each compensation with what it reverses, and finds a wrong `prev` that was built in.

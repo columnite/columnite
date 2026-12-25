@@ -264,8 +264,8 @@ Codex, another model family (ADR 0015, item 4). Milestone 2A does not close whil
 | --- | --- | --- | --- | --- | --- |
 | A | 1, the running engine (questions 1–3, 7, 8, 10, 15) | done | `0e9ec20` | approve with findings; see below | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-part-1.md) |
 | A | 2, undo, recovery and reuse (questions 4–6, 9, 15) | done | `0e9ec20` (checkout of `028beac`, the same code) | reject; fixed, one gap open; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-part-2.md) |
-| B | 1, security and errors (questions 11–13) | **review pending** | | | |
-| B | 2, performance and resources (question 14) | **review pending** | | | |
+| B | 1, security and errors (questions 11–13) | **review pending**: cut off, see below | | | |
+| B | 2, performance and resources (question 14) | done | `0e9ec20` | **reject**; fixes in P2-A13; follow-up due | [report](2026-12-25-codex-phase-2a-lens-b-part-2.md) |
 
 **A1.** No defect in the engine; three gaps in the evidence. F1 (nothing tested the second look of the index cleaner): closed by
 the reviewer's test. F3 (the simulator checked only for unique keys that an error waits for the commits it has
@@ -280,3 +280,12 @@ pages are left to Phase 3 (P1-A7). F2 (no scenario noticed that undo reserves to
 reviewer's defect 499 of 500 seeds of `table` fail and all of `catalog`. F3 (freeing a tree without waiting for permits fails in
 2 of 10,000 seeds only): open; four directed tests cover it. The test that failed in the `sim` profile expected an
 acceptance that broad review A2 of Phase 1 had already turned into a refusal; the test is corrected.
+
+**B1.** Not done. The provider's filter for cybersecurity stopped the session before a report was written. It left two
+tests that fail on the unchanged code, both confirmed by the author: savepoints are not counted against the memory
+budget (also B2's F1), and recovery accepts a second compensation that skips a change. See P2-A13. Neither replaces the
+review.
+
+**B2.** The author has repeated its measurements on `922e1d1`: 32 MiB of savepoints under a budget of 16 MiB (F1); 2,130,312
+bytes of row locks where 2,032,112 are charged (F3); 0.43 s instead of 0.06 s for the same work beside 4,096 idle
+transactions (F4). F2, F5 and F6 are findings from reading, without a test.
