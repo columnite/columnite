@@ -1293,3 +1293,185 @@ fn b2_partly_drained_queue() {
         );
     });
 }
+
+/// Follow-up review AF (Q4, Q6): honest logs of transactions that go back to
+/// savepoints, are cut by checkpoints and undone by openings that die at any
+/// I/O. The count of changes (P2-A13) must refuse none of them, and exactly
+/// what was acknowledged is there.
+#[test]
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+fn review_af_honest_logs_are_not_refused() {
+    let (mut cut, mut undone) = (0, 0);
+    for seed in 0..60 {
+        let env = SimEnv::new(seed, SimConfig::default());
+        let e = env.clone();
+        let wanted = env
+            .block_on(async move {
+                let db = start(&e).await;
+                let table = db.create_table(schema(1, 0)).await.unwrap();
+                let below = |n: u64| usize::try_from(e.below(n)).unwrap();
+                let mut kept = Vec::new();
+                let mut open: Vec<(Transaction<SimEnv>, Vec<(Savepoint, usize)>, Vec<RowId>)> =
+                    (0..3).map(|_| (db.begin(RC), vec![], vec![])).collect();
+                for n in 0..220 {
+                    let at = below(3);
+                    let (t, points, rows) = &mut open[at];
+                    match below(12) {
+                        0..=3 => {
+                            let new = row(n, 1, 10 + 100 * below(8));
+                            rows.push(table.insert_in(t, &new).await.unwrap());
+                        }
+                        4 if !rows.is_empty() => {
+                            let s = t.statement().unwrap();
+                            let id = rows[below(rows.len() as u64)];
+                            table.lock_in(t, &s, id).await.unwrap();
+                        }
+                        5 | 6 => points.push((t.savepoint().unwrap(), rows.len())),
+                        7 | 8 if !points.is_empty() => {
+                            let to = below(points.len() as u64);
+                            t.rollback_to(points[to].0).await.unwrap();
+                            rows.truncate(points[to].1);
+                            points.truncate(to + 1);
+                        }
+                        9 if !points.is_empty() => {
+                            let to = below(points.len() as u64);
+                            t.release(points[to].0).unwrap();
+                            points.truncate(to);
+                        }
+                        10 if below(3) == 0 => db.checkpoint().await.unwrap(),
+                        11 if below(4) == 0 => {
+                            let new = (db.begin(RC), vec![], vec![]);
+                            let (t, _, rows) = std::mem::replace(&mut open[at], new);
+                            if below(2) == 0 {
+                                t.commit().await.unwrap();
+                                kept.extend(rows);
+                            } else {
+                                t.rollback().await.unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                    db.check_versions().unwrap();
+                }
+                let wal = db.store().wal().clone();
+                wal.wait_durable(wal.last_group_end()).await.unwrap();
+                std::mem::forget((open, table, db));
+                kept.sort_unstable();
+                kept
+            })
+            .unwrap();
+        for opening in 0.. {
+            env.crash();
+            let e = env.clone();
+            let crash =
+                (opening < 8).then(|| e.sim_disk().io_count() + 8 + (seed + 7 * opening) % 40);
+            e.sim_disk().set_faults(DiskFaults {
+                crash_after_io: crash,
+                ..DiskFaults::default()
+            });
+            let found = env.block_on(async move {
+                let db = match Database::open(e.clone(), config()).await {
+                    Ok(db) => db,
+                    Err(error) => {
+                        assert!(crash.is_some(), "seed {seed}: {error}");
+                        let state = error.sqlstate();
+                        assert_ne!(state, SqlState::DATA_CORRUPTED, "seed {seed}: {error}");
+                        return None;
+                    }
+                };
+                e.sim_disk().set_faults(DiskFaults::default());
+                let runs = db.store().undone_runs();
+                let table = db.table(1.into(), &schema(1, 0), &[]).await.unwrap();
+                let (mut ids, mut from) = (Vec::new(), Some(FIRST_ROW));
+                while let Some(first) = from {
+                    let part = table.scan(first).await.unwrap();
+                    ids.extend(part.peek().rows.iter().map(|(id, _)| *id));
+                    from = part.peek().next;
+                }
+                db.close().await.unwrap();
+                Some((runs, ids))
+            });
+            match found.unwrap() {
+                Some((runs, ids)) => {
+                    undone += runs;
+                    assert_eq!(ids, wanted, "seed {seed}");
+                    break;
+                }
+                None => cut += 1,
+            }
+        }
+    }
+    println!("{cut} openings died, {undone} runs undone by those that did not");
+    assert!(cut > 60 && undone > 60, "{cut} {undone}");
+}
+
+/// Follow-up review AF (Q3, Q4): a commit with nothing but locks takes them
+/// out of the chains in its own step, up to 256. The chains have older
+/// versions that a snapshot needs, each row is asked for twice, and a
+/// change was undone. Somebody waits for a row.
+#[test]
+fn review_af_commits_of_locks_around_the_portion() {
+    for locks in [1, PORTION - 1, PORTION, PORTION + 1] {
+        run(move |e| async move {
+            let db = start(&e).await;
+            let table = db.create_table(schema(0, 0)).await.unwrap();
+            let mut t = db.begin(RC);
+            for n in 0..300 {
+                let _ = table.insert_in(&mut t, &row(n, 0, 0)).await.unwrap();
+            }
+            t.commit().await.unwrap();
+            let mut old = db.begin(RR);
+            let before = old.statement().unwrap();
+            for id in 1..=300 {
+                let _ = table
+                    .update(id.into(), &[(0, Datum::Int4(-1))])
+                    .await
+                    .unwrap();
+            }
+            let mut t = db.begin(RC);
+            for _ in 0..2 {
+                let s = t.statement().unwrap();
+                for id in 1..=locks as u64 {
+                    table.lock_in(&mut t, &s, id.into()).await.unwrap();
+                }
+            }
+            let point = t.savepoint().unwrap();
+            let s = t.statement().unwrap();
+            let two = [(0, Datum::Int4(2))];
+            table.update_in(&mut t, &s, 1.into(), &two).await.unwrap();
+            drop(s);
+            t.rollback_to(point).await.unwrap();
+            let items = t.length();
+            assert_eq!(items, locks);
+            db.check_versions().unwrap();
+            let mut other = db.begin(RC);
+            let s = other.statement().unwrap();
+            {
+                let mut wait = std::pin::pin!(table.update_in(&mut other, &s, 1.into(), &two));
+                let mut cx = Context::from_waker(Waker::noop());
+                for _ in 0..20 {
+                    assert!(wait.as_mut().poll(&mut cx).is_pending());
+                    e.sleep(Duration::from_micros(100)).await;
+                }
+                t.commit().await.unwrap();
+                assert_eq!(db.transactions().has_locks(), items > PORTION);
+                db.check_versions().unwrap();
+                wait.await.unwrap();
+            }
+            drop(s);
+            db.check_versions().unwrap();
+            for id in 1..=300 {
+                let seen = table.get_in(&before, id.into()).await.unwrap();
+                assert_eq!(seen, Some(row(i32::try_from(id).unwrap() - 1, 0, 0)));
+            }
+            other.commit().await.unwrap();
+            drop(before);
+            old.rollback().await.unwrap();
+            db.quiet().await;
+            db.check_versions().unwrap();
+            assert_eq!(db.version_counts().used, 0);
+            println!("{locks} rows, {items} items");
+            db.close().await.unwrap();
+        });
+    }
+}

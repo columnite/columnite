@@ -285,6 +285,8 @@ struct State {
     meta_retired: u64,
     handles: Vec<Option<usize>>,
     io_count: u64,
+    /// Those that failed because of `DiskFaults::io_error_ppm`.
+    io_errors: u64,
     crashed: bool,
     next_op: u64,
     /// Name changes submitted and not completed, oldest first.
@@ -581,6 +583,7 @@ impl SimDisk {
                 meta_retired: 0,
                 handles: Vec::new(),
                 io_count: 0,
+                io_errors: 0,
                 crashed: false,
                 next_op: 0,
                 names_inflight: Vec::new(),
@@ -633,6 +636,11 @@ impl SimDisk {
         self.st.borrow().io_count
     }
 
+    /// Number of I/Os that failed because of [`DiskFaults::io_error_ppm`].
+    pub fn io_errors(&self) -> u64 {
+        self.st.borrow().io_errors
+    }
+
     /// `true` once a crash point has been reached and before the simulator
     /// applies the crash.
     pub fn has_crashed(&self) -> bool {
@@ -654,6 +662,7 @@ impl SimDisk {
         }
         if inject_io_error && self.core.faults.chance_ppm(st.faults.io_error_ppm) {
             self.core.trace.record(Tag::Fault, 2, st.io_count);
+            st.io_errors += 1;
             return Err(SysError::Io);
         }
         Ok(())

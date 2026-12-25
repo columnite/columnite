@@ -161,6 +161,10 @@ pub struct Coverage {
     pub evicted: u32,
     /// Rollbacks to a savepoint.
     pub back: u32,
+    /// Savepoints released.
+    pub released: u32,
+    /// Indexes created on a table with more rows than are filled in at a time.
+    pub portions: u32,
     /// Statements and commits that were dropped in the middle.
     pub cut: u32,
     /// Statements that were dropped during a change.
@@ -255,6 +259,8 @@ struct World {
     tight: bool,
     /// The database gives the pages of dropped trees back in this round.
     frees: Cell<bool>,
+    /// How many I/Os had failed on purpose when the round began.
+    io_errors: Cell<u64>,
     /// The other tables.
     side: tables::Side,
     coverage: Cell<Coverage>,
@@ -1212,7 +1218,9 @@ impl World {
             None => db.create_table(self.schema.clone()).await?,
         };
         let space = db.space().await?;
-        if space.damaged_trees > 0 && !self.silent && !self.corrupt.get() {
+        // One that cannot be read stays until the next opening.
+        let is_read = self.env.sim_disk().io_errors() == self.io_errors.get();
+        if space.damaged_trees > 0 && is_read && !self.silent && !self.corrupt.get() {
             return wrong("a dropped tree is damaged");
         }
         self.count(|c| {
@@ -1363,6 +1371,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
     let may_fail = faults.is_some();
     env.sim_disk().set_faults(faults.unwrap_or_default());
     let explain = |e: Trouble| world.explain(e, may_fail);
+    world.io_errors.set(env.sim_disk().io_errors());
     world.look()?;
     world.frees.set(env.below(4) > 0);
     let config = Config {
@@ -1569,6 +1578,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         ahead: Cell::new(false),
         tight,
         frees: Cell::new(true),
+        io_errors: Cell::new(0),
         side: tables::Side::default(),
         coverage: Cell::default(),
     });
@@ -1637,6 +1647,8 @@ mod tests {
             sum.committed += c.committed;
             sum.undone += c.undone;
             sum.back += c.back;
+            sum.released += c.released;
+            sum.portions += c.portions;
             sum.restarted += c.restarted;
             sum.evicted += c.evicted;
             sum.cut += c.cut;
@@ -1688,6 +1700,7 @@ mod tests {
         // Transactions, and what they meet.
         assert!(sum.committed > 2000 && sum.undone > 1000, "{sum:?}");
         assert!(sum.back > 1000 && sum.restarted > 50, "{sum:?}");
+        assert!(sum.released > 1000 && sum.portions > 90, "{sum:?}");
         assert!(sum.older > 1000 && sum.passed > 1000, "{sum:?}");
         assert!(sum.told > 80 && sum.serialization > 200, "{sum:?}");
         assert!(
@@ -1697,10 +1710,9 @@ mod tests {
         // A third of the seeds have little memory for versions.
         assert!(sum.waited > 50 && sum.crowded > 25, "{sum:?}");
         assert!(sum.created > 500 && sum.dropped > 200, "{sum:?}");
-        // `partly` was 20 of 150 seeds here, by chance: how much memory a change
-        // takes decides who waits.
+        // `partly` was 28 here. It depends on where the crashes fall.
         assert!(
-            sum.dead > 50 && sum.partly > 10 && sum.free > 100 && sum.compared > 1000,
+            sum.dead > 50 && sum.partly > 15 && sum.free > 100 && sum.compared > 1000,
             "{sum:?}"
         );
         assert!(sum.no_table > 100 && sum.table_changed > 5, "{sum:?}");
@@ -1748,6 +1760,7 @@ mod tests {
             ahead: Cell::new(false),
             tight: false,
             frees: Cell::new(true),
+            io_errors: Cell::new(0),
             side: tables::Side::default(),
             coverage: Cell::default(),
         })
@@ -1878,6 +1891,7 @@ mod tests {
             ahead: Cell::new(false),
             tight: false,
             frees: Cell::new(true),
+            io_errors: Cell::new(0),
             side: tables::Side::default(),
             coverage: Cell::default(),
         }

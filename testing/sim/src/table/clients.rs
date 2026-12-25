@@ -110,6 +110,7 @@ fn failed(e: TransactionError) -> Trouble {
     TableError::from(e).into()
 }
 
+#[expect(clippy::too_many_lines, reason = "one transaction, step by step")]
 async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Result<(), Trouble> {
     let env = &world.env;
     let level = if env.below(2) == 0 {
@@ -131,7 +132,7 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
         restarted: false,
         changing: false,
     };
-    let mut savepoint = None;
+    let mut savepoints: Vec<Point> = Vec::new();
     if env.below(8) == 0 {
         // A client that writes something and then does nothing for long. On
         // a full disk its transaction must not keep the others from writing.
@@ -156,7 +157,7 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
         // One that changes much, and may need all memory.
         let made = client.t.savepoint().map_err(failed)?;
         let point = (made, client.writes.len(), client.steps);
-        savepoint = Some(point);
+        savepoints.push(point);
         let done = client.many(20 + env.below(80)).await;
         if client.has_no_versions(done)? && env.below(2) == 0 {
             return refused(client.t).await;
@@ -170,7 +171,15 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
         // rollback is the sequence of P2-A1.
         if env.below(if n == 0 { 2 } else { 4 }) == 0 {
             let made = client.t.savepoint().map_err(failed)?;
-            savepoint = Some((made, client.writes.len(), client.steps));
+            savepoints.push((made, client.writes.len(), client.steps));
+        }
+        if !savepoints.is_empty() && env.below(6) == 0 {
+            // It and those after it are forgotten. What was done stays, and
+            // the earlier ones can still be used.
+            let at = pick(env, savepoints.len());
+            client.t.release(savepoints[at].0).map_err(failed)?;
+            savepoints.truncate(at);
+            world.count(|c| c.released += 1);
         }
         let done = if env.below(4) == 0 {
             // The client goes away in the middle.
@@ -197,10 +206,13 @@ async fn run(world: &World, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Res
             env.sleep(Duration::from_micros(env.below(3000))).await;
         }
         if client.t.has_failed() || env.below(8) == 0 {
-            let Some(savepoint) = savepoint else {
+            if savepoints.is_empty() {
                 break;
-            };
-            client.back(savepoint).await?;
+            }
+            // Not always the last one.
+            let at = pick(env, savepoints.len());
+            client.back(savepoints[at]).await?;
+            savepoints.truncate(at + 1);
         }
     }
     if client.t.has_failed() || env.below(6) == 0 {

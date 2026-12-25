@@ -54,6 +54,8 @@ const FEW: usize = 3;
 /// The same for indexes, of all tables and of one.
 const MOST_INDEXES: u32 = 200;
 const FEW_INDEXES: usize = 3;
+/// An index is filled with so many rows at a time.
+const PORTION: usize = 32;
 
 #[derive(Default)]
 pub(super) struct Side {
@@ -360,6 +362,21 @@ impl Client<'_> {
         self.handles.insert(id, table.clone());
         match what {
             3..=5 => self.read(id, &table).await,
+            6 if env.below(4) == 0 => {
+                // More than one portion for the filling of an index, on one
+                // page.
+                for _ in 0..PORTION as u64 + env.below(40) {
+                    let number = side.number.get() + 1;
+                    side.number.set(number);
+                    let done = table.insert_in(&mut self.t, &[Datum::Int4(number)]).await;
+                    let there = done.is_ok();
+                    self.changed(id, done.map(|_| Step::Added(number)))?;
+                    if !there {
+                        return Ok(());
+                    }
+                }
+                self.create_index(id, &table).await
+            }
             6..=8 => {
                 let number = side.number.get() + 1;
                 side.number.set(number);
@@ -432,7 +449,11 @@ impl Client<'_> {
         let done = done.await;
         if let Ok(new) = done {
             side.define(new, index);
-            self.world.count(|c| c.indexed += 1);
+            let rows = self.newest().get(&id).map_or(0, |t| t.numbers.len());
+            self.world.count(|c| {
+                c.indexed += 1;
+                c.portions += u32::from(rows > PORTION);
+            });
         }
         self.changed(id, done.map(Step::Indexed))
     }

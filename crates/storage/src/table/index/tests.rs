@@ -1487,3 +1487,39 @@ fn review_a_key_comes_back_during_the_removal() {
         }
     });
 }
+
+/// Follow-up review AF (Q8): an index is filled 32 rows at a time. Rows and
+/// gaps end just at, before and after such a portion, on the last page and on
+/// others, committed or of the same transaction. `exact` compares.
+#[test]
+fn review_af_portions_of_a_filling_end_anywhere() {
+    for rows in [1, 31, 32, 33, 63, 64, 65, 96, 97, 700] {
+        for gaps in 0..4 {
+            run(move |_, db, table| async move {
+                fill_with(&db, &table, rows, 40).await;
+                let mut t = db.begin(RC);
+                for n in 1..=rows {
+                    let gone = match gaps {
+                        0 => false,
+                        1 => n % 2 == 0,
+                        // All after the first portion, or all of it.
+                        2 => n > 32,
+                        _ => n <= 32,
+                    };
+                    if gone {
+                        let s = t.statement().unwrap();
+                        let id = u64::try_from(n).unwrap().into();
+                        table.delete_in(&mut t, &s, id).await.unwrap();
+                    }
+                }
+                table.insert_in(&mut t, &row(9999, None, 1)).await.unwrap();
+                db.create_index_in(&mut t, &table, on(0, true))
+                    .await
+                    .unwrap();
+                let (keys, usable) = see(&table, &mut t).await;
+                assert_eq!((keys.last(), usable), (Some(&9999), vec![1]));
+                t.commit().await.unwrap();
+            });
+        }
+    }
+}

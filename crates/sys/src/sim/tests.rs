@@ -573,6 +573,7 @@ fn injected_io_errors_and_short_ops() {
             d.read_at(f, 0, AlignedBuf::zeroed(ALIGN)).await.0,
             Err(SysError::Io)
         );
+        assert_eq!(e2.sim_disk().io_errors(), 2);
     })
     .unwrap();
 
