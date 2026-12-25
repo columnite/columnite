@@ -9,7 +9,7 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::Ts;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_buffer::page::PAGE_SIZE;
-use columnite_hot::page::Column;
+use columnite_hot::page::{Column, numbered};
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_sys::{Env, SysError};
@@ -43,6 +43,7 @@ fn config() -> Config {
 /// A key that is unique, a number, and a text that may fill the page.
 fn schema() -> Schema {
     let column = |data_type, nullable| Column {
+        id: 1,
         data_type,
         nullable,
     };
@@ -52,11 +53,11 @@ fn schema() -> Schema {
     };
     Schema {
         version: 1,
-        columns: vec![
+        columns: numbered([
             column(DataType::Int4, true),
             column(DataType::Int4, false),
             column(DataType::Text, false),
-        ],
+        ]),
         indexes: vec![index(0, true), index(1, false)],
     }
 }

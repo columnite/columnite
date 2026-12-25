@@ -10,7 +10,7 @@ use columnite_buffer::page::Owner;
 use columnite_buffer::pool::ALLOCATION_PINS;
 use columnite_hot::page::{
     self as hot, Column, DELETE, HotPage, INIT, INSERT, UPDATE, delete_body, init_body,
-    insert_body, update_body, variable_bytes,
+    insert_body, numbered, update_body, variable_bytes,
 };
 use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
@@ -87,9 +87,11 @@ impl World {
     async fn pages(db: &Database<SimEnv>, count: u64) -> PageId {
         let columns = [(DataType::Int4, false), (DataType::Text, true)];
         let columns = columns.map(|(data_type, nullable)| Column {
+            id: 1,
             data_type,
             nullable,
         });
+        let columns = numbered(columns);
         let pool = db.store().pool();
         let pages = usize::try_from(count).unwrap();
         let permit = pool.permit(pages + ALLOCATION_PINS).await.unwrap();

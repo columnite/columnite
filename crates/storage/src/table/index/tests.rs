@@ -11,7 +11,7 @@ use std::time::Duration;
 use columnite_base::error::{SqlError, SqlState};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_buffer::page::PAGE_SIZE;
-use columnite_hot::page::Column;
+use columnite_hot::page::{Column, numbered};
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
@@ -49,16 +49,17 @@ fn config() -> Config {
 /// A number, one that can be null, and a text; no index.
 fn schema() -> Schema {
     let column = |data_type, nullable| Column {
+        id: 1,
         data_type,
         nullable,
     };
     Schema {
         version: 1,
-        columns: vec![
+        columns: numbered([
             column(DataType::Int4, false),
             column(DataType::Int4, true),
             column(DataType::Text, false),
-        ],
+        ]),
         indexes: vec![],
     }
 }

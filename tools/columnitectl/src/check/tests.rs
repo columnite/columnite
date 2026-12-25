@@ -120,6 +120,7 @@ fn database(crash: bool) -> Directory {
         let schema = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Int8,
                 nullable: false,
             }],
@@ -605,6 +606,7 @@ fn page_ahead_of_log_refused_by_server_but_passed_by_check() {
     let schema = Schema {
         version: 1,
         columns: vec![Column {
+            id: 1,
             data_type: DataType::Int8,
             nullable: false,
         }],
@@ -966,6 +968,7 @@ fn review_newer_page_format_must_exit_unable_not_damaged() {
     let schema = Schema {
         version: 1,
         columns: vec![Column {
+            id: 1,
             data_type: DataType::Int8,
             nullable: false,
         }],
@@ -1021,6 +1024,7 @@ fn review_unmapped_high_slot_wal_record_must_not_pass_check() {
     // `PageId(99_999)` claiming `Slot::MAX` (`4_294_967_295`, ~64 TiB offset).
     let owner = Owner::table(TableId::new(1)).unwrap();
     let cols = [Column {
+        id: 1,
         data_type: DataType::Int8,
         nullable: false,
     }];
@@ -1106,6 +1110,7 @@ fn zero_column_hot_directory() -> Directory {
         let one = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Int8,
                 nullable: false,
             }],
@@ -1169,6 +1174,7 @@ fn check_rejects_zero_column_and_mixed_schema_hot_pages_that_server_refuses() {
             let v1 = Schema {
                 version: 1,
                 columns: vec![Column {
+                    id: 1,
                     data_type: DataType::Int8,
                     nullable: false,
                 }],
@@ -1210,6 +1216,7 @@ fn check_rejects_zero_column_and_mixed_schema_hot_pages_that_server_refuses() {
             for cols in [
                 vec![],
                 vec![Column {
+                    id: 1,
                     data_type: DataType::Int8,
                     nullable: false,
                 }],

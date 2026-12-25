@@ -115,12 +115,11 @@ fn prelude(choice: u8) -> Vec<(u8, u8, Vec<u8>)> {
                 TimestampTz,
                 Uuid,
             ];
-            let columns: Vec<_> = (0..24)
-                .map(|n| Column {
-                    data_type: types[n % 12],
-                    nullable: n >= 12,
-                })
-                .collect();
+            let columns = hot::numbered((0..24).map(|n| Column {
+                id: 1,
+                data_type: types[n % 12],
+                nullable: n >= 12,
+            }));
             let owner = Owner::table(TableId::new(1)).expect("a table");
             let init = hot::init_body(owner, 1, RowId::new(1), 3, &columns);
             let long = "x".repeat(hot::MAX_VALUE);

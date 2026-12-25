@@ -26,7 +26,7 @@ of the variable values. Slots are used in order and never again. The row in slot
 | then | *capacity* | state per slot: 0 not used yet, 1 live, 2 deleted |
 
 A column in the directory: type (1), zero (1), column ID (2), offset of its null bitmap (2), offset of its values (2). Column IDs are at
-least 1 and rise from column to column; until the catalog assigns them, a column's ID is its position + 1. The bitmap's offset is 0 if the column
+least 1 and rise from column to column. A column keeps its ID as long as it is there, and no other one of the table gets it. The bitmap's offset is 0 if the column
 cannot be null.
 
 Then follow, for each column, the null bitmap (bit *n* of the slot, lowest bit first; 1 is null) and the values. The states and every array are

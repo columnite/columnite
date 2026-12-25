@@ -60,10 +60,22 @@ const MIN_VARIABLE: usize = 32;
 /// A column, as far as a page knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Column {
+    /// Its number in the table, from 1. No other column of the table ever
+    /// gets it, and later columns have greater ones (P2-A9).
+    pub id: u16,
     /// Its type.
     pub data_type: DataType,
     /// Whether it may be null.
     pub nullable: bool,
+}
+
+/// The columns of a new table: gives them the IDs 1, 2 and so on.
+#[must_use]
+pub fn numbered(columns: impl IntoIterator<Item = Column>) -> Vec<Column> {
+    let columns = (1..=u16::MAX).zip(columns);
+    columns
+        .map(|(id, column)| Column { id, ..column })
+        .collect()
 }
 
 /// What is in a slot that was used.
@@ -264,15 +276,6 @@ impl<'a> HotPage<'a> {
         self.arrays(column).map(|(column, ..)| column)
     }
 
-    /// The ID of a column in the catalog.
-    ///
-    /// # Returns
-    /// `None` if there is no such column.
-    #[must_use]
-    pub fn column_id(&self, column: usize) -> Option<u16> {
-        (column < self.columns).then(|| self.page.u16_at(DIRECTORY + ENTRY * column + 2))
-    }
-
     /// A column with the offsets of its null bitmap and its values.
     fn arrays(&self, column: usize) -> Option<(Column, usize, usize)> {
         if column >= self.columns {
@@ -286,9 +289,11 @@ impl<'a> HotPage<'a> {
         let inside = (nulls == 0 || nulls >= states && nulls + bitmap(self.capacity) <= self.heap)
             && values >= states
             && values + self.capacity * width(data_type) <= self.heap;
+        let id = self.page.u16_at(at + 2);
         let nullable = nulls != 0;
         inside.then_some((
             Column {
+                id,
                 data_type,
                 nullable,
             },
@@ -522,7 +527,7 @@ impl<'a> HotPage<'a> {
         let Some(columns) = columns else {
             return Some("a column lies outside of the page");
         };
-        if !rising((0..self.columns).filter_map(|c| self.column_id(c))) {
+        if !rising(&columns) {
             return Some("the column IDs do not rise");
         }
         let layout = Layout::new(&columns, self.capacity);
@@ -601,17 +606,13 @@ impl<'a> HotPage<'a> {
     }
 }
 
-/// Whether column IDs are at least 1 and each is above the one before.
-fn rising(ids: impl IntoIterator<Item = u16>) -> bool {
-    let mut last = 0;
-    ids.into_iter()
-        .all(|id| id > std::mem::replace(&mut last, id))
-}
-
-/// The ID of a column until the catalog assigns them: its position + 1.
+/// Whether column IDs are at least 1 and each is above the one before. No page
+/// takes others.
 #[must_use]
-pub fn default_id(column: usize) -> u16 {
-    u16::try_from(column + 1).unwrap_or(u16::MAX)
+pub fn rising(columns: &[Column]) -> bool {
+    let mut last = 0;
+    let mut ids = columns.iter().map(|column| column.id);
+    ids.all(|id| id > std::mem::replace(&mut last, id))
 }
 
 /// Bytes of a value in the variable area.
@@ -646,7 +647,8 @@ fn push(out: &mut Vec<u8>, n: usize) {
     out.extend(u16::try_from(n).unwrap_or(u16::MAX).to_le_bytes());
 }
 
-/// The body of an [`INIT`] record. The columns get their [`default_id`]s.
+/// The body of an [`INIT`] record. The IDs of the columns have to be
+/// [`rising`].
 #[must_use]
 pub fn init_body(
     owner: Owner,
@@ -660,9 +662,9 @@ pub fn init_body(
     out.extend(base.get().to_le_bytes());
     out.extend(capacity.to_le_bytes());
     push(&mut out, columns.len());
-    for (at, column) in columns.iter().enumerate() {
+    for column in columns {
         out.extend([code(column.data_type), u8::from(column.nullable)]);
-        out.extend(default_id(at).to_le_bytes());
+        out.extend(column.id.to_le_bytes());
     }
     out
 }
@@ -904,7 +906,6 @@ enum Plan<'b> {
         base: u64,
         capacity: usize,
         columns: Vec<Column>,
-        ids: Vec<u16>,
         layout: Layout,
     },
     Write {
@@ -991,19 +992,18 @@ fn plan_init<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
         return None;
     }
     let mut columns = Vec::with_capacity(count);
-    let mut ids = Vec::with_capacity(count);
     for _ in 0..count {
         let [data_type, nullable @ (0 | 1)] = *body.take(2)? else {
             return None;
         };
         columns.push(Column {
+            id: u16::try_from(body.u16()?).ok()?,
             data_type: from_code(data_type)?,
             nullable: nullable == 1,
         });
-        ids.push(u16::try_from(body.u16()?).ok()?);
     }
     body.end()?;
-    if !rising(ids.iter().copied()) {
+    if !rising(&columns) {
         return None;
     }
     let layout = Layout::new(&columns, capacity);
@@ -1013,7 +1013,6 @@ fn plan_init<'b>(mut body: Body<'b>, page: Page<'_>) -> Option<Plan<'b>> {
         base,
         capacity,
         columns,
-        ids,
         layout,
     })
 }
@@ -1269,7 +1268,6 @@ impl Plan<'_> {
                 base,
                 capacity,
                 columns,
-                ids,
                 layout,
             } => {
                 page.set_kind(PageType::HotRow, owner);
@@ -1281,11 +1279,11 @@ impl Plan<'_> {
                 page.put_u32(SCHEMA, schema);
                 page.put_u16(CAPACITY, u16::try_from(capacity).ok()?);
                 page.put_u16(COLUMNS, u16::try_from(columns.len()).ok()?);
-                let arrays = columns.iter().zip(&ids).zip(&layout.columns).enumerate();
-                for (at, ((column, id), (nulls, values))) in arrays {
+                let arrays = columns.iter().zip(&layout.columns).enumerate();
+                for (at, (column, (nulls, values))) in arrays {
                     let at = DIRECTORY + ENTRY * at;
                     page.put(at, &[code(column.data_type)]);
-                    page.put_u16(at + 2, *id);
+                    page.put_u16(at + 2, column.id);
                     page.put_u16(at + 4, u16::try_from(*nulls).ok()?);
                     page.put_u16(at + 6, u16::try_from(*values).ok()?);
                 }

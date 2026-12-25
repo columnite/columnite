@@ -18,7 +18,7 @@ use std::time::Duration;
 use columnite_base::id::RowId;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_base::metrics::Histogram;
-use columnite_hot::page::Column;
+use columnite_hot::page::{Column, numbered};
 use columnite_storage::create::create;
 use columnite_storage::database::Database;
 use columnite_storage::manifests::FILES;
@@ -126,12 +126,13 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> 
 
 fn schema() -> Schema {
     let column = |data_type| Column {
+        id: 1,
         data_type,
         nullable: false,
     };
     Schema {
         version: 1,
-        columns: vec![column(DataType::Uuid), column(DataType::Int8)],
+        columns: numbered([column(DataType::Uuid), column(DataType::Int8)]),
         indexes: vec![IndexSchema {
             columns: vec![(0, false)],
             unique: true,

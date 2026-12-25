@@ -74,7 +74,7 @@ const fn pins(indexes: usize) -> usize {
 pub struct Schema {
     /// Goes into new pages.
     pub version: u32,
-    /// 1 to 256 columns.
+    /// 1 to 256 columns, whose IDs rise.
     pub columns: Vec<Column>,
     /// At most 16 indexes.
     pub indexes: Vec<IndexSchema>,
@@ -102,6 +102,8 @@ impl Schema {
         let columns = self.columns.len();
         let valid =
             (1..=MAX_COLUMNS).contains(&columns) && hot::capacity(&self.columns, 0, 0).is_some();
+        // A page refuses other IDs only when its record is in the log.
+        let valid = valid && hot::rising(&self.columns);
         if valid && self.indexes.iter().all(|index| self.allows(index)) {
             Ok(())
         } else {
@@ -643,9 +645,9 @@ impl<E: Env + Clone + 'static> Table<E> {
         let columns = schema.columns.iter().enumerate();
         hot.schema_version() == schema.version
             && hot.columns() == schema.columns.len()
-            && columns.into_iter().all(|(at, &column)| {
-                hot.column(at) == Some(column) && hot.column_id(at) == Some(hot::default_id(at))
-            })
+            && columns
+                .into_iter()
+                .all(|(at, &column)| hot.column(at) == Some(column))
     }
 
     /// [`Table::read`] without the schema.

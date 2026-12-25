@@ -39,7 +39,7 @@ use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
 use columnite_buffer::change::change_len;
 use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageHeader};
-use columnite_hot::page::{self as hot, Column};
+use columnite_hot::page::{self as hot, Column, numbered};
 use columnite_storage::check::{Summary, check};
 use columnite_storage::create::create;
 use columnite_storage::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
@@ -382,6 +382,7 @@ fn schema(env: &SimEnv) -> Schema {
     let texts = env.below(4) == 0;
     let columns = if texts { 6 } else { 2 + pick(env, 5) };
     let columns = (0..columns).map(|_| Column {
+        id: 1,
         // Half of them text, because only that makes pages full.
         data_type: match env.below(2) {
             _ if texts => DataType::Text,
@@ -390,7 +391,7 @@ fn schema(env: &SimEnv) -> Schema {
         },
         nullable: env.below(2) == 0,
     });
-    let columns: Vec<_> = columns.collect();
+    let columns = numbered(columns);
     let indexes = (0..env.below(5)).map(|_| IndexSchema {
         columns: (0..=env.below(2))
             .map(|_| (pick(env, columns.len()), env.below(2) == 0))
@@ -1983,22 +1984,24 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn checker_rejects_undurable_update_unique_refusal() {
-        use columnite_hot::page::Column;
+        use columnite_hot::page::{Column, numbered};
 
         let env = SimEnv::new(29, SimConfig::default());
         let geometry = Geometry::new(1 << 20).unwrap();
         let composite_schema = Schema {
             version: 1,
-            columns: vec![
+            columns: numbered([
                 Column {
+                    id: 1,
                     data_type: DataType::Text,
                     nullable: false,
                 },
                 Column {
+                    id: 1,
                     data_type: DataType::Int4,
                     nullable: false,
                 },
-            ],
+            ]),
             indexes: vec![IndexSchema {
                 columns: vec![(0, false), (1, false)],
                 unique: true,

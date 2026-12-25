@@ -126,6 +126,7 @@ fn schema(indexes: Vec<IndexSchema>) -> Schema {
     Schema {
         version: 1,
         columns: vec![Column {
+            id: 1,
             data_type: DataType::Int4,
             nullable: false,
         }],

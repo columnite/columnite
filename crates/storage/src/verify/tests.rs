@@ -51,6 +51,7 @@ async fn closed(e: &SimEnv) -> ([u8; 16], Lsn) {
     let schema = Schema {
         version: 1,
         columns: vec![Column {
+            id: 1,
             data_type: DataType::Int8,
             nullable: false,
         }],
@@ -239,6 +240,7 @@ fn empty_index_on_nonempty_table_is_rejected() {
         let schema = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Int8,
                 nullable: false,
             }],
@@ -308,6 +310,7 @@ fn index_entry_with_nonempty_value_is_rejected() {
         let schema = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Int8,
                 nullable: false,
             }],
@@ -375,6 +378,7 @@ fn overlapping_hot_row_variable_values_are_rejected() {
         let schema = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Text,
                 nullable: false,
             }],
@@ -457,6 +461,7 @@ fn index_keys_hold_more_than_the_row_id() {
         let schema = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Int8,
                 nullable: false,
             }],
@@ -527,6 +532,7 @@ fn an_empty_index_with_live_rows_is_rejected() {
         let schema = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Int8,
                 nullable: false,
             }],
@@ -681,6 +687,7 @@ fn stale_entries_are_counted() {
         let schema = Schema {
             version: 1,
             columns: vec![Column {
+                id: 1,
                 data_type: DataType::Int8,
                 nullable: false,
             }],

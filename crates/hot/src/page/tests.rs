@@ -82,6 +82,7 @@ fn with<R>(bytes: &mut [u8], f: impl FnOnce(&mut PageMut<'_>) -> R) -> R {
 
 fn column() -> impl Strategy<Value = Column> {
     (proptest::sample::select(&TYPES[..]), any::<bool>()).prop_map(|(data_type, nullable)| Column {
+        id: 1,
         data_type,
         nullable,
     })
@@ -119,7 +120,7 @@ proptest! {
     /// A page behaves like a list of rows, and redo makes the same page.
     #[test]
     fn a_page_is_a_list_of_rows(
-        columns in proptest::collection::vec(column(), 1..9),
+        columns in proptest::collection::vec(column(), 1..9).prop_map(numbered),
         average in 0..600_usize,
         ops in proptest::collection::vec(
             (0..10_u8, any::<prop::sample::Index>(), any::<u16>(), any::<u16>(), any::<[u8; 16]>()),
@@ -189,7 +190,7 @@ proptest! {
     /// Whatever the bytes are, nothing panics.
     #[test]
     fn damage_is_survived(
-        columns in proptest::collection::vec(column(), 1..6),
+        columns in proptest::collection::vec(column(), 1..6).prop_map(numbered),
         damage in proptest::collection::vec((0..400_usize, any::<u8>()), 1..6),
         far in proptest::collection::vec((0..PAGE_SIZE, any::<u8>()), 0..4),
         kind in 0..10_u8,
@@ -226,6 +227,7 @@ proptest! {
 
 const fn col(data_type: DataType, nullable: bool) -> Column {
     Column {
+        id: 1,
         data_type,
         nullable,
     }
@@ -245,13 +247,13 @@ fn how_many_rows() {
     assert_eq!(capacity(&text, 20_000, 2048), Some(1));
     assert_eq!(capacity(&text, 0, 16_220), Some(2));
     assert_eq!(capacity(&text, 0, 16_300), None);
-    let wide = [col(DataType::Uuid, true); MAX_COLUMNS];
+    let wide = numbered([col(DataType::Uuid, true); MAX_COLUMNS]);
     assert!(capacity(&wide, 0, 0).is_some());
 }
 
 #[test]
 fn records_that_do_not_fit() {
-    let columns = [col(DataType::Bool, false), col(DataType::Text, true)];
+    let columns = numbered([col(DataType::Bool, false), col(DataType::Text, true)]);
     let mut twin = Twin::new(&columns, 2);
     let row = |b, text: &'static str| [Datum::Bool(b), Datum::Text(text.into())];
     assert!(twin.apply(INSERT, &insert_body(0, &row(true, "one"))));
@@ -317,7 +319,7 @@ fn a_heap_inside_the_padding() {
 
 #[test]
 fn bytes_of_the_format() {
-    let columns = [col(DataType::Int4, false), col(DataType::Text, true)];
+    let columns = numbered([col(DataType::Int4, false), col(DataType::Text, true)]);
     let mut twin = Twin::new(&columns, 3);
     assert!(twin.apply(
         INSERT,
@@ -383,7 +385,7 @@ fn strict_redo_rejects_foreign_page_init_and_duplicate_update_columns() {
 
 /// A page with a text and a number that is never null, and three rows.
 fn sample() -> Twin {
-    let columns = [col(DataType::Text, true), col(DataType::Int4, false)];
+    let columns = numbered([col(DataType::Text, true), col(DataType::Int4, false)]);
     let mut twin = Twin::new(&columns, 8);
     for (slot, text) in ["aaaa", "bbbbbbbb", "cc"].into_iter().enumerate() {
         let row = [Datum::Text(text.into()), Datum::Int4(7)];
@@ -434,7 +436,10 @@ fn records_are_checked_whole_before_the_page_changes() {
     let twice = [(0, Datum::Text("z".into())), (0, Datum::Text("y".into()))];
     refused(&mut bytes, RESTORE, &restore_body(1, &twice));
     // Values that do not fit into the heap any more.
-    let mut twin = Twin::new(&[col(DataType::Text, true), col(DataType::Int4, false)], 32);
+    let mut twin = Twin::new(
+        &numbered([col(DataType::Text, true), col(DataType::Int4, false)]),
+        32,
+    );
     let long = "x".repeat(MAX_VALUE);
     assert!(twin.apply(INSERT, &insert_body(0, &row(""))));
     for slot in 1.. {
@@ -551,7 +556,7 @@ fn slots_not_used_yet_and_padding_are_zero() {
 
 #[test]
 fn floats_keep_their_bits() {
-    let columns = [col(DataType::Float4, false), col(DataType::Float8, false)];
+    let columns = numbered([col(DataType::Float4, false), col(DataType::Float8, false)]);
     let mut twin = Twin::new(&columns, 4);
     let floats = [
         (-0.0_f32, -0.0_f64),
@@ -640,7 +645,7 @@ fn hot_apply_refuses_duplicate_update_columns_and_unused_null_bits() {
 
 #[test]
 fn problem_rejects_overlapping_references_and_base_overflow() {
-    let cols = [col(DataType::Text, false), col(DataType::Bytea, false)];
+    let cols = numbered([col(DataType::Text, false), col(DataType::Bytea, false)]);
     let mut twin = Twin::new(&cols, 2);
     assert!(twin.apply(
         INSERT,
@@ -691,7 +696,7 @@ fn text(len: usize) -> Datum<'static> {
 
 /// A page of one row of texts that fill it, and the row.
 fn full(columns: usize, nullable: bool) -> (Twin, Row) {
-    let columns = vec![col(DataType::Text, nullable); columns];
+    let columns = numbered(vec![col(DataType::Text, nullable); columns]);
     let mut twin = Twin::new(&columns, 1);
     let room = twin.page().room();
     let mut left = room;
@@ -708,7 +713,7 @@ fn full(columns: usize, nullable: bool) -> (Twin, Row) {
 
 #[test]
 fn a_record_makes_room_by_itself() {
-    let columns = [col(DataType::Text, true), col(DataType::Text, true)];
+    let columns = numbered([col(DataType::Text, true), col(DataType::Text, true)]);
     let mut twin = Twin::new(&columns, 4);
     let room = twin.page().room();
     // Eight texts of about 2,000 bytes fill the page.
@@ -770,7 +775,7 @@ fn undelete_before_and_after_a_compaction() {
 /// The old values of a record are compared bit by bit.
 #[test]
 fn old_values_must_be_those_of_the_page() {
-    let columns = [col(DataType::Float8, true), col(DataType::Text, true)];
+    let columns = numbered([col(DataType::Float8, true), col(DataType::Text, true)]);
     let mut twin = Twin::new(&columns, 4);
     let row = |v, t: &'static str| [Datum::Float8(v), Datum::Text(t.into())];
     assert!(twin.apply(INSERT, &insert_body(0, &row(f64::NAN, "a"))));
@@ -822,20 +827,20 @@ fn the_longest_records_fit() {
         }
     }
     assert!(long >= 8, "{long}");
-    let uuids = [col(DataType::Uuid, false); MAX_COLUMNS];
+    let uuids = numbered([col(DataType::Uuid, false); MAX_COLUMNS]);
     let body = init_body(OWNER, 1, RowId::new(1), 1, &uuids);
     assert!(change_len(body.len()).is_some());
 }
 
 #[test]
 fn column_ids_rise() {
-    let columns = [col(DataType::Int4, false), col(DataType::Bool, true)];
+    let columns = numbered([col(DataType::Int4, false), col(DataType::Bool, true)]);
     let body = init_body(OWNER, 1, RowId::new(1), 4, &columns);
     // Types, whether nullable, and IDs follow 20 bytes.
     assert_eq!(body[20..], [3, 0, 1, 0, 1, 1, 2, 0]);
     let mut twin = Twin::new(&columns, 4);
     let page = twin.page();
-    let ids = [0, 1, 2].map(|column| page.column_id(column));
+    let ids = [0, 1, 2].map(|at| page.column(at).map(|column| column.id));
     assert_eq!(ids, [Some(1), Some(2), None]);
     for (first, second, fine) in [(0, 1, false), (2, 2, false), (3, 2, false), (3, 9, true)] {
         let mut body = body.clone();
@@ -946,7 +951,7 @@ proptest! {
     /// compactions between, and brings the rows back (P2-A2).
     #[test]
     fn undo_always_fits(
-        columns in proptest::collection::vec(column(), 1..6),
+        columns in proptest::collection::vec(column(), 1..6).prop_map(numbered),
         average in 0..3000_usize,
         ops in proptest::collection::vec(
             (0..16_u8, 0..3_usize, any::<prop::sample::Index>(), any::<u16>(), any::<u16>(), any::<[u8; 16]>()),

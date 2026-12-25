@@ -11,7 +11,7 @@ use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_btree::check::Stopped;
 use columnite_btree::tree::{SPLIT_PINS, Tree};
 use columnite_buffer::page::PAGE_SIZE;
-use columnite_hot::page::Column;
+use columnite_hot::page::{Column, numbered};
 use columnite_sys::sim::{SimConfig, SimEnv};
 use columnite_types::{DataType, Datum};
 use columnite_wal::segment::Geometry;
@@ -49,6 +49,7 @@ async fn start(e: &SimEnv) -> Database<SimEnv> {
 
 const fn column(data_type: DataType, nullable: bool) -> Column {
     Column {
+        id: 1,
         data_type,
         nullable,
     }
@@ -66,11 +67,11 @@ fn index(columns: &[(usize, bool)], unique: bool) -> IndexSchema {
 fn schema() -> Schema {
     Schema {
         version: 1,
-        columns: vec![
+        columns: numbered([
             column(DataType::Int4, false),
             column(DataType::Text, true),
             column(DataType::Float8, true),
-        ],
+        ]),
         indexes: vec![
             index(&[(0, false)], true),
             index(&[(2, true), (1, false)], true),
@@ -254,7 +255,7 @@ fn an_empty_page_gets_another_layout() {
         let db = start(&e).await;
         let schema = Schema {
             version: 1,
-            columns: vec![column(DataType::Text, true); 7],
+            columns: numbered([column(DataType::Text, true); 7]),
             indexes: vec![],
         };
         let table = db.create_table(schema).await.unwrap();
@@ -339,6 +340,19 @@ fn what_is_refused() {
             Schema {
                 indexes: vec![index(&[(0, false)], true); 17],
                 ..schema()
+            },
+            // IDs of columns that no page takes.
+            Schema {
+                columns: vec![column(DataType::Int4, false); 3],
+                ..schema()
+            },
+            Schema {
+                columns: vec![Column {
+                    id: 0,
+                    ..column(DataType::Int4, false)
+                }],
+                indexes: vec![],
+                version: 1,
             },
         ];
         for schema in wrong {
@@ -940,7 +954,7 @@ fn kill_and_crash_after_add_page_reuses_empty_page_without_gaps() {
 
     let wide = Schema {
         version: 1,
-        columns: vec![column(DataType::Text, false); 7],
+        columns: numbered([column(DataType::Text, false); 7]),
         // Non-unique so `conflict` does not preload the index leaf; `commit`
         // then suspends on loading it right after `add_page`'s group finishes.
         indexes: vec![index(&[(0, false)], false)],
@@ -1131,6 +1145,7 @@ fn largest_moving_update_with_16_indexes_at_min_limits() {
         let mut columns = vec![column(DataType::Text, false)];
         columns.extend((0..16).map(|_| column(DataType::Int2, false)));
         columns.push(column(DataType::Text, false));
+        let columns = numbered(columns);
         let indexes = (0..16)
             .map(|i| index(&[(0, i % 2 == 0), (1 + i, false)], true))
             .collect();
@@ -1261,7 +1276,7 @@ fn an_index_whose_shortest_key_is_too_long_is_refused() {
         // ID has at most 2040.
         let wide = |columns: usize, nullable: bool| Schema {
             version: 1,
-            columns: vec![column(DataType::Int8, nullable); columns],
+            columns: numbered(vec![column(DataType::Int8, nullable); columns]),
             indexes: vec![index(
                 &(0..columns).map(|c| (c, false)).collect::<Vec<_>>(),
                 false,
@@ -1492,6 +1507,7 @@ fn worst_case_move_concurrent_unique_and_crash_after_add_page() {
                 let db = start(&e).await;
                 let mut cols = vec![column(DataType::Text, false), column(DataType::Text, false)];
                 cols.extend(std::iter::repeat_n(column(DataType::Int2, false), 16));
+                let cols = numbered(cols);
                 let idx: Vec<_> = (0..16)
                     .map(|i| index(&[(0, i % 2 == 1), (2 + i, false)], true))
                     .collect();
@@ -1654,7 +1670,7 @@ fn update_refusal_waits_for_target_row_durability() {
     let e = SimEnv::new(17, SimConfig::default());
     let s = Schema {
         version: 1,
-        columns: vec![column(DataType::Text, false), column(DataType::Int4, false)],
+        columns: numbered([column(DataType::Text, false), column(DataType::Int4, false)]),
         indexes: vec![index(&[(0, false), (1, false)], true)],
     };
     let key_of = |i: usize| format!("k{i:02}-{}", "x".repeat(1600));
@@ -1733,6 +1749,7 @@ fn multi_table_checkpoint_split_move_full_disk_and_close_while_writers_wait() {
     let e = SimEnv::new(23, SimConfig::default());
     let mut cols = vec![column(DataType::Text, false), column(DataType::Text, false)];
     cols.extend(std::iter::repeat_n(column(DataType::Int2, false), 16));
+    let cols = numbered(cols);
     let idx: Vec<_> = (0..16)
         .map(|i| index(&[(0, i % 2 == 1), (2 + i, false)], true))
         .collect();
@@ -3044,7 +3061,7 @@ fn recovery_leaves_the_memory_for_versions() {
 fn texts(columns: usize) -> Schema {
     Schema {
         version: 1,
-        columns: vec![column(DataType::Text, false); columns],
+        columns: numbered(vec![column(DataType::Text, false); columns]),
         indexes: Vec::new(),
     }
 }
@@ -3142,5 +3159,44 @@ fn hot_rows_of_format_1_are_not_supported() {
             Err(error) => error.sqlstate(),
         };
         assert_eq!(error, SqlState::FEATURE_NOT_SUPPORTED);
+    });
+}
+
+/// A table keeps the IDs of its columns: another number is another column.
+#[test]
+fn column_ids_are_on_the_pages() {
+    let gaps = |ids: [u16; 2]| Schema {
+        version: 1,
+        columns: ids
+            .map(|id| Column {
+                id,
+                ..column(DataType::Int4, false)
+            })
+            .to_vec(),
+        indexes: vec![],
+    };
+    run(move |e| async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c.clone()).await.unwrap();
+        let table = db.create_table(gaps([2, 7])).await.unwrap();
+        let row = [Datum::Int4(1), Datum::Int4(2)];
+        let id = table.insert(&row).await.unwrap();
+        let id = table.confirm(id).await.unwrap();
+        let other = db.table(table.id(), &gaps([2, 8]), &[]).await.err();
+        assert_eq!(other, Some(TableError::Schema));
+        let number = table.id();
+        drop(table);
+        db.close().await.unwrap();
+        let db = Database::open(e, c).await.unwrap();
+        for wrong in [[1, 2], [2, 8]] {
+            let other = db.table(number, &gaps(wrong), &[]).await.err();
+            assert_eq!(other, Some(TableError::Schema));
+        }
+        let table = db.table(number, &gaps([2, 7]), &[]).await.unwrap();
+        let found = table.get(id).await.unwrap();
+        assert_eq!(table.confirm(found).await.unwrap(), Some(row.to_vec()));
+        drop(table);
+        db.close().await.unwrap();
     });
 }

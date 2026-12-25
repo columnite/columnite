@@ -22,7 +22,7 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::RowId;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_buffer::page::PAGE_SIZE;
-use columnite_hot::page::Column;
+use columnite_hot::page::{Column, numbered};
 use columnite_storage::create::create;
 use columnite_storage::database::{Database, MIN_LOG_BUFFER};
 use columnite_storage::store::Config;
@@ -111,16 +111,17 @@ fn wrong<T>(message: impl Into<String>) -> Result<T, Stop> {
 /// The key, unique; the list; and something that makes pages full.
 fn schema() -> Schema {
     let column = |data_type| Column {
+        id: 1,
         data_type,
         nullable: false,
     };
     Schema {
         version: 1,
-        columns: vec![
+        columns: numbered([
             column(DataType::Int4),
             column(DataType::Text),
             column(DataType::Text),
-        ],
+        ]),
         indexes: vec![IndexSchema {
             columns: vec![(0, false)],
             unique: true,
