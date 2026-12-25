@@ -2018,3 +2018,7 @@ depth: an old one could go back to the wrong point. A limit in `begin`: with all
 once, 4 after more tests, and one showed that a line was not needed. A compensation that skips a change before a commit makes 249 of
 300 seeds of `table` fail. The code review found no defect in the engine; it led to an exact check of the base charges and to a look at
 the log of the last round.
+
+**After the follow-up of B2** (cut off). Lists now shrink as soon as less than half of them is used, since that is what the charges pay for; a queue that was
+three quarters empty took more than was charged. Who waits for an undo and gives up leaves nothing behind: before, each `ROLLBACK TO` that
+a client had cancelled left a waker until the next undo ended.

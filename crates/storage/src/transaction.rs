@@ -209,7 +209,9 @@ struct Inner<E: Env> {
     /// next opening undoes it.
     broken: RefCell<Option<StoreError>>,
     /// Those who wait for an undo.
-    waiting: RefCell<Vec<Waker>>,
+    waiting: RefCell<BTreeMap<u64, Waker>>,
+    /// Number of the next one of them.
+    next_waiting: Cell<u64>,
     /// Lists of transactions that have committed changes, in that order.
     ended: RefCell<VecDeque<Ended>>,
     /// Lists with nothing but row locks, which no snapshot needs.
@@ -428,6 +430,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             undoing: Cell::new(0),
             broken: RefCell::default(),
             waiting: RefCell::default(),
+            next_waiting: Cell::new(0),
             ended: RefCell::default(),
             locks: RefCell::default(),
             room,
@@ -564,18 +567,19 @@ impl<E: Env + Clone + 'static> Transactions<E> {
 
     /// Lets those look again who wait for an undo.
     fn wake(&self) {
-        self.0.waiting.take().into_iter().for_each(Waker::wake);
+        self.0.waiting.take().into_values().for_each(Waker::wake);
     }
 
     async fn until(&self, done: impl Fn() -> bool) {
+        let number = self.0.next_waiting.get();
+        self.0.next_waiting.set(number + 1);
+        let _registered = Registered(&self.0.waiting, number);
         poll_fn(|cx| {
             if done() {
                 return Poll::Ready(());
             }
             let mut waiting = self.0.waiting.borrow_mut();
-            if !waiting.iter().any(|waker| waker.will_wake(cx.waker())) {
-                waiting.push(cx.waker().clone());
-            }
+            waiting.insert(number, cx.waker().clone());
             Poll::Pending
         })
         .await;
@@ -761,8 +765,8 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     /// Takes the empty list at the front of a queue away.
     fn drop_first(&self, queue: &mut VecDeque<Ended>) {
         queue.pop_front();
-        if queue.len() < queue.capacity() / 4 {
-            queue.shrink_to(2 * queue.len());
+        if let Some(capacity) = versions::smaller(queue.len(), queue.capacity()) {
+            queue.shrink_to(capacity);
         }
         self.end_base();
     }
@@ -816,6 +820,16 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             versions.settle(at.page);
         }
         tree
+    }
+}
+
+/// A place among those who wait for an undo. A client can give up and ask again
+/// as often as it likes, so nothing may be left of it.
+struct Registered<'a>(&'a RefCell<BTreeMap<u64, Waker>>, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().remove(&self.1);
     }
 }
 
@@ -1159,9 +1173,8 @@ impl<E: Env + Clone + 'static> Core<E> {
             self.all.bury(tree);
         }
         let mut items = self.items.borrow_mut();
-        if items.len() < items.capacity() / 4 {
-            let length = 2 * items.len();
-            items.shrink_to(length);
+        if let Some(capacity) = versions::smaller(items.len(), items.capacity()) {
+            items.shrink_to(capacity);
         }
         Ok(())
     }
@@ -1207,9 +1220,8 @@ impl<E: Env + Clone + 'static> Core<E> {
         } else if let Some(point) = points.last_mut() {
             point.depth = depth;
         }
-        if points.len() < points.capacity() / 4 {
-            let length = 2 * points.len();
-            points.shrink_to(length);
+        if let Some(capacity) = versions::smaller(points.len(), points.capacity()) {
+            points.shrink_to(capacity);
         }
     }
 

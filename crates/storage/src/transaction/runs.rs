@@ -1199,3 +1199,97 @@ fn an_opening_with_many_unfinished_transactions_keeps_to_its_budget() {
     })
     .unwrap();
 }
+
+/// A client that gives up a rollback to a savepoint and asks again leaves
+/// nothing behind, however often.
+#[test]
+fn b2_cancelled_savepoint_retries() {
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct Client;
+    // Each is another one, unlike `Waker::noop`.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for Client {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    run(|e| async move {
+        let mut c = config();
+        c.versions = crate::database::MIN_VERSIONS;
+        c.budget = MemoryBudget::root("retry", Limit::Bytes(16 << 20));
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e, c).await.unwrap();
+        let table = db.create_table(schema(0, 0)).await.unwrap();
+        db.quiet().await;
+        let mut t = db.begin(RC);
+        let p = t.savepoint().unwrap();
+        table.insert_in(&mut t, &[Datum::Int4(1)]).await.unwrap();
+        let permits = db.store().pool().permit(MAX_PINS).await.unwrap();
+        let waiting = &db.transactions().0.waiting;
+        let initial = waiting.borrow().len();
+        for n in 0..16384 {
+            if n == 8192 {
+                t.evictor()();
+            }
+            let waker = Waker::from(Arc::new(Client));
+            let mut cx = Context::from_waker(&waker);
+            {
+                let mut retry = std::pin::pin!(t.rollback_to(p));
+                assert!(retry.as_mut().poll(&mut cx).is_pending(), "retry {n}");
+            }
+            if n % 256 == 0 {
+                yield_now().await;
+            }
+        }
+        let extra = waiting.borrow().len() - initial;
+        drop(permits);
+        assert!(matches!(
+            t.rollback_to(p).await,
+            Err(TransactionError::Evicted)
+        ));
+        db.close().await.unwrap();
+        assert!(
+            extra <= 1,
+            "{extra} stale registrations for one transaction"
+        );
+    });
+}
+
+/// A queue that has become shorter gives back what nobody pays for.
+#[test]
+fn b2_partly_drained_queue() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema(0, 0)).await.unwrap();
+        db.quiet().await;
+        let mut first = db.begin(RR);
+        let _first = first.statement().unwrap();
+        for i in 0..3072 {
+            let _ = table.insert(&[Datum::Int4(i)]).await.unwrap();
+        }
+        let mut second = db.begin(RR);
+        let _second = second.statement().unwrap();
+        for i in 3072..4096 {
+            let _ = table.insert(&[Datum::Int4(i)]).await.unwrap();
+        }
+        first.rollback().await.unwrap();
+        db.quiet().await;
+        let (len, cap) = {
+            let q = db.transactions().0.ended.borrow();
+            (q.len(), q.capacity())
+        };
+        assert_eq!(len, 1024);
+        let charged = db.version_counts().used - len * versions::LOCK_CHARGE;
+        let needed = cap * size_of::<Ended>() + len * TXN_SIZE;
+        second.rollback().await.unwrap();
+        db.quiet().await;
+        assert_eq!(db.version_counts().used, 0);
+        db.close().await.unwrap();
+        assert!(
+            charged >= needed,
+            "base short by {} bytes",
+            needed - charged
+        );
+    });
+}

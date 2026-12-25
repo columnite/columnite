@@ -44,6 +44,13 @@ const ENTRY: usize = 2
         + size_of::<(RowId, VecDeque<Entry>)>()
         + size_of::<(PageId, Vec<Hold>)>());
 
+/// The capacity that a list should shrink to, if it should: [`ENTRY`] and the
+/// like pay for lists that are half empty, not for more. The rest leaves room, so
+/// that a list which goes up and down is not copied each time.
+pub(crate) fn smaller(length: usize, capacity: usize) -> Option<usize> {
+    (2 * length < capacity).then_some(length + length / 2)
+}
+
 /// What a lock takes.
 pub(crate) const LOCK_CHARGE: usize = ENTRY;
 
@@ -775,8 +782,8 @@ impl Versions {
         let entry = end(chain);
         if chain.is_empty() {
             self.chains.remove(&id);
-        } else if chain.len() < chain.capacity() / 4 {
-            chain.shrink_to(2 * chain.len());
+        } else if let Some(capacity) = smaller(chain.len(), chain.capacity()) {
+            chain.shrink_to(capacity);
         }
         entry
     }
