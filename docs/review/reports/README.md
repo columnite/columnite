@@ -263,7 +263,7 @@ Codex, another model family (ADR 0015, item 4). Milestone 2A does not close whil
 | Lens | Part | Status | Reviewed commit | Verdict | Report |
 | --- | --- | --- | --- | --- | --- |
 | A | 1, the running engine (questions 1–3, 7, 8, 10, 15) | done | `0e9ec20` | approve with findings; see below | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-part-1.md) |
-| A | 2, undo, recovery and reuse (questions 4–6, 9, 15) | **review pending** | | | |
+| A | 2, undo, recovery and reuse (questions 4–6, 9, 15) | done | `0e9ec20` (checkout of `028beac`, the same code) | reject; fixed, one gap open; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-part-2.md) |
 | B | 1, security and errors (questions 11–13) | **review pending** | | | |
 | B | 2, performance and resources (question 14) | **review pending** | | | |
 
@@ -272,3 +272,11 @@ the reviewer's test. F3 (the simulator checked only for unique keys that an erro
 seen): it does now for `40001` and for changes of tables and indexes that are gone. The two calls that the reviewer thinks are redundant
 stay, since that is not proven. F2 (the simulator accepts any deadlock and does not notice a lost wake): open; directed tests cover
 the three defects that the reviewer tried.
+
+**A2.** F1 (blocking): a damaged list of free pages could name the root of a live tree, and the next `CREATE TABLE` stopped the
+server. Creating a table or an index now asks whether the record fits before anything is changed, and answers `XX001`.
+`storage` seed 5111 passes. A list that names a page in use that is no root is still not noticed; lost writes of
+pages are left to Phase 3 (P1-A7). F2 (no scenario noticed that undo reserves too little): `UndoSpace::step` asserts it now; with the
+reviewer's defect 499 of 500 seeds of `table` fail and all of `catalog`. F3 (freeing a tree without waiting for permits fails in
+2 of 10,000 seeds only): open; four directed tests cover it. The test that failed in the `sim` profile expected an
+acceptance that broad review A2 of Phase 1 had already turned into a refusal; the test is corrected.
