@@ -157,6 +157,7 @@ pub struct Store<E: Env> {
     file: FileId,
     log: LogId,
     repaired: Option<String>,
+    undone_runs: u64,
 }
 
 impl<E: Env + Clone + 'static> Store<E> {
@@ -242,13 +243,16 @@ impl<E: Env + Clone + 'static> Store<E> {
             rules,
             &config.budget,
         );
-        if let Err(e) = undone.await {
-            // The first error counts. The log must outlive the pool.
-            let _ = pool.close().await;
-            let _ = wal.close().await;
-            let _ = env.disk().close(file).await;
-            return Err(e);
-        }
+        let undone_runs = match undone.await {
+            Ok(runs) => runs,
+            Err(e) => {
+                // The first error counts. The log must outlive the pool.
+                let _ = pool.close().await;
+                let _ = wal.close().await;
+                let _ = env.disk().close(file).await;
+                return Err(e);
+            }
+        };
         let repaired = manifests
             .repaired()
             .map(|(file, problem)| format!("{file}: {problem}"));
@@ -270,7 +274,14 @@ impl<E: Env + Clone + 'static> Store<E> {
             file,
             log,
             repaired,
+            undone_runs,
         })
+    }
+
+    /// How many steps the opening took to undo what a crash had left, each
+    /// for changes of one page that follow each other.
+    pub fn undone_runs(&self) -> u64 {
+        self.undone_runs
     }
 
     /// The pages.

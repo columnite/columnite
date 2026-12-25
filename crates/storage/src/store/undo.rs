@@ -8,13 +8,15 @@ use std::cell::RefCell;
 use columnite_base::id::{Lsn, PageId, TxnId};
 use columnite_base::memory::MemoryBudget;
 use columnite_buffer::access::PageMut;
-use columnite_buffer::change::{Apply, Change, Undo, change_len, decode_change, later_change_len};
+use columnite_buffer::change::{
+    Apply, Change, IMAGE, MAX_RUN, Undo, change_len, decode_change, item_len, later_change_len,
+};
 use columnite_buffer::page::PAGE_SIZE;
-use columnite_buffer::pool::{Permit, Pool, PoolError};
+use columnite_buffer::pool::{Pin, Pool, PoolError};
 use columnite_sys::Env;
 use columnite_txn::manager::{Manager, Txn};
 use columnite_wal::reader::RecordReader;
-use columnite_wal::writer::{UndoSpace, Wal};
+use columnite_wal::writer::{Wal, WalCredit};
 
 use super::StoreError;
 use super::analysis::Unfinished;
@@ -30,6 +32,10 @@ pub(super) struct Rules {
 /// else may write yet: the log has only the space that they had reserved
 /// before the crash. After another crash the next opening goes on.
 ///
+/// # Returns
+/// The number of runs, which is not more than those transactions had paid
+/// for (P2-A11).
+///
 /// # Errors
 /// [`PoolError::Redo`] with the position of a record that cannot be
 /// reversed; those of the log and the pool. The transactions stay active
@@ -41,10 +47,11 @@ pub(super) async fn undo_all<E: Env + Clone + 'static>(
     unfinished: &[Unfinished],
     rules: Rules,
     budget: &MemoryBudget,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     if unfinished.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
+    let mut runs = 0;
     // All of them before the first record is written, so that nothing could
     // take the log away that another one needs.
     let begin = |u: &Unfinished| {
@@ -53,31 +60,85 @@ pub(super) async fn undo_all<E: Env + Clone + 'static>(
     };
     let open: Vec<_> = unfinished.iter().map(begin).collect();
     let mut reader = RecordReader::new(wal.clone(), budget)?;
-    let page = budget.try_reserve(PAGE_SIZE);
+    // With the bodies of a run, whose shortest records have some 60 bytes.
+    let page = budget.try_reserve(PAGE_SIZE + 4 * MAX_RUN);
     let _page = page.map_err(PoolError::OutOfMemory)?;
     let copy = RefCell::new(vec![0; PAGE_SIZE]);
     let permit = pool.permit(1).await?;
     for (first, txn, space) in open {
+        // One that was read already and did not belong to the run before it.
+        let mut next = None;
         while txn.undo_position() > Lsn::ZERO {
-            let to = (&txn, &space, first);
-            step(pool, &permit, &mut reader, to, rules, &copy).await?;
+            let (mut run, mut size, mut at) = (Vec::new(), 0, txn.undo_position());
+            // Those that paid had runs that were not longer (P2-A11).
+            while at > Lsn::ZERO {
+                let read = match next.take() {
+                    Some(read) => read,
+                    None => reversal(&mut reader, &txn, first, at, rules.undo).await?,
+                };
+                let page = run.first().map_or(read.page, |last: &Reversal| last.page);
+                if read.page != page || size + read.size > MAX_RUN {
+                    next = Some(read);
+                    break;
+                }
+                size += read.size;
+                at = read.prev;
+                run.push(read);
+            }
+            let Some(last) = run.first() else {
+                return Err(PoolError::Redo(at, None).into());
+            };
+            runs += 1;
+            let pin = permit.page(last.page).await?;
+            let mut credit = pool.credit_undo(&space, size).await?;
+            // From here on in one step.
+            let mut image = IMAGE;
+            for change in &run {
+                let credit = credit.part(change.size + image);
+                image = 0;
+                let step = Step {
+                    page: change.page,
+                    reverse: Change {
+                        rm: change.rm,
+                        kind: change.kind,
+                        body: &change.body,
+                    },
+                    at: change.at,
+                    prev: change.prev,
+                };
+                reverse_one(pool, &pin, credit, &txn, step, rules.apply, &copy)?;
+            }
         }
         txn.end();
         drop(space);
     }
-    Ok(())
+    Ok(runs)
 }
 
-/// Finds the last change that is left in the log, and reverses it.
-async fn step<E: Env + Clone + 'static>(
-    pool: &Pool<E>,
-    permit: &Permit<E>,
+/// What reverses a change, as the log tells it.
+struct Reversal {
+    page: PageId,
+    rm: u8,
+    kind: u8,
+    body: Vec<u8>,
+    /// `item_len` of the change, as when it was made.
+    size: usize,
+    at: Lsn,
+    prev: Lsn,
+}
+
+/// Reads a change that undo has to reverse.
+///
+/// # Arguments
+/// * `first` - where the transaction begins.
+/// * `at` - where the change is.
+async fn reversal<E: Env + Clone + 'static>(
     reader: &mut RecordReader<E>,
-    (txn, space, first): (&Txn, &UndoSpace<E>, Lsn),
-    rules: Rules,
-    copy: &RefCell<Vec<u8>>,
-) -> Result<(), StoreError> {
-    let at = txn.undo_position();
+    txn: &Txn,
+    first: Lsn,
+    at: Lsn,
+    undo: Undo,
+) -> Result<Reversal, StoreError> {
     let bad = PoolError::Redo(at, None);
     if at < first {
         return Err(bad.into());
@@ -86,60 +147,56 @@ async fn step<E: Env + Clone + 'static>(
     let ours = txn.id().ok().map(TxnId::get);
     let fields = record.header().txn;
     let fields = fields.filter(|t| !t.compensation && Some(t.txn) == ours);
-    let (Some(fields), Some((id, change))) = (fields, decode_change(&record)) else {
+    let (Some(fields), Some((page, change))) = (fields, decode_change(&record)) else {
         return Err(bad.into());
     };
-    let bad = PoolError::Redo(at, Some(id));
-    let Some((kind, body)) = (rules.undo)(change) else {
+    let bad = PoolError::Redo(at, Some(page));
+    let Some((kind, body)) = undo(change) else {
         return Err(bad.into());
     };
-    // What it reserved, whatever its undo needs of that.
     let forward = change.body.len();
-    let reserved = change_len(forward).or_else(|| later_change_len(forward));
-    let Some(reserved) = reserved.filter(|_| body.len() <= forward) else {
+    let len = change_len(forward).or_else(|| later_change_len(forward));
+    let Some(len) = len.filter(|_| body.len() <= forward) else {
         return Err(bad.into());
     };
-    let reverse = Change {
+    Ok(Reversal {
+        page,
         rm: change.rm,
         kind,
-        body: &body,
-    };
-    let to = Step {
-        page: id,
-        reverse,
-        reserved,
+        body,
+        size: item_len(len),
         at,
         prev: fields.prev,
-    };
-    reverse_one(pool, permit, (txn, space), to, rules.apply, copy).await
+    })
 }
 
 /// A change to be reversed.
+#[derive(Clone, Copy)]
 pub(crate) struct Step<'a> {
     pub(crate) page: PageId,
     /// What reverses it.
     pub(crate) reverse: Change<'a>,
-    /// `change_len` or `later_change_len` of the change itself.
-    pub(crate) reserved: usize,
     /// Where its record starts, and the `prev` in it.
     pub(crate) at: Lsn,
     pub(crate) prev: Lsn,
 }
 
-/// Reverses a change, wherever its description is from. The page, the log
-/// and the transaction change in the last step: a caller that goes on
-/// without a wait does so in the same one.
+/// Reverses a change, wherever its description is from: on its page, in the
+/// log and for the transaction, without a wait.
 ///
 /// # Arguments
-/// * `copy` - a page to try the change on, used only within a step.
+/// * `pin` - its page.
+/// * `credit` - the part of the run's credit for this change.
+/// * `copy` - a page to try the change on.
 ///
 /// # Errors
 /// [`PoolError::Redo`] if the change does not fit to the page; those of the
-/// log and the pool. Nothing has happened then.
-pub(crate) async fn reverse_one<E: Env + Clone + 'static>(
+/// log and the pool. This change has not been reversed then.
+pub(crate) fn reverse_one<E: Env + Clone + 'static>(
     pool: &Pool<E>,
-    permit: &Permit<E>,
-    (txn, space): (&Txn, &UndoSpace<E>),
+    pin: &Pin<E>,
+    credit: WalCredit<E>,
+    txn: &Txn,
     step: Step<'_>,
     apply: Apply,
     copy: &RefCell<Vec<u8>>,
@@ -148,9 +205,7 @@ pub(crate) async fn reverse_one<E: Env + Clone + 'static>(
     let Ok(compensation) = txn.compensation(step.prev) else {
         return Err(bad.into());
     };
-    let pin = permit.page(step.page).await?;
-    let credit = pool.credit_undo(space, step.reserved).await?;
-    let done = pool.with_transaction(&[&pin], credit, |w| {
+    let done = pool.with_transaction(&[pin], credit, |w| {
         // A change that does not fit would be a panic once it is logged.
         let mut copy = copy.borrow_mut();
         let page = PageMut::copy(w.page(0), &mut copy);

@@ -94,25 +94,38 @@ pub const fn later_change_len(body: usize) -> Option<usize> {
     len(body, 0)
 }
 
-/// What the undo of a change of a transaction needs in the log at most: a
-/// record that is not longer than the change's own, with an image.
-///
-/// This is far more than undo takes when a transaction changes many rows of
-/// a page; it has to be bounded by the pages before milestone 2A closes
-/// (P2-A3, "Log space").
+/// The most that the sizes of a run may add up to, see [`run_len`].
+pub const MAX_RUN: usize = MAX_RECORD;
+
+/// Size of a change of a transaction in a run: what its record takes without
+/// an image. The one that reverses it is not longer.
 ///
 /// # Arguments
 /// * `len` - [`change_len`] or [`later_change_len`] of the change.
 #[must_use]
-pub const fn undo_len(len: usize) -> u64 {
-    undo_need(step_len(len))
+pub const fn item_len(len: usize) -> usize {
+    len + TXN_LEN
 }
 
-/// Bytes of the records of an undo step at most, see [`undo_len`].
+/// Bytes of the records that reverse a run at most: changes of one page that
+/// are reversed in one step, so that only one of them can need an image
+/// (P2-A11).
+///
+/// # Arguments
+/// * `size` - the sum of [`item_len`] over the run.
 #[must_use]
-pub const fn step_len(len: usize) -> usize {
-    let most = len + TXN_LEN + IMAGE;
-    if most < MAX_RECORD { most } else { MAX_RECORD }
+pub const fn run_len(size: usize) -> usize {
+    size + IMAGE
+}
+
+/// What the undo of a run needs in the log at most. Its first change
+/// reserves this for itself, each later one its [`item_len`].
+///
+/// # Arguments
+/// * `size` - the sum of [`item_len`] over the run.
+#[must_use]
+pub const fn run_need(size: usize) -> u64 {
+    undo_need(run_len(size))
 }
 
 const fn len(body: usize, image: usize) -> Option<usize> {
@@ -240,8 +253,8 @@ mod tests {
         assert_eq!(later_change_len(32_712), Some(40 + 32_712));
         assert_eq!(later_change_len(32_713), None);
         // The numbers of P2-A3.
-        assert_eq!((step_len(144), undo_len(144)), (16_480, 20_592));
-        assert_eq!(undo_len(16_432), 32_768 + 4_112);
-        assert_eq!(undo_len(32_752), 32_768 + 4_112);
+        assert_eq!((item_len(144), run_need(160)), (160, 20_592));
+        // The longest run fits into the smallest log buffer.
+        assert_eq!(run_need(MAX_RUN), 53_200);
     }
 }

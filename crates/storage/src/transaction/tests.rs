@@ -5,7 +5,7 @@ use std::pin::pin;
 
 use columnite_base::id::TableId;
 use columnite_base::memory::Limit;
-use columnite_buffer::change::{TXN_LEN, change_len, undo_len};
+use columnite_buffer::change::{TXN_LEN, change_len};
 use columnite_buffer::page::Owner;
 use columnite_buffer::pool::ALLOCATION_PINS;
 use columnite_hot::page::{
@@ -207,7 +207,7 @@ impl World {
         call.check()?;
         assert!(memory);
         let reserved = change_len(body.len()).unwrap();
-        let undo = undo_len(reserved);
+        let undo = call.undo_need(&[(page, reserved)]);
         let credit = pool.credit_in(call.space(), reserved + TXN_LEN, 1, undo);
         let credit = credit.await.map_err(StoreError::Pages)?;
         yield_now().await;
@@ -389,6 +389,36 @@ fn a_commit_under_way_is_left_alone() {
         assert!(acted, "it has not waited");
         done.unwrap();
         assert_eq!(world.rows().await.len(), 1);
+        world.check_empty().await;
+        world.db.close().await.unwrap();
+    })
+    .unwrap();
+}
+
+/// A read of an old statement can fail a transaction whose commit waits for
+/// the log. Undo and the commit ask for the same space then.
+#[test]
+fn a_commit_under_way_can_fail() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let world = World::new(&e).await;
+        let mut a = world.db.begin(Level::ReadCommitted);
+        world.change(&mut a, 1, Some(row(1, "one"))).await.unwrap();
+        let core = Rc::clone(&a.core);
+        let limit = usize::try_from(MIN_LOG_BUFFER).unwrap();
+        let all = world.db.store().wal().credit(limit - 5000).await.unwrap();
+        let mut commit = Box::pin(a.commit());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(commit.as_mut().poll(&mut context).is_pending());
+        core.fail();
+        // Undo gets as far as its own request.
+        e.sleep(Duration::from_millis(50)).await;
+        assert!(matches!(core.state.get(), State::Undoing(_)));
+        drop(all);
+        assert_eq!(commit.await.err(), Some(TransactionError::Failed));
+        world.db.quiet().await;
+        assert!(world.rows().await.is_empty());
         world.check_empty().await;
         world.db.close().await.unwrap();
     })

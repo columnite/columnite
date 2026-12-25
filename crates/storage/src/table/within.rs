@@ -19,7 +19,7 @@ use std::rc::Rc;
 use columnite_base::id::{IndexId, PageId, RowId};
 use columnite_btree::node::entry_space;
 use columnite_btree::tree::write_log;
-use columnite_buffer::change::{Change, TXN_LEN, change_len, later_change_len, undo_len};
+use columnite_buffer::change::{Change, TXN_LEN, change_len, later_change_len};
 use columnite_buffer::pool::{Permit, Pin};
 use columnite_hot::page::{self as hot, COMPACT, DELETE, INSERT, RM_HOT, State, UPDATE};
 use columnite_sys::Env;
@@ -738,7 +738,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         if !call.has_memory(versions) {
             return Ok(Attempt::Memory(versions));
         }
-        let (mut bytes, mut undo) = (0, 0);
+        let mut bytes = 0;
         let mut needs = Vec::new();
         for change in &changes {
             let page = change.pin.read(|page| page.page_id())?;
@@ -751,7 +751,6 @@ impl<E: Env + Clone + 'static> Table<E> {
             };
             let len = len.ok_or(TableError::TooLong)?;
             bytes += len + TXN_LEN;
-            undo += undo_len(len);
             needs.push((page, len));
         }
         let (mut leaves, mut keys) = (Vec::new(), Vec::new());
@@ -764,6 +763,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         let mut pins: Vec<&Pin<E>> = changes.iter().map(|change| &change.pin).collect();
         let first_leaf = pins.len();
         pins.extend(&leaves);
+        let undo = call.undo_need(&needs);
         let credit = t.pool.credit_in(call.space(), bytes, pins.len(), undo);
         let credit = credit.await?;
         let new = changes.iter().any(|change| change.kind == INSERT);

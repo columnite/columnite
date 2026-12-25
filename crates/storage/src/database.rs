@@ -8,7 +8,7 @@ use columnite_base::id::{IndexId, Lsn, PageId, TableId, Ts};
 use columnite_btree::node;
 use columnite_btree::tree::{INIT_LOG, init_root};
 use columnite_buffer::access::{Page, PageMut};
-use columnite_buffer::change::{Change, TXN_LEN, change_len, undo_len};
+use columnite_buffer::change::{Change, TXN_LEN, change_len};
 use columnite_buffer::page::{Owner, PageType};
 use columnite_buffer::pool::{ALLOCATION_PINS, Permit, Pin, PoolError};
 use columnite_hot::page as hot;
@@ -512,7 +512,8 @@ impl<E: Env + Clone + 'static> Database<E> {
         let body = roots.encode();
         let len = change_len(body.len()).ok_or(TableError::Schema)?;
         let bytes = trees * INIT_LOG + len + TXN_LEN;
-        let credit = pool.credit_new_in(call.space(), bytes, 1, &new, undo_len(len));
+        let undo = call.undo_need(&[(SYSTEM_ROOT, len)]);
+        let credit = pool.credit_new_in(call.space(), bytes, 1, &new, undo);
         let credit = credit.await?;
         // From here on in one step.
         call.check()?;

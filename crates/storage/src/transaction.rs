@@ -27,16 +27,17 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::{IndexId, Lsn, PageId, RowId, Ts};
 use columnite_base::memory::{MemoryBudget, MemoryReservation};
 use columnite_buffer::access::Page;
-use columnite_buffer::change::{Apply, Change};
+use columnite_buffer::change::{Apply, Change, IMAGE, MAX_RUN, item_len, run_need};
 use columnite_buffer::page::PAGE_SIZE;
-use columnite_buffer::pool::PoolError;
+use columnite_buffer::pool::{Pin, PoolError};
 use columnite_hot::page::{
     HotPage, REMOVE, RESTORE, RM_HOT, UNDELETE, remove_body, restore_body, undelete_body,
 };
 use columnite_sys::{Env, SysError};
 use columnite_txn::manager::{COMMIT_LEN, Committed, Manager, Snapshot, Txn, TxnError, Writer};
+use columnite_types::Datum;
 use columnite_wal::error::WalError;
-use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal};
+use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal, WalCredit};
 
 use crate::stale::{self, Queues};
 use crate::store::undo::{Step, reverse_one};
@@ -47,6 +48,8 @@ use crate::versions::{self, Versions, View};
 
 mod dead;
 mod room;
+#[cfg(test)]
+mod runs;
 pub(crate) use dead::{Filling, Tables};
 use room::Room;
 pub use room::VersionCounts;
@@ -261,6 +264,51 @@ struct Logged {
     at: Place,
     /// The undo position before it.
     prev: Lsn,
+    /// It begins a run (P2-A11).
+    begins: bool,
+}
+
+/// Changes of one page that follow each other in the undo list, so far.
+#[derive(Clone, Copy)]
+struct Run {
+    page: PageId,
+    /// The sum of `item_len` over them.
+    size: usize,
+    /// Locks between them, which are taken away in the same step.
+    locks: usize,
+}
+
+impl Run {
+    /// Adds a change.
+    ///
+    /// # Arguments
+    /// * `now` - becomes the run that the change is in.
+    /// * `len` - `change_len` or `later_change_len` of it.
+    ///
+    /// # Returns
+    /// Whether it begins a new one.
+    fn add(now: &mut Option<Self>, page: PageId, len: usize) -> bool {
+        let more = item_len(len);
+        let fits = |run: &&mut Self| run.page == page && run.size + more <= MAX_RUN;
+        if let Some(run) = now.as_mut().filter(fits) {
+            run.size += more;
+            return false;
+        }
+        *now = Some(Self {
+            page,
+            size: more,
+            locks: 0,
+        });
+        true
+    }
+
+    /// Adds a lock. After many the run ends, so that no step is too long.
+    fn lock(now: &mut Option<Self>) {
+        *now = now.take().filter(|run| run.locks < PORTION);
+        if let Some(run) = now {
+            run.locks += 1;
+        }
+    }
 }
 
 /// The page of a change, and what its undo needs.
@@ -290,6 +338,10 @@ pub struct Changed {
     /// Where it is.
     pub at: Place,
 }
+
+/// The row as it was, if it could be read, and indexes that may have an entry
+/// of it that nobody needs.
+type Gone = Option<(Option<Vec<Datum<'static>>>, Vec<IndexId>)>;
 
 /// Up to where undo goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +377,9 @@ struct Core<E: Env> {
     space: UndoSpace<E>,
     /// The undo list.
     items: RefCell<Vec<Item>>,
+    /// The run that the next change may continue. A savepoint and an undo
+    /// end it.
+    run: Cell<Option<Run>>,
     /// Of the last item that there ever was.
     serial: Cell<u64>,
     state: Cell<State>,
@@ -427,6 +482,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
                 txn: self.0.manager.begin(),
                 space: self.0.wal.undo_space(None),
                 items: RefCell::default(),
+                run: Cell::new(None),
                 serial: Cell::new(0),
                 state: Cell::new(State::Open),
                 first: Cell::new(None),
@@ -785,7 +841,8 @@ impl<E: Env + Clone + 'static> Core<E> {
         match self.state.get() {
             State::Ended => return,
             State::Undoing(before) => {
-                // The task looks at it before every item.
+                // The task looks at it before every run, and none goes over a
+                // goal.
                 self.state.set(State::Undoing(Goal {
                     length: goal.length.min(before.length),
                     ends: goal.ends || before.ends,
@@ -794,6 +851,7 @@ impl<E: Env + Clone + 'static> Core<E> {
             }
             State::Open | State::Failed => self.state.set(State::Undoing(goal)),
         }
+        self.run.set(None);
         let room = &self.all.0.room;
         room.active.move_to(&room.undoing, self.charged.get());
         self.return_memory();
@@ -876,8 +934,11 @@ impl<E: Env + Clone + 'static> Core<E> {
                 self.arrive(goal);
                 break;
             }
-            match self.undo_one().await {
-                Ok(()) => failed = 0,
+            match self.undo_some().await {
+                Ok(number) => {
+                    failed = 0;
+                    handled += number;
+                }
                 Err(error) => {
                     failed += 1;
                     if self.is_final(&error, failed) {
@@ -887,8 +948,8 @@ impl<E: Env + Clone + 'static> Core<E> {
                     self.all.0.env.sleep(PAUSE).await;
                 }
             }
-            handled += 1;
-            if handled % PORTION == 0 {
+            if handled >= PORTION {
+                handled = 0;
                 self.all.0.room.wake();
                 yield_now().await;
             }
@@ -942,66 +1003,119 @@ impl<E: Env + Clone + 'static> Core<E> {
         self.all.wake();
     }
 
-    /// Undoes the last item of the list. If it fails, nothing has happened.
-    async fn undo_one(&self) -> Result<(), StoreError> {
-        let writer = self.writer()?;
-        let (versions, row, number, logged) = {
+    /// Reverses the last run of the undo list, or takes the last lock away.
+    /// After an error the list has what is left.
+    ///
+    /// # Returns
+    /// The number of items that are gone.
+    async fn undo_some(&self) -> Result<usize, StoreError> {
+        let (page, number, size) = {
             let items = self.items.borrow();
-            let Some((item, before)) = items.split_last() else {
-                return Ok(());
+            let Some(last) = items.last().and_then(|item| item.logged) else {
+                drop(items);
+                // A savepoint may lie between it and the run before.
+                self.undone(None)?;
+                return Ok(1);
             };
-            let versions = Rc::clone(&item.versions);
-            (versions, item.row, before.len(), item.logged)
-        };
-        let mut gone = None;
-        if let Some(Logged { at, prev }) = logged {
-            let position = self.txn.undo_position();
-            let reverse = {
-                let versions = versions.borrow();
-                let change = versions.last(row, &writer, number);
-                change.and_then(|change| {
-                    let reverse = compensation(change, at.slot)?;
-                    Some((reverse, versions.new_keys(change)))
-                })
-            };
-            let Some(((rm, kind, body), indexes)) = reverse else {
-                return Err(PoolError::Redo(position, Some(at.page)).into());
-            };
-            let step = Step {
-                page: at.page,
-                reverse: Change {
-                    rm,
-                    kind,
-                    body: &body,
-                },
-                reserved: at.reserved,
-                at: position,
-                prev,
-            };
-            let all = &self.all.0;
-            let permit = all.pool.permit(1).await?;
-            if !indexes.is_empty() {
-                // The row is locked, so it stays like this until then.
-                let page = permit.page(at.page).await;
-                let read = |page: Page<'_>| HotPage::open(page)?.row(at.slot);
-                let values = page.and_then(|page| page.read(read)).ok().flatten();
-                gone = Some((values, indexes));
+            let (mut number, mut size) = (0, 0);
+            for item in items.iter().rev() {
+                number += 1;
+                if let Some(logged) = item.logged {
+                    size += item_len(logged.at.reserved);
+                    if logged.begins {
+                        break;
+                    }
+                }
             }
-            let txn = (&self.txn, &self.space);
-            reverse_one(&all.pool, &permit, txn, step, all.apply, &all.copy).await?;
+            (last.at.page, number, size)
+        };
+        let pool = &self.all.0.pool;
+        let permit = pool.permit(1).await?;
+        let pin = permit.page(page).await?;
+        let mut credit = pool.credit_undo(&self.space, size).await?;
+        // From here on in one step, so that the page needs one image at most.
+        let mut image = IMAGE;
+        for _ in 0..number {
+            let logged = self.items.borrow().last().and_then(|item| item.logged);
+            let gone = match logged {
+                Some(logged) => {
+                    let credit = credit.part(item_len(logged.at.reserved) + image);
+                    image = 0;
+                    self.reverse(&pin, credit, logged)?
+                }
+                None => None,
+            };
+            self.undone(gone)?;
         }
-        // No wait since the page has changed.
-        let mut versions = versions.borrow_mut();
-        let (bytes, tree) = versions.undone(row, &writer, number);
+        Ok(number)
+    }
+
+    /// Reverses the last change on its page and in the log.
+    ///
+    /// # Returns
+    /// The row as it was after the change, if it could be read, and the
+    /// indexes in which it may have an entry that nobody needs now.
+    fn reverse(
+        &self,
+        pin: &Pin<E>,
+        credit: WalCredit<E>,
+        Logged { at, prev, .. }: Logged,
+    ) -> Result<Gone, StoreError> {
+        let writer = self.writer()?;
+        let position = self.txn.undo_position();
+        let reverse = {
+            let items = self.items.borrow();
+            let last = items.split_last();
+            last.and_then(|(item, before)| {
+                let versions = item.versions.borrow();
+                let change = versions.last(item.row, &writer, before.len())?;
+                let reverse = compensation(change, at.slot)?;
+                Some((reverse, versions.new_keys(change)))
+            })
+        };
+        let Some(((rm, kind, body), indexes)) = reverse else {
+            return Err(PoolError::Redo(position, Some(at.page)).into());
+        };
+        let gone = (!indexes.is_empty()).then(|| {
+            let read = |page: Page<'_>| HotPage::open(page)?.row(at.slot);
+            (pin.read(read).ok().flatten(), indexes)
+        });
+        let step = Step {
+            page: at.page,
+            reverse: Change {
+                rm,
+                kind,
+                body: &body,
+            },
+            at: position,
+            prev,
+        };
+        let all = &self.all.0;
+        reverse_one(
+            &all.pool, pin, credit, &self.txn, step, all.apply, &all.copy,
+        )?;
+        Ok(gone)
+    }
+
+    /// Takes the last item away with its version. If it is a change, its page
+    /// has been changed back in this step.
+    fn undone(&self, gone: Gone) -> Result<(), StoreError> {
+        let writer = self.writer()?;
+        let Some(item) = self.items.borrow_mut().pop() else {
+            return Ok(());
+        };
+        let number = self.items.borrow().len();
+        let mut versions = item.versions.borrow_mut();
+        let (bytes, tree) = versions.undone(item.row, &writer, number);
         self.all.0.room.undoing.sub(bytes);
         self.charged.set(self.charged.get() - bytes);
         match gone {
-            Some((Some(values), indexes)) => versions.gone(row, &values, &indexes),
+            Some((Some(values), indexes)) => versions.gone(item.row, &values, &indexes),
             // The page could not be read at first.
             Some((None, indexes)) => versions.stale().miss(indexes.len()),
             None => {}
         }
-        if let Some(Logged { at, .. }) = logged {
+        if let Some(Logged { at, .. }) = item.logged {
             versions.unhold(at.page, &writer, at.hold);
         }
         drop(versions);
@@ -1009,7 +1123,6 @@ impl<E: Env + Clone + 'static> Core<E> {
             self.all.bury(tree);
         }
         let mut items = self.items.borrow_mut();
-        items.pop();
         if items.len() < items.capacity() / 4 {
             let length = 2 * items.len();
             items.shrink_to(length);
@@ -1215,6 +1328,8 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         self.next += 1;
         let length = self.length();
         self.core.savepoints.borrow_mut().push((savepoint, length));
+        // Undo may have to stop here.
+        self.core.run.set(None);
         Ok(savepoint)
     }
 
@@ -1610,6 +1725,25 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         room.wake();
     }
 
+    /// The log space that the undo of the next changes needs. It has to be
+    /// reserved with their credit.
+    ///
+    /// # Arguments
+    /// * `changes` - the page of each, and its `change_len` or
+    ///   `later_change_len`, in the order of their records.
+    #[must_use]
+    pub fn undo_need(&self, changes: &[(PageId, usize)]) -> u64 {
+        let mut run = self.transaction.core.run.get();
+        let need = |&(page, len): &(PageId, usize)| {
+            if Run::add(&mut run, page, len) {
+                run_need(item_len(len))
+            } else {
+                item_len(len) as u64
+            }
+        };
+        changes.iter().map(need).sum()
+    }
+
     /// Notes changes, in the step in which their group was placed.
     ///
     /// # Arguments
@@ -1624,6 +1758,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         let core = &self.transaction.core;
         assert_eq!(core.state.get(), State::Open, "a change after the end");
         let mut prev = core.txn.undo_position();
+        let mut run = core.run.get();
         let mut items = core.items.borrow_mut();
         let mut bytes = 0;
         for changed in changes {
@@ -1638,7 +1773,8 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
                 bytes += versions.push(row, self.writer.clone(), items.len(), change);
                 versions.hold(at.page, &self.writer, at.hold);
             }
-            let logged = Some(Logged { at, prev });
+            let begins = Run::add(&mut run, at.page, at.reserved);
+            let logged = Some(Logged { at, prev, begins });
             prev = placed.start_of(at.record);
             items.push(Item {
                 serial: core.next_serial(),
@@ -1655,6 +1791,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
                 core.first.set(Some(placed.start()));
             }
         }
+        core.run.set(run);
         drop(items);
         self.charge(bytes);
     }
@@ -1744,6 +1881,9 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
             row,
             logged: None,
         });
+        let mut run = core.run.get();
+        Run::lock(&mut run);
+        core.run.set(run);
         drop(items);
         self.charge(bytes);
     }

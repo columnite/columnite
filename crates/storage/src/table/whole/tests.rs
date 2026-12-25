@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use columnite_base::memory::{Limit, MemoryBudget};
+use columnite_buffer::change::{item_len, run_need};
 use columnite_hot::page::Column;
 use columnite_sys::sim::{SimConfig, SimEnv};
 use columnite_types::{DataType, Datum};
@@ -563,7 +564,7 @@ fn undo_has_its_space_in_the_log() {
             }],
             dropped: false,
         };
-        let need = |body: usize| undo_len(change_len(body).unwrap());
+        let need = |body: usize| run_need(item_len(change_len(body).unwrap()));
         let created = none + need(roots.encode().len());
         assert_eq!(reserved(&mut a), created);
         let point = a.savepoint().unwrap();

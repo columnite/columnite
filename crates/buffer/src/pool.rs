@@ -31,9 +31,7 @@ use columnite_wal::segment::Geometry;
 use columnite_wal::writer::{Placed, UndoSpace, Wal, WalCredit, WalGroup};
 
 use crate::access::{Page, PageMut};
-use crate::change::{
-    Apply, Base, Change, Check, IMAGE, decode, encode, header, step_len, undo_len,
-};
+use crate::change::{Apply, Base, Change, Check, IMAGE, decode, encode, header, run_len, run_need};
 use crate::mapping::{
     END, FANOUT, FreeList, LIST_IDS, RM_MAPPING, ROOT_LEVEL, SET, SPACE, counters, node, parse_node,
 };
@@ -679,7 +677,8 @@ impl<E: Env> Pool<E> {
     ///
     /// # Arguments
     /// * `space` - of the transaction.
-    /// * `undo` - the sum of [`crate::change::undo_len`] over its records.
+    /// * `undo` - for the undo of its records: [`crate::change::run_need`] for
+    ///   each that begins a run, else [`crate::change::item_len`].
     ///
     /// # Errors
     /// Those of [`UndoSpace::credit`].
@@ -695,23 +694,23 @@ impl<E: Env> Pool<E> {
         credit.map_err(PoolError::Log)
     }
 
-    /// Takes space in the log for the step that reverses a change.
+    /// Takes space in the log for the step that reverses a run of changes,
+    /// each with a [`WalCredit::part`] of it.
     ///
     /// # Arguments
     /// * `space` - of the transaction.
-    /// * `len` - [`crate::change::change_len`] or
-    ///   [`crate::change::later_change_len`] of the change.
+    /// * `size` - the sum of [`crate::change::item_len`] over the run.
     ///
     /// # Errors
     /// Those of [`UndoSpace::step`]. A full disk is none of them if the
-    /// change has reserved space.
+    /// changes have reserved space.
     pub async fn credit_undo(
         &self,
         space: &UndoSpace<E>,
-        len: usize,
+        size: usize,
     ) -> Result<WalCredit<E>, PoolError> {
         self.with(State::check)?;
-        let credit = space.step(step_len(len), undo_len(len)).await;
+        let credit = space.step(run_len(size), run_need(size)).await;
         credit.map_err(PoolError::Log)
     }
 

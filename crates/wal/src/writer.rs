@@ -293,7 +293,9 @@ impl<E: Env> Wal<E> {
             wal: self.clone(),
             number,
             held: Cell::new(0),
+            taken: Cell::new(0),
             first: Cell::new(first),
+            recovered: first.is_some(),
             open: Cell::new(true),
         }))
     }
@@ -880,7 +882,13 @@ struct Reservation<E: Env> {
     number: u64,
     /// Without what a [`Taken`] has.
     held: Cell<u64>,
+    /// What those have taken that still exist. A commit can wait while the
+    /// transaction fails and undo begins.
+    taken: Cell<u64>,
     first: Cell<Option<Lsn>>,
+    /// It is of a transaction that recovery has found: what that had reserved
+    /// is not known.
+    recovered: bool,
     /// The handle exists.
     open: Cell<bool>,
 }
@@ -890,8 +898,8 @@ impl<E: Env> UndoSpace<E> {
     /// what its undo needs. The reservation counts once the group is placed.
     ///
     /// # Arguments
-    /// * `undo` - the sum of [`undo_need`] over the records that undo has to
-    ///   reverse.
+    /// * `undo` - what undo will ask for these records, see
+    ///   [`UndoSpace::step`].
     ///
     /// # Errors
     /// Those of [`Wal::credit`]; [`WalError::DiskFull`] also if there is no
@@ -923,13 +931,25 @@ impl<E: Env> UndoSpace<E> {
     /// not stop it.
     ///
     /// # Arguments
-    /// * `reserved` - what to take out of the reservation: for a step, all
-    ///   that its change has reserved. It is used up when the group is
-    ///   placed, and else returned. If less is there, that is taken.
+    /// * `reserved` - what to take out of the reservation: all that the
+    ///   changes have reserved. It is used up when the group is placed, and
+    ///   else returned. If recovery has found the transaction, there may be
+    ///   less, and that is taken.
     ///
     /// # Errors
     /// Those of [`Wal::credit`].
+    ///
+    /// # Panics
+    /// If that is more than the changes have reserved.
     pub async fn step(&self, max_bytes: usize, reserved: u64) -> Result<WalCredit<E>, WalError> {
+        assert!(
+            self.0.recovered || reserved <= self.0.held.get() + self.0.taken.get(),
+            "undo asks for more than was reserved"
+        );
+        self.ask(max_bytes, reserved).await
+    }
+
+    async fn ask(&self, max_bytes: usize, reserved: u64) -> Result<WalCredit<E>, WalError> {
         let wal = &self.0.wal;
         let own = reserved.min(self.0.held.get());
         let ticket = wal.change(|state| {
@@ -937,6 +957,7 @@ impl<E: Env> UndoSpace<E> {
             state.credit.request_lane(max_bytes, own)
         })?;
         self.0.held.set(self.0.held.get() - own);
+        self.0.taken.set(self.0.taken.get() + own);
         let taken = Taken(Rc::clone(&self.0), own);
         let request = Request {
             wal,
@@ -954,12 +975,13 @@ impl<E: Env> UndoSpace<E> {
         })
     }
 
-    /// [`UndoSpace::step`] for a commit record of `bytes`.
+    /// [`UndoSpace::step`] for a commit record of `bytes`. Any change that is
+    /// left has reserved more than that.
     ///
     /// # Errors
     /// Those of [`Wal::credit`].
     pub async fn commit(&self, bytes: usize) -> Result<WalCredit<E>, WalError> {
-        self.step(bytes, charge(bytes)).await
+        self.ask(bytes, charge(bytes)).await
     }
 
     /// What is reserved now.
@@ -993,13 +1015,23 @@ impl<E: Env> Drop for UndoSpace<E> {
 /// charge. Dropping it puts it back.
 struct Taken<E: Env>(Rc<Reservation<E>>, u64);
 
+impl<E: Env> Taken<E> {
+    /// Nothing of it is put back any more.
+    fn use_up(&mut self) -> u64 {
+        let own = std::mem::take(&mut self.1);
+        self.0.taken.set(self.0.taken.get() - own);
+        own
+    }
+}
+
 impl<E: Env> Drop for Taken<E> {
     fn drop(&mut self) {
-        let Self(r, own) = self;
+        let own = self.use_up();
+        let r = &self.0;
         if r.open.get() {
-            r.held.set(r.held.get() + *own);
-        } else if *own > 0 {
-            r.wal.change(|state| state.credit.unhold(*own));
+            r.held.set(r.held.get() + own);
+        } else if own > 0 {
+            r.wal.change(|state| state.credit.unhold(own));
         }
     }
 }
@@ -1017,6 +1049,40 @@ pub struct WalCredit<E: Env> {
 }
 
 impl<E: Env> WalCredit<E> {
+    /// Takes the credit for one group out of that for several, which are all
+    /// placed in one step. What the whole has taken of a reservation is used
+    /// up from now on, and its log space stays granted until it is dropped.
+    ///
+    /// # Arguments
+    /// * `bytes` - the most that the records of the group take.
+    ///
+    /// # Panics
+    /// If that is more than is left, or this is the credit of a change that
+    /// reserves space for its undo.
+    pub fn part(&mut self, bytes: usize) -> Self {
+        assert!(self.undo.is_none(), "a change in parts");
+        let rest = self.max_bytes.checked_sub(bytes);
+        assert!(rest.is_some(), "more than the credit has");
+        self.max_bytes = rest.unwrap_or(0);
+        self.spend();
+        Self {
+            wal: self.wal.clone(),
+            charge: 0,
+            max_bytes: bytes,
+            undo: None,
+            taken: None,
+        }
+    }
+
+    /// Uses up what was taken of a reservation.
+    fn spend(&mut self) {
+        if let Some(taken) = &mut self.taken {
+            // The grant took no more than the charge.
+            let rest = taken.use_up().saturating_sub(self.charge);
+            self.wal.with(|state| state.credit.unhold(rest));
+        }
+    }
+
     /// Gives a group its place in the log; the space is returned after that.
     ///
     /// # Panics
@@ -1039,12 +1105,7 @@ impl<E: Env> WalCredit<E> {
                     .with(|state| state.firsts.insert((first, r.number)));
             }
         }
-        if let Some(taken) = &mut self.taken {
-            // The grant took no more than the charge.
-            let rest = taken.1.saturating_sub(self.charge);
-            self.wal.with(|state| state.credit.unhold(rest));
-            taken.1 = 0;
-        }
+        self.spend();
         placed
     }
 }
@@ -2019,6 +2080,53 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// A credit for several groups gives one after the other its part. From
+    /// the first one on the reservation is used, and the space stays granted
+    /// until the end.
+    #[test]
+    fn several_groups_share_a_credit() {
+        let env = new_env(1);
+        run(&env, |e| async move {
+            let wal = open_new(&e).await;
+            let held = |wal: &Wal<SimEnv>| wal.with(|s| (s.credit.held(), s.credit.outstanding()));
+            let len = HEADER.record_len(100).unwrap();
+            let need = undo_need(3 * len);
+            let put = |credit: WalCredit<SimEnv>| {
+                let mut group = wal.begin(credit).unwrap();
+                group.append(&HEADER, &[1; 100]).unwrap();
+                group.finish()
+            };
+            let space = wal.undo_space(None);
+            put(space.credit(len, need).await.unwrap());
+            assert_eq!(held(&wal), (need, 0));
+            let mut credit = space.step(3 * len, need).await.unwrap();
+            assert_eq!(held(&wal), (0, need));
+            let mut last = Lsn::ZERO;
+            for _ in 0..3 {
+                last = put(credit.part(len)).end();
+                assert_eq!(held(&wal), (0, need));
+            }
+            drop(credit);
+            assert_eq!((held(&wal), space.reserved()), ((0, 0), 0));
+            wal.wait_durable(last).await.unwrap();
+            drop(space);
+            assert_eq!(held(&wal), (0, 0));
+            wal.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "more than the credit has")]
+    fn parts_are_not_more_than_the_whole() {
+        let env = new_env(1);
+        run(&env, |e| async move {
+            let wal = open_new(&e).await;
+            let mut credit = wal.credit(100).await.unwrap();
+            drop(credit.part(60));
+            drop(credit.part(60));
+        });
     }
 
     /// Whatever is dropped, and when: a reservation is neither lost nor

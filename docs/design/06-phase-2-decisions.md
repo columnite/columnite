@@ -715,7 +715,7 @@ depends on.
 
 **Log space.** Replaces the bullet "Log space for undo" of P2-D6.
 
-- A forward record reserves what its undo step can take at most: min(32,768, its length without an image + 16,320 for
+- (P2-A11 replaces how much is reserved, and what a step is.) A forward record reserves what its undo step can take at most: min(32,768, its length without an image + 16,320 for
   one) + 4,112 of padding; for a small row about 20.5 KB. A compensation is never longer than its forward record,
   so the pool can tell without knowing rows. The undo item keeps the figure; the step uses it up. Unflagged
   records reserve nothing. A forward request is granted only if its own need fits too.
@@ -1783,7 +1783,7 @@ Undo writes far less: an image only for a page that was not changed since the la
 run takes one image and one padding at most, whatever happens before and after.
 
 - The *size* of an item is `change_len` or `later_change_len` of its record + 16 bytes for the fields of the transaction. A *run* is a stretch of logged items on one page
-  that follow each other in the undo list, with no savepoint between them, whose sizes add up to 32,768 at most. Locks between them do not end it.
+  that follow each other in the undo list, with no savepoint between them, whose sizes add up to 32,768 at most. Locks between them do not end it, but after 256 of them the next change begins a new one: they go in the same step.
 - What a run has paid is what its undo asks for: the sum of the sizes + 16,320 + 4,112. The first item reserves its size and both constants, the others their size only. There is no
   cap at the longest record any more: with one, a long update as the first item would have paid less than is asked for. Recovery uses the same formula.
 - An item that begins a run has a mark. Undo goes by the marks and does not look for runs itself: it could cross the savepoint where it has to stop. The transaction knows page and
@@ -1799,12 +1799,12 @@ between go in the same step. Nothing of this can be fetched before: the second c
 - If an item does not fit to its page, those reversed before it stay so, with page, versions and list in agreement. The database stops, as today.
 - Undo lets others go on after a number of items, not of runs.
 
-**The commit.** `UndoSpace::commit` takes 48 + 4,112 bytes from what the transaction has reserved. Today any item has enough for it, later the last one may have 100
-bytes left. So the first logged item of a transaction also reserves 4,160 bytes, which no undo step takes, until the transaction ends. It counts when the group is placed, not when it is asked for.
+**The commit** takes 48 + 4,112 bytes from what the transaction has reserved. Undo takes whole runs away, so if any change is left, the first item of its run is too, with an image and a padding
+that nobody has used: enough for a commit. Without a change there is no commit record. (A bound by pages would not have this, and would need space for the commit apart.)
 
 **Openings.** Recovery does not know the savepoints. It takes the longest runs from the end that the size allows. That gives no more runs than were paid for: no
 other way to cut a list into neighbours with a largest size has fewer pieces, and a shorter list never needs more. It reads and copies the records of a run, and one beyond it, before
-  permit and credit; the memory for that is reserved before undo begins.
+  the credit; the memory for that is reserved before undo begins.
 
 - *R* is that of the manifest, not above that of the last checkpoint that began. A page changed since the later one was changed since the earlier one, so no more images are
   needed than at the crash.
@@ -1844,12 +1844,17 @@ user, that is refused for reserved space.
 
 - A million small rows in one transaction reserve less than 300 MB, measured once; a test asserts the bytes for each row with 10,000 rows.
 - Tests: a savepoint inside a would-be run; a run at the size limit with the smallest log buffer; a long update alone and as the first of a run, with no space beside what is reserved; an insert, an update and a delete of one row in a run; a crash that leaves part of a run durable; 25 openings cut off during
-  undo, and the durable compensations, images and padding of undo batches over all of them ≤ what was reserved at the crash; 40 commits after a rollback to a savepoint on a full disk; undo that alternates between two pages with the smallest pool.
+  undo, and the durable compensations, images and padding of undo batches over all of them ≤ what was reserved at the crash; 60 commits after a rollback to a savepoint on a full disk; undo that alternates between two pages with the smallest pool.
 - Simulator: `table` with runs of all sizes; what a run writes ≤ what it had reserved, asserted at each run.
-- Defects to be built in: a run that goes on over a savepoint; a wait inside a run; recovery that takes smaller runs than were paid for; the commit without its 4,160 bytes; an image reserved for no item of a run; the cap at the longest record; the values of the row read before the step.
+- Defects to be built in: a run that goes on over a savepoint; a wait inside a run; recovery that takes smaller runs than were paid for; an image reserved for no item of a run; the cap at the longest record; the values of the row read before the step.
 
 **EGM review, first version** (images for each distinct page, padding undecided). `egm-zoom-out` proposed the runs. `egm-inventive-catalyst` and `egm-design` both found that a commit
 would lose its space. `egm-design` showed that the ways to save padding deadlock with a small pool, and that a refill at a checkpoint can fail for the checkpoint's own record.
 
 **Second version.** `egm-design` found no blocker and could not break the count of recovery's runs. Changed: one formula for what is paid and asked for; the order inside the step; savepoints among
 the limits; the limit in time for idle transactions, which no document had.
+
+**Review of the code.** `egm-codebase-details` found one blocker: a commit that waits for the log has taken space out of the reservation, and if a read of an old statement fails the transaction meanwhile, the new
+check in `UndoSpace::step` would have stopped the server. Changed also: a limit for the locks in a run; no space apart for the commit, which the first version needed and this one does not. Measured: a million rows of a number
+and 50 characters reserve 268.6 MB. All 12 defects that were built in are caught, those
+of recovery and of the locks by directed tests only.

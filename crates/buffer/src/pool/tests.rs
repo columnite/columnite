@@ -16,6 +16,7 @@ use columnite_wal::scan::Anchor;
 use columnite_wal::segment::{Geometry, LogId};
 
 use super::*;
+use crate::change::item_len;
 use crate::change::{TXN_LEN, change_len};
 use crate::page::{Owner, PageError, PageType};
 
@@ -200,7 +201,7 @@ fn a_transaction_with_new_pages() {
             // The pages of those that ended before are free again.
             assert_eq!(new.id(0).get(), old + 1, "{ends}");
             let bytes = 2 * change_len(0).unwrap() + len + TXN_LEN;
-            let credit = pool.credit_new_in(&space, bytes, 1, &new, undo_len(len));
+            let credit = pool.credit_new_in(&space, bytes, 1, &new, run_need(item_len(len)));
             let credit = credit.await.unwrap();
             let start = wal.insert_position();
             if ends == "dropped" {

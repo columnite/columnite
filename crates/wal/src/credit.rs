@@ -1144,7 +1144,7 @@ mod tests {
 
     /// What a change with a record of `n` bytes needs at most to be undone.
     fn undo_of(n: usize) -> u64 {
-        charge((n + 16_320).min(MAX_RECORD))
+        charge(n + 16_320)
     }
 
     impl Undoing {

@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use columnite_buffer::change::{Change, TXN_LEN, change_len, undo_len};
+use columnite_buffer::change::{Change, TXN_LEN, change_len};
 use columnite_sys::Env;
 use columnite_txn::manager::Writer;
 
@@ -201,9 +201,8 @@ impl<E: Env + Clone + 'static> Table<E> {
         let pin = permit.page(SYSTEM_ROOT).await?;
         let body = tree.encode();
         let len = change_len(body.len()).ok_or(TableError::TooLong)?;
-        let credit = t
-            .pool
-            .credit_in(call.space(), len + TXN_LEN, 1, undo_len(len));
+        let undo = call.undo_need(&[(SYSTEM_ROOT, len)]);
+        let credit = t.pool.credit_in(call.space(), len + TXN_LEN, 1, undo);
         let credit = credit.await?;
         // From here on in one step.
         call.check()?;

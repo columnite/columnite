@@ -7,7 +7,7 @@ use std::future::Future;
 
 use columnite_base::id::{Lsn, PageId, Ts};
 use columnite_base::memory::Limit;
-use columnite_buffer::change::{Change, TXN_LEN, change_len, undo_len};
+use columnite_buffer::change::{Change, TXN_LEN, change_len, item_len, run_need};
 use columnite_buffer::page::{Owner, PAGE_SIZE, PageType};
 use columnite_buffer::pool::ALLOCATION_PINS;
 use columnite_sys::rng::Rng as _;
@@ -1656,7 +1656,7 @@ async fn change_cell(
     let permit = pool.permit(1).await.unwrap();
     let pin = permit.page(PageId::new(1)).await.unwrap();
     let len = change_len(24).unwrap();
-    let credit = pool.credit_in(space, len + TXN_LEN, 1, undo_len(len));
+    let credit = pool.credit_in(space, len + TXN_LEN, 1, run_need(item_len(len)));
     let credit = credit.await?;
     let done = pool.with_transaction(&[&pin], credit, |w| {
         let old = w.page(0).u64_at(32 + 8 * usize::try_from(cell).unwrap());
@@ -1689,7 +1689,9 @@ async fn undo_cell(store: &Store<SimEnv>, (txn, space): &Open, prev: Lsn, cell: 
     let pool = store.pool();
     let permit = pool.permit(1).await.unwrap();
     let pin = permit.page(PageId::new(1)).await.unwrap();
-    let credit = pool.credit_undo(space, change_len(24).unwrap()).await;
+    let credit = pool
+        .credit_undo(space, item_len(change_len(24).unwrap()))
+        .await;
     let done = pool.with_transaction(&[&pin], credit.unwrap(), |w| {
         let change = Change {
             rm: 3,
@@ -1945,7 +1947,9 @@ fn the_reserve_outlasts_checkpoints_that_free_nothing() {
         for _ in 0..60 {
             refused += u32::from(store.checkpoint().await.is_err());
         }
-        assert!(refused > 40, "{refused}");
+        // Before that some 90 KB beside the reserve are used up, 4 KiB at a
+        // time, and the last 32 KiB of a segment, which count for nothing.
+        assert!(refused >= 30, "{refused}");
         undo_in(&store, &first, Lsn::ZERO).await;
         first.0.end();
         drop(first.1);
