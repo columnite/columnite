@@ -264,7 +264,7 @@ Codex, another model family (ADR 0015, item 4). Milestone 2A does not close whil
 | --- | --- | --- | --- | --- | --- |
 | A | 1, the running engine (questions 1–3, 7, 8, 10, 15) | done | `0e9ec20` | approve with findings; see below | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-part-1.md) |
 | A | 2, undo, recovery and reuse (questions 4–6, 9, 15) | done | `0e9ec20` (checkout of `028beac`, the same code) | reject; fixed, one gap open; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-part-2.md) |
-| B | 1, security and errors (questions 11–13) | **review pending**: cut off, see below | | | |
+| B | 1, security and errors (questions 11–13) | done, by Claude Opus 5.6 | `0e9ec20` | **reject**; fixed, one limit accepted; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1.md) |
 | B | 2, performance and resources (question 14) | done | `0e9ec20` | **reject**; fixes in P2-A13; follow-up due | [report](2026-12-25-codex-phase-2a-lens-b-part-2.md) |
 
 **A1.** No defect in the engine; three gaps in the evidence. F1 (nothing tested the second look of the index cleaner): closed by
@@ -286,6 +286,12 @@ two tests that fail on the unchanged code, both confirmed by the author: savepoi
 (also B2's F1), and recovery accepts a second compensation that skips a change. Both are fixed with P2-A13, but do not replace the
 review. The maintainer has decided that a fresh session of Claude does this part. So no other model family has reviewed the
 security part in full; ADR 0015, item 4, is met by B2.
+
+The session of Claude had the same prompt and commit. F1 (a listed page that the same operation uses stops the server) and F2 (the highest ID on the
+system root does too): fixed, `XX001`. F3 (undo without end after a crafted compensation): the count of P2-A13 had closed it
+already; undo now also refuses a `prev` that does not go back. F4 (savepoints): fixed before, with P2-A13. F5 (a listed page with rows of
+another table is given out, and the rows are lost): accepted as a limit in P2-A10, its test shows that the check of the files finds it.
+F6: the unchecked record of `CREATE TABLE` was fixed after A2; the search in redo that is quadratic in one group stays.
 
 **B2.** The author has repeated its measurements on `922e1d1`: 32 MiB of savepoints under a budget of 16 MiB (F1); 2,130,312
 bytes of row locks where 2,032,112 are charged (F3); 0.43 s instead of 0.06 s for the same work beside 4,096 idle
