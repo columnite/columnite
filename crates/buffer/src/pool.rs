@@ -701,8 +701,9 @@ impl<E: Env> Pool<E> {
         self.with(|state| state.owners.clone())
     }
 
-    /// Allocations since the opening that found a page in use on the list of
-    /// free pages, and took theirs from the end of the file.
+    /// Allocations since the opening that found a page on the list of free pages
+    /// that is in use or not intact in its slot, and took theirs from the end of
+    /// the file. The list or the mapping is damaged then, or that page.
     #[must_use]
     pub fn distrusted(&self) -> u64 {
         self.with(|state| state.distrusted)
@@ -1976,7 +1977,10 @@ impl<E: Env> Permit<E> {
             if contents == Contents::Fresh || state.frames[at].contents == Contents::Fresh {
                 return Some(Err(PoolError::InUse(id)));
             }
-            assert!(state.frames[at].slot == slot, "{id:?} is in two slots");
+            // A damaged mapping names another slot than before.
+            if state.frames[at].slot != slot {
+                return Some(Err(PoolError::Mapping(id)));
+            }
             state.pin(at);
             Some(Ok((at, false)))
         };
@@ -2029,11 +2033,11 @@ impl<E: Env + Clone + 'static> Permit<E> {
     /// # Errors
     /// [`PoolError::Page`], [`PoolError::AheadOfLog`] and [`PoolError::Io`] if
     /// it cannot be read; it can be tried again. [`PoolError::InUse`] if it
-    /// is being created. [`PoolError`] of a pool that has stopped.
+    /// is being created. [`PoolError::Mapping`] if it is in memory from
+    /// another slot. [`PoolError`] of a pool that has stopped.
     ///
     /// # Panics
-    /// If the permit has no pin left, or the page is in memory from another
-    /// slot.
+    /// If the permit has no pin left.
     pub(crate) async fn load(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
         let share = self.share();
         let pool = &self.0.pool;

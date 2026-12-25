@@ -36,7 +36,7 @@ use columnite_storage::store::{Config, Store, StoreError};
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::write_all;
 use columnite_sys::rng::Rng;
-use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
+use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SimConfig, SimEnv};
 use columnite_sys::{Disk, Env, SysError};
 use columnite_wal::segment::Geometry;
 
@@ -413,14 +413,18 @@ impl World {
                 continue;
             }
             let old = pins.len();
-            let unread = pool.unread();
+            let refused = pool.unread() + pool.distrusted();
             let new = if allocates {
                 Some(permit.allocate(index_of(env.below(3) + 1)).await?)
             } else {
                 None
             };
-            let hidden = pool.unread() > unread;
-            if pool.distrusted() > 0 {
+            let hidden = pool.unread() + pool.distrusted() > refused;
+            // Only silent damage of the file can make a free page suspicious.
+            let is_silent = |f: &InjectedFault| {
+                f.path.as_deref() == Some(PAGE_FILE) && f.kind != FaultKind::DiskFull
+            };
+            if pool.distrusted() > 0 && !env.sim_disk().injected().iter().any(is_silent) {
                 return Err(Trouble::Wrong("a free page seems to be in use".into()));
             }
             let release = if frees {

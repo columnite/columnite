@@ -3768,10 +3768,11 @@ fn a_free_page_that_is_still_being_read() {
             assert!(pool.with(|state| state.reads == 1), "it is still read");
             let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
             let new = permit.allocate(1).await.unwrap();
-            assert_eq!(new.id(0), PageId::new(3));
+            let id = if damaged { 4 } else { 3 };
+            assert_eq!(new.id(0), PageId::new(id));
             drop((new, permit));
-            assert_eq!(grow(&pool, 1).await, Ok(3));
-            assert_eq!(mapped(&pool, 3).await, Ok(3));
+            assert_eq!(grow(&pool, 1).await, Ok(id));
+            assert_eq!(mapped(&pool, id).await, Ok(id));
             close(pool, wal).await;
         });
     }
@@ -4215,8 +4216,9 @@ fn a_listed_page_in_use_is_left_alone() {
     }
 }
 
-/// P2-A14: a torn page may be free, but an I/O error says nothing: it is left
-/// alone for the moment. One in use does not become a list page.
+/// P2-A14: a page with an I/O error is left alone for the moment, and a torn one
+/// for good, but the server goes on. Neither one that is torn nor one in use
+/// becomes a list page.
 #[test]
 fn an_unreadable_page_blocks_nothing() {
     run(1, |e| async move {
@@ -4244,13 +4246,29 @@ fn an_unreadable_page_blocks_nothing() {
         let buf = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
         let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
         done.unwrap();
-        assert_eq!(grow(&pool, 2).await, Ok(3));
-        assert_eq!((pool.distrusted(), pool.unread()), (0, 1));
-        assert_eq!(free_pages(&pool).await, [0; 0]);
-        // Now one that a dropped tree names, and that would be a list page.
-        pool.begin_owners([Owner::SYSTEM]);
+        assert_eq!(grow(&pool, 2).await, Ok(5));
+        assert_eq!((pool.distrusted(), pool.unread()), (1, 1));
+        assert_eq!(free_pages(&pool).await, [2, 3]);
+        // One that is given back later is used all the same.
+        give_back(&pool, &[6]).await;
+        assert_eq!(grow(&pool, 1).await, Ok(6));
+        assert_eq!(pool.distrusted(), 1);
+        // Now pages that a dropped tree names, and that would be a list page.
+        pool.limit_list(2);
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        forget(&pool, 5);
+        let slot = {
+            let permit = pool.permit(1).await.unwrap();
+            permit.mapped(PageId::new(5)).await.unwrap().unwrap()
+        };
+        let buf = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
+        let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+        done.unwrap();
         let permit = pool.permit(RELEASE_PINS).await.unwrap();
-        let refused = permit.give_back(&[PageId::new(4)]).await.err();
+        let refused = permit.give_back(&[4, 5].map(PageId::new)).await.err();
+        assert_eq!(refused, Some(PoolError::Mapping(PageId::new(5))));
+        pool.begin_owners([Owner::SYSTEM]);
+        let refused = permit.give_back(&[6, 4].map(PageId::new)).await.err();
         assert_eq!(refused, Some(PoolError::Mapping(PageId::new(4))));
         drop(permit);
         close(pool, wal).await;
@@ -4312,7 +4330,7 @@ async fn two_free_pages_in_one_slot(e: SimEnv, at_once: bool) {
         twice <= 1,
         "{twice} pages in memory that belong to one slot"
     );
-    assert_eq!(pool.distrusted(), 1);
+    assert_eq!(pool.distrusted(), if at_once { 1 } else { 2 });
     close(pool, wal).await;
 }
 
@@ -4347,4 +4365,159 @@ fn review_slots_an_io_error_ends_a_release() {
         drop(permit);
         close(pool, wal).await;
     });
+}
+
+/// Third follow-up of P2-A14, lens B1 (Q11): the mapping gives a free page the
+/// slot of a page in use, which is torn in the file. That page is written and
+/// leaves memory while an allocation reads the slot. Returns what a reader of it
+/// gets, and how many allocations did not trust the list.
+async fn a_slot_written_while_it_is_read(e: SimEnv) -> (Result<u64, PoolError>, u64) {
+    let (pool, wal) = start(&e, 20, unlimited()).await;
+    grow(&pool, 5).await.unwrap();
+    give_back(&pool, &[2, 3]).await;
+    pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+    forget(&pool, 3);
+    let leaf = PageId::new(1 << 63 | 1 << 56);
+    let slot = {
+        let permit = pool.permit(1).await.unwrap();
+        permit.mapped(PageId::new(4)).await.unwrap().unwrap()
+    };
+    let entry = pool.with(|state| state.page(state.table[&leaf]).u64_at(32 + 16 * 4));
+    poke(&pool, leaf.get(), 32 + 16 * 3, entry);
+    let file = e.disk().open(FILE).await.unwrap();
+    let buf = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
+    let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+    done.unwrap();
+    // Page 4 is in use, and changed in memory.
+    {
+        let permit = pool.permit(1).await.unwrap();
+        let pin = permit.page(PageId::new(4)).await.unwrap();
+        let credit = pool.credit(change_len(8).unwrap(), 1).await.unwrap();
+        let change = |w: &mut Writer<SimEnv>| {
+            w.change(0, 9, 2, &4_u64.to_le_bytes());
+            Ok::<_, ()>(())
+        };
+        pool.with_write(&[&pin], credit, change).unwrap().unwrap();
+    }
+    let end = wal.insert_position();
+    wal.wait_durable(end).await.unwrap();
+    // The client of the second one does not poll for a while.
+    let mut second = Box::pin(grow(&pool, 1));
+    let mut done = false;
+    while !done && pool.with(|state| state.reads) == 0 {
+        done = poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_ready())).await;
+        e.sleep(Duration::from_nanos(1)).await;
+    }
+    while pool.with(|state| state.reads) > 0 {
+        e.sleep(Duration::from_micros(1)).await;
+    }
+    pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+    forget(&pool, 4);
+    if !done {
+        second.as_mut().await.unwrap();
+    }
+    drop(second);
+    pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+    let found = (mapped(&pool, 4).await, pool.distrusted());
+    close(pool, wal).await;
+    found
+}
+
+#[test]
+fn review_race_a_slot_is_written_after_it_was_read() {
+    run(1, |e| async move {
+        let found = a_slot_written_while_it_is_read(e).await;
+        assert_eq!(found, (Ok(4), 1), "page 4 was overwritten");
+    });
+}
+
+/// P2-A14: the mapping gives a free page a slot that was not given out yet, and
+/// the page is there, intact. The end of the file gives that slot out later.
+#[test]
+fn a_free_page_past_the_last_slot_is_left_alone() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        grow(&pool, 4).await.unwrap();
+        give_back(&pool, &[2, 3]).await;
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        let (leaf, at) = (1 << 63 | 1 << 56, 32 + 16 * 3);
+        let (entry, mut page) = pool.with(|state| {
+            let frame = &state.frames[state.table[&PageId::new(3)]];
+            let leaf = state.page(state.table[&PageId::new(leaf)]);
+            (leaf.u64_at(at), frame.buf.as_ref().unwrap().to_vec())
+        });
+        forget(&pool, 3);
+        let file = e.disk().open(FILE).await.unwrap();
+        let last = e.disk().len(file).await.unwrap() / PAGE_SIZE as u64 - 1;
+        let slot = Slot::new(last).unwrap();
+        poke(&pool, leaf, at, (entry >> 32 << 32) + last);
+        PageCodec::new([3; 16]).seal(slot, &mut page);
+        let buf = AlignedBuf::from_slice(&page);
+        let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+        done.unwrap();
+        assert_eq!(mapped(&pool, 3).await, Ok(3), "it is intact there");
+        forget(&pool, 3);
+        assert_eq!(grow(&pool, 1).await, Ok(5));
+        assert_eq!(pool.distrusted(), 1);
+        close(pool, wal).await;
+    });
+}
+
+/// P2-A14: a disk that lost the durable end of the log has a free page from
+/// after that end. Its owner is not known to be gone, so it is left alone.
+#[test]
+fn a_free_page_ahead_of_the_log_is_left_alone() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        grow(&pool, 4).await.unwrap();
+        give_back(&pool, &[2, 3]).await;
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        let slot = {
+            let permit = pool.permit(1).await.unwrap();
+            permit.mapped(PageId::new(3)).await.unwrap().unwrap()
+        };
+        let mut page = pool.with(|state| {
+            let frame = &state.frames[state.table[&PageId::new(3)]];
+            frame.buf.as_ref().unwrap().to_vec()
+        });
+        forget(&pool, 3);
+        page[8..16].copy_from_slice(&(1_u64 << 40).to_le_bytes());
+        PageCodec::new([3; 16]).seal(slot, &mut page);
+        let file = e.disk().open(FILE).await.unwrap();
+        let buf = AlignedBuf::from_slice(&page);
+        let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+        done.unwrap();
+        let read = mapped(&pool, 3).await;
+        assert!(
+            matches!(read, Err(PoolError::AheadOfLog { .. })),
+            "{read:?}"
+        );
+        assert_eq!(grow(&pool, 1).await, Ok(5));
+        assert_eq!(pool.distrusted(), 1);
+        close(pool, wal).await;
+    });
+}
+
+/// P2-A14: the entry of a free page that is in memory was damaged since, and
+/// names the slot of a page in use.
+#[test]
+fn a_free_page_in_memory_from_another_slot_is_left_alone() {
+    // The list page itself, and one that it names.
+    for (free, count) in [(3, 1), (2, 2)] {
+        run(1, move |e| async move {
+            let (pool, wal) = start(&e, 20, unlimited()).await;
+            grow(&pool, 4).await.unwrap();
+            give_back(&pool, &[2, 3]).await;
+            let leaf = 1 << 63 | 1 << 56;
+            let entry = pool.with(|state| {
+                let page = state.page(state.table[&PageId::new(leaf)]);
+                page.u64_at(32 + 16 * 4)
+            });
+            poke(&pool, leaf, 32 + 16 * free, entry);
+            assert_eq!(grow(&pool, count).await, Ok(5));
+            assert_eq!(pool.distrusted(), 1);
+            assert_eq!(mapped(&pool, 4).await, Ok(4));
+            close(pool, wal).await;
+        });
+    }
 }

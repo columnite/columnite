@@ -1443,7 +1443,8 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
                 };
                 // Others have transactions open.
                 db.check_versions()?;
-                if db.store().pool().distrusted() > 0 {
+                // Silent faults damage free pages too.
+                if db.store().pool().distrusted() > 0 && !world.silent {
                     let e = "a free page seems to be in use".to_owned();
                     return world.explain(Trouble::Wrong(e), may_fail);
                 }

@@ -61,8 +61,9 @@ pub struct SpaceCounts {
     /// Dropped trees that are damaged or cannot be read. They stay until the next opening tries
     /// again.
     pub damaged_trees: usize,
-    /// Allocations since the opening that found a page in use on the list of
-    /// free pages, and took theirs from the end of the file (P2-A14).
+    /// Allocations since the opening that found a page on the list of free pages
+    /// that is in use or not intact in its slot, and took theirs from the end of
+    /// the file (P2-A14). The list or the mapping is damaged then, or that page.
     pub distrusted: u64,
     /// The same because of an I/O error when such a page was read. If this
     /// rises again and again, free pages are not used any more.

@@ -2060,10 +2060,11 @@ The set repeats what the system root and the trees that were handed over say. `D
 
 - In memory, or being read for somebody else: its header is looked at.
 - Not in memory: it is read now.
-- If the slot has no intact page (`Page`, `AheadOfLog`), the page is used, as before: a free page may be all of that. But a slot belongs to one page for ever, so the page is *not* taken if its
-  slot holds an intact page of another ID, or is that of another page in memory or of this allocation, or was not given out yet: then the mapping is damaged. Redo has the same rule (`free_for`).
-- After an I/O error the page is not taken either: it says nothing about the page, and the next allocation asks again. This has a count of its own. A page at the end of the list that can never be
-  read keeps the pages before it from being used until others are given back; the file grows then. Other errors are those of a pool that has stopped, and end the allocation.
+- The page is taken only if it is in memory from the slot that the mapping names, or *intact in that slot*: checksum, ID, header and content. A slot holds one intact page at most, so this shows
+  that the slot is its own, whatever the mapping says of others. One that is torn, was never written, is another page or is ahead of the log is not taken, nor is one whose slot was not given out yet.
+  The page stays pinned from this look to the group. (See the amendment.)
+- After an I/O error on the free page it is not taken either: it says nothing about the page, and the next allocation asks again. This has a count of its own, `unread`. An error on a list page or on the
+  mapping ends the allocation, as do those of a pool that has stopped.
 - A list page on a list is not taken either, except the one that this allocation uses up.
 
 `give_back` looks in the same way at the page that it makes a list page of, one in 2,000. If that is in use, the tree that names it is damaged and stays.
@@ -2073,8 +2074,6 @@ large drop takes more than 1.25 times as long as before, with a pool smaller tha
 
 **What stays open,** and what it can do:
 
-- *A page in use whose bytes are damaged* is overwritten; its rows could not be read before either. Rows are changed only on a page that was read and has the right owner. So
-  for a rollback that lacks its room, a page with open changes would have to leave memory and become unreadable while the server runs: two faults at once.
 - *A page of a tree that was handed over and is not freed yet.* It gets a new owner and is given back a second time by the old tree. No open transaction can have changes on it. The
   look at the owner then keeps it from being used again.
 - *A page whose header was changed as well,* by somebody who writes the files.
@@ -2096,7 +2095,7 @@ large drop takes more than 1.25 times as long as before, with a pool smaller tha
   database that was never opened again. Other tables grow after the fault, also after an opening.
 - No false suspicion: a table with an index is dropped, and the server crashes before the freeing; a transaction that creates a table and fills an index on it is evicted, and its
   client does not poll.
-- A free page that was never written or is torn is used again. The check for a page twice in one group keeps a test of its own.
+- A free page that was never written or is torn is left alone, and the server goes on. The check for a page twice in one group keeps a test of its own.
 - `table` and `catalog` compare the set and see no suspicion without a silent fault. (`pages` and `tree` have no owners.) The scenarios do not reach the fault itself; the directed tests do.
 - Built-in defects: a table ends without its indexes; it ends at the drop; no *begins* for a new index, in an opening, or for the first tables; indexes of a dropped table begin; no look at pages in memory, or at others.
 - The load after a large drop is measured.
@@ -2112,9 +2111,50 @@ owners asked from the system root each time (`egm-zoom-out`); `check_owners` com
 dropped one, with a pool of 16 MiB on `uring` in Docker, five runs each: 3.80 s before, 4.44 s now, 1.17 times as long, with 10,443 reads instead of 4,687. So nothing is read ahead. A
 disk with slower reads pays more; trigger for reading ahead: a load of the Phase 2 gate that shows it.
 
-**After the follow-up review.** It gave a free page the slot of another page in the mapping. The read said so (`WrongPage`), but counted as "cannot be read", so the
-other page was overwritten; the hole is older than this decision. The rules about slots and I/O errors above come from there. An ID on the list that cannot be right (twice, not given out, not
-mapped) still refuses with `XX001`, unlike a suspicious owner: there the list contradicts itself, which has no innocent reason.
+#### P2-A14, amendment: a listed page is taken only on proof
 
-A second follow-up found the same for two free pages of one torn slot in one allocation; they are compared now. In `give_back` an I/O error ends the freeing of that tree until the next
-opening, as a read error of its own nodes does (P2-A10). That stays: to try again for ever would keep the other trees from going.
+Status: **accepted** after one EGM round (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`). Answers three follow-up reviews. The first two fixes were
+committed without an EGM round; this one covers them.
+
+**Problem.** P2-A14 took a page that could not be read as free. A damaged mapping can give a free page the slot of another page, and then that page was overwritten:
+
+1. The other page is intact in the slot. The read said `WrongPage`, which counted as "cannot be read".
+2. Two free pages have one torn slot. One allocation took both, and the next opening was refused.
+3. The slot is torn in the file, and the other page is changed in memory. The read got the torn bytes; then the other page was written and evicted; the look for it in memory came too late.
+
+Each fix looked harder for the other page. There is always one more way to miss it.
+
+**Rule.** The other way round: the free page has to show that the slot is its own, by being in memory from there or intact there, and stays pinned until the group. So no page from the list is ever
+created in a slot. In case 3 the read gets torn bytes, the other page, or a mix that
+fails the checksum, before, during or after the write; none of them is the free page. So the look at all frames and the comparison within one allocation went away.
+
+**Is a free page of an undamaged database always intact?** Yes: a page that is allocated is started from empty in the same group; it is written before the redo LSN passes that record, also if it is free by then;
+and a crash that tears it leaves the record in the log, so redo restores it. The simulator compares: no suspicion without silent damage of the file, with crashes and torn writes.
+
+**Cost.** Nothing more is read. A free page with damaged bytes is not repaired by writing over it any more:
+
+- At the end of the list it keeps the pages before it from being used, also after an opening. Pages that are given back later are used. The file grows meanwhile. `distrusted` counts it. `check` finds
+  a slot of two pages, but it does not read free pages, so it does not find one with damaged bytes. A repair (Phase 3, with the protection from lost writes) can drop it from the list.
+- If it would become a list page, the freeing of that tree ends until the next opening (P2-A10). An I/O error does the same: to try again for ever would keep the other trees from going.
+
+**What a damaged file can do in an allocation.** It can waste space, and it can refuse with `XX001`: an ID on the list that is there twice, was not given out or is not mapped contradicts the list
+itself, which has no innocent reason. It never overwrites a page in use, except:
+
+- (a) a page whose header, in the file or in memory, does not name its present owner: it was changed as well, or the disk lost the last write and holds an older version;
+- (b) a page of a tree that was handed over and is not freed yet (above);
+- (c) a page whose slot the counters of the space page give out again. `extend` compares them with the last page only (`05-phase-1-decisions.md`, "A new slot is not in use"). So an entry of an earlier
+  page that names a slot past the counter is not noticed, nor are two counters that are damaged in agreement: the last ID is not mapped then, and there is no slot to compare.
+
+Everything else is a defect.
+
+**Alternatives.**
+
+- *One page of a slot in memory, kept by the pool* (the first draft): refuses to read an intact page while the free one is being read. A rollback that needs it gives up after five tries and stops
+  the database (`egm-design`).
+- *Look at all frames before the read as well* (the reviewer's proposal): closes case 3, but costs a scan for each page that is used again.
+- *Accept torn pages, but compare more:* what the first two fixes did.
+
+**Not simulated:** the read for the free page can overlap the write of the other one. The simulated disk forbids that, because the engine orders its I/O if the mapping is right. The checksum covers a mix.
+
+**After a last look by `egm-design`** at the code, before the commit. It found that the proof did not last: a page in memory was let go after the look and could be created again in another slot, if its entry was
+damaged since. It is pinned now, and its slot compared. A page ahead of the log had been taken without a look at its owner; it is left alone now, which costs space only.

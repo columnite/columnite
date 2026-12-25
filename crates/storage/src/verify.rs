@@ -174,8 +174,8 @@ impl<D: Disk> Reader<'_, D> {
 
 /// Checks the page file: header, mapping, and everything that
 /// [`crate::check::check`] finds. Every page ID and every slot that was given
-/// out must be used or free, and only once. What a free page holds means
-/// nothing, so it is not read.
+/// out must be used or free, and only once. No data is lost with a free page,
+/// so it is not read; one that is damaged is only not used again (P2-A14).
 ///
 /// # Arguments
 /// * `env` - with the data directory. The database must be closed.

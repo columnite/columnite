@@ -11,7 +11,7 @@ use columnite_base::id::{PageId, Slot};
 use columnite_sys::Env;
 use columnite_wal::writer::{UndoSpace, WalCredit};
 
-use super::{Frame, Permit, Permitted, Pin, Pool, PoolError, Waiter};
+use super::{Permit, Permitted, Pin, Pool, PoolError, Waiter};
 use crate::access::Page;
 use crate::change::change_len;
 use crate::mapping::{
@@ -19,7 +19,7 @@ use crate::mapping::{
     ROOT_LEVEL, SET, SPACE, TAKE, counters, counters_body, entry, first_list, node, numbers,
     root_slot, set_body, space_slot,
 };
-use crate::page::{PAGE_SIZE, PageError, PageType};
+use crate::page::{PAGE_SIZE, PageType};
 
 /// The most pages that an operation can allocate.
 pub const MAX_NEW: usize = 64;
@@ -421,31 +421,11 @@ impl<E: Env + Clone + 'static> Permit<E> {
         Ok(turn)
     }
 
-    /// Pins a free page, whatever is in it, so that it can start from empty.
-    /// It stays as it is until the group.
-    async fn reuse(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
-        loop {
-            if let Some(pin) = self.pin_cached(id) {
-                return Ok(pin);
-            }
-            match self.create(id, slot).await {
-                // Somebody who has given up had asked for it, and it is still
-                // being read. Whether that succeeds does not matter.
-                Err(PoolError::InUse(_)) => {
-                    if let Err(PoolError::InUse(id)) = self.load(id, slot).await {
-                        return Err(PoolError::Mapping(id));
-                    }
-                }
-                created => return created,
-            }
-        }
-    }
-
-    /// Whether a page that the list of free pages names, or a dropped tree,
-    /// can be what they say. It is not if its owner is in use, or if it is a
-    /// list page (P2-A14). One that was never written or is torn may be free,
-    /// but not if its slot is that of another page: the mapping is damaged
-    /// then.
+    /// Pins a page that the list of free pages names, or a dropped tree, if it
+    /// is in memory from this slot or intact there. That shows that the slot is
+    /// its own: a damaged mapping can name the slot of another page, which no
+    /// look at that page finds in every case (P2-A14). It stays so while the
+    /// pin lives.
     ///
     /// # Arguments
     /// * `end` - the next slot to be given out.
@@ -454,35 +434,39 @@ impl<E: Env + Clone + 'static> Permit<E> {
     /// [`PoolError::Io`], which says nothing about the page; those of a pool
     /// that has stopped or has no memory;
     /// [`PoolError::Mapping`] if somebody is creating the page.
-    async fn seems_free(&self, id: PageId, slot: Slot, end: u64) -> Result<bool, PoolError> {
+    async fn proven(&self, id: PageId, slot: Slot, end: u64) -> Result<Option<Pin<E>>, PoolError> {
         if slot.get() >= end {
-            return Ok(false);
+            return Ok(None);
         }
-        let pin = match self.pin_cached(id) {
-            Some(pin) => pin,
-            None => match self.load(id, slot).await {
-                Ok(pin) => pin,
-                Err(PoolError::Page {
-                    error: PageError::WrongPage { .. },
-                    ..
-                }) => return Ok(false),
-                Err(PoolError::Page { .. } | PoolError::AheadOfLog { .. }) => {
-                    // Another page there may not be written yet. This is rare,
-                    // so all frames may be looked at.
-                    let is_other = |frame: &Frame| frame.slot == slot && frame.id != id;
-                    return Ok(self.0.pool.with(|state| {
-                        let mut frames = state.table.values().map(|&at| &state.frames[at]);
-                        !frames.any(is_other)
-                    }));
-                }
-                Err(PoolError::InUse(id)) => return Err(PoolError::Mapping(id)),
-                Err(e) => return Err(e),
-            },
+        if let Some(pin) = self.pin_cached(id) {
+            let is_there = self
+                .0
+                .pool
+                .with(|state| state.frames[pin.frame].slot == slot);
+            return Ok(is_there.then_some(pin));
+        }
+        match self.load(id, slot).await {
+            Ok(pin) => Ok(Some(pin)),
+            Err(PoolError::Page { .. } | PoolError::AheadOfLog { .. } | PoolError::Mapping(_)) => {
+                Ok(None)
+            }
+            Err(PoolError::InUse(id)) => Err(PoolError::Mapping(id)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Pins such a page if it can be free: its owner is not in use, and it is
+    /// no list page (P2-A14).
+    ///
+    /// # Errors
+    /// Those of [`Permit::proven`].
+    async fn unused(&self, id: PageId, slot: Slot, end: u64) -> Result<Option<Pin<E>>, PoolError> {
+        let Some(pin) = self.proven(id, slot, end).await? else {
+            return Ok(None);
         };
-        let found = |page: Page<'_>| (page.owner(), page.page_type());
-        let (owner, kind) = pin.read(found)?;
+        let (owner, kind) = pin.read(|page| (page.owner(), page.page_type()))?;
         let is_used = self.0.pool.with(|state| state.owners.contains(&owner));
-        Ok(!is_used && kind != Some(PageType::FreeList))
+        Ok((!is_used && kind != Some(PageType::FreeList)).then_some(pin))
     }
 
     /// Takes pages from the list of free pages.
@@ -613,10 +597,8 @@ impl<E: Env + Clone + 'static> Permit<E> {
         if let Some((&new, more)) = rest.split_first() {
             let slot = self.mapped(new).await?.ok_or(PoolError::Mapping(new))?;
             // A damaged node can name a page in use.
-            if !self.seems_free(new, slot, end_slot).await? {
-                return Err(PoolError::Mapping(new));
-            }
-            mapped.pins.push(self.reuse(new, slot).await?);
+            let pin = self.unused(new, slot, end_slot).await?;
+            mapped.pins.push(pin.ok_or(PoolError::Mapping(new))?);
             let page = mapped.pins.len() - 1;
             mapped.step(0, PUSH, body(&[new]));
             mapped.step(page, LIST, numbers([first.unwrap_or(0), behind]));
@@ -628,8 +610,8 @@ impl<E: Env + Clone + 'static> Permit<E> {
     }
 
     /// Creates pages, for [`Pool::with_new`]: from the list of free pages, and
-    /// then from the end of the file. If the list names a page in use, all of
-    /// them come from the end of the file (P2-A14).
+    /// then from the end of the file. If the list names a page that is in use or
+    /// not intact, all of them come from the end of the file (P2-A14).
     ///
     /// Waits until nobody else allocates. So an operation allocates once, for
     /// everything that it needs, before it takes credit. It may hold pins,
@@ -659,49 +641,41 @@ impl<E: Env + Clone + 'static> Permit<E> {
         let (_, end) = counters.ok_or(PoolError::Mapping(SPACE))?;
         let first = first.map(PageId::new);
         let mut found = self.take(&mut mapped, count).await?;
-        let mut is_read = true;
-        for n in 0..found.len() {
-            let (id, slot) = found[n];
-            // The first list page may be used up itself.
-            // Two free pages of one slot can both be torn, and the first one is
-            // not in memory yet.
-            let is_free = !found[..n].iter().any(|other| other.1 == slot)
-                && (Some(id) == first
-                    || match self.seems_free(id, slot, end).await {
-                        // The next allocation asks again.
-                        Err(PoolError::Io { .. }) => {
-                            is_read = false;
-                            false
-                        }
-                        found => found?,
-                    });
-            if !is_free {
-                self.0.pool.with(|state| {
-                    let count = if is_read {
-                        &mut state.distrusted
-                    } else {
-                        &mut state.unread
-                    };
-                    *count += 1;
-                });
-                found.clear();
-                // The list stays as it is.
-                mapped.steps.clear();
-                mapped.pins.truncate(1);
-                break;
-            }
-        }
-        let new = count - found.len();
-        if new > 0 {
-            found.extend(self.extend(&mut mapped, new).await?);
-        }
         let mut pages = Vec::with_capacity(count);
-        for (n, &(id, slot)) in found.iter().enumerate() {
-            pages.push(if n < count - new {
-                self.reuse(id, slot).await?
+        for &(id, slot) in &found {
+            // The first list page may be used up itself.
+            let pin = if Some(id) == first {
+                self.proven(id, slot, end).await
             } else {
-                self.fresh(id, slot.get()).await?
+                self.unused(id, slot, end).await
+            };
+            let is_read = !matches!(pin, Err(PoolError::Io { .. }));
+            // After an I/O error the next allocation asks again.
+            if let Some(pin) = if is_read { pin? } else { None } {
+                pages.push(pin);
+                continue;
+            }
+            self.0.pool.with(|state| {
+                let count = if is_read {
+                    &mut state.distrusted
+                } else {
+                    &mut state.unread
+                };
+                *count += 1;
             });
+            pages.clear();
+            // The list stays as it is.
+            mapped.steps.clear();
+            mapped.pins.truncate(1);
+            break;
+        }
+        found.truncate(pages.len());
+        if found.len() < count {
+            let new = self.extend(&mut mapped, count - found.len()).await?;
+            for &(id, slot) in &new {
+                pages.push(self.fresh(id, slot.get()).await?);
+            }
+            found.extend(new);
         }
         Ok(Allocation {
             ids: found.into_iter().map(|(id, _)| id).collect(),
