@@ -945,14 +945,20 @@ fn review_million() {
         let db = Database::open(e, c).await.unwrap();
         let table = db.create_table(schema(1, 0)).await.unwrap();
         let mut t = db.begin(RC);
-        insert(&mut t, &table, 1_000_000, 50).await;
+        // Debug builds are slow.
+        let rows = if cfg!(debug_assertions) {
+            50_000
+        } else {
+            1_000_000
+        };
+        insert(&mut t, &table, rows, 50).await;
         let bytes = reserved(&t);
         println!(
             "runs={} reserved={bytes} charged={}",
             runs(&t).len(),
             t.core.charged.get()
         );
-        assert!(bytes < 300_000_000, "{bytes}");
+        assert!(bytes < 300 * rows as u64, "{bytes}");
         t.commit().await.unwrap();
         db.quiet().await;
         db.close().await.unwrap();
