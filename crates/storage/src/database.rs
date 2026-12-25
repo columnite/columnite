@@ -64,6 +64,9 @@ pub struct SpaceCounts {
     /// Allocations since the opening that found a page in use on the list of
     /// free pages, and took theirs from the end of the file (P2-A14).
     pub distrusted: u64,
+    /// The same because of an I/O error when such a page was read. If this
+    /// rises again and again, free pages are not used any more.
+    pub unread: u64,
 }
 
 /// Applies the records of all resource managers above the pool.
@@ -317,6 +320,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             dead_trees,
             damaged_trees,
             distrusted: self.store.pool().distrusted(),
+            unread: self.store.pool().unread(),
         })
     }
 

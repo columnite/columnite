@@ -251,6 +251,8 @@ struct State<E: Env> {
     owners: BTreeSet<u32>,
     /// Allocations that did not trust the list of free pages.
     distrusted: u64,
+    /// Those that could not read a page that the list names.
+    unread: u64,
     /// The most IDs on a list page: [`LIST_IDS`] but for tests.
     list_ids: usize,
     growth: Growth,
@@ -704,6 +706,13 @@ impl<E: Env> Pool<E> {
     #[must_use]
     pub fn distrusted(&self) -> u64 {
         self.with(|state| state.distrusted)
+    }
+
+    /// Allocations since the opening that could not read a page on the list of
+    /// free pages for an I/O error, and took theirs from the end of the file.
+    #[must_use]
+    pub fn unread(&self) -> u64 {
+        self.with(|state| state.unread)
     }
 
     /// Number of the newest permit that was granted. Requests that still wait
@@ -1414,6 +1423,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 turns: Queue::default(),
                 owners: BTreeSet::new(),
                 distrusted: 0,
+                unread: 0,
                 list_ids: LIST_IDS,
                 growth: Growth::default(),
                 reads: 0,

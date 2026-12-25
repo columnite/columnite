@@ -2061,8 +2061,9 @@ The set repeats what the system root and the trees that were handed over say. `D
 - In memory, or being read for somebody else: its header is looked at.
 - Not in memory: it is read now.
 - If the slot has no intact page (`Page`, `AheadOfLog`), the page is used, as before: a free page may be all of that. But a slot belongs to one page for ever, so the page is *not* taken if its
-  slot holds an intact page of another ID, or is that of another page in memory, or was not given out yet: then the mapping is damaged. Redo has the same rule (`free_for`).
-- After an I/O error the page is not taken either: it says nothing about the page, and the next allocation asks again. Other errors are those of a pool that has stopped, and end the allocation.
+  slot holds an intact page of another ID, or is that of another page in memory or of this allocation, or was not given out yet: then the mapping is damaged. Redo has the same rule (`free_for`).
+- After an I/O error the page is not taken either: it says nothing about the page, and the next allocation asks again. This has a count of its own. A page at the end of the list that can never be
+  read keeps the pages before it from being used until others are given back; the file grows then. Other errors are those of a pool that has stopped, and end the allocation.
 - A list page on a list is not taken either, except the one that this allocation uses up.
 
 `give_back` looks in the same way at the page that it makes a list page of, one in 2,000. If that is in use, the tree that names it is damaged and stays.
@@ -2114,3 +2115,6 @@ disk with slower reads pays more; trigger for reading ahead: a load of the Phase
 **After the follow-up review.** It gave a free page the slot of another page in the mapping. The read said so (`WrongPage`), but counted as "cannot be read", so the
 other page was overwritten; the hole is older than this decision. The rules about slots and I/O errors above come from there. An ID on the list that cannot be right (twice, not given out, not
 mapped) still refuses with `XX001`, unlike a suspicious owner: there the list contradicts itself, which has no innocent reason.
+
+A second follow-up found the same for two free pages of one torn slot in one allocation; they are compared now. In `give_back` an I/O error ends the freeing of that tree until the next
+opening, as a read error of its own nodes does (P2-A10). That stays: to try again for ever would keep the other trees from going.

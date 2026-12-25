@@ -3916,3 +3916,88 @@ fn review_a14_a_free_page_in_a_slot_of_later() {
         db.close().await.unwrap();
     });
 }
+
+/// Second follow-up review of P2-A14, lens B1 (Q11): the mapping gives two free
+/// pages one slot, whose bytes are torn. A new table with an index takes both
+/// in one allocation.
+async fn a_table_on_two_free_pages_in_one_slot(e: SimEnv, checkpoint: bool) {
+    let db = start(&e).await;
+    let dropped = db.create_table(schema()).await.unwrap();
+    db.drop_table(&dropped).await.unwrap();
+    drop(dropped);
+    db.quiet().await;
+    let permit = db.store().pool().permit(1).await.unwrap();
+    let free = permit.free_pages().await.unwrap();
+    drop(permit);
+    println!("free {free:?}, trees {}", 1 + schema().indexes.len());
+    let [.., a, b] = free[..] else {
+        panic!("{free:?}")
+    };
+    db.checkpoint().await.unwrap();
+    let cluster_id = db.store().log().cluster_id;
+    db.close().await.unwrap();
+    let leaf = PageId::new(1 << 63 | 1 << 56);
+    let mut slot = 0;
+    tamper_page_where(
+        &e,
+        cluster_id,
+        |h, _| h.page_id == leaf,
+        |bytes| {
+            let at = |id: PageId| 32 + 16 * usize::try_from(id.get()).unwrap();
+            let entry: [u8; 4] = bytes[at(a)..at(a) + 4].try_into().unwrap();
+            slot = u32::from_le_bytes(entry).into();
+            bytes[at(b)..at(b) + 4].copy_from_slice(&entry);
+        },
+    )
+    .await;
+    {
+        use columnite_buffer::page::slot_offset;
+        use columnite_sys::buf::AlignedBuf;
+        use columnite_sys::{Disk, Env};
+        let disk = e.disk();
+        let file = disk.open("pages/main.db").await.unwrap();
+        let at = slot_offset(columnite_base::id::Slot::new(slot).unwrap());
+        let torn = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
+        disk.write_at(file, at, torn).await.0.unwrap();
+        disk.fsync(file).await.unwrap();
+        disk.close(file).await.unwrap();
+    }
+    let db = Database::open(e, config()).await.unwrap();
+    let table = db.create_table(schema()).await.unwrap();
+    println!("table {:?}", table.id());
+    insert(&table, &row(1, "kept", None)).await.unwrap();
+    println!("distrusted {}", db.space().await.unwrap().distrusted);
+    if checkpoint {
+        println!("checkpoint {:?}", db.checkpoint().await);
+    }
+    // The server is killed; the insert was acknowledged.
+    std::mem::forget((table, db));
+}
+
+fn an_acknowledged_row_on_two_free_pages(checkpoint: bool) {
+    let env = SimEnv::new(1, SimConfig::default());
+    let work = a_table_on_two_free_pages_in_one_slot(env.clone(), checkpoint);
+    env.block_on(work).unwrap();
+    env.crash();
+    let e = env.clone();
+    env.block_on(async move {
+        let opened = Database::open(e, config()).await;
+        let db = opened.unwrap_or_else(|e| panic!("the opening: {} {e}", e.sqlstate()));
+        let table = db.reopen(TableId::new(2), &schema()).await;
+        let table = table.unwrap_or_else(|e| panic!("the table: {} {e}", e.sqlstate()));
+        assert_eq!(get(&table, FIRST_ROW).await, Some(row(1, "kept", None)));
+        drop(table);
+        db.close().await.unwrap();
+    })
+    .unwrap();
+}
+
+#[test]
+fn review_slots_a_table_on_one_slot_twice_and_a_crash() {
+    an_acknowledged_row_on_two_free_pages(false);
+}
+
+#[test]
+fn review_slots_a_table_on_one_slot_twice_and_a_checkpoint() {
+    an_acknowledged_row_on_two_free_pages(true);
+}

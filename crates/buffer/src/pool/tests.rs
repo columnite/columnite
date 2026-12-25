@@ -4234,7 +4234,7 @@ fn an_unreadable_page_blocks_nothing() {
             // The file is long enough, so nothing else is asked of the disk.
             assert_eq!(permit.allocate(1).await.unwrap().id(0), PageId::new(5));
         }
-        assert_eq!(pool.distrusted(), 1);
+        assert_eq!((pool.distrusted(), pool.unread()), (0, 1));
         e.sim_disk().set_faults(DiskFaults::default());
         let slot = {
             let permit = pool.permit(1).await.unwrap();
@@ -4245,7 +4245,7 @@ fn an_unreadable_page_blocks_nothing() {
         let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
         done.unwrap();
         assert_eq!(grow(&pool, 2).await, Ok(3));
-        assert_eq!(pool.distrusted(), 1);
+        assert_eq!((pool.distrusted(), pool.unread()), (0, 1));
         assert_eq!(free_pages(&pool).await, [0; 0]);
         // Now one that a dropped tree names, and that would be a list page.
         pool.begin_owners([Owner::SYSTEM]);
@@ -4274,6 +4274,77 @@ fn a_page_is_not_twice_in_a_group() {
         let done = pool.with_new(&[&pin], new, credit, |_| Ok::<_, ()>(()));
         assert_eq!(done.err(), Some(PoolError::Mapping(PageId::new(4))));
         drop((pin, permit));
+        close(pool, wal).await;
+    });
+}
+
+/// Second follow-up of P2-A14, lens B1 (Q11): the mapping gives two free pages
+/// one slot, and that slot is torn. Asks for them `at_once` or one by one.
+async fn two_free_pages_in_one_slot(e: SimEnv, at_once: bool) {
+    let (pool, wal) = start(&e, 20, unlimited()).await;
+    grow(&pool, 5).await.unwrap();
+    give_back(&pool, &[2, 3, 4]).await;
+    pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+    forget(&pool, 3);
+    forget(&pool, 4);
+    let leaf = PageId::new(1 << 63 | 1 << 56);
+    let slot = {
+        let permit = pool.permit(1).await.unwrap();
+        permit.mapped(PageId::new(3)).await.unwrap().unwrap()
+    };
+    let entry = pool.with(|state| state.page(state.table[&leaf]).u64_at(32 + 16 * 3));
+    poke(&pool, leaf.get(), 32 + 16 * 4, entry);
+    let file = e.disk().open(FILE).await.unwrap();
+    let buf = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
+    let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+    done.unwrap();
+    if at_once {
+        grow(&pool, 2).await.unwrap();
+    } else {
+        grow(&pool, 1).await.unwrap();
+        grow(&pool, 1).await.unwrap();
+    }
+    let twice = pool.with(|state| {
+        let frames = state.table.values().map(|&at| &state.frames[at]);
+        frames.filter(|f| f.slot == slot).count()
+    });
+    assert!(
+        twice <= 1,
+        "{twice} pages in memory that belong to one slot"
+    );
+    assert_eq!(pool.distrusted(), 1);
+    close(pool, wal).await;
+}
+
+#[test]
+fn review_slots_two_free_pages_at_once() {
+    run(1, |e| two_free_pages_in_one_slot(e, true));
+}
+
+#[test]
+fn review_slots_two_free_pages_one_by_one() {
+    run(1, |e| two_free_pages_in_one_slot(e, false));
+}
+
+/// An I/O error while a page becomes a list page is handed to the freeing of
+/// trees, which treats it as damage of the tree.
+#[test]
+fn review_slots_an_io_error_ends_a_release() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        grow(&pool, 4).await.unwrap();
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        forget(&pool, 3);
+        e.sim_disk().set_faults(DiskFaults {
+            io_error_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        let permit = pool.permit(RELEASE_PINS).await.unwrap();
+        let refused = permit.give_back(&[PageId::new(3)]).await.err();
+        e.sim_disk().set_faults(DiskFaults::default());
+        assert!(matches!(refused, Some(PoolError::Io { .. })), "{refused:?}");
+        assert!(permit.give_back(&[PageId::new(3)]).await.is_ok());
+        drop(permit);
         close(pool, wal).await;
     });
 }

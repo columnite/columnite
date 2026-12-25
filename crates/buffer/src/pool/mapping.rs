@@ -659,17 +659,31 @@ impl<E: Env + Clone + 'static> Permit<E> {
         let (_, end) = counters.ok_or(PoolError::Mapping(SPACE))?;
         let first = first.map(PageId::new);
         let mut found = self.take(&mut mapped, count).await?;
+        let mut is_read = true;
         for n in 0..found.len() {
             let (id, slot) = found[n];
             // The first list page may be used up itself.
-            let is_free = Some(id) == first
-                || match self.seems_free(id, slot, end).await {
-                    // The next allocation asks again.
-                    Err(PoolError::Io { .. }) => false,
-                    found => found?,
-                };
+            // Two free pages of one slot can both be torn, and the first one is
+            // not in memory yet.
+            let is_free = !found[..n].iter().any(|other| other.1 == slot)
+                && (Some(id) == first
+                    || match self.seems_free(id, slot, end).await {
+                        // The next allocation asks again.
+                        Err(PoolError::Io { .. }) => {
+                            is_read = false;
+                            false
+                        }
+                        found => found?,
+                    });
             if !is_free {
-                self.0.pool.with(|state| state.distrusted += 1);
+                self.0.pool.with(|state| {
+                    let count = if is_read {
+                        &mut state.distrusted
+                    } else {
+                        &mut state.unread
+                    };
+                    *count += 1;
+                });
                 found.clear();
                 // The list stays as it is.
                 mapped.steps.clear();

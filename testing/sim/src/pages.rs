@@ -413,15 +413,14 @@ impl World {
                 continue;
             }
             let old = pins.len();
-            let distrusted = pool.distrusted();
+            let unread = pool.unread();
             let new = if allocates {
                 Some(permit.allocate(index_of(env.below(3) + 1)).await?)
             } else {
                 None
             };
-            let hidden = pool.distrusted() > distrusted;
-            let disk = env.sim_disk();
-            if hidden && disk.io_errors() == 0 && !disk.has_crashed() {
+            let hidden = pool.unread() > unread;
+            if pool.distrusted() > 0 {
                 return Err(Trouble::Wrong("a free page seems to be in use".into()));
             }
             let release = if frees {
