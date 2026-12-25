@@ -566,16 +566,25 @@ impl World {
         }
     }
 
+    /// Compares the compensations in the log on the disk with their changes.
+    ///
+    /// # Errors
+    /// One that reverses another change.
+    fn chains(&self) -> Result<(), String> {
+        if let Some(log) = &*self.id.borrow() {
+            let compared = chains::check(&self.env, log)?;
+            self.count(|c| c.compared += compared);
+        }
+        Ok(())
+    }
+
     /// Looks at the files before an opening changes them: is a page ahead of
     /// the log (P2-A8)?
     ///
     /// # Errors
     /// A page was written before its log was durable. No fault explains that.
     fn look(&self) -> Result<(), String> {
-        if let Some(log) = &*self.id.borrow() {
-            let compared = chains::check(&self.env, log)?;
-            self.count(|c| c.compared += compared);
-        }
+        self.chains()?;
         let disk = self.env.sim_disk();
         let file = disk.contents(PAGE_FILE).unwrap_or_default();
         let mut slots = file.as_chunks::<PAGE_SIZE>().0.iter().zip(0..);
@@ -1467,6 +1476,8 @@ async fn verified(world: &World, db: Rc<Database<SimEnv>>) -> Result<(), String>
     if let Err(e) = close(db).await {
         return explain(e.into()).map_err(|e| format!("close: {e}"));
     }
+    // The log of the last round too.
+    world.chains()?;
     let db = match Database::open(env.clone(), world.config.clone()).await {
         Ok(db) => Rc::new(db),
         Err(e) => return explain(e.into()).map_err(|e| format!("opening again: {e}")),
@@ -1686,6 +1697,8 @@ mod tests {
         // A third of the seeds have little memory for versions.
         assert!(sum.waited > 50 && sum.crowded > 25, "{sum:?}");
         assert!(sum.created > 500 && sum.dropped > 200, "{sum:?}");
+        // `partly` was 20 of 150 seeds here, by chance: how much memory a change
+        // takes decides who waits.
         assert!(
             sum.dead > 50 && sum.partly > 10 && sum.free > 100 && sum.compared > 1000,
             "{sum:?}"
