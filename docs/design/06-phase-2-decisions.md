@@ -2060,7 +2060,9 @@ The set repeats what the system root and the trees that were handed over say. `D
 
 - In memory, or being read for somebody else: its header is looked at.
 - Not in memory: it is read now.
-- If the page cannot be read (`Page`, `AheadOfLog`, `Io`), it is used, as before: a free page may be all of that. Other errors are those of a pool that has stopped, and end the allocation.
+- If the slot has no intact page (`Page`, `AheadOfLog`), the page is used, as before: a free page may be all of that. But a slot belongs to one page for ever, so the page is *not* taken if its
+  slot holds an intact page of another ID, or is that of another page in memory, or was not given out yet: then the mapping is damaged. Redo has the same rule (`free_for`).
+- After an I/O error the page is not taken either: it says nothing about the page, and the next allocation asks again. Other errors are those of a pool that has stopped, and end the allocation.
 - A list page on a list is not taken either, except the one that this allocation uses up.
 
 `give_back` looks in the same way at the page that it makes a list page of, one in 2,000. If that is in use, the tree that names it is damaged and stays.
@@ -2070,7 +2072,7 @@ large drop takes more than 1.25 times as long as before, with a pool smaller tha
 
 **What stays open,** and what it can do:
 
-- *A page in use that cannot be read* is overwritten; its rows could not be read before either. Rows are changed only on a page that was read and has the right owner. So
+- *A page in use whose bytes are damaged* is overwritten; its rows could not be read before either. Rows are changed only on a page that was read and has the right owner. So
   for a rollback that lacks its room, a page with open changes would have to leave memory and become unreadable while the server runs: two faults at once.
 - *A page of a tree that was handed over and is not freed yet.* It gets a new owner and is given back a second time by the old tree. No open transaction can have changes on it. The
   look at the owner then keeps it from being used again.
@@ -2093,7 +2095,7 @@ large drop takes more than 1.25 times as long as before, with a pool smaller tha
   database that was never opened again. Other tables grow after the fault, also after an opening.
 - No false suspicion: a table with an index is dropped, and the server crashes before the freeing; a transaction that creates a table and fills an index on it is evicted, and its
   client does not poll.
-- A free page that was never written, is torn, or cannot be read is used again. The check for a page twice in one group keeps a test of its own.
+- A free page that was never written or is torn is used again. The check for a page twice in one group keeps a test of its own.
 - `table` and `catalog` compare the set and see no suspicion without a silent fault. (`pages` and `tree` have no owners.) The scenarios do not reach the fault itself; the directed tests do.
 - Built-in defects: a table ends without its indexes; it ends at the drop; no *begins* for a new index, in an opening, or for the first tables; indexes of a dropped table begin; no look at pages in memory, or at others.
 - The load after a large drop is measured.
@@ -2108,3 +2110,7 @@ owners asked from the system root each time (`egm-zoom-out`); `check_owners` com
 **Built.** 12 defects were built in, and tests caught all of them (F2 only with debug assertions, as in the review). No false suspicion in 4,000 seeds of `table` and 2,000 of `catalog`. Filling an index of 3,000,000 rows on pages of a
 dropped one, with a pool of 16 MiB on `uring` in Docker, five runs each: 3.80 s before, 4.44 s now, 1.17 times as long, with 10,443 reads instead of 4,687. So nothing is read ahead. A
 disk with slower reads pays more; trigger for reading ahead: a load of the Phase 2 gate that shows it.
+
+**After the follow-up review.** It gave a free page the slot of another page in the mapping. The read said so (`WrongPage`), but counted as "cannot be read", so the
+other page was overwritten; the hole is older than this decision. The rules about slots and I/O errors above come from there. An ID on the list that cannot be right (twice, not given out, not
+mapped) still refuses with `XX001`, unlike a suspicious owner: there the list contradicts itself, which has no innocent reason.

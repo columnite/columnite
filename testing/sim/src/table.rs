@@ -1443,7 +1443,10 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
                 };
                 // Others have transactions open.
                 db.check_versions()?;
-                if db.store().pool().distrusted() > 0 {
+                // A page that an I/O error or a crash hides is left alone.
+                let disk = world.env.sim_disk();
+                let is_read = !disk.has_crashed() && disk.io_errors() == world.io_errors.get();
+                if is_read && db.store().pool().distrusted() > 0 {
                     let e = "a free page seems to be in use".to_owned();
                     return world.explain(Trouble::Wrong(e), may_fail);
                 }

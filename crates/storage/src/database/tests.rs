@@ -3683,3 +3683,236 @@ fn owners_begin_and_end() {
         db.close().await.unwrap();
     });
 }
+
+/// Follow-up review of P2-A14, lens B1 (Q11): the list is right, but the
+/// mapping gives its last page the slot of a page of rows of the first table.
+/// That slot holds an intact page of another ID, which redo refuses to
+/// overwrite (`Pool::free_for`). An allocation must not overwrite it either.
+async fn a_free_page_in_the_slot_of_rows(e: SimEnv, open: bool) {
+    let plain = || Schema {
+        indexes: vec![],
+        ..schema()
+    };
+    let db = start(&e).await;
+    let kept = db.create_table(plain()).await.unwrap();
+    insert(&kept, &row(1, "kept", None)).await.unwrap();
+    let dropped = db.create_table(schema()).await.unwrap();
+    insert(&dropped, &row(1, "gone", None)).await.unwrap();
+    db.drop_table(&dropped).await.unwrap();
+    drop(dropped);
+    db.quiet().await;
+    let used = page_of_rows(&db).await;
+    let permit = db.store().pool().permit(1).await.unwrap();
+    let free = *permit.free_pages().await.unwrap().last().unwrap();
+    drop(permit);
+    db.checkpoint().await.unwrap();
+    let cluster_id = db.store().log().cluster_id;
+    drop(kept);
+    db.close().await.unwrap();
+    let leaf = PageId::new(1 << 63 | 1 << 56);
+    tamper_page_where(
+        &e,
+        cluster_id,
+        |h, _| h.page_id == leaf,
+        |b| {
+            let at = |id: PageId| 32 + 16 * usize::try_from(id.get()).unwrap();
+            let slot = b[at(used)..at(used) + 4].to_vec();
+            b[at(free)..at(free) + 4].copy_from_slice(&slot);
+        },
+    )
+    .await;
+
+    let db = Database::open(e.clone(), config()).await.unwrap();
+    let first = db.reopen(TableId::new(1), &plain()).await.unwrap();
+    assert_eq!(get(&first, FIRST_ROW).await, Some(row(1, "kept", None)));
+    let mut t = db.begin(Level::ReadCommitted);
+    if open {
+        let statement = t.statement().unwrap();
+        let done = first.delete_in(&mut t, &statement, FIRST_ROW).await;
+        done.unwrap();
+        // The simulated disk refuses two writes of one slot at a time.
+        db.checkpoint().await.unwrap();
+    }
+    // Somebody else, who never touches the first table.
+    let other = db.create_table(plain()).await.map(|_| ());
+    let checkpoint = db.checkpoint().await;
+    let distrusted = db.space().await.map(|s| s.distrusted);
+    println!("other {other:?}, checkpoint {checkpoint:?}, distrusted {distrusted:?}");
+    if open {
+        // The server is killed with the transaction open.
+        std::mem::forget((t, first, db));
+        return;
+    }
+    drop((t, first));
+    println!("close {:?}", db.close().await);
+}
+
+/// What the next opening finds.
+async fn the_row_is_kept(e: SimEnv) {
+    let plain = Schema {
+        indexes: vec![],
+        ..schema()
+    };
+    let opened = Database::open(e, config()).await;
+    let db = opened.unwrap_or_else(|e| panic!("the opening: {} {e}", e.sqlstate()));
+    let first = db.reopen(TableId::new(1), &plain).await;
+    let first = first.unwrap_or_else(|e| panic!("the table: {} {e}", e.sqlstate()));
+    assert_eq!(get(&first, FIRST_ROW).await, Some(row(1, "kept", None)));
+    drop(first);
+    db.close().await.unwrap();
+}
+
+#[test]
+fn review_a14_a_free_page_in_the_slot_of_rows() {
+    run(|e| async move {
+        a_free_page_in_the_slot_of_rows(e.clone(), false).await;
+        the_row_is_kept(e).await;
+    });
+}
+
+#[test]
+fn review_a14_a_free_page_in_the_slot_of_open_changes() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let work = a_free_page_in_the_slot_of_rows(env.clone(), true);
+    env.block_on(work).unwrap();
+    env.crash();
+    env.block_on(the_row_is_kept(env.clone())).unwrap();
+}
+
+/// Follow-up review of P2-A14, lens B1 (Q11, Q12): a damaged dropped tree gives
+/// back a page of rows that an open transaction has changed. Others grow, the
+/// transaction rolls back, and then the table is dropped, so that the page is
+/// given back a second time.
+#[test]
+fn review_a14_a_page_in_use_that_is_given_back() {
+    run(|e| async move {
+        let plain = || Schema {
+            indexes: vec![],
+            ..schema()
+        };
+        let long = "x".repeat(2000);
+        let db = start(&e).await;
+        let table = db.create_table(plain()).await.unwrap();
+        for n in 1..20 {
+            insert(&table, &row(n, &long, None)).await.unwrap();
+        }
+        let gone = db.create_table(schema()).await.unwrap();
+        db.drop_table(&gone).await.unwrap();
+        drop(gone);
+        db.quiet().await;
+        let used = page_of_rows(&db).await;
+        let mut t = db.begin(Level::ReadCommitted);
+        let statement = t.statement().unwrap();
+        for id in 1..=8 {
+            let done = table.delete_in(&mut t, &statement, id.into()).await;
+            done.unwrap();
+        }
+        let pool = db.store().pool();
+        {
+            let permit = pool.permit(columnite_buffer::pool::RELEASE_PINS).await;
+            let release = permit.unwrap();
+            let release = release.give_back(&[used]).await.unwrap();
+            let credit = pool.credit_release(0, 0, &release).await.unwrap();
+            let done = pool.with_release(&[], release, credit, |_| Ok::<_, ()>(()));
+            done.unwrap().unwrap();
+        }
+        let other = db.create_table(schema()).await.unwrap();
+        for n in 0..40 {
+            insert(&other, &row(n, &long[..500], None)).await.unwrap();
+        }
+        for n in 100..110 {
+            let done = table.insert_in(&mut t, &row(n, &long, None)).await;
+            done.unwrap();
+        }
+        drop(statement);
+        t.rollback().await.unwrap();
+        db.quiet().await;
+        for n in 1..20 {
+            let seen = get(&table, RowId::new(n)).await;
+            let n = i32::try_from(n).unwrap();
+            assert_eq!(seen, Some(row(n, &long, None)), "{n}");
+        }
+        let distrusted = db.space().await.unwrap().distrusted;
+        println!("distrusted {distrusted}");
+        assert!(distrusted > 2);
+        assert_eq!(db.check_owners().await, Ok(None));
+        db.drop_table(&table).await.unwrap();
+        drop(table);
+        db.quiet().await;
+        let last = db.create_table(schema()).await.unwrap();
+        for n in 0..40 {
+            insert(&last, &row(n, &long[..500], None)).await.unwrap();
+        }
+        for n in 0..40 {
+            for table in [&other, &last] {
+                let seen = get(table, RowId::new(u64::try_from(n).unwrap() + 1)).await;
+                assert_eq!(seen, Some(row(n, &long[..500], None)));
+            }
+        }
+        drop((other, last));
+        db.checkpoint().await.unwrap();
+        db.close().await.unwrap();
+        Database::open(e, config())
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    });
+}
+
+/// Follow-up review of P2-A14, lens B1 (Q11): the mapping gives a free page the
+/// first slot that is not given out yet. The end of the file gives it to
+/// another page later.
+#[test]
+fn review_a14_a_free_page_in_a_slot_of_later() {
+    run(|e| async move {
+        let plain = || Schema {
+            indexes: vec![],
+            ..schema()
+        };
+        let long = "x".repeat(2000);
+        let db = start(&e).await;
+        let dropped = db.create_table(schema()).await.unwrap();
+        db.drop_table(&dropped).await.unwrap();
+        drop(dropped);
+        db.quiet().await;
+        let permit = db.store().pool().permit(1).await.unwrap();
+        let free = *permit.free_pages().await.unwrap().last().unwrap();
+        let (_, slot) = permit.counters().await.unwrap();
+        drop(permit);
+        db.checkpoint().await.unwrap();
+        let cluster_id = db.store().log().cluster_id;
+        db.close().await.unwrap();
+        let leaf = PageId::new(1 << 63 | 1 << 56);
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |h, _| h.page_id == leaf,
+            |b| {
+                let at = 32 + 16 * usize::try_from(free.get()).unwrap();
+                b[at..at + 4].copy_from_slice(&u32::try_from(slot).unwrap().to_le_bytes());
+            },
+        )
+        .await;
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let one = db.create_table(plain()).await.unwrap();
+        let first = one.id();
+        insert(&one, &row(1, "kept", None)).await.unwrap();
+        db.checkpoint().await.unwrap();
+        let two = db.create_table(plain()).await.unwrap();
+        for n in 0..60 {
+            insert(&two, &row(n, &long, None)).await.unwrap();
+        }
+        println!("checkpoint {:?}", db.checkpoint().await);
+        println!("distrusted {}", db.space().await.unwrap().distrusted);
+        drop((one, two));
+        println!("close {:?}", db.close().await);
+        let db = Database::open(e, config()).await.unwrap();
+        let one = db.reopen(first, &plain()).await;
+        let one = one.unwrap_or_else(|e| panic!("the table: {} {e}", e.sqlstate()));
+        assert_eq!(get(&one, FIRST_ROW).await, Some(row(1, "kept", None)));
+        drop(one);
+        db.close().await.unwrap();
+    });
+}

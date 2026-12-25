@@ -873,6 +873,7 @@ impl Client<'_> {
 
 /// Opens the catalog, compares it and lets clients work.
 async fn round(world: Rc<World>, p: Params, may_fail: bool) -> Result<(), String> {
+    let io_errors = world.env.sim_disk().io_errors();
     let env = world.env.clone();
     let catalog = match Catalog::open(env.clone(), world.config.clone()).await {
         Ok(catalog) => Rc::new(catalog),
@@ -902,7 +903,10 @@ async fn round(world: Rc<World>, p: Params, may_fail: bool) -> Result<(), String
                         Err(e) => return world.explain(e, may_fail),
                     }
                     catalog.database().check_versions()?;
-                    if catalog.database().store().pool().distrusted() > 0 {
+                    // A page that an I/O error or a crash hides is left alone.
+                    let disk = world.env.sim_disk();
+                    let is_read = !disk.has_crashed() && disk.io_errors() == io_errors;
+                    if is_read && catalog.database().store().pool().distrusted() > 0 {
                         return Err("a free page seems to be in use".into());
                     }
                 }

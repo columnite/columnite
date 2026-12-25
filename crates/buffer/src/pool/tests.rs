@@ -4215,29 +4215,37 @@ fn a_listed_page_in_use_is_left_alone() {
     }
 }
 
-/// P2-A14: a page that cannot be read does not block the list, and one in use
-/// does not become a list page.
+/// P2-A14: a torn page may be free, but an I/O error says nothing: it is left
+/// alone for the moment. One in use does not become a list page.
 #[test]
-fn an_unreadable_page_is_used_again() {
+fn an_unreadable_page_blocks_nothing() {
     run(1, |e| async move {
         let (pool, wal) = start(&e, 20, unlimited()).await;
         grow(&pool, 4).await.unwrap();
         give_back(&pool, &[2, 3]).await;
         pool.flush_before(pool.begin_checkpoint()).await.unwrap();
         forget(&pool, 3);
-        pool.begin_owners([Owner::SYSTEM]);
         e.sim_disk().set_faults(DiskFaults {
             io_error_ppm: 1_000_000,
             ..DiskFaults::default()
         });
         {
             let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
-            assert_eq!(permit.allocate(1).await.unwrap().id(0), PageId::new(3));
+            // The file is long enough, so nothing else is asked of the disk.
+            assert_eq!(permit.allocate(1).await.unwrap().id(0), PageId::new(5));
         }
+        assert_eq!(pool.distrusted(), 1);
         e.sim_disk().set_faults(DiskFaults::default());
-        assert_eq!(pool.distrusted(), 0);
-        pool.end_owners([Owner::SYSTEM]);
+        let slot = {
+            let permit = pool.permit(1).await.unwrap();
+            permit.mapped(PageId::new(3)).await.unwrap().unwrap()
+        };
+        let file = e.disk().open(FILE).await.unwrap();
+        let buf = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
+        let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+        done.unwrap();
         assert_eq!(grow(&pool, 2).await, Ok(3));
+        assert_eq!(pool.distrusted(), 1);
         assert_eq!(free_pages(&pool).await, [0; 0]);
         // Now one that a dropped tree names, and that would be a list page.
         pool.begin_owners([Owner::SYSTEM]);

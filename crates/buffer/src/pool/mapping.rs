@@ -11,7 +11,7 @@ use columnite_base::id::{PageId, Slot};
 use columnite_sys::Env;
 use columnite_wal::writer::{UndoSpace, WalCredit};
 
-use super::{Permit, Permitted, Pin, Pool, PoolError, Waiter};
+use super::{Frame, Permit, Permitted, Pin, Pool, PoolError, Waiter};
 use crate::access::Page;
 use crate::change::change_len;
 use crate::mapping::{
@@ -19,7 +19,7 @@ use crate::mapping::{
     ROOT_LEVEL, SET, SPACE, TAKE, counters, counters_body, entry, first_list, node, numbers,
     root_slot, set_body, space_slot,
 };
-use crate::page::{PAGE_SIZE, PageType};
+use crate::page::{PAGE_SIZE, PageError, PageType};
 
 /// The most pages that an operation can allocate.
 pub const MAX_NEW: usize = 64;
@@ -443,19 +443,38 @@ impl<E: Env + Clone + 'static> Permit<E> {
 
     /// Whether a page that the list of free pages names, or a dropped tree,
     /// can be what they say. It is not if its owner is in use, or if it is a
-    /// list page (P2-A14). One that cannot be read may be free.
+    /// list page (P2-A14). One that was never written or is torn may be free,
+    /// but not if its slot is that of another page: the mapping is damaged
+    /// then.
+    ///
+    /// # Arguments
+    /// * `end` - the next slot to be given out.
     ///
     /// # Errors
-    /// Those of a pool that has stopped or has no memory;
+    /// [`PoolError::Io`], which says nothing about the page; those of a pool
+    /// that has stopped or has no memory;
     /// [`PoolError::Mapping`] if somebody is creating the page.
-    async fn seems_free(&self, id: PageId, slot: Slot) -> Result<bool, PoolError> {
+    async fn seems_free(&self, id: PageId, slot: Slot, end: u64) -> Result<bool, PoolError> {
+        if slot.get() >= end {
+            return Ok(false);
+        }
         let pin = match self.pin_cached(id) {
             Some(pin) => pin,
             None => match self.load(id, slot).await {
                 Ok(pin) => pin,
-                Err(
-                    PoolError::Page { .. } | PoolError::AheadOfLog { .. } | PoolError::Io { .. },
-                ) => return Ok(true),
+                Err(PoolError::Page {
+                    error: PageError::WrongPage { .. },
+                    ..
+                }) => return Ok(false),
+                Err(PoolError::Page { .. } | PoolError::AheadOfLog { .. }) => {
+                    // Another page there may not be written yet. This is rare,
+                    // so all frames may be looked at.
+                    let is_other = |frame: &Frame| frame.slot == slot && frame.id != id;
+                    return Ok(self.0.pool.with(|state| {
+                        let mut frames = state.table.values().map(|&at| &state.frames[at]);
+                        !frames.any(is_other)
+                    }));
+                }
                 Err(PoolError::InUse(id)) => return Err(PoolError::Mapping(id)),
                 Err(e) => return Err(e),
             },
@@ -569,7 +588,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         };
         let space = |page: Page<'_>| (counters(page), first_list(page));
         let (counters, first) = mapped.pins[0].read(space)?;
-        let (end, _) = counters.ok_or(PoolError::Mapping(SPACE))?;
+        let (end, end_slot) = counters.ok_or(PoolError::Mapping(SPACE))?;
         if let Some(&id) = ids.iter().find(|id| !(2..end).contains(&id.get())) {
             return Err(PoolError::Unmapped(id));
         }
@@ -594,7 +613,7 @@ impl<E: Env + Clone + 'static> Permit<E> {
         if let Some((&new, more)) = rest.split_first() {
             let slot = self.mapped(new).await?.ok_or(PoolError::Mapping(new))?;
             // A damaged node can name a page in use.
-            if !self.seems_free(new, slot).await? {
+            if !self.seems_free(new, slot, end_slot).await? {
                 return Err(PoolError::Mapping(new));
             }
             mapped.pins.push(self.reuse(new, slot).await?);
@@ -635,12 +654,21 @@ impl<E: Env + Clone + 'static> Permit<E> {
             pins: vec![self.space().await?],
             steps: Vec::new(),
         };
-        let first = mapped.pins[0].read(first_list)?.map(PageId::new);
+        let space = |page: Page<'_>| (counters(page), first_list(page));
+        let (counters, first) = mapped.pins[0].read(space)?;
+        let (_, end) = counters.ok_or(PoolError::Mapping(SPACE))?;
+        let first = first.map(PageId::new);
         let mut found = self.take(&mut mapped, count).await?;
         for n in 0..found.len() {
             let (id, slot) = found[n];
             // The first list page may be used up itself.
-            if Some(id) != first && !self.seems_free(id, slot).await? {
+            let is_free = Some(id) == first
+                || match self.seems_free(id, slot, end).await {
+                    // The next allocation asks again.
+                    Err(PoolError::Io { .. }) => false,
+                    found => found?,
+                };
+            if !is_free {
                 self.0.pool.with(|state| state.distrusted += 1);
                 found.clear();
                 // The list stays as it is.

@@ -300,8 +300,14 @@ impl World {
 
     /// Takes the pages of an operation into the model; the first `old` were
     /// there before, and the others must be new (review 7B). No page may be
-    /// new while another one is free.
-    fn record(&self, pages: &[(u64, Option<Cells>)], old: usize) -> Result<(), Trouble> {
+    /// new while another one is free, unless an I/O error or a crash has
+    /// `hidden` a free one.
+    fn record(
+        &self,
+        pages: &[(u64, Option<Cells>)],
+        old: usize,
+        hidden: bool,
+    ) -> Result<(), Trouble> {
         let (mut now, mut free) = (self.now.borrow_mut(), self.free.borrow_mut());
         for (i, &(id, cells)) in pages.iter().enumerate() {
             let Some(cells) = cells else {
@@ -314,6 +320,9 @@ impl World {
             }
             if i >= old && !free.is_empty() {
                 if !free.remove(&id) {
+                    if hidden {
+                        continue;
+                    }
                     return Err(Trouble::Wrong(format!("page {id} is new, but not free")));
                 }
                 self.count(|c| c.reused += 1);
@@ -404,11 +413,17 @@ impl World {
                 continue;
             }
             let old = pins.len();
+            let distrusted = pool.distrusted();
             let new = if allocates {
                 Some(permit.allocate(index_of(env.below(3) + 1)).await?)
             } else {
                 None
             };
+            let hidden = pool.distrusted() > distrusted;
+            let disk = env.sim_disk();
+            if hidden && disk.io_errors() == 0 && !disk.has_crashed() {
+                return Err(Trouble::Wrong("a free page seems to be in use".into()));
+            }
             let release = if frees {
                 let pages: Vec<_> = gone.iter().map(|&id| PageId::new(id)).collect();
                 match permit.give_back(&pages).await {
@@ -475,7 +490,7 @@ impl World {
                 self.count(|c| c.restarted += 1);
                 continue;
             };
-            self.record(&pages, old)?;
+            self.record(&pages, old, hidden)?;
             self.since.borrow_mut().push(Operation { end, pages });
             drop(permit);
             store
@@ -1154,12 +1169,12 @@ mod tests {
             coverage: Cell::default(),
         };
         let cells = Some([0; CELLS]);
-        assert!(world.record(&[(1, cells), (2, cells)], 0).is_ok());
-        assert!(world.record(&[(1, cells)], 1).is_ok());
-        let again = world.record(&[(1, cells), (2, cells)], 1);
+        assert!(world.record(&[(1, cells), (2, cells)], 0, false).is_ok());
+        assert!(world.record(&[(1, cells)], 1, false).is_ok());
+        let again = world.record(&[(1, cells), (2, cells)], 1, false);
         assert!(matches!(again, Err(Trouble::Wrong(text)) if text.contains("page 2")));
-        assert!(world.record(&[(1, None)], 1).is_ok());
-        let new = world.record(&[(3, cells)], 0);
+        assert!(world.record(&[(1, None)], 1, false).is_ok());
+        let new = world.record(&[(3, cells)], 0, false);
         assert!(matches!(new, Err(Trouble::Wrong(text)) if text.contains("not free")));
     }
 }
