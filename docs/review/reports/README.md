@@ -281,11 +281,15 @@ reviewer's defect 499 of 500 seeds of `table` fail and all of `catalog`. F3 (fre
 2 of 10,000 seeds only): open; four directed tests cover it. The test that failed in the `sim` profile expected an
 acceptance that broad review A2 of Phase 1 had already turned into a refusal; the test is corrected.
 
-**B1.** Not done. The provider's filter for cybersecurity stopped the session before a report was written. It left two
-tests that fail on the unchanged code, both confirmed by the author: savepoints are not counted against the memory
-budget (also B2's F1), and recovery accepts a second compensation that skips a change. See P2-A13. Neither replaces the
-review.
+**B1.** Codex was cut off: the provider's filter for cybersecurity stopped the session before a report was written. It left
+two tests that fail on the unchanged code, both confirmed by the author: savepoints are not counted against the memory budget
+(also B2's F1), and recovery accepts a second compensation that skips a change. Both are fixed with P2-A13, but do not replace the
+review. The maintainer has decided that a fresh session of Claude does this part. So no other model family has reviewed the
+security part in full; ADR 0015, item 4, is met by B2.
 
 **B2.** The author has repeated its measurements on `922e1d1`: 32 MiB of savepoints under a budget of 16 MiB (F1); 2,130,312
 bytes of row locks where 2,032,112 are charged (F3); 0.43 s instead of 0.06 s for the same work beside 4,096 idle
 transactions (F4). F2, F5 and F6 are findings from reading, without a test.
+Fixed with P2-A13: F1, F3, F4, F5, and the filling of an index in F6. Left to 2B, as known limits: the number of open transactions and held
+statements (F2, which the reviewer calls blocking), since the sessions that have to bound them come there, and scans that decode
+a whole page. Left to 2C: the listing of the catalog. The follow-up review has to accept that.
