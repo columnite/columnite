@@ -102,8 +102,8 @@ whether the code keeps both alive that long.
   starts a reviewer passes the text above verbatim with one lens, and nothing else.
 - **Claude Code.** Start a fresh session in the checkout, or have another session start an
   agent with the text.
-- **Gemini, or another model.** Use a tool that can read the repository and run commands, for
-  example Gemini CLI started in the checkout. If it cannot run commands, add this sentence to
+- **Codex, or another model.** Use a tool that can read the repository and run commands, for
+  example Codex CLI started in the checkout. If it cannot run commands, add this sentence to
   the end of the prompt: "You cannot run commands: do rules 1, 2, 4 and 5, skip rule 3, and do
   not give the verdict `approve`."
 - **Follow-up review** (ADR 0015, item 5). After a `reject` is fixed, each lens reviews the fixes.

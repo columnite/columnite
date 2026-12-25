@@ -3,6 +3,7 @@
 - **Status:** Accepted with the merge of the pull request that adds it
 - **Date:** 2026-12-13
 - **Amended:** 2026-12-13, maintainer decision: item 2, two Gemini reviews of every step at the end of a phase
+- **Amended:** 2026-12-25, maintainer decision: Codex takes the place of Gemini, from the broad reviews of milestone 2A on
 - **Source:** maintainer decision. Changes *when* the reviews of [ADR 0015](0015-s4-independent-agent-reviews.md)
   take place, not how.
 
@@ -17,7 +18,7 @@ later costs a fix, not a database.
 
 1. The two independent reviews take place **per milestone**: a phase, or a large part of one that works end
    to end. They are broader than before and cover correctness and durability, security, and performance.
-2. At the end of a phase, **every step of it is reviewed on its own by Gemini, twice**, each time in a fresh session,
+2. At the end of a phase, **every step of it is reviewed on its own by Codex, twice** (by Gemini in Phase 1), each time in a fresh session,
    with a prompt and a read-only checkout as before. The maintainer runs them and hands over each report. The
    broad reviews of item 1 cover what lies between the steps.
 3. Pull requests are larger, about one per step of a phase, still made of finished and tested commits.
