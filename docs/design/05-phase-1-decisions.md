@@ -1322,7 +1322,7 @@ needs no knowledge of resource managers to find the page. A record changes one p
   take the buffer along. A page that fails verification is not cached, and all who wait get the error. A page
   with a `page_lsn` above the end of the log is refused as well.
 - **Eviction:** clock over ready, unpinned, clean frames. If there is none, pinners wait in order and the writers
-  work on dirty, unpinned pages.
+  work on dirty, unpinned pages. (P2-A12: they begin earlier.)
 - **Permits prevent deadlock.** An operation takes one, for all its pins including those of the mapping, and never
   waits for a second. All permits together are at most the number of frames. If that is not enough, the pool
   grows; a permit that can never be granted fails with `53200`. Order: permit, pins, credit; nothing is awaited while

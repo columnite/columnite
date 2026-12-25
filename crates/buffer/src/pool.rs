@@ -49,6 +49,8 @@ pub const CHUNK: usize = 128;
 const WRITERS: usize = 8;
 /// Pages that a writer looks at to find one whose log is durable already.
 const LOOK_AHEAD: usize = 64;
+/// The most frames that are kept free or spare by writing early (P2-A12).
+const MAX_RESERVE: usize = 1024;
 
 /// How a pool is set up.
 #[derive(Clone)]
@@ -104,6 +106,11 @@ struct Frame {
 impl Frame {
     fn evictable(&self) -> bool {
         self.contents == Contents::Ready && self.pins == 0 && self.dirty.is_none()
+    }
+
+    /// Evictable, and nobody has used it since the clock hand last passed.
+    fn spare(&self) -> bool {
+        self.evictable() && !self.used
     }
 }
 
@@ -208,6 +215,13 @@ struct State<E: Env> {
     dirty: BTreeSet<(Lsn, usize)>,
     /// Number of frames that are [`Frame::evictable`].
     evictable: usize,
+    /// Number of frames that are [`Frame::spare`].
+    spare: usize,
+    /// How many pages may be written before somebody has to wait for a clean
+    /// one (P2-A12). Only evictions give more.
+    early: usize,
+    /// Pages chosen to be written so far, and how many of them early.
+    writes: (u64, u64),
     /// The clock hand.
     hand: usize,
     memory: Vec<MemoryReservation>,
@@ -293,9 +307,10 @@ impl<E: Env> State<E> {
     /// Changes a frame and everything that is derived from it.
     fn edit<R>(&mut self, at: usize, f: impl FnOnce(&mut Frame) -> R) -> R {
         let frame = &mut self.frames[at];
-        let (evictable, dirty) = (frame.evictable(), frame.dirty);
+        let (evictable, spare, dirty) = (frame.evictable(), frame.spare(), frame.dirty);
         let result = f(frame);
         let now = (frame.evictable(), frame.dirty);
+        self.spare = self.spare + usize::from(frame.spare()) - usize::from(spare);
         if now.1 != dirty {
             if let Some(lsn) = dirty {
                 self.dirty.remove(&(lsn, at));
@@ -376,7 +391,7 @@ impl<E: Env> State<E> {
         }
         self.table.clear();
         self.dirty.clear();
-        self.evictable = 0;
+        (self.evictable, self.spare) = (0, 0);
         self.memory.clear();
     }
 
@@ -397,14 +412,37 @@ impl<E: Env> State<E> {
             let at = self.hand;
             self.hand = (at + 1) % self.frames.len();
             let frame = &mut self.frames[at];
-            if frame.evictable() && !std::mem::take(&mut frame.used) {
-                self.evictable -= 1;
-                frame.contents = Contents::Free;
-                let id = frame.id;
-                self.table.remove(&id);
-                return Some(at);
+            if !frame.evictable() {
+                continue;
             }
+            if std::mem::take(&mut frame.used) {
+                self.spare += 1;
+                continue;
+            }
+            self.evictable -= 1;
+            self.spare -= 1;
+            frame.contents = Contents::Free;
+            let id = frame.id;
+            self.table.remove(&id);
+            // One write replaces the page, a second one makes up for pages
+            // that change again.
+            self.early = (self.early + 2).min(self.reserve());
+            if self.is_short() {
+                self.wake.append(&mut self.writers);
+            }
+            return Some(at);
         }
+    }
+
+    /// How many frames should be free or spare.
+    fn reserve(&self) -> usize {
+        (self.frames.len() / 8).min(MAX_RESERVE)
+    }
+
+    /// Too few pages can be evicted that have not been used lately, and
+    /// evictions have allowed to write some early (P2-A12).
+    fn is_short(&self) -> bool {
+        self.early > 0 && self.free.len() + self.spare < self.reserve()
     }
 
     /// Puts a page into a frame that [`State::grab`] returned, pinned once.
@@ -489,24 +527,39 @@ impl<E: Env> State<E> {
             Log::Recovering(end, _) => *end,
             Log::Open(wal) => wal.durable(),
         };
+        let short = self.is_short();
         let mut found = None;
         let mut looked = 0;
         for &(start, at) in &self.dirty {
             let frame = &self.frames[at];
-            if start >= below && !wanted || looked > LOOK_AHEAD {
+            let flushed = start < below;
+            // Nobody waits for it. What a flush waits for comes first, or the
+            // flush might never end.
+            let early = !flushed && !wanted;
+            if early && (!short || found.is_some()) || looked > LOOK_AHEAD {
                 break;
             }
-            if frame.writing || start >= below && frame.pins > 0 {
+            if frame.writing || !flushed && frame.pins > 0 {
+                looked += usize::from(early);
                 continue;
             }
             if self.page(at).page_lsn() <= durable {
-                found = Some(at);
+                found = Some((at, early));
                 break;
             }
-            found = found.or(Some(at));
+            if !early {
+                found = found.or(Some((at, false)));
+            }
             looked += 1;
         }
-        let at = found?;
+        let (at, early) = found?;
+        self.writes.0 += 1;
+        if early {
+            self.writes.1 += 1;
+            self.early -= 1;
+            // So it is evicted before those that are used all the time.
+            self.frames[at].used = false;
+        }
         self.frames[at].writing = true;
         Some(Work::Write(at))
     }
@@ -1047,6 +1100,16 @@ impl<E: Env> Pool<E> {
         self.with(|state| state.misses)
     }
 
+    /// How many pages the pool has begun to write since it started, and how
+    /// many of them before anybody waited for it, for measurements (P2-A12).
+    ///
+    /// # Complexity
+    /// O(1).
+    #[must_use]
+    pub fn writes(&self) -> (u64, u64) {
+        self.with(|state| state.writes)
+    }
+
     /// The page file, if I/O may still be started.
     fn file(&self) -> Result<FileId, PoolError> {
         self.with(|state| state.failed().map_or(Ok(self.0.config.file), Err))
@@ -1289,6 +1352,9 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 table: HashMap::default(),
                 dirty: BTreeSet::new(),
                 evictable: 0,
+                spare: 0,
+                early: 0,
+                writes: (0, 0),
                 hand: 0,
                 memory: Vec::new(),
                 log: Log::Recovering(log_end, geometry),

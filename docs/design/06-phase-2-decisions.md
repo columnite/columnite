@@ -1349,8 +1349,9 @@ Transaction, &Table, IndexId)`, and both in a transaction of their own.
 
 - Others cannot change the table while an index is filled. There is no `CREATE INDEX CONCURRENTLY` in Phase 2.
 - An index is filled key by key in the order of the rows: a record for each key, and an image of each leaf that is
-  touched after a checkpoint. Measured with `columnite-bench index` (below): not good enough for keys in random order, so the keys are
-  sorted first, in portions that fit into memory; that changes neither a format nor the interface. Writing whole pages
+  touched after a checkpoint. Measured with `columnite-bench index` (below, before P2-A12):
+  keys in random order are slow if the index does not fit into the pool. P2-A12 brings the last line to 180 s and
+  989 MiB, and says when the keys will be sorted; that changes neither a format nor the interface. Writing whole pages
   comes with bulk loading (P1-A10, Phase 3).
   | 2 million rows, `uring` in Docker on arm64 | time | log | page misses |
   | --- | --- | --- | --- |
@@ -1863,3 +1864,69 @@ the limits; the limit in time for idle transactions, which no document had.
 check in `UndoSpace::step` would have stopped the server. Changed also: a limit for the locks in a run; no space apart for the commit, which the first version needed and this one does not. Measured: a million rows of a number
 and 50 characters reserve 268.6 MB. All 12 defects that were built in are caught, those
 of recovery and of the locks by directed tests only.
+
+### P2-A12. Writing pages before the clean ones run out
+
+Status: **accepted after EGM review** (Dec 25, 2026). Changes "Eviction" and "Writing" of P1-A19, which had cut writing
+ahead of demand and left the waking of writers to a profile. The counts below are that profile.
+
+**The problem.** Filling an index with random keys was slow with a small pool, but one read of a leaf for each key does
+not explain 2.8 reads (P2-A7). Only clean pages are evicted, and the writers wrote for eviction only when no clean page
+was left. So nearly all frames were dirty leaves, and the few clean ones were the pages that everybody needs: the
+mapping and inner nodes. They were evicted as soon as they had been read. Loads that change more pages than the pool
+has, in random order, should be affected in the same way; it is measured only for an index.
+
+**The rule**
+
+- Each eviction of a clean page allows two more pages to be written early, up to the *reserve*: an eighth of the
+  frames, at most 1,024. One write replaces the page, the second makes up for pages that change again. Without evictions
+  nothing is written early, and never more than two pages for each.
+- They are written while fewer frames than the reserve are free or *spare*. Spare is a clean, unpinned page that nobody
+  has used since the clock hand last passed, so clean pages that are always in use do not count.
+- The oldest first change goes first, as for a checkpoint. A page that is written early loses its mark of use, so it is
+  evicted before those that are in use.
+- An early write never waits for the log: it takes only pages whose log is durable.
+- What a flush waits for goes first, also if it has to wait for its log. Otherwise a page that changes all the time
+  could keep a checkpoint from ending.
+- An eviction that leaves too few wakes the writers. If they find nothing that is durable, the next one does. Writes
+  under way are not counted, so the reserve can be exceeded by a few.
+- If no frame is evictable and somebody waits, all is as before. There is no setting and no change of a format.
+
+**Measured** with random keys, `uring` in Docker on arm64:
+
+| | 1 million rows, 8 MiB: before | after | 2 million rows, 16 MiB: before | after |
+| --- | --- | --- | --- | --- |
+| time | 198 to 214 s | 91 s | 492 s | 180 s |
+| log | 1,606 MiB | 448 MiB | 3,857 MiB | 989 MiB |
+| pages read | 2,283,231 | 411,319 | 5,673,038 | 809,490 |
+| of these, mapping and inner nodes | 1,879,861 | about 7,000 | | |
+| pages written | 401,929 | 446,332 | | 888,692 |
+
+The numbers of mapping and inner nodes were counted in a prototype with nearly the same rule. The log is smaller probably because the one task that fills the index
+waits less often, so that a batch has more records and less padding; padding was not counted. With a pool of 1 GiB nothing is written early, and the times are as before.
+
+What is left is a read and a write of a leaf for about 40 % of the keys. Only sorting removes that.
+
+**Limits**
+
+- Pages at the front of the order whose log is not durable, or that are pinned, can hide others: a writer looks at about 64. Then it is as slow as before, not stuck.
+- Which page changes again soon is not asked. If many early writes turn out to be useless, pages in use could be passed over; the clock would have to clear the mark of dirty pages too.
+- A page that was read once does not count as spare either until the hand has passed. So a long scan can cause early writes although most pages are clean; two for each eviction at most.
+- A pool of fewer than 8 frames writes nothing early. The smallest one of a database has 43.
+
+**Not taken.** *Writing whenever few pages are clean* (the first draft): pages in use would be written again and again although nobody needs a frame. *Evicting dirty pages by the clock:* the reader waits for the write and perhaps for the log.
+*Choosing by the clock alone:* loses the order that checkpoints need. *A lasting place for inner nodes and the mapping:* a limit of its own, for a symptom.
+
+**Sorting the keys of a new index** was the first draft of this note. It is deferred: no gate of Phase 2 needs it. Trigger: a driver suite or a load creates an index on a filled table that is larger than the pool; otherwise it comes with
+bulk loading (P1-A10, Phase 3). What its reviews found:
+
+- Portions that go straight into the final tree cost reads and images that grow with the square of the table.
+- Sorted runs in a second tree that is *dropped* from the start need no files and no removal after a crash.
+- An entry of a unique index has to remember whether a column was null.
+- The memory has to be reserved when the database opens, since the pool gives none back.
+- The goal has to be a number of reads with a fixed memory, not a time.
+
+**Tests.** Pages in use stay in memory while others change; nothing is written early while the pool can grow or all pages fit; what a writer chooses, with and without a flush. That early writes happen in `pages`, `tree`, `table` and `storage` of the simulator was observed once, no test asserts it.
+All 9 defects that were built in are caught by the directed tests: never short; without evictions; a page that is not durable; early before the flush; nobody woken; pages in use counted as spare; a written page that stays marked; no limit for the allowance; one write for each eviction.
+
+**Review of the code.** `egm-codebase-details` found no defect. Three tests proved less than they said and were made stricter; one for the number of writes that evictions allow is new.

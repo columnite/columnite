@@ -3980,3 +3980,161 @@ fn the_most_pages_at_once() {
         close(pool, wal).await;
     });
 }
+
+/// Changes page `n`, which exists.
+async fn touch(pool: &Pool<SimEnv>, n: u64) {
+    let permit = pool.permit(1).await.unwrap();
+    let pin = permit.load(page(n).0, page(n).1).await.unwrap();
+    let credit = pool.credit(change_len(8).unwrap(), 1).await.unwrap();
+    pool.with_write(&[&pin], credit, |w| {
+        w.change(0, 9, 2, &n.to_le_bytes());
+        Ok::<_, ()>(())
+    })
+    .unwrap()
+    .unwrap();
+}
+
+/// The counters are what a count of the frames gives.
+fn recount(state: &State<SimEnv>) {
+    let count = |f: fn(&Frame) -> bool| state.frames.iter().filter(|frame| f(frame)).count();
+    let counted = (count(Frame::evictable), count(Frame::spare));
+    assert_eq!((state.evictable, state.spare), counted);
+}
+
+/// Pages that everybody uses stay in memory while many others change
+/// (P2-A12).
+#[test]
+fn pages_in_use_are_not_evicted_for_dirty_ones() {
+    run(1, |e| async move {
+        // More than the reserve of 8 frames, which they must not fill.
+        const HOT: u64 = 20;
+        let (pool, wal) = start(&e, 64, unlimited()).await;
+        for n in 1..=400 {
+            make(&pool, n).await;
+        }
+        let (mut hot, before) = (0, pool.writes());
+        for step in 0..4000 {
+            for n in 1..=HOT {
+                let misses = pool.misses();
+                assert_eq!(value(&pool, n).await, Ok(n));
+                hot += pool.misses() - misses;
+            }
+            touch(&pool, HOT + 1 + (step * 151) % (400 - HOT)).await;
+        }
+        assert!(hot < 200, "{hot} of 80000 looks have missed");
+        let (all, early) = (pool.writes().0 - before.0, pool.writes().1 - before.1);
+        assert!(early * 10 > all * 9, "{early} of {all} writes were early");
+        close(pool, wal).await;
+    });
+}
+
+/// Without evictions nothing is written before a checkpoint, however many
+/// pages are dirty: neither while the pool can grow, nor when all fit.
+#[test]
+fn nothing_is_written_early_without_evictions() {
+    run(1, |e| async move {
+        const ALL: u64 = 2 * CHUNK as u64;
+        let (pool, wal) = start(&e, 2 * CHUNK, unlimited()).await;
+        for (from, to) in [(1, ALL / 2), (ALL / 2 + 1, ALL)] {
+            for n in from..=to {
+                make(&pool, n).await;
+            }
+            wal.wait_durable(wal.insert_position()).await.unwrap();
+            // Every frame there is has a page that could be written.
+            pool.with(|state| {
+                assert_eq!(state.frames.len() as u64, to);
+                assert_eq!(state.dirty.len() as u64, to);
+                state.wake.append(&mut state.writers);
+            });
+            e.sleep(Duration::from_secs(1)).await;
+            assert_eq!(pool.writes(), (0, 0));
+        }
+        pool.with(|state| recount(state));
+        close(pool, wal).await;
+    });
+}
+
+/// Each eviction allows two writes, but not more than the reserve.
+#[test]
+fn evictions_allow_early_writes() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 64, unlimited()).await;
+        for n in 1..=64 {
+            make(&pool, n).await;
+        }
+        pool.flush_before(wal.insert_position()).await.unwrap();
+        pool.with(|state| {
+            recount(state);
+            for allowed in [2, 4, 6, 8, 8, 8] {
+                let at = state.grab(&pool.0.config).unwrap();
+                state.free.push(at);
+                assert_eq!(state.early, allowed);
+                // The next one has to evict again.
+                let _ = state.free.pop();
+            }
+            recount(state);
+            // As they were taken without a use for them.
+            let taken = (0..64).filter(|&at| state.frames[at].contents == Contents::Free);
+            state.free = taken.collect();
+        });
+        close(pool, wal).await;
+    });
+}
+
+/// What a writer chooses: early only pages whose log is durable, and those of
+/// a flush before them.
+#[test]
+fn the_choice_of_a_writer() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 64, unlimited()).await;
+        for n in 1..=40 {
+            make(&pool, n).await;
+        }
+        let end = wal.insert_position();
+        wal.wait_durable(end).await.unwrap();
+        // Page 1 has the oldest change and one that is not durable.
+        touch(&pool, 1).await;
+        {
+            let mut state = pool.0.state.borrow_mut();
+            let at = |state: &State<SimEnv>, n| state.table[&page(n).0];
+            let (first, second) = (at(&state, 1), at(&state, 2));
+            assert!(state.page(first).page_lsn() > wal.durable());
+            // As if there were no frame left.
+            let free = std::mem::take(&mut state.free);
+            assert!(state.work().is_none(), "no eviction has allowed it");
+            state.early = 2;
+            assert!(matches!(state.work(), Some(Work::Write(at)) if at == second));
+            assert_eq!((state.early, state.writes), (1, (1, 1)));
+            assert!(!state.frames[second].used);
+            // A flush of page 1 only.
+            let below = Lsn::new(state.frames[first].dirty.unwrap().get() + 1);
+            state.flush = Some(Flush {
+                id: 0,
+                below,
+                syncing: false,
+                done: false,
+                waiting: None,
+            });
+            assert!(matches!(state.work(), Some(Work::Write(at)) if at == first));
+            assert_eq!((state.early, state.writes), (1, (2, 1)));
+            // If none is durable, none is written early.
+            state.flush = None;
+            for at in [first, second] {
+                state.edit(at, |frame| frame.writing = false);
+            }
+            let ahead: Vec<_> = state.dirty.iter().map(|d| d.1).collect();
+            for at in ahead {
+                if let Some(buf) = &mut state.frames[at].buf {
+                    let later = Lsn::new(wal.durable().get() + 8);
+                    PageMut::new(buf).set_lsn(later);
+                }
+            }
+            assert!(state.is_short());
+            assert!(state.work().is_none(), "it would wait for the log");
+            state.early = 0;
+            state.free = free;
+            recount(&state);
+        }
+        close(pool, wal).await;
+    });
+}

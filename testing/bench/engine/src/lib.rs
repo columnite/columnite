@@ -344,7 +344,7 @@ async fn index<E: Env + Clone + 'static>(
     // The key rises with the rows; the value is as good as random.
     for (name, column) in [("ascending", 0), ("random", 1)] {
         let (wal, pool) = (db.store().wal(), db.store().pool());
-        let (log, misses) = (wal.insert_position().get(), pool.misses());
+        let (log, misses, writes) = (wal.insert_position().get(), pool.misses(), pool.writes());
         let (start, running) = (env.now(), Rc::new(Cell::new(1)));
         let schema = IndexSchema {
             columns: vec![(column, false)],
@@ -361,9 +361,12 @@ async fn index<E: Env + Clone + 'static>(
         let _ = writeln!(
             report,
             "{name}_seconds: {seconds:.3}\n{name}_log_mib: {}\n{name}_page_misses: {}\n\
+             {name}_page_writes: {}\n{name}_early_writes: {}\n\
              {name}_checkpoints: {taken}",
             (wal.insert_position().get() - log) >> 20,
             pool.misses() - misses,
+            pool.writes().0 - writes.0,
+            pool.writes().1 - writes.1,
         );
         let start = env.now();
         db.drop_index(&table, id).await.map_err(text)?;
@@ -622,7 +625,7 @@ mod tests {
         for name in [
             "ascending_seconds: ",
             "random_page_misses: ",
-            "random_drop_seconds: ",
+            "random_early_writes: ",
         ] {
             assert!(report.contains(name), "{report}");
         }
