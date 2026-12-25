@@ -1576,3 +1576,184 @@ an index with that of its table; the scenario did not compare the columns of ind
 damaged `storage` that names another open table with the same columns is found only by `Catalog::check`; a savepoint set inside
 `several` has to be released there. The choice between a new lookup and `40001`, when a change finds its table dropped, is the session's, so its
 test belongs to 2B.
+
+### P2-A10. Giving back pages
+
+Part 4 of step 6. Replaces P1-A6 ("no page is freed"), and "never reused" for page IDs in P1-D3. P1-D3 wanted to design free space together with
+the branches of Phase 6; dropped tables need it now. Uses what P2-A6 and P2-A7 say "for part 4".
+
+**The idea.** A free page keeps its ID *and* its slot: its entry in the mapping stays as it is. All that redo and the checks of the page file rest
+on stays true: a slot belongs to one page, an intact page in a slot is that page, an entry of the mapping never changes. One thing is
+new: a page can start from empty more than once.
+
+**Which trees, and when.** A tree is *handed over* in the step after which no new use of it can begin:
+
+| Tree | Handed over by |
+| --- | --- |
+| A dropped table with its indexes, a dropped index | the freeing of its *dropped* entry (P2-A6, P2-A7): every snapshot sees the commit |
+| A table whose creation was undone, with all its indexes; an index whose creation was undone | the undo of its *created* entry |
+| An index whose filling has ended early, also by a dropped future | the end of the filling, until the step that logs *restore* |
+| Any that is *dropped* on the system root | an opening, after its undo. It does not wait for the freeing |
+
+The bit on the system root is the durable list of what is left to do; a crash forgets nothing. In memory there is a set of tree IDs, not of roots, so a
+tree that is handed over twice (an index, then its table) is there once. The task looks up the root when it begins. No entry means that
+nothing is left to do.
+
+**Uses under way.** Reads, changes, the filling and the task that removes index entries can all be in a tree when it is handed over; an evicted transaction
+can still be in the middle of an insert. All of them hold a permit of the pool from before they go down until after their last step.
+
+- The pool numbers its permits. The task notes the newest number after the handing over and waits until none up to it is left. Later ones do not matter,
+  so a busy table cannot hold it up. It holds nothing while it waits, and one wait serves all trees that are in the set.
+- The handing over takes the tree out of the table object. A tree is looked up there only *with* a permit (the function asks for one), and again with each new
+  permit. So who gets a permit later finds *gone*, and then asks the view or `call.check()` which error that is. This holds also for
+  `index_entries`, which has no view. Today `scan_index_in` and `remove_entry` look first; the filling uses one handle for many permits.
+- The tree of the rows is looked up in the same way, and the handing over also forgets the last page of rows, which `place` and `add_page` use without going down a tree.
+- A permit gets its number when it is granted. A request that still waits has none; it looks up later.
+- A table object does not take trees that are *dropped* on the system root when it is made.
+
+*Not taken:* a count of the readers of a table. On a busy table it is never 0 when only an index goes, and it has to be in every path.
+
+**Freeing.** One task for the database takes one tree after the other, from its right end:
+
+1. It goes down the last children to the lowest inner node, in the tree of the row IDs to the leaf, whose entries lead to pages of rows. Those children are
+   not read.
+2. One group gives back this node and all its children, and removes its entry from the parent. If that was the only one, the parent goes in the same
+   group, and so on upwards. So no inner node is ever empty, which `Node::problem` forbids.
+3. When the root goes, the same group removes the entry of the tree from the system root. A tree whose root is its only node begins here. The rows of a
+   table are begun only when the system root has no index of it any more. If one of them is damaged and stays, the rows stay too, whole.
+
+After each group the tree is whole but for its right end, and a crash or a close goes on from there. A node has at most 1,161 children, so a group gives at
+most those and one node of each level: 10 KiB. It pins the page that keeps on
+living (the parent or the system root), the space page, the first list page and a new one. The cost is 8 bytes of log for
+each page, a few records and at most three images for each group, and one read for each node that is read.
+
+- *Order:* permit, turn of those who allocate, credit; as for all others. It never takes the turn of the database.
+- *It cannot go on* (no log space, no memory): it gives everything back and tries again after a second, like the task of P2-A4. No transaction is ended for it.
+- *A damaged tree* stays as it is, is counted, and the next one is done. The next opening tries again.
+- *Checks:* owner and level of each node that is read. Each ID that is given back is a mapped one, not page 1, and there once in the group; if the page is in
+  memory, its owner must fit. Pages that are not in memory are believed: a wrong ID under a right checksum would put a used page on the list. Reading each page
+  would find that, at the price of reading the whole table. We accept the gap; `check` finds it.
+- *Closing* waits for the step under way only. Each wait can be dropped. `quiet` waits for the task. `columnitectl check` opens without it.
+
+**The list.** The space page gets one field, at 48 the ID of the first *list page* (0: none). A list page is a free page itself. Nothing is written to those that it
+names. The turn of those who allocate guards the list.
+
+| Offset | Size | Field of a list page |
+| --- | --- | --- |
+| 28 | 2 | *count*, at most 2,000; owner, flags and *free* are 0 |
+| 32 | 8 | ID of the next list page; 0 in the last one |
+| 40 | 8 | number of free pages behind it: the list pages that follow, and the IDs on them |
+| 48 | 8 × *count* | IDs of free pages; zeros behind them |
+
+- *Giving back* (`Permit::give_back`, `Pool::with_release`, like `allocate` and `with_new`): 1 to 2,000 IDs go to the end of the first list page. If it is full, the next ID
+  becomes the first list page and gets the rest. So all but the first are full. A group either allocates or gives back. Nobody may have a pin or a permit for the pages any more; that is up to
+  the caller.
+- *Allocating:* IDs come from the end of the first list page, then that page itself, then from the second one, which has enough for any operation. Only when the list is
+  empty the rest comes from the end of the file; only then the file has to be long enough (`reserve`) and the counters change. The IDs of an
+  `Allocation` no longer follow each other.
+- The slots come from the mapping, before the new pages are pinned: up to a leaf of it for each page. An allocation needs no pin more than today: if it uses a second list
+  page, the first one is one of its new pages, and nothing comes from the end of the file.
+- *A damaged list page* fails each allocation and each giving back, as a damaged space page does. It is not passed over.
+
+**The pool.** Freeing a page leaves its frame alone: it is written like any other, once. An allocation takes a page from the list as it finds it:
+
+- In memory: it pins that frame. In the group the page starts from empty; a writer that has the old copy is no problem, as for any page that changes while
+  it is written (`Frame::later`). The old contents go with the first record of the new page, not before. So
+  nothing has changed if the allocation is dropped, or if the group ends without a change (a split that has to begin again). That matters for a list page, which is live data until
+  the group is in the log.
+- Being read, for somebody who has given up: it waits for the end of the read. If the read fails, the page gets a new frame; the error does not matter.
+- Not in memory: a new frame, without reading.
+
+*Not taken:* not writing the frames of free pages. It saves at most one pool of writes for each drop, and needs a new state of the frame, a wait for writers and an argument
+about checkpoints.
+
+**Records and redo.** Resource manager of the mapping; WAL format 2 is not finished before 2A closes.
+
+| Record | Page | Body | Lets start from empty, once, in its group |
+| --- | --- | --- | --- |
+| *take* | list page | the last IDs on it, 1 to 64 | those IDs |
+| *pop* | space | the ID of the next list page or 0, then all IDs that were on the first one, 0 to 63 | the page that was the first, and those IDs |
+| *push* | space | the new first list page | that page, by *list* |
+| *list* | the new list page, from empty | next, number behind it | |
+| *give* | list page | IDs, at least 1 | |
+
+- A list page that is used up has no record of its own but the first one of its new life. So it is a new page like the others.
+- Order in a group: *pop*, *take* or *give* (old first page), *push*, *list*, *give* (new first page); then the counters and entries of the mapping as today, the counters only if
+  they rise; then the rest.
+- What may start from empty is kept apart from the window of the counters, until the end of the group. It holds also for a page in memory. The slot in the record must be the one that redo has
+  seen for this page, or pass the check for images (`free_for`).
+- *take* and *pop* are refused if the IDs are not those on the page (*pop* cannot see them: `verify` would); *give* if there is no room; all if an ID is not an ordinary one,
+  or page 1. List pages have ordinary IDs, but take only these records of the mapping. The buffer crate checks a list page whenever it comes into memory.
+
+**Table objects.** When a table is handed over, `Database` forgets its object. Its queue of old index entries is given up at once, also if a client still has a
+handle: it is closed: it no longer counts as one that can make room (P2-A9), takes nothing more, and those who wait are woken.
+
+**What others see.**
+
+- A create that finds no room on the system root waits while the task can go on with a tree that was handed over, holding nothing, and looks again. It does not wait for
+  trees that a snapshot holds, nor for a task that cannot go on. If the task waits for permits, the create waits for a
+  second at most: a client may wait for its own call that it does not poll. An entry *dropped* that can be freed now counts as handed over. The lock of the table stays during the
+  wait of a CREATE INDEX.
+- `Database` tells: pages given out, pages free, trees to be freed, damaged trees left alone. `columnitectl check` prints the free pages.
+
+**Checks.** The list is walked and its pages are checked. Of the pages that they name only the ID and the slot are looked at, never the contents. Each ID that was given out is used
+once or free, each slot belongs to a page; so `verify` stays as strict as it is. A tree that is *dropped* may lack its right end: its last node on each level may
+have a sibling and a high fence, and rows may be missing. That holds also for the indexes of a dropped table. Faults of the list: an ID twice, not given out, or used too; a wrong number; a page
+other than the first that is not full.
+
+**Formats.** List pages are page type 8, so the page file gets format 2. Format 2 of the space page, format 3 of the system root (*remove*, with the ID of a tree;
+it is never undone, and refused for a tree that is not *dropped* and for rows while the table has an index; the next IDs stay).
+B+tree: record 3 also removes an entry of an inner node, but not the first. Older databases are refused with `0A000`; there are none.
+
+**Not taken.**
+
+- *New ID for the slot of a free page.* IDs would run out after 16 TiB of allocations in all, which the freezer of Phase 3 reaches.
+- *A bit in the entry of the mapping instead of a list.* It would find a page that is freed twice at once, but changes a mapping page for each group of neighbours, and
+  free entries have to be searched for.
+- *Dead trees as the list:* the pool would have to know trees, and an allocation would read and wait.
+
+**Interfaces of change 2.** `Versions::free` and `undone` return the tree that nobody sees any more. `Transactions` holds the set, shared with `Database`, which has the
+map of table objects and the task; it acts after the borrow of the versions has ended. `Pool::newest_permit` and `Pool::passed(number)` for the wait. The B+tree has
+a function that finds the lowest right node with its path, and one that removes the entry of a parent; storage puts the group together. A guard hands the tree of a filling over
+when it is dropped; it exists from the step that logs the entry. A field of the configuration turns the task off, for `columnitectl check` and for simulator rounds that look at pages while the database is open.
+
+**Limits.**
+
+- The file never gets shorter. Free pages are used again inside the database only.
+- 1,016 trees, with those that are not freed yet. A long protected snapshot keeps all that were dropped since.
+- Freeing needs no new page, but log. On a disk that is full for the log it waits, like everything else. An operation that needs pages on a full disk can get `53100`
+  while the task still works; a later attempt succeeds.
+- A client that does not poll a call which holds a permit stops all freeing.
+- Pages of an index that has become empty by deletes are not freed.
+
+**For later.** 2B: rows with overflow pages have to be read before their page is given back, at least those of pages with a mark. Phase 3: the freezer gives back pages of a
+*live* table; no bit on the system root names them, so they have to be on the list in the group that replaces them, and be held back until the permits are gone.
+Phase 6: with shared pages a slot no longer belongs to one page for ever; a page whose entry is shared must not go on the list.
+
+**Built in two changes:** (1) the list, the pool, `verify`, the scenario `pages`; (2) freeing a dead tree as a function, then handing over and permits, then the task;
+`table` and `catalog`.
+
+**Done when.**
+
+- Simulator: `pages` frees and allocates at random, with crashes, checkpoints and torn writes; its rule "IDs have no gaps" becomes "used once or free".
+  In `table` and `catalog` every quiet end runs `verify`. A table that is created and dropped 5,000 times, waiting for the task,
+  leaves the *next slot* where it was after the first rounds.
+- Tests, change 1: a crash after each kind of group; a page used again with the old contents in the file, whole and torn; freed and used again while it is written, and
+  while an abandoned read is under way; a checkpoint between; a dropped allocation that had taken the list page, and a group with it that changes nothing; an allocation over two list pages, and
+  over the end of the list, with a crash after it, and on a full disk; no growth after an opening if the list has enough; a free page that was never written; damaged list pages.
+- Tests, change 2: a crash and an eviction of all pages after each group; an eviction of the transaction at each wait of an insert, a split, a new page and a filling, in its own
+  table and its own index; the cleaning task in the middle of a dropped index and of a dropped table; an index dropped on a table that is never without a
+  read; a reader without protection; a filling whose future is dropped; an index and its table dropped by one transaction; a damaged tree before a whole one; a damaged index of a dropped table, and an opening after it; a create at the
+  limit of trees after a drop, also with a reader that is not polled; a full disk; an opening with several dropped trees; a waiting queue when its table goes.
+- Defects to be built in: no wait for permits; the number noted before the handing over; a tree looked up without a new permit; *init* accepted without *take*; *list* without
+  *push*; an allocation that empties the frame before the group; the file used while the list has pages; the entry removed before the root is free; rows before indexes, or in spite of a damaged one; the list
+  not guarded by the turn; the task stops at the first damaged tree.
+
+**EGM review.** `egm-design`, `egm-inventive-catalyst`, `egm-zoom-out` and `egm-codebase-details` read a draft. Blockers, all changed above: redo refused the draft's own list pages;
+inner nodes without entries between two groups; only reads were waited for, not changes, the filling and the cleaning. Also from the reviews: permits instead of a
+count of readers, frames left alone, whole nodes instead of a new record, a list that is used up before the file grows, no wait or read that depends on the contents of
+free pages, tree IDs in a set, errors and figures of the task. Not adopted: reading each page before it is given back; a wait for the task on a full disk.
+
+`egm-design` and `egm-implementation-readiness` read the second version. One blocker: rows freed while a damaged index of the table stays would have left an entry without its
+table, and so an unreadable system root. Also changed: *take* and *pop* name the IDs, so a used up list page has no second record in its group; permission to start from empty apart
+from the counters; layouts, limits and interfaces; the wait of a create ends.
