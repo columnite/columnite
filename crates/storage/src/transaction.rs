@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::pin::pin;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
@@ -41,7 +41,8 @@ use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal};
 use crate::stale::{self, Queues};
 use crate::store::undo::{Step, reverse_one};
 use crate::store::{Store, StoreError, yield_now};
-use crate::system::{self, RM_SYSTEM};
+use crate::system::{self, RM_SYSTEM, SYSTEM_ROOT};
+use crate::table::TableError;
 use crate::versions::{self, Versions, View};
 
 mod room;
@@ -1162,6 +1163,22 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         }
     }
 
+    /// Begins something that takes several calls and must not stay half done:
+    /// a DDL, or a statement that changes many rows.
+    ///
+    /// # Returns
+    /// The transaction, for these calls. Dropped without [`Several::done`],
+    /// for an error or because the caller is gone, the transaction has failed
+    /// if anything was changed or locked since. It goes back to the last
+    /// savepoint then, so none may be left that was set in between.
+    pub fn several(&mut self) -> Several<'_, E> {
+        Several {
+            before: self.core.serial.get(),
+            transaction: self,
+            done: false,
+        }
+    }
+
     /// A statement has failed: goes back to the last savepoint, or to the
     /// start, in the background. What was locked since is free then, whether
     /// the client does anything or not.
@@ -1347,23 +1364,14 @@ impl<E: Env + Clone + 'static> Statement<E> {
     /// # Panics
     /// If versions were freed that a protected snapshot needs.
     pub fn view(&self, versions: &Versions) -> Result<View<'_>, TransactionError> {
-        self.core.check()?;
-        let last = self.before.checked_sub(1);
-        let last = last.map(|last| self.core.items.borrow().get(last).map(|item| item.serial));
-        if last != self.last.map(Some) {
-            return Err(TransactionError::Closed);
-        }
+        self.check()?;
         if versions.freed() > self.seen.ts() {
             assert!(
                 !self.seen.is_protected(),
                 "versions that {:?} needs are gone",
                 self.seen.snapshot
             );
-            // The error tells of a commit.
-            self.core.txn.met_commits();
-            self.core.fail();
-            self.core.all.0.room.count(|c| c.too_old += 1);
-            return Err(TransactionError::TooOld);
+            return Err(self.too_old());
         }
         if !self.seen.is_protected() {
             self.core.all.0.room.count(|c| c.read_on += 1);
@@ -1374,6 +1382,42 @@ impl<E: Env + Clone + 'static> Statement<E> {
             before: self.before,
             statement: self.serial,
         })
+    }
+
+    /// Why it does not find a table or an index that it has to find: another
+    /// table says that it is there. Has to be asked in one step after the
+    /// last wait.
+    ///
+    /// # Returns
+    /// [`TableError::Transaction`] with what [`Statement::view`] would say:
+    /// [`TransactionError::TooOld`] for every snapshot that has lost its
+    /// protection, which fails the transaction. [`TableError::Damaged`] if
+    /// nothing excuses it.
+    pub fn gone(&self) -> TableError {
+        match self.check() {
+            Err(e) => e.into(),
+            Ok(()) if !self.seen.is_protected() => self.too_old().into(),
+            Ok(()) => TableError::Damaged(SYSTEM_ROOT),
+        }
+    }
+
+    /// Whether what it saw is still so.
+    fn check(&self) -> Result<(), TransactionError> {
+        self.core.check()?;
+        let last = self.before.checked_sub(1);
+        let last = last.map(|last| self.core.items.borrow().get(last).map(|item| item.serial));
+        if last != self.last.map(Some) {
+            return Err(TransactionError::Closed);
+        }
+        Ok(())
+    }
+
+    fn too_old(&self) -> TransactionError {
+        // The error tells of a commit.
+        self.core.txn.met_commits();
+        self.core.fail();
+        self.core.all.0.room.count(|c| c.too_old += 1);
+        TransactionError::TooOld
     }
 
     /// The level of its transaction.
@@ -1392,6 +1436,48 @@ impl<E: Env + Clone + 'static> Statement<E> {
     pub(crate) fn has_changed(&self, versions: &Rc<RefCell<Versions>>) -> bool {
         let items = self.core.items.borrow();
         has_changed(items.iter().take(self.before), versions)
+    }
+}
+
+/// Several calls of a transaction that belong together, see
+/// [`Transaction::several`].
+#[must_use = "dropping it fails the transaction if anything was changed"]
+pub struct Several<'a, E: Env + Clone + 'static> {
+    transaction: &'a mut Transaction<E>,
+    /// The last serial number before it. A length would not do: the list can
+    /// get shorter meanwhile and grow again.
+    before: u64,
+    done: bool,
+}
+
+impl<E: Env + Clone + 'static> Several<'_, E> {
+    /// All of it has succeeded, or there was nothing to do.
+    pub fn done(mut self) {
+        self.done = true;
+    }
+}
+
+impl<E: Env + Clone + 'static> Deref for Several<'_, E> {
+    type Target = Transaction<E>;
+
+    fn deref(&self) -> &Transaction<E> {
+        self.transaction
+    }
+}
+
+impl<E: Env + Clone + 'static> DerefMut for Several<'_, E> {
+    fn deref_mut(&mut self) -> &mut Transaction<E> {
+        self.transaction
+    }
+}
+
+impl<E: Env + Clone + 'static> Drop for Several<'_, E> {
+    fn drop(&mut self) {
+        let last = |items: &Vec<Item>| items.last().map(|item| item.serial);
+        let last = last(&self.transaction.core.items.borrow());
+        if !self.done && last.is_some_and(|last| last > self.before) {
+            self.transaction.fail();
+        }
     }
 }
 

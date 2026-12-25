@@ -2182,3 +2182,77 @@ fn closing_ends_a_wait_for_memory() {
     })
     .unwrap();
 }
+
+/// Several calls that belong together fail the transaction if they end in the
+/// middle, but only if they have changed or locked something.
+#[test]
+fn several_calls_are_not_left_half_done() {
+    run(|_, db, table| async move {
+        let id = *table.insert(&row(1, 1, 10)).await.unwrap().peek();
+        for locks in [false, true] {
+            let mut a = db.begin(RC);
+            table.insert_in(&mut a, &row(2, 2, 10)).await.unwrap();
+            // Nothing has happened since, however it ends.
+            drop(a.several());
+            let mut t = a.several();
+            let s = t.statement().unwrap();
+            assert_eq!(all(&table, &s).await.unwrap().len(), 2);
+            drop(t);
+            assert!(!a.has_failed());
+            // It is done.
+            let mut t = a.several();
+            table.insert_in(&mut t, &row(3, 3, 10)).await.unwrap();
+            t.done();
+            assert!(!a.has_failed());
+            // The list gets shorter, and as long as before again.
+            let savepoint = a.savepoint().unwrap();
+            table.insert_in(&mut a, &row(4, 4, 10)).await.unwrap();
+            let mut t = a.several();
+            t.rollback_to(savepoint).await.unwrap();
+            if locks {
+                let s = t.statement().unwrap();
+                table.lock_in(&mut t, &s, id).await.unwrap();
+            } else {
+                table.insert_in(&mut t, &row(5, 5, 10)).await.unwrap();
+            }
+            drop(t);
+            assert!(a.has_failed());
+            a.rollback().await.unwrap();
+        }
+        assert_eq!(rows(&table).await.len(), 1);
+    });
+}
+
+/// What a statement says of something that it should have found, in the
+/// order of what excuses it.
+#[test]
+fn why_something_is_gone() {
+    run(|_, db, table| async move {
+        let _ = table.insert(&row(1, 1, 10)).await.unwrap();
+        let mut a = db.begin(RR);
+        let s = a.statement().unwrap();
+        assert_eq!(s.gone().sqlstate(), SqlState::DATA_CORRUPTED);
+        assert!(!a.has_failed());
+        // It has seen what is undone since.
+        let savepoint = a.savepoint().unwrap();
+        table.insert_in(&mut a, &row(2, 2, 10)).await.unwrap();
+        let closed = a.statement().unwrap();
+        a.rollback_to(savepoint).await.unwrap();
+        assert_eq!(closed.gone(), TransactionError::Closed.into());
+        assert!(!a.has_failed());
+        // Others have gone on, and its snapshot is not protected any more.
+        let _ = table.update(1.into(), &number(2)).await.unwrap();
+        db.transactions().unprotect();
+        assert_eq!(closed.gone(), TransactionError::Closed.into());
+        let before = a.txn().depends_on();
+        assert_eq!(s.gone(), TOO_OLD);
+        assert!(a.has_failed() && a.txn().depends_on() > before);
+        assert_eq!(s.gone(), TransactionError::Failed.into());
+        // One that was rolled back for a full disk.
+        let mut b = db.begin(RC);
+        table.insert_in(&mut b, &row(3, 3, 10)).await.unwrap();
+        let s = b.statement().unwrap();
+        b.evictor()();
+        assert_eq!(s.gone().sqlstate(), SqlState::DISK_FULL);
+    });
+}

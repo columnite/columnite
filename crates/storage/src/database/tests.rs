@@ -3200,3 +3200,90 @@ fn column_ids_are_on_the_pages() {
         db.close().await.unwrap();
     });
 }
+
+/// The tables of the catalog are there from the beginning, always with the
+/// same IDs, and an opening that expects them finds exactly them.
+#[test]
+fn first_tables_come_with_the_system_root() {
+    run(|e| async move {
+        let c = config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let open = async |system: &[usize]| Database::open_with(e.clone(), config(), system).await;
+        let db = open(&[2, 1]).await.unwrap();
+        let there = db.tables().await.unwrap();
+        let there: Vec<_> = there.iter().map(|t| (t.table, t.index_ids())).collect();
+        let ids = |ids: &[u32]| ids.iter().copied().map(IndexId::new).collect::<Vec<_>>();
+        let first = [
+            (TableId::new(1), ids(&[1, 2])),
+            (TableId::new(2), ids(&[3])),
+        ];
+        assert_eq!(there, first);
+        let more = db.create_table(schema()).await.unwrap();
+        assert_eq!(more.id(), TableId::new(3));
+        assert_eq!(more.current_indexes()[0].0, IndexId::new(4));
+        // They are tables like others.
+        let own = Schema {
+            indexes: vec![index(&[(0, false)], true)],
+            ..schema()
+        };
+        let second = db.table(TableId::new(2), &own, &ids(&[3])).await.unwrap();
+        let id = insert(&second, &row(1, "one", None)).await.unwrap();
+        checked(&db).await.unwrap();
+        drop((more, second));
+        db.close().await.unwrap();
+
+        for other in [&[2, 2][..], &[1, 1], &[3, 1], &[2, 1, 0], &[2, 0]] {
+            let refused = open(other).await.err().unwrap();
+            assert_eq!(refused, TableError::Damaged(SYSTEM_ROOT), "{other:?}");
+        }
+        let db = open(&[2, 1]).await.unwrap();
+        let second = db.table(TableId::new(2), &own, &ids(&[3])).await.unwrap();
+        assert_eq!(get(&second, id).await, Some(row(1, "one", None)));
+        // One without its index is damaged.
+        db.drop_index(&second, IndexId::new(3)).await.unwrap();
+        drop(second);
+        db.close().await.unwrap();
+        let refused = open(&[2, 1]).await.err().unwrap();
+        assert_eq!(refused, TableError::Damaged(SYSTEM_ROOT));
+        open(&[]).await.unwrap().close().await.unwrap();
+    });
+}
+
+/// A crash at any time in the first opening leaves all of the first tables or
+/// none, and the next opening finds or makes them.
+#[test]
+fn a_crash_in_the_first_opening() {
+    let mut found = [0, 0];
+    for micros in (0..4000).step_by(100) {
+        let env = SimEnv::new(micros, SimConfig::default());
+        let e = env.clone();
+        env.block_on(async move {
+            let c = config();
+            create(e.clone(), c.geometry, &c.budget).await.unwrap();
+            let opening = e.clone();
+            e.spawn(async move {
+                let opened = Database::open_with(opening, config(), &[2, 1]).await;
+                opened.map(drop)
+            });
+            e.sleep(std::time::Duration::from_micros(micros)).await;
+        })
+        .unwrap();
+        env.crash();
+        let e = env.clone();
+        let made = env.block_on(async move {
+            // This one is refused if there is anything, and else makes its own.
+            if let Ok(db) = Database::open_with(e.clone(), config(), &[1]).await {
+                assert_eq!(db.tables().await.unwrap().len(), 1);
+                db.close().await.unwrap();
+                return false;
+            }
+            let db = Database::open_with(e, config(), &[2, 1]).await.unwrap();
+            assert_eq!(db.tables().await.unwrap().len(), 2);
+            checked(&db).await.unwrap();
+            db.close().await.unwrap();
+            true
+        });
+        found[usize::from(made.unwrap())] += 1;
+    }
+    assert!(found[0] > 0 && found[1] > 0, "{found:?}");
+}

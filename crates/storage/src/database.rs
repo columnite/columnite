@@ -93,6 +93,29 @@ fn check(page: Page<'_>) -> Option<&'static str> {
     }
 }
 
+/// Where the first tables of a new database are, right behind the system root.
+fn first_tables(system: &[usize]) -> Vec<Roots> {
+    let mut pages = (SYSTEM_ROOT.get() + 1..).map(PageId::new);
+    let mut ids = (1..).map(IndexId::new);
+    let tables = (1..).map(TableId::new).zip(system);
+    let tables = tables.map(|(table, &indexes)| Roots {
+        table,
+        rows: pages.next().unwrap_or_default(),
+        indexes: ids
+            .by_ref()
+            .zip(pages.by_ref())
+            .take(indexes)
+            .map(|(id, root)| IndexRoot {
+                id,
+                root,
+                dropped: false,
+            })
+            .collect(),
+        dropped: false,
+    });
+    tables.collect()
+}
+
 impl<E: Env + Clone + 'static> Database<E> {
     /// Opens a database that [`crate::create::create`] has made, see
     /// [`Store::open`].
@@ -105,7 +128,27 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// versions is too small; [`TableError::Store`], also if the budget has not
     /// enough for all of them; [`TableError::Damaged`]. Everything is closed
     /// then.
-    pub async fn open(env: E, mut config: Config) -> Result<Self, TableError> {
+    pub async fn open(env: E, config: Config) -> Result<Self, TableError> {
+        Self::open_with(env, config, &[]).await
+    }
+
+    /// Opens a database that has tables of its own from the beginning: those
+    /// of the catalog (P2-A9). The first opening makes them together with the
+    /// system root, so there is no database without them, and they always
+    /// have the same IDs: 1, 2, and so on, as have their indexes.
+    ///
+    /// # Arguments
+    /// * `config` - as for [`Database::open`].
+    /// * `system` - how many indexes each of these tables has.
+    ///
+    /// # Errors
+    /// Those of [`Database::open`]; [`TableError::Damaged`] also if one of the
+    /// tables or indexes is missing, or there is one more index.
+    pub async fn open_with(
+        env: E,
+        mut config: Config,
+        system: &[usize],
+    ) -> Result<Self, TableError> {
         if config.log_buffer < MIN_LOG_BUFFER
             || config.max_frames < MAX_PINS
             || config.versions < MIN_VERSIONS
@@ -117,7 +160,7 @@ impl<E: Env + Clone + 'static> Database<E> {
         config.undo = undo;
         let memory = Transactions::<E>::reserve(&config.budget, config.versions)?;
         let store = Store::open(env.clone(), config).await?;
-        match Self::prepare(&store).await {
+        match Self::prepare(&store, system).await {
             Ok(()) => Ok(Self {
                 transactions: Transactions::new(env, &store, apply, memory),
                 store,
@@ -132,27 +175,57 @@ impl<E: Env + Clone + 'static> Database<E> {
         }
     }
 
-    /// Makes the system root in a new database.
-    async fn prepare(store: &Store<E>) -> Result<(), TableError> {
+    /// Makes the system root in a new database, and the first tables with
+    /// it. In another one they have to be there.
+    async fn prepare(store: &Store<E>, system: &[usize]) -> Result<(), TableError> {
         let pool = store.pool();
-        let permit = pool.permit(1 + ALLOCATION_PINS).await?;
+        let first = first_tables(system);
+        let trees: usize = first.iter().map(|roots| 1 + roots.indexes.len()).sum();
+        let permit = pool.permit(1 + trees + ALLOCATION_PINS).await?;
         match permit.page(SYSTEM_ROOT).await {
             Ok(pin) => {
-                let system = pin.read(System::read)?;
-                return system.map(|_| ()).ok_or(TableError::Damaged(SYSTEM_ROOT));
+                let there = pin.read(System::read)?;
+                let there = there.filter(|there| {
+                    let mut tables = there.tables.iter();
+                    first.iter().all(|new| {
+                        tables.next().is_some_and(|old| {
+                            let is_whole = !old.dropped && old.indexes.iter().all(|i| !i.dropped);
+                            is_whole && old.table == new.table && old.index_ids() == new.index_ids()
+                        })
+                    })
+                });
+                return there.map(|_| ()).ok_or(TableError::Damaged(SYSTEM_ROOT));
             }
             Err(PoolError::Unmapped(_)) => {}
             Err(e) => return Err(e.into()),
         }
-        let new = permit.allocate(1).await?;
+        let new = permit.allocate(1 + trees).await?;
         if new.first() != SYSTEM_ROOT {
             // There are other pages already: it was lost.
             return Err(TableError::Damaged(SYSTEM_ROOT));
         }
-        let credit = pool.credit_new(change_len(0).unwrap_or(0), 0, &new);
+        let bodies: Vec<_> = first.iter().map(Roots::encode).collect();
+        let lens = bodies.iter().map(|body| change_len(body.len()));
+        let lens: Option<usize> = lens.chain([change_len(0)]).sum();
+        let bytes = trees * INIT_LOG + lens.ok_or(TableError::Schema)?;
+        let owners: Option<Vec<Owner>> = first
+            .iter()
+            .flat_map(|roots| {
+                let indexes = roots.indexes.iter().map(|index| Owner::index(index.id));
+                std::iter::once(Owner::table(roots.table)).chain(indexes)
+            })
+            .collect();
+        let owners = owners.ok_or(TableError::Schema)?;
+        let credit = pool.credit_new(bytes, 0, &new);
         let credit = credit.await?;
         let done = pool.with_new(&[], new, credit, |w| {
             w.init(0, RM_SYSTEM, system::INIT, &[]);
+            for (index, &owner) in owners.iter().enumerate() {
+                init_root(w, 1 + index, owner);
+            }
+            for body in &bodies {
+                w.change(0, RM_SYSTEM, system::ADD, body);
+            }
             Ok::<_, TableError>(())
         })?;
         let ((), end) = done?;
