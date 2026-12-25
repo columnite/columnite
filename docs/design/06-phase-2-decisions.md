@@ -1428,3 +1428,138 @@ pages written since the opening, which forgets a page that nobody reads before t
 changes and not the engine. Their blockers in the draft: it excused only wrong rows; it lost the evidence with a failed
 opening; it asked for the faults after the opening had been noted as good. Also taken: the upper bound; the end of the
 log from the scanner in place of a new accessor.
+
+### P2-A9. The catalog
+
+Status: **accepted after two rounds of EGM review** (Dec 25, 2026). Part 3 of P2-A6. Fixes how the database keeps the names of
+tables, columns and indexes itself. Where it differs from P2-D9, it replaces it. P2-A6 and P2-A7 stay as they are: they say what a
+table or an index is for storage, this says what it is called.
+
+**Three changes**, each with its own commit: stable column IDs; one limit for the queues of old index entries; the catalog.
+
+**Two tables**, in the crate `columnite-catalog`, above storage. They are ordinary tables; their definitions are in code.
+
+| Table | Columns | Indexes |
+| --- | --- | --- |
+| `sys.relations` | `table_id`, `id`, `storage`, `schema`, `name`, `version`, `is_unique`, `is_primary`, `columns` | unique (`schema`, `name`); unique (`table_id`, `id`) |
+| `sys.columns` | `table_id`, `id`, `name`, `type`, `nullable`, `default` | unique (`table_id`, `id`) |
+
+- `sys.relations` has a row for each table, with `id` 0, and one for each index, as the system root has. So a table and an index cannot
+  have the same name, as in PostgreSQL, and one range has the whole definition. `version` is null for an index, the last three columns are
+  null for a table.
+- IDs, `schema` and `version` are `integer`; names and `default` are `text`; `type` is the OID of the declared type; `columns` is
+  `bytea`, for each column its ID and whether it is `DESC`. `schema` is 1 for `sys` and 2 for `public`; there is no `CREATE SCHEMA` in Phase 2.
+- `default` is the text of the expression. The catalog does not read it; the binder does (2B).
+- The two tables have no rows about themselves. `sys` is found in code. Nobody can create or drop anything there, and the binder refuses to
+  change rows there.
+- `sys.tables` and `sys.indexes` of the architecture become views, since they show sizes too. Roles and privileges come with sessions
+  (2B). Privileges will refer to `table_id`, and GRANT takes the lock below, so that a drop leaves none behind.
+- The bytes are in `docs/format/catalog.md`. The version of the format is the schema version in the pages of the two tables.
+
+**Identity and storage.** `storage` is the ID in the system root. `table_id`, and `id` of an index, is what everything else that is stored
+calls it. It never changes, and is the first `storage`. Storage never gives out an ID again that anything durable names, so no
+counter is needed. TRUNCATE is then: create storage, drop the old one, update `storage`.
+
+**Column IDs** (P1-A22). A column gets the next number of its table, from 1, and keeps it. `Column` of the page gets the field `id`, INIT
+writes it, and a page with other IDs than the schema is damaged. They must rise, so their order is the order of the columns, and no
+position is stored. The schema is checked for that before anything is logged: redo refuses such a page, and the server would stop. No
+byte changes, since every column still gets its position + 1; that ends with ALTER TABLE (Phase 4). Until then the version in the pages
+of all tables of users is 1, and not stored in the catalog.
+
+**The beginning.** The catalog has no rows at first, only empty trees. So these are made in the group that makes the system root: tables 1
+and 2, indexes 1 to 3. A group is in the log whole or not at all. The opening gets the number of indexes of each system table for that. At each
+later opening tables 1 and 2 must be there with exactly these indexes, none *dropped*; else it is `XX001`. Nothing else would notice an
+index that is missing. A database from before the catalog, or from before a new system table, is refused by that too (rule S6: there is none).
+
+**Reading.** `Catalog::table(&Statement, schema, name)` finds the row by its name, then the definition by `table_id`, all with the statement's
+snapshot. Who sees the row sees the table (P2-A6), because one commit has made both. A transaction finds what it has created itself,
+and a statement does not find what a later one of its transaction has created.
+
+- An index in the definition can be one that the statement must not use: for that it asks `Table::indexes` (P2-A7).
+- Storage may answer *gone* when a table is opened or read whose row the statement has found. That is never `42P01`. The statement says what
+  it is, in one step after the last wait and in this order: why its transaction has failed (`53100`, `25P02`), since that gives up its
+  snapshots; *closed*, if a rollback to a savepoint has undone what it saw; `72000`, if its snapshot has lost its protection (P2-A5), which fails
+  the transaction and notes the last commit; only then `XX001`. The table is not asked, since its object goes in part 4.
+- **After binding.** A *change* that finds the table gone has met a later commit, which is no damage. If its statement has changed or locked
+  nothing yet, in any table, the name is looked up again with a new statement. Otherwise the transaction fails with `40001`. There are no table locks to be taken and no version to be compared, as P2-D9 had it: the columns cannot change in Phase 2, and
+  storage maintains the indexes that are there.
+- There is no cache. For the plan cache (2B): (`table_id`, `version`) names a definition, but only a committed one. After a rollback the
+  same number can come again, so a plan is not kept that was made while its transaction had own DDL.
+
+**One order for all DDL.** The row of the table in `sys.relations` is the head of its definition. Whoever changes anything of an existing table
+
+1. looks the name up with a new statement; for `DROP INDEX` the index, which leads to its table;
+2. locks the head. If somebody else has changed it since, READ COMMITTED begins again at 1, and REPEATABLE READ gets `40001`;
+3. reads the definition again with a new statement, also the name of an index to be created. Nobody else can change it now;
+4. changes storage, which waits for users of the table (P2-A6). If it is *gone*, the statement says why, as above;
+5. changes the rows, and raises `version` of the head.
+
+- Without 2 and 5 a DROP TABLE in REPEATABLE READ would not see the row of an index that somebody has created since its snapshot, and
+  leave it behind for ever.
+- The head is locked first and changed last. A change is in the log, and would keep it while an index is filled; a lock is not.
+- CREATE TABLE has no head to lock. It looks the name up, creates storage and inserts the rows. Two that create the same name at the same
+  time meet at the unique index: the second waits, and gets `42P07` if the first commits. Its storage is undone, and its entries in the
+  system root stay until part 4. The same holds for two indexes of one name on different tables.
+- In REPEATABLE READ, `CREATE TABLE` gives `42P07` for a table that others have dropped since its snapshot.
+
+**Half a statement.** One DDL is several calls of storage. `Transaction::several` gives an object that lends the transaction to them. Dropped
+before its end, it fails the transaction if anything has come to the undo list since: a lock is in that list too. It goes by the serial
+number of the last item, which is never used again, unlike a length. A session uses the same for an
+`INSERT` of many rows, or a `DROP TABLE a, b`.
+
+"Nothing to do" (`42P07`, `42P01`, `42704`), found at 1 or 3, is an end and fails nothing, for `IF EXISTS` and `IF NOT EXISTS`. After a restart the
+head may be locked by then; it stays so. In a statement with several names, the object of the session decides. If the client gets an error, the session fails the transaction in any
+case (P2-A3).
+
+**What is checked here** is what protects the format or depends on the locked definition; the rest is for the binder. Names have 1 to 63
+bytes and no zero byte (`42602`); columns have different names (`42701`); an index has 1 to 32 columns as in PostgreSQL (`54000`), each of them there
+(`42703`); there is at most one primary index, unique, over columns that cannot be null, created with its table (`42P16`), and no `DROP INDEX` of it
+(`2BP01`); `DROP TABLE` of an index and the reverse are `42809`; a default has at most 2,048 bytes (`54000`), which is checked before
+storage is created; nothing in `sys` (`42501`). Only `23505` of (`schema`, `name`) is `42P07`; of the other indexes it is `XX001`. A row that breaks its format is `XX001`.
+
+**Memory of the queues** (P2-A4, P2-A5). Each table's queue of old index entries takes up to 1 MiB, uncounted: with 300 tables 300 MiB. Now
+all queues of a database share one limit of 1 MiB, reserved from the budget in addition to `versions`.
+
+- *stuck* stays with each table: a task that succeeds says nothing about another one's. Freeing waits while the limit is reached **and** a
+  table with entries is not stuck. The bytes and the number of such tables are in one shared cell, so the question costs O(1).
+- Undo and readers do not wait, so they can miss entries because of another table's queue. So does freeing while all tables with entries are
+  stuck. They stay as after a crash.
+- The charge of an entry has to cover what the maps take. A test computes it, as for versions.
+- What a task has in its hand, and the last row taken, can be above the limit: one entry for each table, one row.
+- The objects of open tables stay uncounted; the system root limits their number.
+
+**Limits.**
+
+- The catalog takes 5 of the 1,016 trees of a database.
+- DDL needs memory for versions: a table with 256 columns has as many rows, more than the least `versions` allows (`53200`).
+- An old snapshot that has lost its protection can bind nothing any more as soon as one later DDL is freed, also for a quiet table: all
+  names are in one table.
+- `23505` can name an index that the statement's definition lacks, if somebody has created it since. The session finds its name in a
+  transaction of its own.
+- Types have no parameters yet: `varchar(n)` and `numeric(p, s)` get a column with their types in 2B.
+
+**Done when.**
+
+- A new scenario `catalog` of the simulator: clients create and drop tables and indexes by a few names, in transactions of several statements
+  with savepoints at both levels, are cut off, and meet crashes and a full disk. Each table has a row with a number that no other has, to show
+  that the name leads to the right storage; rows and indexes themselves are the business of `table`. Its model maps names to definitions
+  after each commit. Each lookup equals it at the statement's snapshot with its own changes.
+- `Catalog::check`, after every opening and when nothing goes on: each table and index of storage that is there has one row, and the other way
+  round, except for the two tables of the catalog; columns belong to a table.
+- Tests: a crash in the first opening; two creators of a name, with commit and rollback of the first, also a table and an index;
+  two droppers; `IF EXISTS` after a restart; a drop in REPEATABLE READ after an index of somebody else; a drop of a table whose name was
+  created again since; a DDL dropped at every wait, then a commit; rollback to a savepoint; an old snapshot that finds a dropped table,
+  protected and not; an eviction and a rollback to a savepoint between the lookup and the opening of the table; a change that finds its table
+  dropped, before and after it has locked something elsewhere; damaged rows; column IDs that do not rise; in storage, two queues of which one is stuck and the other is not.
+- Defects to be built in: no lock of the head; `version` not raised; the definition not read again after the lock; a failed DDL that does not
+  fail the transaction; `42P01` in place of `72000`; `XX001` for a table that others have dropped; a limit for each queue; one *stuck* for all.
+
+**Review.** Four reviews of the first draft (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`), no blocker. The draft had
+three tables, found after an opening by their smallest IDs, since a transaction that creates them can use IDs up. Taken: one table for
+tables and indexes; the beginning in one group; the statement decides on `72000`; the object for half a statement in storage, armed by the
+undo list; "nothing to do" after a restart; *stuck* for each table; `version` only for committed definitions; what happens after
+binding; the check of column IDs; the document of the format; the queues as a change of their own; a narrow scenario; no version of the pages in the
+catalog. Not taken: leaving out `schema`, which costs nothing and is part of a unique index; the row before the storage, which would keep the
+log while an index is filled. Second round (`egm-design`), no blocker: the order of the answers for a table that is gone, and that a change may
+find it so; the serial number; the exact check of the trees; the shared cell. Not taken: a new version of the manifest for databases without a
+catalog, since there are none.
