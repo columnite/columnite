@@ -1777,7 +1777,12 @@ looked at again anyway: the rows not taken out of the table object, the last pag
 notice that permits are not waited for; only directed tests do. Not tested: an eviction of all pages after each group, and an eviction at each wait of a filling
 (only its future is dropped at each wait).
 
-**After broad review A2.** The list can be damaged and name a page in use. If that is the root of a tree, creating a table or an index is refused with `XX001` before anything is logged; it stopped the server before. Other pages in use are not noticed.
+**After broad review A2.** The list can be damaged and name a page in use. If that is the root of a tree, creating a table or an index is refused with `XX001` before anything is logged; it stopped the server before.
+
+**After broad review B1.** A page of the list that the same operation uses already is refused with `XX001` too; that stopped the
+server. (Not every page that is pinned: somebody may still hold a page that is free.) Any other page in use is given out again, and the rows on it are lost. The engine cannot
+know without reading all trees; the check of the files finds it ("it is free, but used"). Such a list needs a defect of ours, a write
+that the device has lost, or somebody who can write the files. Lost writes are for Phase 3.
 
 ### P2-A11. A bound on the log space reserved for undo
 
@@ -1988,6 +1993,9 @@ as many as were counted. This does not see a skip in a rollback to a savepoint t
 sees that: it keeps its own stack of changes for each transaction, from the records in the files, and
 compares each compensation with it. It reads the files before each opening, so it does not see what a checkpoint has removed. None of this protects from somebody who writes logs with valid checksums; they
 can write any change of a row as well. It finds defects of our own undo.
+
+Undo itself also refuses a record whose `prev` is not below it: a position inside another record is not seen by the scan, and
+could name itself (broad review B1). The counters of IDs on the system root have an upper limit as well.
 
 **Rejected.** Charging savepoints to the versions with a wait: `savepoint` would wait for memory and could be refused, for
 16 bytes. A fixed limit of savepoints: PostgreSQL has none, and tools set one for each statement. Handles that are only a

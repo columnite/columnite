@@ -265,7 +265,9 @@ impl System {
             this.add(tree)?;
         }
         let (table, index) = (page.u32_at(NEXT_TABLE), page.u32_at(NEXT_INDEX));
-        if table < this.next_table || index < this.next_index {
+        // So the next ones never overflow (broad review B1 of milestone 2A).
+        let given = (this.next_table..=MAX_NEXT, this.next_index..=MAX_NEXT);
+        if !given.0.contains(&table) || !given.1.contains(&index) {
             return None;
         }
         (this.next_table, this.next_index) = (table, index);
@@ -348,6 +350,9 @@ impl System {
         Some(())
     }
 }
+
+/// The next ID when all are given out: `Owner` allows those below it.
+const MAX_NEXT: u32 = 1 << 31;
 
 /// `true` if the page has room for so many trees.
 pub(crate) fn has_room(page: Page<'_>, trees: usize) -> bool {

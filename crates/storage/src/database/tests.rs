@@ -3312,3 +3312,166 @@ fn a_dropped_table_is_forgotten() {
         db.close().await.unwrap();
     });
 }
+
+/// Two tables, of which only the first one stays, with one row or none. The
+/// pages of the second one are on the list of free pages. Then the last ID on
+/// the first list page, which the next allocation takes, is `target`.
+async fn setup_with_a_used_page_on_the_list(
+    e: &SimEnv,
+    with_row: bool,
+    target: impl AsyncFnOnce(&Database<SimEnv>) -> PageId,
+) {
+    let plain = Schema {
+        indexes: vec![],
+        ..schema()
+    };
+    let db = start(e).await;
+    let kept = db.create_table(plain.clone()).await.unwrap();
+    if with_row {
+        insert(&kept, &row(1, "kept", None)).await.unwrap();
+    }
+    let dropped = db.create_table(schema()).await.unwrap();
+    insert(&dropped, &row(1, "gone", None)).await.unwrap();
+    db.drop_table(&dropped).await.unwrap();
+    drop(dropped);
+    e.sleep(std::time::Duration::from_secs(5)).await;
+    let target = target(&db).await;
+    db.checkpoint().await.unwrap();
+    let cluster_id = db.store().log().cluster_id;
+    drop(kept);
+    db.close().await.unwrap();
+    tamper_page_where(
+        e,
+        cluster_id,
+        |_, b| b[4] == 8,
+        |b| {
+            let last = (48..PAGE_SIZE - 8)
+                .step_by(8)
+                .take_while(|&at| b[at..at + 8] != [0; 8])
+                .last()
+                .expect("an empty list");
+            b[last..last + 8].copy_from_slice(&target.get().to_le_bytes());
+        },
+    )
+    .await;
+}
+
+/// Question 11: the free list names the root of a table's tree of rows. The
+/// first row of that table needs a page while the same root is pinned.
+#[test]
+fn review_b1_free_list_that_names_a_pinned_page_must_not_panic() {
+    run(|e| async move {
+        let root = async |db: &Database<SimEnv>| db.tables().await.unwrap()[0].rows;
+        setup_with_a_used_page_on_the_list(&e, false, root).await;
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let plain = Schema {
+            indexes: vec![],
+            ..schema()
+        };
+        let table = db.reopen(TableId::new(1), &plain).await.unwrap();
+        let error = insert(&table, &row(1, "one", None)).await.unwrap_err();
+        assert_eq!(error.sqlstate(), SqlState::DATA_CORRUPTED, "{error}");
+    });
+}
+
+/// Question 11: the free list names a page of rows of another table. A new
+/// table would take it, and the engine cannot know without reading all trees
+/// (P2-A10). The check of the files finds it.
+#[test]
+fn review_b1_a_free_page_with_rows_is_found_by_the_check() {
+    run(|e| async move {
+        let page = async |db: &Database<SimEnv>| {
+            let owner = Owner::table(TableId::new(1)).unwrap().raw();
+            let permit = db.store().pool().permit(1).await.unwrap();
+            for id in (2..64).map(PageId::new) {
+                let pin = permit.page(id).await.unwrap();
+                let is_it = |p: columnite_buffer::access::Page<'_>| {
+                    p.page_type() == Some(columnite_buffer::page::PageType::HotRow)
+                        && p.owner() == owner
+                };
+                if pin.read(is_it).unwrap() {
+                    return id;
+                }
+            }
+            panic!("no page of rows");
+        };
+        setup_with_a_used_page_on_the_list(&e, true, page).await;
+        let manifests = crate::manifests::Manifests::open(e.clone(), config().geometry)
+            .await
+            .unwrap();
+        let (id, end) = (manifests.log().cluster_id, Lsn::new(u64::MAX));
+        let found = crate::verify::verify(&e, id, end).await;
+        let error = found.unwrap_err().to_string();
+        assert!(error.contains("it is free, but used"), "{error}");
+    });
+}
+
+/// Question 11: the system root says that the next index has the highest
+/// number there is. A table without an index does not need one.
+#[test]
+fn review_b1_highest_next_index_must_not_panic() {
+    run(|e| async move {
+        let db = start(&e).await;
+        db.checkpoint().await.unwrap();
+        let cluster_id = db.store().log().cluster_id;
+        db.close().await.unwrap();
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |_, b| b[4] == 7,
+            |b| b[36..40].copy_from_slice(&u32::MAX.to_le_bytes()),
+        )
+        .await;
+        let error = match Database::open(e.clone(), config()).await {
+            Err(error) => error.sqlstate(),
+            Ok(db) => {
+                let plain = Schema {
+                    indexes: vec![],
+                    ..schema()
+                };
+                match db.create_table(plain).await {
+                    Err(error) => error.sqlstate(),
+                    Ok(_) => return,
+                }
+            }
+        };
+        assert_eq!(error, SqlState::DATA_CORRUPTED);
+    });
+}
+
+/// Question 13: a unique violation fails the transaction, what follows gets
+/// `25P02`, and a savepoint brings it back with what was before.
+#[test]
+fn review_b1_a_unique_violation_leaves_what_a_savepoint_had() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        let mut t = db.begin(Level::ReadCommitted);
+        table.insert_in(&mut t, &row(1, "one", None)).await.unwrap();
+        let savepoint = t.savepoint().unwrap();
+        table.insert_in(&mut t, &row(2, "two", None)).await.unwrap();
+        let error = table.insert_in(&mut t, &row(1, "x", None)).await;
+        let error = error.unwrap_err().sqlstate();
+        assert_eq!(error, SqlState::UNIQUE_VIOLATION);
+        assert!(t.has_failed());
+        let error = table.insert_in(&mut t, &row(3, "x", None)).await;
+        assert_eq!(error.unwrap_err().sqlstate().as_str(), "25P02");
+        t.rollback_to(savepoint).await.unwrap();
+        table
+            .insert_in(&mut t, &row(4, "four", None))
+            .await
+            .unwrap();
+        t.commit().await.unwrap();
+        let found: Vec<_> = rows(&table)
+            .await
+            .into_iter()
+            .map(|r| r.1[0].clone())
+            .collect();
+        assert_eq!(found, [Datum::Int4(1), Datum::Int4(4)]);
+        // The key of the row that was undone is free again.
+        insert(&table, &row(2, "again", None)).await.unwrap();
+        checked(&db).await.unwrap();
+        drop(table);
+        db.close().await.unwrap();
+    });
+}

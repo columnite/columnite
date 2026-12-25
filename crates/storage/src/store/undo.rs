@@ -161,7 +161,9 @@ async fn reversal<E: Env + Clone + 'static>(
     let record = reader.read(at).await?;
     let ours = txn.id().ok().map(TxnId::get);
     let fields = record.header().txn;
-    let fields = fields.filter(|t| !t.compensation && Some(t.txn) == ours);
+    // The scan has not seen what lies inside of another record. So that this
+    // ends, each has to go back (broad review B1 of milestone 2A).
+    let fields = fields.filter(|t| !t.compensation && Some(t.txn) == ours && t.prev < at);
     let (Some(fields), Some((page, change))) = (fields, decode_change(&record)) else {
         return Err(bad.into());
     };

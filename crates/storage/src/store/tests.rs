@@ -2263,3 +2263,80 @@ fn undo_keeps_its_memory() {
     })
     .unwrap();
 }
+
+/// Question 11: the log has a compensation whose `prev` leads into the body
+/// of another record, where something lies that has the checksum of a record
+/// at this place and whose own `prev` is itself. No scan has seen it. The
+/// opening has to refuse it, not to undo it for ever.
+#[test]
+fn review_b1_undo_must_go_backwards() {
+    use columnite_wal::record::{RecordHeader, Seed, TxnFields, stamp};
+
+    let env = SimEnv::new(1, SimConfig::default());
+    let c = || Config {
+        checkpoints: Checkpoints::OFF,
+        ..transaction_config()
+    };
+    let e = env.clone();
+    env.block_on(async move {
+        create(e.clone(), c().geometry, &c().budget).await.unwrap();
+        let store = Store::open(e, c()).await.unwrap();
+        allocate(&store).await.unwrap();
+        let txn = begin(&store);
+        change_in(&store, &txn, 1).await.unwrap();
+
+        // A change without a transaction, with the false record in its body.
+        let fields = txn.0.forward().unwrap();
+        let pool = store.pool();
+        let permit = pool.permit(1).await.unwrap();
+        let pin = permit.page(PageId::new(1)).await.unwrap();
+        let credit = pool.credit(1024, 1).await.unwrap();
+        let start = store.wal().insert_position();
+        // Header and page prefix, then cell, new and old value.
+        let at = Lsn::new(start.get() + 24 + 16 + 24);
+        let header = RecordHeader {
+            rm: 3,
+            kind: 2,
+            group_end: true,
+            page_images: false,
+            space: 0,
+            txn: Some(TxnFields { prev: at, ..fields }),
+        };
+        let change = [0_u64, 1, 0].map(u64::to_le_bytes).concat();
+        let mut record = Vec::new();
+        let body = raw_page_body(1, 3, 0, None, &change);
+        header.append_to(&body, &mut record).unwrap();
+        stamp(Seed::new(&store.log()), &mut record, at, 0, at);
+        let body = [[5_u64, 0, 0].map(u64::to_le_bytes).concat(), record].concat();
+        let done = pool.with_write(&[&pin], credit, |w| {
+            w.change(0, 3, 2, &body);
+            Ok::<_, ()>(())
+        });
+        done.unwrap().unwrap();
+        drop((pin, permit));
+
+        let second = change_in(&store, &txn, 2).await.unwrap();
+        assert!(second > at);
+        change_in(&store, &txn, 3).await.unwrap();
+        undo_cell(&store, &txn, second, 0, 2).await;
+        undo_cell(&store, &txn, at, 0, 1).await;
+        let end = store.wal().last_group_end();
+        store.wal().wait_durable(end).await.unwrap();
+    })
+    .unwrap();
+    env.crash();
+    // An opening of this log needs some 100.
+    let limit = 20_000;
+    env.sim_disk().set_faults(DiskFaults {
+        crash_after_io: Some(env.sim_disk().io_count() + limit),
+        ..DiskFaults::default()
+    });
+    let e = env.clone();
+    let error = env.block_on(async move { Store::open(e, c()).await.err().map(|e| e.sqlstate()) });
+    assert_eq!(
+        error,
+        Ok(Some(SqlState::DATA_CORRUPTED)),
+        "after {} operations of the disk",
+        env.sim_disk().io_count()
+    );
+}

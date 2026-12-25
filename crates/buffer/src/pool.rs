@@ -861,7 +861,8 @@ impl<E: Env> Pool<E> {
     /// As [`Pool::with_transaction`].
     ///
     /// # Errors
-    /// Those of [`Pool::with_write`].
+    /// Those of [`Pool::with_write`]; [`PoolError::Mapping`] if a new page is
+    /// one of `pins`, or there twice.
     ///
     /// # Panics
     /// As [`Pool::with_new`].
@@ -924,6 +925,13 @@ impl<E: Env> Pool<E> {
         }
         self.with(|state| {
             state.check()?;
+            // A damaged list of free pages can name a page that this very
+            // operation uses (broad review B1 of milestone 2A).
+            for (index, pin) in pins.iter().enumerate().skip(old) {
+                if pins[..index].iter().any(|other| other.frame == pin.frame) {
+                    return Err(PoolError::Mapping(state.frames[pin.frame].id));
+                }
+            }
             let group = wal.begin(credit).map_err(PoolError::Log)?;
             let mut pages = Vec::with_capacity(pins.len());
             for (index, pin) in pins.iter().enumerate() {
