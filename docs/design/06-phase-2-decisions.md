@@ -1935,58 +1935,73 @@ All 9 defects that were built in are caught by the directed tests: never short; 
 
 ### P2-A13. Memory and work that clients can make grow
 
-Status: **proposed**, before EGM review. Answers broad reviews B1 (cut off) and B2 of milestone 2A.
+Status: **accepted** after one EGM round (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`), before the code. Answers what
+broad review B2 of milestone 2A found, and the two tests that B1 left when it was cut off. It does not replace B1.
 
 **Problem.** P2-A5 bounds the versions of rows. Beside them, some things grow without being counted, or cost work that
 grows with what other clients do:
 
-| # | What | Shown by |
-| --- | --- | --- |
-| 1 | savepoints of one transaction, 16 bytes each, without a change of a row | test: 32 MiB under a budget of 16 MiB |
-| 2 | open transactions, and the snapshots of statements that are still held | reading |
-| 3 | undo lists of transactions with one row lock: a list allocates four slots, and its place in the queue is not charged | test: 2,130,312 bytes for a charge of 2,032,112 |
-| 4 | the end of a transaction looks at every other one for waiters; freeing locks oldest first searches a chain from its newest end | test: 7 times as long beside 4,096 idle transactions |
-| 5 | recovery gives its reservation for unfinished transactions back before undo uses the list | reading |
-| 6 | filling an index decodes all rows of a page at once; listing the catalog gathers all columns | reading |
-| 7 | recovery accepts a compensation that skips a change, if the one before it was a compensation too | test with a log written wrongly on purpose |
+| # | What | Shown by | Where |
+| --- | --- | --- | --- |
+| 1 | savepoints of one transaction, 16 bytes each, without a change of a row | test: 32 MiB under a budget of 16 MiB | here |
+| 2 | open transactions, and statements that are still held | reading | 2B |
+| 3 | undo lists of short transactions: a list allocates four slots; its place in the queue and its writer are not charged; the queues never shrink | test: 2,130,312 bytes for a charge of 2,032,112 | here |
+| 4 | the end of a transaction looks at every other one for waiters; freeing a lock searches its chain from the newest end, oldest lock first | test: 7 times as long beside 4,096 idle transactions | here |
+| 5 | recovery gives its reservation for unfinished transactions back before undo uses the list | reading | here |
+| 6 | filling an index decodes all rows of a page at once; so does a scan; listing the catalog gathers all columns | reading | filling here, scans 2B, listing 2C |
+| 7 | recovery accepts a compensation that skips a change, if the one before it was a compensation too | test with a log written wrongly on purpose | here |
 
-**1. Savepoints.** A savepoint becomes its depth in the stack, and the stack keeps one entry for each *length of the undo
-list*: the length, and how many savepoints were set there. A savepoint without a change since the one before only raises
-a number. Every further entry has at least one item of the undo list below it, whose charge pays for it: `ENTRY` grows by
-two entries of the stack. So there is no new sum, wait or error. Finding a savepoint is a binary search. The stack shrinks
-like the undo list. The price: a handle that was released can name a later savepoint of the same depth. The caller must
-drop handles when it releases or goes back; the session keeps the names in a stack anyway, and has to bound that itself (2B).
+**1. Savepoints.** The stack keeps one entry for each *length of the undo list*: the length, and the depth of the stack up to
+there. A savepoint without a change since the one before only raises the depth. Every further entry has an item of the undo
+list below it, whose charge pays for it: `ENTRY` grows by two entries of the stack. So there is no new sum, wait or error.
+A handle is the depth and the serial number of the last item of the undo list. Serial numbers are not used twice, so an old
+handle that still fits names the same state of the data, and any other gets `NoSavepoint`. The search is binary. `savepoint`
+still ends the run (P2-A11). The stack shrinks when it is cut, and goes with a commit and with an undo of the whole: a
+statement that is still held keeps the transaction's memory, and an evicted transaction its handle. `rollback_to` therefore looks for an eviction
+before it looks for the savepoint.
 
-**2. Transactions and statements.** The configuration gets `max_transactions`. Its memory is reserved at the opening, as for
-versions. `begin` can fail then, with `53300`. A transaction may hold a fixed number of statements at a time; one more is
-refused with `53200`. The snapshot times of a transaction are at most its statements, so they are bounded too.
+**2. Transactions and statements** get their limit with the sessions of 2B, which are the first clients. What it must do:
+the limit belongs to a place that a session takes once, so that `begin` cannot fail, and the engine's own transactions take
+none from clients. A place is free again when the memory of its last transaction is, not when the transaction has ended: an
+undo or a held statement outlives that. The memory for all places is reserved at the opening. Until then this is a known limit.
 
-**3. Row locks.** At its commit a transaction shrinks its undo list to its length if most of it is empty. The place in
-the queue and the shared writer are charged with the first entry of a transaction.
+**3. Short transactions.** The first item of an undo list gets a list of one slot; then the capacity is at most twice the
+length, which `ENTRY` pays for. A transaction has a base charge beside its entries, for its place in the queue and its writer. It is
+asked for with its first change or lock, moves between the sums with the rest, and is returned when its list is dropped, not
+with an item. The queues shrink when they are mostly empty. A commit that has only locks, at most 256, frees them in its own
+step, from the newest one on: nobody can have an entry above them, so each is found at once, and nothing gets into the queue.
 
-**4. Work.** Each transaction keeps a list of those that wait for it, so its end costs only those. The queue of locks is
-emptied from its newest end: the lock searched for is then near the newest end of its chain. The rule that locks go before
-changes stays, since it asks only that the queue is empty.
+**4. Work.** A transaction counts those that wait for it. At its end it looks for them only if there are any. A count and
+not a list: a list would have to lose those that give up, or grow with them. With waiters the end still costs a look at
+every open transaction, and T of them on one row cost O(T²) together; trigger for more: a profile that shows it. Longer lists of
+locks are still freed in the order of their commits, and search from the newest end.
 
-**5. Recovery** keeps the reservation until undo has ended, and counts in it what the manager and the log keep for each
-unfinished transaction.
+**5. Recovery.** When the log has been read, the reservation is cut to what undo needs: the unfinished transactions with what
+the manager and the log keep for each, and the buffers of undo, which were asked for after redo. It has to be there before
+redo, since the pool then takes what it can get and gives nothing back. It ends with undo.
 
-**6. Index filling and catalog.** Rows of a page are decoded in portions of 32, the present size of a step. The listing
-reserves its memory and pauses between tables.
+**6. Filling an index** decodes 32 rows at a time and finds its page again for the next.
 
-**7. The chain.** No change of the engine or of the format. Whoever can write a log with valid checksums can also write
-any change of a row into it, so an exact check would not keep a crafted log from changing data; it would only find defects
-of our own undo. An exact check needs a position for each change (memory that grows with the transaction) or a read of the
-log for each compensation. So the simulator and the tests check it: after each run they read the log and compare each
-compensation with the record it reverses. `wal.md` and P2-A1 say what recovery checks and what not.
+**7. The chain.** For each transaction, analysis counts the changes that are not reversed: one more with a change, one less with a
+compensation. The undo position is 0 exactly if the count is 0, else the log is corrupt; undo that comes to the start has to have reversed
+as many as were counted. This does not see a skip in a rollback to a savepoint that is followed by a commit. The simulator
+sees that: it keeps its own stack of changes for each transaction, from the records as they are written, and
+compares each compensation with it. None of this protects from somebody who writes logs with valid checksums; they
+can write any change of a row as well. It finds defects of our own undo.
 
 **Rejected.** Charging savepoints to the versions with a wait: `savepoint` would wait for memory and could be refused, for
-16 bytes. A fixed limit of savepoints: PostgreSQL has none, and tools set one for each statement.
+16 bytes. A fixed limit of savepoints: PostgreSQL has none, and tools set one for each statement. Handles that are only a
+depth: an old one could go back to the wrong point. A limit in `begin`: with all places taken, even a single read would fail.
+
+**Not taken from B2.** The steps that look through one undo list or one version chain (`last_change`, `kept_since`, `has_changed`,
+`uses`) stay. Trigger: a profile of the Phase 2 gate.
 
 **Done when**
 
-- The reviewers' tests pass: `review_savepoint_budget`, `review_savepoints_fit_the_database_budget`, `review_lock_burst`.
-- The same work beside 4,096 idle transactions takes at most 1.5 times as long as alone.
-- A model test compares savepoints with a plain stack over random sets, releases, rollbacks and changes.
+- `review_savepoint_budget`, `review_savepoints_fit_the_database_budget` and `review_second_compensation_cannot_skip_an_insert` pass.
+- `review_lock_burst` is changed, since such lists no longer queue: one test sees that nothing is left after the commit, another
+  one takes transactions with one changed row, counts queue, lists, entries and writers after the commit, and finds them charged.
+- With 4,096 idle transactions and nobody waiting, no transaction is looked at when another one ends. That is a count, not a time.
+- A model test compares savepoints with a plain stack over random sets, releases, rollbacks and changes, with old handles.
 - An opening with 10,000 unfinished transactions stays within its budget, and is refused with `53200` if that is too small.
-- The simulator compares each compensation with what it reverses, and finds a wrong `prev` that was built in.
+- The simulator finds a compensation with a wrong `prev` that was built in, followed by a commit.
