@@ -30,6 +30,9 @@ pub struct RecordReader<E: Env> {
     _memory: MemoryReservation,
 }
 
+/// Bytes that a [`RecordReader`] reserves.
+pub const READER: usize = 2 * WINDOW;
+
 impl<E: Env> RecordReader<E> {
     /// # Arguments
     /// * `budget` - where its two buffers of 36 KiB are reserved.
@@ -37,7 +40,7 @@ impl<E: Env> RecordReader<E> {
     /// # Errors
     /// [`WalError::OutOfMemory`].
     pub fn new(wal: Wal<E>, budget: &MemoryBudget) -> Result<Self, WalError> {
-        let memory = budget.try_reserve(2 * WINDOW);
+        let memory = budget.try_reserve(READER);
         Ok(Self {
             seed: Seed::new(&wal.log()),
             wal,

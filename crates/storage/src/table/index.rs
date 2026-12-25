@@ -128,12 +128,12 @@ impl<E: Env + Clone + 'static> Table<E> {
         while let Some(from) = next {
             let rows;
             (rows, next) = self.newest_from(from).await?;
-            for portion in rows.chunks(PORTION) {
+            if !rows.is_empty() {
                 let permit = self.0.pool.permit(pins(1)).await?;
                 // Rolled back meanwhile, the table may be gone.
                 call.check()?;
                 let tree = self.tree(&permit, index.id)?;
-                for (id, row) in portion {
+                for (id, row) in &rows {
                     let key = self.0.schema.index_key(&index.schema, row)?;
                     let other = self.probe(call, &permit, index, row, &key).await?;
                     // If it was rolled back meanwhile, others may change rows.
@@ -142,7 +142,7 @@ impl<E: Env + Clone + 'static> Table<E> {
                     let entry = with_row_id(key, *id);
                     tree.put(&permit, &entry, &[]).await?;
                 }
-                handled += portion.len();
+                handled += rows.len();
                 drop(permit);
                 if handled >= PORTION {
                     handled = 0;
@@ -160,10 +160,10 @@ impl<E: Env + Clone + 'static> Table<E> {
         Ok(())
     }
 
-    /// The rows of a page as they are on it now.
+    /// The next rows of a page as they are on it now, at most [`PORTION`].
     ///
     /// # Returns
-    /// Also where the next page begins, if there is one.
+    /// Also where to go on, if there may be more.
     async fn newest_from(
         &self,
         from: RowId,
@@ -198,6 +198,9 @@ impl<E: Env + Clone + 'static> Table<E> {
             let id = |slot: usize| RowId::new(base.get() + slot as u64);
             let mut rows = Vec::new();
             for slot in first..hot.count() {
+                if rows.len() == PORTION {
+                    return Some((rows, Some(id(slot)), page));
+                }
                 if hot.state(slot)? == Some(State::Live) {
                     rows.push((id(slot), hot.row(slot)?));
                 }

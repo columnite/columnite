@@ -978,7 +978,7 @@ fn a_used_grant_is_no_reason_to_wait() {
         assert!(call.has_memory(versions::LOCK_CHARGE));
         let mut tasks = Vec::new();
         let waiting = Rc::new(Cell::new(0));
-        for (n, bytes) in [limit, 1000].into_iter().enumerate() {
+        for (n, bytes) in [limit - BASE, 1000].into_iter().enumerate() {
             let (world, asks) = (Rc::clone(&world), Rc::clone(&waiting));
             tasks.push(world.e.clone().spawn(async move {
                 let mut t = world.db.begin(Level::ReadCommitted);
@@ -1155,4 +1155,97 @@ fn a_change_that_does_not_fit_any_more_stops_the_database() {
         let error = world.db.close().await.unwrap_err();
         assert_eq!(error.sqlstate(), SqlState::DATA_CORRUPTED);
     });
+}
+
+#[test]
+fn review_savepoints_fit_the_database_budget() {
+    const LIMIT: usize = 16 << 20;
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let budget = MemoryBudget::root("review", Limit::Bytes(LIMIT));
+        let mut c = config();
+        c.versions = crate::database::MIN_VERSIONS;
+        c.budget = budget.clone();
+        create(e.clone(), c.geometry, &budget).await.unwrap();
+        let db = Database::open(e, c).await.unwrap();
+        let mut t = db.begin(Level::ReadCommitted);
+        let before = budget.used();
+        let mut last = None;
+        for _ in 0..=LIMIT / size_of::<(Savepoint, usize)>() {
+            let Ok(point) = t.savepoint() else { break };
+            assert_ne!(last, Some(point));
+            last = Some(point);
+        }
+        let bytes = size_of_val(t.core.savepoints.borrow().as_slice());
+        let after = budget.used();
+        t.rollback().await.unwrap();
+        db.close().await.unwrap();
+        assert!(bytes <= LIMIT, "{bytes} bytes, budget {before} -> {after}");
+    })
+    .unwrap();
+}
+
+#[test]
+fn review_second_compensation_cannot_skip_an_insert() {
+    // To the start, which the count of the records shows, and to the first
+    // change, which undo finds.
+    for skip in [None, Some(0), Some(1)] {
+        let env = SimEnv::new(1, SimConfig::default());
+        let e = env.clone();
+        let schema = crate::table::Schema {
+            version: 1,
+            columns: vec![Column {
+                id: 1,
+                data_type: DataType::Int4,
+                nullable: false,
+            }],
+            indexes: vec![],
+        };
+        let draft = schema.clone();
+        let (table_id, id) = env
+            .block_on(async move {
+                let c = config();
+                create(e.clone(), c.geometry, &c.budget).await.unwrap();
+                let db = Database::open(e, c).await.unwrap();
+                let table = db.create_table(draft).await.unwrap();
+                let mut t = db.begin(Level::ReadCommitted);
+                let id = table.insert_in(&mut t, &[Datum::Int4(11)]).await.unwrap();
+                table.insert_in(&mut t, &[Datum::Int4(12)]).await.unwrap();
+                let s = t.savepoint().unwrap();
+                for n in [22, 33] {
+                    table.insert_in(&mut t, &[Datum::Int4(n)]).await.unwrap();
+                }
+                // Have the real WAL writer seal the wrong link in the second compensation.
+                if let Some(to) = skip {
+                    let mut items = t.core.items.borrow_mut();
+                    let prev = items[to].logged.unwrap().prev;
+                    items[2].logged.as_mut().unwrap().prev = prev;
+                }
+                t.rollback_to(s).await.unwrap();
+                let wal = db.store().wal();
+                wal.wait_durable(wal.last_group_end()).await.unwrap();
+                (table.id(), id)
+            })
+            .unwrap();
+        env.crash();
+        let e = env.clone();
+        env.block_on(async move {
+            let db = match Database::open(e, config()).await {
+                Err(e) if skip.is_some() => return assert_eq!(e.sqlstate().to_string(), "XX001"),
+                other => other.unwrap(),
+            };
+            assert_eq!(skip, None, "it was not noticed");
+            let table = db.table(table_id, &schema, &[]).await.unwrap();
+            let mut reader = db.begin(Level::ReadCommitted);
+            let found = table
+                .get_in(&reader.statement().unwrap(), id)
+                .await
+                .unwrap();
+            reader.rollback().await.unwrap();
+            db.close().await.unwrap();
+            assert_eq!(found, None, "skip = {skip:?}");
+        })
+        .unwrap();
+    }
 }

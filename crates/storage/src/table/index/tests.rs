@@ -23,7 +23,7 @@ use crate::database::{Database, MIN_LOG_BUFFER};
 use crate::store::{Checkpoints, Config};
 use crate::system::Roots;
 use crate::table::{MAX_PINS, Schema};
-use crate::transaction::{Level, TransactionError};
+use crate::transaction::{BASE, Level, TransactionError};
 
 const RC: Level = Level::ReadCommitted;
 const RR: Level = Level::RepeatableRead;
@@ -921,7 +921,8 @@ fn others_go_on_during_a_filling() {
         db.quiet().await;
         let mut a = db.begin(RC);
         let mut call = pin!(db.create_index_in(&mut a, &table, on(0, true)));
-        let lock = 2 * LOCK_CHARGE;
+        // With what the two transactions take themselves.
+        let lock = 2 * (LOCK_CHARGE + BASE);
         let (mut checks, mut redo) = (0, BTreeSet::new());
         while once(call.as_mut()).await.is_pending() {
             if !table.0.versions.borrow().is_empty() {

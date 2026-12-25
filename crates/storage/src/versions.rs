@@ -27,18 +27,19 @@ use columnite_types::Datum;
 use crate::stale::{IndexKey, Queues, Stale};
 use crate::system::{MAX_INDEXES, TreeId};
 use crate::table::{IndexSchema, Row, Schema};
-use crate::transaction::ITEM;
+use crate::transaction::{ITEM, POINT};
 
 /// The row that stands for the table itself: whether there is one (P2-A6).
 /// The others begin at 1.
 pub(crate) const TABLE: RowId = RowId::ZERO;
 
 /// What an entry takes beside its values: itself, its item in the undo list,
-/// a hold on a page, and their places in two maps. Lists and the nodes of
+/// a savepoint after it, a hold on a page, and their places in two maps. Lists and the nodes of
 /// maps can be half empty.
 const ENTRY: usize = 2
     * (size_of::<Entry>()
         + ITEM
+        + POINT
         + size_of::<Hold>()
         + size_of::<(RowId, VecDeque<Entry>)>()
         + size_of::<(PageId, Vec<Hold>)>());

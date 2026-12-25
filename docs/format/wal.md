@@ -129,6 +129,10 @@ Resource manager 5 is the transactions:
 | --- | --- | --- |
 | 1 | commit | the commit timestamp (8), above `txn`, at most 2^63 − 1, and above those of the commits before it; a group of its own: `flags` is 3 |
 
+Recovery counts the changes of each transaction that are not reversed: one more for each change, one less for each
+compensation. The undo position is 0 exactly if that count is 0; else the log is corrupt. That is checked for transactions whose first
+record is read. A rollback to a savepoint that skips a change and is followed by a commit is not noticed.
+
 There is no record for an abort: a transaction is finished if its last record is a commit, or a compensation whose
 `prev` is 0.
 

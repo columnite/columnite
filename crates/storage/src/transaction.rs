@@ -13,7 +13,7 @@
 //! After a commit the list has another use: it names the versions that nobody
 //! needs once every snapshot sees the commit.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::poll_fn;
@@ -34,7 +34,9 @@ use columnite_hot::page::{
     HotPage, REMOVE, RESTORE, RM_HOT, UNDELETE, remove_body, restore_body, undelete_body,
 };
 use columnite_sys::{Env, SysError};
-use columnite_txn::manager::{COMMIT_LEN, Committed, Manager, Snapshot, Txn, TxnError, Writer};
+use columnite_txn::manager::{
+    COMMIT_LEN, Committed, Manager, Snapshot, TXN_SIZE, Txn, TxnError, Writer,
+};
 use columnite_types::Datum;
 use columnite_wal::error::WalError;
 use columnite_wal::writer::{Blocked, Placed, UndoSpace, Wal, WalCredit};
@@ -229,6 +231,11 @@ struct Inner<E: Env> {
 /// Bytes of an item of an undo list.
 pub(crate) const ITEM: usize = size_of::<Item>();
 
+/// What a transaction with changes or locks takes beside them: its place in
+/// the queue, which can be half empty, and what the versions hold as their
+/// writer.
+pub(crate) const BASE: usize = 2 * size_of::<Ended>() + TXN_SIZE;
+
 struct Ended {
     /// Nobody needs the versions when every snapshot has this timestamp.
     ts: Ts,
@@ -392,9 +399,10 @@ struct Core<E: Env> {
     /// What its versions take. It is part of one sum of [`Room`], as its
     /// state says.
     charged: Cell<usize>,
-    /// Those that there are, and the length of the undo list at each. Row
-    /// locks have no place in the log, so that would not be enough.
-    savepoints: RefCell<Vec<(Savepoint, usize)>>,
+    /// Whether [`BASE`] is a part of that.
+    based: Cell<bool>,
+    /// The savepoints that there are.
+    savepoints: RefCell<Vec<Point>>,
     /// Bytes that its call may use for versions.
     grant: Cell<usize>,
     /// The place of its call in the queue for memory. Both end with the call,
@@ -458,7 +466,12 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     /// The difference, if there is one.
     pub(crate) fn check_room(&self, (active, ended): (usize, usize)) -> Result<(), String> {
         let room = &self.0.room;
-        if room.active.get() + room.undoing.get() == active && room.ended.get() == ended {
+        let (active_bases, ended_bases) = &room.bases;
+        let lists = self.0.ended.borrow().len() + self.0.locks.borrow().len();
+        if room.active.get() + room.undoing.get() == active + active_bases.get()
+            && room.ended.get() == ended + ended_bases.get()
+            && ended_bases.get() == BASE * lists
+        {
             return Ok(());
         }
         Err(format!(
@@ -489,13 +502,13 @@ impl<E: Env + Clone + 'static> Transactions<E> {
                 committing: Cell::new(false),
                 evicted: Cell::new(false),
                 charged: Cell::new(0),
+                based: Cell::new(false),
                 savepoints: RefCell::default(),
                 grant: Cell::new(0),
                 ticket: Cell::new(None),
             }),
             level,
             snapshot: None,
-            next: 0,
         }
     }
 
@@ -740,9 +753,24 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             let bytes = versions.unlocked(item.row, &first.writer, number);
             self.0.room.ended.sub(bytes);
         } else {
-            locks.pop_front();
+            self.drop_first(&mut locks);
         }
         true
+    }
+
+    /// Takes the empty list at the front of a queue away.
+    fn drop_first(&self, queue: &mut VecDeque<Ended>) {
+        queue.pop_front();
+        if queue.len() < queue.capacity() / 4 {
+            queue.shrink_to(2 * queue.len());
+        }
+        self.end_base();
+    }
+
+    /// Returns [`BASE`] of a transaction that has ended.
+    fn end_base(&self) {
+        self.0.room.ended.sub(BASE);
+        self.0.room.bases.1.sub(BASE);
     }
 
     /// Frees a portion of them. Locks go first: one that is older than a
@@ -778,7 +806,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         let mut ended = self.0.ended.borrow_mut();
         let first = ended.front_mut()?;
         let Some((number, item)) = first.next() else {
-            ended.pop_front();
+            self.drop_first(&mut ended);
             return None;
         };
         let mut versions = item.versions.borrow_mut();
@@ -837,6 +865,9 @@ impl<E: Env + Clone + 'static> Core<E> {
     fn undo_to(self: &Rc<Self>, goal: Goal) {
         if goal.ends {
             self.give_up_snapshots();
+            // The items that pay for them go. After a commit too, when the
+            // handle is dropped: a statement may keep the rest.
+            self.savepoints.take();
         }
         match self.state.get() {
             State::Ended => return,
@@ -879,7 +910,7 @@ impl<E: Env + Clone + 'static> Core<E> {
         if self.state.get() != State::Open {
             return;
         }
-        let last = self.savepoints.borrow().last().map(|&(_, length)| length);
+        let last = self.savepoints.borrow().last().map(|point| point.length);
         self.undo_to(last.map_or(WHOLE, |length| Goal {
             length,
             ends: false,
@@ -991,6 +1022,11 @@ impl<E: Env + Clone + 'static> Core<E> {
         room.wake();
         self.items.borrow_mut().shrink_to_fit();
         if goal.ends {
+            if self.based.take() {
+                self.charged.set(self.charged.get() - BASE);
+                room.active.sub(BASE);
+                room.bases.0.sub(BASE);
+            }
             assert_eq!(self.charged.get(), 0, "versions of nobody");
             self.txn.end();
             self.space.end();
@@ -1136,6 +1172,47 @@ impl<E: Env + Clone + 'static> Core<E> {
         writer.map_err(|_| PoolError::Redo(self.txn.undo_position(), None).into())
     }
 
+    /// What its next charge takes beside the versions.
+    fn base(&self) -> usize {
+        if self.based.get() { 0 } else { BASE }
+    }
+
+    /// The undo list, with room for one item if it had none: it would make
+    /// room for four.
+    fn items_to_grow(&self) -> RefMut<'_, Vec<Item>> {
+        let mut items = self.items.borrow_mut();
+        if items.capacity() == 0 {
+            items.reserve_exact(1);
+        }
+        items
+    }
+
+    /// The serial number of the last of so many items.
+    fn serial_at(&self, length: usize) -> Option<u64> {
+        let last = length.checked_sub(1)?;
+        self.items.borrow().get(last).map(|item| item.serial)
+    }
+
+    /// Forgets all savepoints but the first ones.
+    ///
+    /// # Arguments
+    /// * `at` - where the last one of them was, or the one after it.
+    /// * `depth` - how many stay.
+    fn keep_savepoints(&self, at: usize, depth: u64) {
+        let mut points = self.savepoints.borrow_mut();
+        points.truncate(at + 1);
+        let before = at.checked_sub(1).map_or(0, |before| points[before].depth);
+        if depth == before {
+            points.pop();
+        } else if let Some(point) = points.last_mut() {
+            point.depth = depth;
+        }
+        if points.len() < points.capacity() / 4 {
+            let length = 2 * points.len();
+            points.shrink_to(length);
+        }
+    }
+
     fn next_serial(&self) -> u64 {
         self.serial.set(self.serial.get() + 1);
         self.serial.get()
@@ -1188,8 +1265,29 @@ fn compensation(change: &versions::Change, slot: usize) -> Option<(u8, u8, Vec<u
 }
 
 /// A point to which a transaction can go back.
+///
+/// One that was released may still fit if nothing was changed or locked
+/// between it and a later one: they name the same state then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Savepoint(u64);
+pub struct Savepoint {
+    /// How many there were with it, from 1.
+    depth: u64,
+    /// Serial number of the last item of the undo list, `None` for none.
+    last: Option<u64>,
+}
+
+/// Bytes of a [`Point`].
+pub(crate) const POINT: usize = size_of::<Point>();
+
+/// All savepoints at one length of the undo list. So each but the first has
+/// an item that pays for it (P2-A13). Row locks have no place in the log, so
+/// that would not be enough.
+#[derive(Clone, Copy, Debug)]
+struct Point {
+    length: usize,
+    /// How many savepoints there are up to here.
+    depth: u64,
+}
 
 /// A transaction of a client.
 ///
@@ -1202,8 +1300,6 @@ pub struct Transaction<E: Env + Clone + 'static> {
     level: Level,
     /// That of all statements, from the first on, in REPEATABLE READ.
     snapshot: Option<Rc<Seen<E>>>,
-    /// Number of the next savepoint.
-    next: u64,
 }
 
 impl<E: Env + Clone + 'static> Transaction<E> {
@@ -1318,19 +1414,23 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         self.core.fail();
     }
 
-    /// Sets a savepoint.
+    /// Sets a savepoint. Without a change since the one before it takes no
+    /// memory.
     ///
     /// # Errors
     /// [`TransactionError::Failed`].
     pub fn savepoint(&mut self) -> Result<Savepoint, TransactionError> {
         self.core.check()?;
-        let savepoint = Savepoint(self.next);
-        self.next += 1;
-        let length = self.length();
-        self.core.savepoints.borrow_mut().push((savepoint, length));
+        let (length, last) = (self.length(), self.core.serial_at(self.length()));
+        let mut points = self.core.savepoints.borrow_mut();
+        let depth = points.last().map_or(0, |point| point.depth) + 1;
+        match points.last_mut() {
+            Some(point) if point.length == length => point.depth = depth,
+            _ => points.push(Point { length, depth }),
+        }
         // Undo may have to stop here.
         self.core.run.set(None);
-        Ok(savepoint)
+        Ok(Savepoint { depth, last })
     }
 
     /// Forgets a savepoint and those after it. What was done since stays.
@@ -1344,7 +1444,7 @@ impl<E: Env + Clone + 'static> Transaction<E> {
             self.fail();
             return Err(TransactionError::NoSavepoint);
         };
-        self.core.savepoints.borrow_mut().truncate(at);
+        self.core.keep_savepoints(at, savepoint.depth - 1);
         Ok(())
     }
 
@@ -1358,19 +1458,19 @@ impl<E: Env + Clone + 'static> Transaction<E> {
     /// [`TransactionError::NoSavepoint`], which fails the transaction;
     /// [`TransactionError::Evicted`]; [`TransactionError::Store`] if the database has stopped.
     pub async fn rollback_to(&mut self, savepoint: Savepoint) -> Result<(), TransactionError> {
-        let Some(at) = self.find(savepoint) else {
-            self.fail();
-            return Err(TransactionError::NoSavepoint);
-        };
-        let length = {
-            let mut savepoints = self.core.savepoints.borrow_mut();
-            savepoints.truncate(at + 1);
-            savepoints[at].1
-        };
-        self.core.undo_to(Goal {
-            length,
-            ends: false,
-        });
+        // An evicted one has no savepoints any more.
+        if !self.core.evicted.get() {
+            let Some(at) = self.find(savepoint) else {
+                self.fail();
+                return Err(TransactionError::NoSavepoint);
+            };
+            let length = self.core.savepoints.borrow()[at].length;
+            self.core.keep_savepoints(at, savepoint.depth);
+            self.core.undo_to(Goal {
+                length,
+                ends: false,
+            });
+        }
         self.core.settled().await?;
         // It may have been evicted, before or in the meantime.
         if self.core.state.get() == State::Ended {
@@ -1380,12 +1480,16 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         Ok(())
     }
 
+    /// Where a savepoint is in the stack. An old one is not found, unless it
+    /// names the same state as one that is there.
+    ///
+    /// # Complexity
+    /// O(log n) for n savepoints.
     fn find(&self, savepoint: Savepoint) -> Option<usize> {
-        self.core
-            .savepoints
-            .borrow()
-            .iter()
-            .position(|&(s, _)| s == savepoint)
+        let points = self.core.savepoints.borrow();
+        let at = points.partition_point(|point| point.depth < savepoint.depth);
+        let length = points.get(at)?.length;
+        (self.core.serial_at(length) == savepoint.last).then_some(at)
     }
 
     /// Undoes everything and ends the transaction. That goes on if the call
@@ -1433,8 +1537,22 @@ impl<E: Env + Clone + 'static> Transaction<E> {
         let room = &core.all.0.room;
         let bytes = core.charged.take();
         room.active.move_to(&room.ended, bytes);
+        if core.based.get() {
+            room.bases.0.move_to(&room.bases.1, BASE);
+        }
+        let mut items = core.items.take();
+        if done.ts.is_none() && items.len() <= PORTION {
+            // Only locks, each the newest entry of its row.
+            while let Some(item) = items.pop() {
+                let mut versions = item.versions.borrow_mut();
+                let bytes = versions.unlocked(item.row, &core.writer()?, items.len());
+                room.ended.sub(bytes);
+            }
+            if core.based.get() {
+                core.all.end_base();
+            }
+        }
         room.wake();
-        let items = core.items.take();
         if !items.is_empty() {
             let writer = core.writer()?;
             // Without a timestamp it has only locked rows.
@@ -1656,6 +1774,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     /// may need before it waits for it.
     pub(crate) fn has_memory(&mut self, bytes: usize) -> bool {
         let core = &self.transaction.core;
+        let bytes = bytes + core.base();
         let room = &core.all.0.room;
         let more = bytes.saturating_sub(core.grant.get());
         if more == 0 {
@@ -1680,6 +1799,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         self.return_memory();
         let core = &self.transaction.core;
         core.check()?;
+        let bytes = bytes + core.base();
         let room = &core.all.0.room;
         let ticket = room.queue();
         core.ticket.set(Some(ticket));
@@ -1716,8 +1836,12 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     /// Notes what new versions take, out of its grant.
     fn charge(&self, bytes: usize) {
         let core = &self.transaction.core;
+        let bytes = bytes + core.base();
         let rest = core.grant.get().checked_sub(bytes);
         assert!(rest.is_some(), "versions without memory");
+        if !core.based.replace(true) {
+            core.all.0.room.bases.0.add(BASE);
+        }
         core.grant.set(rest.unwrap_or(0));
         core.charged.set(core.charged.get() + bytes);
         let room = &core.all.0.room;
@@ -1759,7 +1883,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
         assert_eq!(core.state.get(), State::Open, "a change after the end");
         let mut prev = core.txn.undo_position();
         let mut run = core.run.get();
-        let mut items = core.items.borrow_mut();
+        let mut items = core.items_to_grow();
         let mut bytes = 0;
         for changed in changes {
             let Changed {
@@ -1871,7 +1995,7 @@ impl<E: Env + Clone + 'static> Call<'_, E> {
     fn lock(&mut self, statement: u64, versions: Rc<RefCell<Versions>>, row: RowId) {
         let core = &self.transaction.core;
         assert_eq!(core.state.get(), State::Open, "a lock after the end");
-        let mut items = core.items.borrow_mut();
+        let mut items = core.items_to_grow();
         let (writer, number) = (self.writer.clone(), items.len());
         let lock = versions::Change::Locked(statement);
         let bytes = versions.borrow_mut().push(row, writer, number, lock);

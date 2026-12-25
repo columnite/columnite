@@ -234,15 +234,7 @@ impl<E: Env + Clone + 'static> Store<E> {
             apply: config.apply,
             undo: config.undo,
         };
-        let unfinished = &found.unfinished;
-        let undone = undo::undo_all(
-            &pool,
-            &wal,
-            &transactions,
-            unfinished,
-            rules,
-            &config.budget,
-        );
+        let undone = undo::undo_all(&pool, &wal, &transactions, found, rules, &config.budget);
         let undone_runs = match undone.await {
             Ok(runs) => runs,
             Err(e) => {

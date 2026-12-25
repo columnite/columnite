@@ -20,6 +20,7 @@ use crate::store::{Checkpoints, Config};
 use crate::table::{FIRST_ROW, IndexSchema, MAX_PINS, Schema, Table};
 
 const RC: Level = Level::ReadCommitted;
+const RR: Level = Level::RepeatableRead;
 /// What begins a run reserves besides its size.
 const START: u64 = undo_need(IMAGE);
 
@@ -895,4 +896,300 @@ async fn review_work(
             }
         }
     }
+}
+
+#[test]
+fn review_savepoint_budget() {
+    run(|e| async move {
+        const LIMIT: usize = 16 << 20;
+        let mut c = config();
+        c.versions = 128 << 10;
+        let budget = MemoryBudget::root("review", Limit::Bytes(LIMIT));
+        c.budget = budget.clone();
+        create(e.clone(), c.geometry, &budget).await.unwrap();
+        let db = Database::open(e, c).await.unwrap();
+        let mut t = db.begin(RC);
+        let before = budget.used();
+        let first = t.savepoint().unwrap();
+        for _ in 1..1 << 21 {
+            if t.savepoint().is_err() {
+                break;
+            }
+        }
+        let count = t.core.savepoints.borrow().last().map_or(0, |p| p.depth);
+        let bytes = |t: &Transaction<SimEnv>| t.core.savepoints.borrow().capacity() * POINT;
+        let peak = bytes(&t);
+        if !t.has_failed() {
+            t.release(first).unwrap();
+            assert!(t.core.savepoints.borrow().is_empty());
+        }
+        println!(
+            "count={count} peak={peak} retained={} budget={before}->{} versions={}",
+            bytes(&t),
+            budget.used(),
+            db.version_counts().used
+        );
+        assert_eq!(count, 1 << 21);
+        assert!(peak <= 4 * POINT, "{peak}");
+        t.rollback().await.unwrap();
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
+fn review_million() {
+    run(|e| async move {
+        let mut c = config();
+        c.versions = 768 << 20;
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e, c).await.unwrap();
+        let table = db.create_table(schema(1, 0)).await.unwrap();
+        let mut t = db.begin(RC);
+        insert(&mut t, &table, 1_000_000, 50).await;
+        let bytes = reserved(&t);
+        println!(
+            "runs={} reserved={bytes} charged={}",
+            runs(&t).len(),
+            t.core.charged.get()
+        );
+        assert!(bytes < 300_000_000, "{bytes}");
+        t.commit().await.unwrap();
+        db.quiet().await;
+        db.close().await.unwrap();
+    });
+}
+
+/// Short lists of locks do not outlast their commit.
+#[test]
+fn a_burst_of_locks_leaves_nothing() {
+    run(|e| async move {
+        let mut c = config();
+        c.versions = 1 << 20;
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let table = db.create_table(schema(0, 0)).await.unwrap();
+        let id = *table.insert(&row(1, 0, 0)).await.unwrap().peek();
+        db.quiet().await;
+        for _ in 0..4097 {
+            let mut t = db.begin(RC);
+            let s = t.statement().unwrap();
+            table.lock_in(&mut t, &s, id).await.unwrap();
+            t.commit().await.unwrap();
+            assert!(!db.transactions().has_locks());
+            assert_eq!(db.version_counts().used, 0);
+        }
+        // Longer ones wait for the task, and go too.
+        for i in 0..600 {
+            let _ = table.insert(&row(i + 2, 0, 0)).await.unwrap();
+        }
+        db.quiet().await;
+        let mut t = db.begin(RC);
+        let s = t.statement().unwrap();
+        for id in 1..=600 {
+            table.lock_in(&mut t, &s, RowId::new(id)).await.unwrap();
+        }
+        drop(s);
+        t.commit().await.unwrap();
+        assert!(db.transactions().has_locks() && db.version_counts().used > 0);
+        db.quiet().await;
+        assert_eq!(db.version_counts().used, 0);
+        assert!(db.transactions().0.locks.borrow().capacity() <= 4);
+        db.close().await.unwrap();
+    });
+}
+
+/// Everything that many short transactions leave is charged.
+#[test]
+fn short_transactions_that_have_ended_are_charged() {
+    run(|e| async move {
+        let mut c = config();
+        c.versions = 16 << 20;
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e, c).await.unwrap();
+        let table = db.create_table(schema(0, 0)).await.unwrap();
+        db.quiet().await;
+        // It needs all that follows.
+        let mut old = db.begin(RR);
+        let statement = old.statement().unwrap();
+        for i in 0..4097 {
+            let _ = table.insert(&row(i, 0, 0)).await.unwrap();
+        }
+        let there = {
+            let ended = db.transactions().0.ended.borrow();
+            assert_eq!(ended.len(), 4097);
+            let lists: usize = ended.iter().map(|l| l.items.as_slice().len() * ITEM).sum();
+            let entry = size_of::<versions::Change>() + size_of::<Writer>() + 16;
+            lists + ended.capacity() * size_of::<Ended>() + ended.len() * (entry + TXN_SIZE)
+        };
+        let charge = db.version_counts().used;
+        assert!(there <= charge && charge < 4 * there, "{there} {charge}");
+        // The slack of the entries is for what is half empty.
+        let entries = 4097 * versions::LOCK_CHARGE;
+        let queue = db.transactions().0.ended.borrow().capacity() * size_of::<Ended>();
+        assert!(charge - entries >= queue + 4097 * TXN_SIZE);
+        drop(statement);
+        old.rollback().await.unwrap();
+        db.quiet().await;
+        assert_eq!(db.version_counts().used, 0);
+        assert!(db.transactions().0.ended.borrow().capacity() <= 4);
+        db.close().await.unwrap();
+    });
+}
+
+fn hot(idle: usize) {
+    run(move |e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema(0, 0)).await.unwrap();
+        let others: Vec<_> = (0..idle).map(|_| db.begin(RC)).collect();
+        let wal = db.store().wal();
+        let start = wal.insert_position().get();
+        let mut last = Lsn::ZERO;
+        for i in 0..10_000 {
+            let id = *table.insert(&[Datum::Int4(i)]).await.unwrap().peek();
+            let value = Datum::Int4(i + 1);
+            let update = table.update(id, &[(0, value.clone())]).await.unwrap();
+            assert_eq!(*update.peek(), Some(id));
+            let read = table.get(id).await.unwrap();
+            assert_eq!(read.peek().as_deref(), Some([value].as_slice()));
+            last = read.lsn();
+        }
+        wal.wait_durable(last).await.unwrap();
+        println!("idle={idle} log={}", wal.insert_position().get() - start);
+        drop(others);
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
+fn review_hot_one() {
+    hot(0);
+}
+
+#[test]
+fn review_hot_many() {
+    hot(4096);
+}
+
+/// An old handle goes to the state that it was made for, or nowhere.
+#[test]
+fn old_savepoints_do_not_name_other_states() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema(0, 0)).await.unwrap();
+        let below = |n: usize| usize::try_from(e.below(n as u64)).unwrap();
+        let (mut old, mut refused, mut fitted) = (Vec::new(), 0, 0);
+        let mut t = db.begin(Level::ReadCommitted);
+        // The savepoints that there are, and the last item at each.
+        let mut stack: Vec<(Savepoint, usize)> = Vec::new();
+        for n in 0..3000 {
+            match below(6) {
+                0 | 1 => {
+                    let savepoint = t.savepoint().unwrap();
+                    stack.push((savepoint, t.length()));
+                    old.push((savepoint, t.core.serial_at(t.length())));
+                }
+                2 => {
+                    let _ = table.insert_in(&mut t, &[Datum::Int4(n)]).await.unwrap();
+                }
+                3 if !stack.is_empty() => {
+                    let at = below(stack.len());
+                    t.release(stack[at].0).unwrap();
+                    stack.truncate(at);
+                }
+                4 if !stack.is_empty() => {
+                    let at = below(stack.len());
+                    t.rollback_to(stack[at].0).await.unwrap();
+                    stack.truncate(at + 1);
+                    assert_eq!(t.length(), stack[at].1);
+                }
+                5 if !old.is_empty() => {
+                    let (savepoint, last) = old[old.len() - 1 - below(old.len().min(4))];
+                    let at = usize::try_from(savepoint.depth).unwrap() - 1;
+                    let there = stack.get(at).map(|&(_, n)| t.core.serial_at(n));
+                    let found = t.find(savepoint);
+                    assert_eq!(found.is_some(), there == Some(last));
+                    if let Some(found) = found {
+                        fitted += 1;
+                        let length = t.core.savepoints.borrow()[found].length;
+                        assert_eq!(length, stack[at].1);
+                    } else {
+                        refused += 1;
+                    }
+                }
+                _ => {}
+            }
+            let points = t.core.savepoints.borrow();
+            assert_eq!(points.last().map_or(0, |p| p.depth), stack.len() as u64);
+            assert!(points.len() <= t.length() + 1);
+        }
+        assert!(refused > 50 && fitted > 50, "{refused} {fitted}");
+        // A statement that is still held keeps no savepoints, and neither
+        // does a client whose transaction is gone.
+        let _ = table.insert_in(&mut t, &row(0, 0, 0)).await.unwrap();
+        let _point = t.savepoint().unwrap();
+        let _statement = t.statement().unwrap();
+        let core = Rc::clone(&t.core);
+        t.commit().await.unwrap();
+        assert_eq!(core.savepoints.borrow().capacity(), 0);
+        let mut t = db.begin(RC);
+        let _ = table.insert_in(&mut t, &row(0, 0, 0)).await.unwrap();
+        let _point = t.savepoint().unwrap();
+        t.evictor()();
+        db.quiet().await;
+        assert_eq!(t.core.savepoints.borrow().capacity(), 0);
+    });
+}
+
+/// The memory for the undo of many transactions is there before the pool takes
+/// the rest, or the opening is refused.
+#[test]
+fn an_opening_with_many_unfinished_transactions_keeps_to_its_budget() {
+    // Debug builds are slow.
+    const OPEN: i32 = if cfg!(debug_assertions) { 2000 } else { 10_000 };
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let mut c = config();
+        c.versions = 32 << 20;
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let db = Database::open(e.clone(), c).await.unwrap();
+        let table = db.create_table(schema(0, 0)).await.unwrap();
+        let mut open = Vec::new();
+        for i in 0..OPEN {
+            let mut t = db.begin(RC);
+            let _ = table.insert_in(&mut t, &row(i, 0, 0)).await.unwrap();
+            open.push(t);
+        }
+        let wal = db.store().wal();
+        wal.wait_durable(wal.last_group_end()).await.unwrap();
+        std::mem::forget((open, table, db));
+    })
+    .unwrap();
+    env.crash();
+    let e = env.clone();
+    env.block_on(async move {
+        let (mut refused, mut limit) = (0, 3 << 20);
+        let db = loop {
+            let mut c = config();
+            c.versions = crate::database::MIN_VERSIONS;
+            c.max_frames = 1 << 20;
+            c.budget = MemoryBudget::root("small", Limit::Bytes(limit));
+            let budget = c.budget.clone();
+            match Database::open(e.clone(), c).await {
+                Ok(db) => break db,
+                Err(error) => {
+                    assert_eq!(error.sqlstate(), SqlState::OUT_OF_MEMORY, "{error}");
+                    assert_eq!(budget.used(), 0);
+                }
+            }
+            refused += 1;
+            limit += 512 << 10;
+        };
+        assert!((1..60).contains(&refused), "{refused}");
+        assert!(db.store().undone_runs() > 0);
+        let table = db.table(1.into(), &schema(0, 0), &[]).await.unwrap();
+        assert_eq!(table.scan(FIRST_ROW).await.unwrap().peek().rows.len(), 0);
+        db.close().await.unwrap();
+    })
+    .unwrap();
 }

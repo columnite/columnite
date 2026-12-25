@@ -18,7 +18,7 @@ use crate::create::create;
 use crate::database::{Database, MIN_LOG_BUFFER};
 use crate::store::{Checkpoints, Config, yield_now};
 use crate::table::{FIRST_ROW, IndexSchema, MAX_PINS, Row, Schema};
-use crate::transaction::{Level, TransactionError};
+use crate::transaction::{BASE, Level, TransactionError};
 
 const RC: Level = Level::ReadCommitted;
 const RR: Level = Level::RepeatableRead;
@@ -345,7 +345,7 @@ async fn obstruct(
     let turns = if creates { db.turns() } else { &table.0.turns };
     let turn = turns.take().await;
     let mut call = other.call().unwrap();
-    assert!(call.has_memory(config().versions - LOCK_CHARGE));
+    assert!(call.has_memory(config().versions - LOCK_CHARGE - 2 * BASE));
     ready.set(true);
     pause().await;
     call.done();

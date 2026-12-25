@@ -8,10 +8,11 @@ use columnite_base::id::{Lsn, TxnId};
 use columnite_base::memory::{MemoryBudget, MemoryReservation, OutOfBudget};
 use columnite_buffer::pool::PoolError;
 use columnite_hot::page::RM_HOT;
+use columnite_txn::manager::TXN_SIZE;
 use columnite_wal::error::WalError;
 use columnite_wal::record::{MAX_TS, RM_TXN, Record, TxnFields};
 
-use super::StoreError;
+use super::{StoreError, undo};
 use crate::system::RM_SYSTEM;
 
 /// The first value of the counter that gives transaction IDs and timestamps.
@@ -20,6 +21,10 @@ const FIRST: u64 = 1;
 /// committed, with what the trees need around them.
 const SEEN: usize = 128;
 const COMMITTED: usize = 24;
+/// What undo keeps for a transaction: its place in the list, which can be half
+/// empty, the transaction itself, and its space in the log, with what the maps
+/// need around them.
+pub(super) const UNFINISHED: usize = 2 * size_of::<Unfinished>() + 2 * TXN_SIZE + 256;
 /// Memory is reserved in pieces of this size.
 const PIECE: usize = 64 << 10;
 
@@ -31,6 +36,8 @@ pub(super) struct Unfinished {
     pub(super) first: Lsn,
     /// The start of the record that undo reverses first.
     pub(super) undo: Lsn,
+    /// How many changes undo has to reverse.
+    pub(super) changes: u64,
 }
 
 /// What the log says.
@@ -40,6 +47,9 @@ pub(super) struct Found {
     pub(super) next: u64,
     /// The last one to have changed something comes first.
     pub(super) unfinished: Vec<Unfinished>,
+    /// All that undo needs for them, if there are any. It is reserved before
+    /// the pool starts, which takes what it can get and gives nothing back.
+    pub(super) memory: Option<MemoryReservation>,
 }
 
 /// The records of a transaction so far.
@@ -53,6 +63,8 @@ struct Seen {
     last: TxnFields,
     /// Its undo position after that.
     undo: Lsn,
+    /// Its changes that are not reversed, as far as they were seen.
+    changes: u64,
 }
 
 #[derive(Debug)]
@@ -163,28 +175,42 @@ impl Analysis {
         if self.committed.contains(&t.txn) {
             return None;
         }
-        let first = if let Some(seen) = self.seen.get(&t.txn) {
+        let (first, before) = if let Some(seen) = self.seen.get(&t.txn) {
             let follows = match (t.compensation, seen.last.compensation) {
                 (false, _) => t.prev == seen.undo,
                 (true, false) => t.prev == seen.last.prev,
                 (true, true) => t.prev < seen.last.prev,
             };
-            follows.then_some(seen.first)?
+            follows.then_some((seen.first, seen.changes))?
         } else {
             // What it goes back to would have been seen.
             (t.prev < from).then_some(())?;
-            (t.prev == Lsn::ZERO && !t.compensation).then_some(group)
+            let begins = t.prev == Lsn::ZERO && !t.compensation;
+            (begins.then_some(group), 0)
         };
         let undo = if t.compensation { t.prev } else { at };
-        let last = t;
-        self.seen.insert(t.txn, Seen { first, last, undo });
+        let changes = if t.compensation {
+            before.saturating_sub(1)
+        } else {
+            before + 1
+        };
+        // Else a compensation has gone past a change (P2-A13).
+        let fits = (undo == Lsn::ZERO) == (changes == 0);
+        (first.is_none() || fits).then_some(())?;
+        let seen = Seen {
+            first,
+            last: t,
+            undo,
+            changes,
+        };
+        self.seen.insert(t.txn, seen);
         Some(())
     }
 
     /// # Errors
     /// [`PoolError::Redo`] with the position of the first record that breaks
     /// a rule; [`WalError::OutOfMemory`].
-    pub(super) fn finish(self) -> Result<Found, StoreError> {
+    pub(super) fn finish(mut self) -> Result<Found, StoreError> {
         match self.problem {
             Some(Problem::Rule(at)) => return Err(PoolError::Redo(at, None).into()),
             Some(Problem::Memory(e)) => return Err(WalError::OutOfMemory(e).into()),
@@ -198,13 +224,29 @@ impl Analysis {
             let (Some(id), Some(first)) = (TxnId::new(id), seen.first) else {
                 return Err(PoolError::Redo(seen.undo, None).into());
             };
-            let undo = seen.undo;
-            unfinished.push(Unfinished { id, first, undo });
+            unfinished.push(Unfinished {
+                id,
+                first,
+                undo: seen.undo,
+                changes: seen.changes,
+            });
         }
         unfinished.sort_by_key(|u| std::cmp::Reverse(u.undo));
+        let memory = if unfinished.is_empty() {
+            None
+        } else {
+            let needed = unfinished.len() * UNFINISHED + undo::BUFFERS;
+            match &mut self.memory {
+                Some(memory) => memory.try_resize(needed),
+                None => (self.budget.try_reserve(needed)).map(|m| self.memory = Some(m)),
+            }
+            .map_err(WalError::OutOfMemory)?;
+            self.memory.take()
+        };
         Ok(Found {
             next: self.next,
             unfinished,
+            memory,
         })
     }
 }
@@ -332,6 +374,8 @@ mod tests {
             (vec![F(7, 0), F(7, 1), C(7, 0)], 3),
             (vec![F(7, 0), F(7, 1), C(7, 1), C(7, 1)], 4),
             (vec![F(7, 0), C(7, 0), C(7, 0)], 3),
+            // A second step too far, to the start and not so far.
+            (vec![F(7, 0), F(7, 1), F(7, 2), C(7, 2), C(7, 0)], 5),
             // To a compensation.
             (vec![F(7, 0), F(7, 1), C(7, 1), F(7, 3)], 4),
             // The first one seen goes back to one that is not its own.

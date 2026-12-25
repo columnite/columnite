@@ -15,11 +15,11 @@ use columnite_buffer::page::PAGE_SIZE;
 use columnite_buffer::pool::{Pin, Pool, PoolError};
 use columnite_sys::Env;
 use columnite_txn::manager::{Manager, Txn};
-use columnite_wal::reader::RecordReader;
+use columnite_wal::reader::{READER, RecordReader};
 use columnite_wal::writer::{Wal, WalCredit};
 
 use super::StoreError;
-use super::analysis::Unfinished;
+use super::analysis::{Found, Unfinished};
 
 /// How changes are made and reversed.
 #[derive(Clone, Copy)]
@@ -27,6 +27,10 @@ pub(super) struct Rules {
     pub(super) apply: Apply,
     pub(super) undo: Undo,
 }
+
+/// Bytes of the buffers of [`undo_all`]: of its reader, the copy of a page, and
+/// the bodies of a run, whose shortest records have some 60 bytes.
+pub(super) const BUFFERS: usize = READER + PAGE_SIZE + 4 * MAX_RUN;
 
 /// Reverses all changes of these transactions, one after the other. Nobody
 /// else may write yet: the log has only the space that they had reserved
@@ -44,28 +48,32 @@ pub(super) async fn undo_all<E: Env + Clone + 'static>(
     pool: &Pool<E>,
     wal: &Wal<E>,
     transactions: &Manager,
-    unfinished: &[Unfinished],
+    found: Found,
     rules: Rules,
     budget: &MemoryBudget,
 ) -> Result<u64, StoreError> {
-    if unfinished.is_empty() {
+    let Found {
+        unfinished, memory, ..
+    } = found;
+    // Without it there is nothing to undo.
+    let Some(mut memory) = memory else {
         return Ok(0);
-    }
+    };
     let mut runs = 0;
     // All of them before the first record is written, so that nothing could
     // take the log away that another one needs.
     let begin = |u: &Unfinished| {
         let txn = transactions.recovered(u.id, u.first, u.undo);
-        (u.first, txn, wal.undo_space(Some(u.first)))
+        (*u, txn, wal.undo_space(Some(u.first)))
     };
     let open: Vec<_> = unfinished.iter().map(begin).collect();
+    // The reader reserves its part itself, in the same step.
+    memory.shrink(READER);
     let mut reader = RecordReader::new(wal.clone(), budget)?;
-    // With the bodies of a run, whose shortest records have some 60 bytes.
-    let page = budget.try_reserve(PAGE_SIZE + 4 * MAX_RUN);
-    let _page = page.map_err(PoolError::OutOfMemory)?;
     let copy = RefCell::new(vec![0; PAGE_SIZE]);
     let permit = pool.permit(1).await?;
-    for (first, txn, space) in open {
+    for (Unfinished { first, changes, .. }, txn, space) in open {
+        let mut left = changes;
         // One that was read already and did not belong to the run before it.
         let mut next = None;
         while txn.undo_position() > Lsn::ZERO {
@@ -88,6 +96,13 @@ pub(super) async fn undo_all<E: Env + Clone + 'static>(
             let Some(last) = run.first() else {
                 return Err(PoolError::Redo(at, None).into());
             };
+            // It comes to the start with the last change, or a compensation in
+            // the log has gone past one (P2-A13).
+            left = left.saturating_sub(run.len() as u64);
+            let oldest = run.last().unwrap_or(last);
+            if (oldest.prev == Lsn::ZERO) != (left == 0) {
+                return Err(PoolError::Redo(oldest.at, None).into());
+            }
             runs += 1;
             let pin = permit.page(last.page).await?;
             let mut credit = pool.credit_undo(&space, size).await?;

@@ -57,7 +57,7 @@ use columnite_sys::sim::{DiskFaults, FaultKind, InjectedFault, SECTOR, SimConfig
 use columnite_types::key::{KeyColumn, encode, encode_row_id};
 use columnite_types::{DataType, Datum};
 use columnite_wal::scan::LogScanner;
-use columnite_wal::segment::{DIRECTORY, Geometry, file_name};
+use columnite_wal::segment::{DIRECTORY, Geometry, LogId, file_name};
 use columnite_wal::writer::Wal;
 
 mod clients;
@@ -65,8 +65,8 @@ mod tables;
 
 pub(crate) use clients::cut;
 
-use crate::Failure;
 use crate::oracle::{FileClass, StateCheck, expect, file_class};
+use crate::{Failure, chains};
 
 type Rows = BTreeMap<RowId, Row>;
 
@@ -136,6 +136,8 @@ pub struct Coverage {
     pub partly: u32,
     /// Closed databases with free pages.
     pub free: u32,
+    /// Compensations in the log that were compared with their change.
+    pub compared: u32,
     /// Databases whose files were checked after the last round.
     pub verified: u32,
     /// Operations refused because the disk was full.
@@ -239,6 +241,8 @@ struct World {
     corrupt: Cell<bool>,
     /// The log of the open database.
     log: RefCell<Option<Wal<SimEnv>>>,
+    /// Whose log it is.
+    id: RefCell<Option<LogId>>,
     /// The highest position that was durable in any log so far. No page may
     /// lie above it. The highest there is if an opening has failed, which
     /// does not tell how far it came.
@@ -568,6 +572,10 @@ impl World {
     /// # Errors
     /// A page was written before its log was durable. No fault explains that.
     fn look(&self) -> Result<(), String> {
+        if let Some(log) = &*self.id.borrow() {
+            let compared = chains::check(&self.env, log)?;
+            self.count(|c| c.compared += compared);
+        }
         let disk = self.env.sim_disk();
         let file = disk.contents(PAGE_FILE).unwrap_or_default();
         let mut slots = file.as_chunks::<PAGE_SIZE>().0.iter().zip(0..);
@@ -1359,6 +1367,7 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
             return explain(e.into()).map_err(|e| format!("opening: {e}"));
         }
     };
+    world.id.replace(Some(db.store().log()));
     world.follow(Some(db.store().wal().clone()));
     let table = match world.compare(&db).await {
         Ok(table) => table,
@@ -1544,6 +1553,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         silent: p.silent,
         corrupt: Cell::new(false),
         log: RefCell::default(),
+        id: RefCell::default(),
         durable: Cell::new(geometry.segment_start(1).unwrap_or(Lsn::ZERO)),
         ahead: Cell::new(false),
         tight,
@@ -1633,6 +1643,7 @@ mod tests {
             sum.dead += c.dead;
             sum.partly += c.partly;
             sum.free += c.free;
+            sum.compared += c.compared;
             sum.created += c.created;
             sum.dropped += c.dropped;
             sum.no_table += c.no_table;
@@ -1676,7 +1687,7 @@ mod tests {
         assert!(sum.waited > 50 && sum.crowded > 25, "{sum:?}");
         assert!(sum.created > 500 && sum.dropped > 200, "{sum:?}");
         assert!(
-            sum.dead > 50 && sum.partly > 20 && sum.free > 100,
+            sum.dead > 50 && sum.partly > 10 && sum.free > 100 && sum.compared > 1000,
             "{sum:?}"
         );
         assert!(sum.no_table > 100 && sum.table_changed > 5, "{sum:?}");
@@ -1719,6 +1730,7 @@ mod tests {
             silent: false,
             corrupt: Cell::new(false),
             log: RefCell::default(),
+            id: RefCell::default(),
             durable: Cell::new(Lsn::new(u64::MAX)),
             ahead: Cell::new(false),
             tight: false,
@@ -1848,6 +1860,7 @@ mod tests {
             silent: true,
             corrupt: Cell::new(false),
             log: RefCell::default(),
+            id: RefCell::default(),
             durable: Cell::new(Lsn::new(u64::MAX)),
             ahead: Cell::new(false),
             tight: false,

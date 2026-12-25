@@ -1985,8 +1985,8 @@ redo, since the pool then takes what it can get and gives nothing back. It ends 
 **7. The chain.** For each transaction, analysis counts the changes that are not reversed: one more with a change, one less with a
 compensation. The undo position is 0 exactly if the count is 0, else the log is corrupt; undo that comes to the start has to have reversed
 as many as were counted. This does not see a skip in a rollback to a savepoint that is followed by a commit. The simulator
-sees that: it keeps its own stack of changes for each transaction, from the records as they are written, and
-compares each compensation with it. None of this protects from somebody who writes logs with valid checksums; they
+sees that: it keeps its own stack of changes for each transaction, from the records in the files, and
+compares each compensation with it. It reads the files before each opening, so it does not see what a checkpoint has removed. None of this protects from somebody who writes logs with valid checksums; they
 can write any change of a row as well. It finds defects of our own undo.
 
 **Rejected.** Charging savepoints to the versions with a wait: `savepoint` would wait for memory and could be refused, for
@@ -2005,3 +2005,8 @@ depth: an old one could go back to the wrong point. A limit in `begin`: with all
 - A model test compares savepoints with a plain stack over random sets, releases, rollbacks and changes, with old handles.
 - An opening with 10,000 unfinished transactions stays within its budget, and is refused with `53200` if that is too small.
 - The simulator finds a compensation with a wrong `prev` that was built in, followed by a commit.
+
+**Built.** `ENTRY` is 528 bytes, a transaction's base charge 2 places in the queue and 1 writer. 18 defects were built in; 13 were found at
+once, 4 after more tests, and one showed that a line was not needed. A compensation that skips a change before a commit makes 249 of
+300 seeds of `table` fail. The code review found no defect in the engine; it led to an exact check of the base charges and to a look at
+the log of the last round.

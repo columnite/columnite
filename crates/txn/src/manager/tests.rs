@@ -15,6 +15,36 @@ use proptest::prelude::*;
 
 use super::*;
 
+thread_local! {
+    /// How many transactions were asked whether they wait for one that ends.
+    pub(super) static LOOKED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Many open transactions cost those nothing for which nobody waits (P2-A13).
+#[test]
+fn only_an_end_that_somebody_waits_for_looks_at_the_others() {
+    let manager = Manager::new(1, Lsn::ZERO);
+    let _idle: Vec<_> = (0..100).map(|_| manager.begin()).collect();
+    LOOKED.set(0);
+    let (a, b) = (manager.begin(), manager.begin());
+    manager.begin().end();
+    let writer = a.writer().unwrap();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    {
+        // One that gives up is not counted any more.
+        let mut wait = std::pin::pin!(b.wait(&writer));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(a.shared.waited_for.get(), 1);
+    }
+    a.released();
+    assert_eq!((a.shared.waited_for.get(), LOOKED.get()), (0, 0));
+    let mut wait = std::pin::pin!(b.wait(&writer));
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    a.end();
+    assert_eq!(LOOKED.get(), 101);
+    assert!(wait.as_mut().poll(&mut cx).is_ready());
+}
+
 #[derive(Default)]
 struct Count(AtomicU32);
 

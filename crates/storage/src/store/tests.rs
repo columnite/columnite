@@ -3,6 +3,7 @@
 //! Directed tests. The scenario `pages` of `testing/sim` covers recovery
 //! after crashes.
 
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 
 use columnite_base::id::{Lsn, PageId, Ts};
@@ -2218,6 +2219,47 @@ fn a_checkpoint_follows_undo() {
             assert_eq!(after.redo > from.redo, undone, "and none without growth");
             assert_eq!(after.undo_from, after.redo);
         }
+    })
+    .unwrap();
+}
+
+/// What undo needs is reserved until it has ended (P2-A13).
+#[test]
+fn undo_keeps_its_memory() {
+    thread_local! {
+        static BUDGET: RefCell<Option<MemoryBudget>> = const { RefCell::new(None) };
+        /// What was used when a change was read that has to be reversed.
+        static USED: Cell<usize> = const { Cell::new(0) };
+    }
+    let env = SimEnv::new(1, SimConfig::default());
+    let e = env.clone();
+    env.block_on(async move {
+        let c = transaction_config();
+        create(e.clone(), c.geometry, &c.budget).await.unwrap();
+        let store = Store::open(e, c).await.unwrap();
+        allocate(&store).await.unwrap();
+        let open = begin(&store);
+        change_cell(&store, &open, 0, 1).await.unwrap();
+        let wal = store.wal();
+        wal.wait_durable(wal.last_group_end()).await.unwrap();
+        std::mem::forget((open, store));
+    })
+    .unwrap();
+    env.crash();
+    let e = env.clone();
+    env.block_on(async move {
+        let mut c = transaction_config();
+        c.undo = |change| {
+            BUDGET.with_borrow(|budget| USED.set(budget.as_ref().map_or(0, MemoryBudget::used)));
+            (transaction_config().undo)(change)
+        };
+        BUDGET.set(Some(c.budget.clone()));
+        let store = Store::open(e, c.clone()).await.unwrap();
+        assert_eq!(store.undone_runs(), 1);
+        let needed = undo::BUFFERS + analysis::UNFINISHED;
+        let (then, now) = (USED.get(), c.budget.used());
+        assert!(then >= now + needed, "{then} {now} {needed}");
+        store.close().await.unwrap();
     })
     .unwrap();
 }

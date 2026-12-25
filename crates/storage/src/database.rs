@@ -17,7 +17,9 @@ use columnite_sys::Env;
 use crate::store::{Config, Store};
 use crate::system::{self, IndexRoot, RM_SYSTEM, Roots, SYSTEM_ROOT, System, TreeId};
 use crate::table::{IndexSchema, MAX_PINS, Schema, Table, TableError};
-use crate::transaction::{Call, Filling, Level, Tables, Transaction, Transactions, VersionCounts};
+use crate::transaction::{
+    BASE, Call, Filling, Level, Tables, Transaction, Transactions, VersionCounts,
+};
 use crate::turn::{Turn, Turns};
 use crate::versions::{self, Index, LOCK_CHARGE, MAX_CHARGE};
 
@@ -29,7 +31,7 @@ pub const MIN_LOG_BUFFER: u64 = 1 << 20;
 /// Least `versions`: what one call can need fits.
 pub const MIN_VERSIONS: usize = 128 << 10;
 // The hint of `TableError::Limits` names it.
-const _: () = assert!(MAX_CHARGE <= MIN_VERSIONS);
+const _: () = assert!(MAX_CHARGE + BASE <= MIN_VERSIONS);
 
 /// An open database.
 ///

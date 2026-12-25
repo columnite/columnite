@@ -77,6 +77,10 @@ pub(super) struct Room {
     pub(super) undoing: Sum,
     /// Of transactions that have ended.
     pub(super) ended: Sum,
+    /// The part of the sums before that is no version, but for the
+    /// transactions themselves (P2-A13): of those that have not ended, and of
+    /// those that have.
+    pub(super) bases: (Sum, Sum),
     /// Those who wait, in order. Only the first one looks for memory.
     queue: RefCell<VecDeque<(u64, Waker)>>,
     /// Ticket of the next one.
@@ -92,6 +96,7 @@ impl Room {
             active: Sum::default(),
             undoing: Sum::default(),
             ended: Sum::default(),
+            bases: Default::default(),
             queue: RefCell::default(),
             next: Cell::new(0),
             counts: Cell::default(),

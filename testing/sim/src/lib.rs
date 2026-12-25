@@ -26,6 +26,7 @@
 
 pub mod anomaly;
 pub mod catalog;
+mod chains;
 pub mod cli;
 pub mod determinism;
 pub mod durability;

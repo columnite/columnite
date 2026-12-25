@@ -105,6 +105,9 @@ enum Waiting {
     Stopped(WalError),
 }
 
+/// Bytes that a transaction takes while anybody holds it or its [`Writer`].
+pub const TXN_SIZE: usize = size_of::<Shared>() + 2 * size_of::<usize>();
+
 struct Shared {
     /// Rises from one that began to the next.
     order: u64,
@@ -115,6 +118,8 @@ struct Shared {
     /// Where undo would go on; 0 for nowhere.
     undo: Cell<Lsn>,
     waiting: RefCell<Waiting>,
+    /// How many wait for it, or have not seen yet that they need not.
+    waited_for: Cell<usize>,
     waker: RefCell<Option<Waker>>,
     /// The log has to be durable up to here before anybody is told what it
     /// has seen.
@@ -234,6 +239,7 @@ impl Manager {
             first: Cell::new(first),
             undo: Cell::new(undo),
             waiting: RefCell::new(Waiting::No),
+            waited_for: Cell::new(0),
             waker: RefCell::default(),
             depends_on: Cell::new(Lsn::ZERO),
             snapshots: RefCell::default(),
@@ -329,9 +335,14 @@ impl Manager {
     /// Lets everybody who waits for a transaction look again.
     ///
     /// # Complexity
-    /// O(active transactions).
+    /// O(active transactions) if anybody waits for it.
     fn release(&self, txn: &Rc<Shared>) {
+        if txn.waited_for.get() == 0 {
+            return;
+        }
         let state = self.0.borrow();
+        #[cfg(test)]
+        tests::LOOKED.with(|looked| looked.set(looked.get() + state.active.len()));
         let waiting = state.active.values().filter(|other| {
             let on = other.waits_for();
             on.is_some_and(|on| Rc::ptr_eq(&on, txn))
@@ -795,6 +806,7 @@ impl Future for Wait<'_> {
             // Another wait would lose its edge and its waker.
             assert!(matches!(before, Waiting::No), "it waits already");
             self.begun = true;
+            self.on.waited_for.set(self.on.waited_for.get() + 1);
             if let Some(youngest) = youngest_in_circle(me) {
                 youngest.stop_waiting(Waiting::Deadlock);
             }
@@ -815,6 +827,7 @@ impl Future for Wait<'_> {
 impl Drop for Wait<'_> {
     fn drop(&mut self) {
         if self.begun {
+            self.on.waited_for.set(self.on.waited_for.get() - 1);
             drop(EndOfWait(&self.txn.shared));
         }
     }

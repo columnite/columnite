@@ -22,7 +22,7 @@ use crate::create::create;
 use crate::database::{Database, MIN_LOG_BUFFER, MIN_VERSIONS};
 use crate::store::{Checkpoints, Config, yield_now};
 use crate::table::{IndexSchema, MAX_PINS, Schema};
-use crate::transaction::TransactionError;
+use crate::transaction::{BASE, TransactionError};
 use crate::versions::Versions;
 
 fn config() -> Config {
@@ -1984,7 +1984,7 @@ fn a_wait_for_memory_ends() {
             let _ = table.update(1.into(), &number(1)).await.unwrap();
             db.transactions().unprotect();
             db.quiet().await;
-            assert!(granted.has_memory(MIN_VERSIONS));
+            assert!(granted.has_memory(MIN_VERSIONS - BASE));
             let mut waits = Box::pin(async {
                 let done = table.insert_in(&mut a, &row(2, 0, 10)).await;
                 done.unwrap_err()
@@ -2046,7 +2046,7 @@ fn a_silent_client_does_not_keep_memory() {
         let mut a = db.begin(RC);
         let evict = a.evictor();
         let mut granted = a.call().unwrap();
-        assert!(granted.has_memory(MIN_VERSIONS));
+        assert!(granted.has_memory(MIN_VERSIONS - BASE));
         let mut b = db.begin(RC);
         let evict_b = b.evictor();
         let new = row(100, 0, 10);
@@ -2058,7 +2058,7 @@ fn a_silent_client_does_not_keep_memory() {
         evict();
         evict_b();
         assert_eq!(db.version_counts().used, 0);
-        gets(&db, &e, MIN_VERSIONS).await.unwrap();
+        gets(&db, &e, MIN_VERSIONS - BASE).await.unwrap();
         // It cannot get anything any more.
         assert!(!granted.has_memory(10));
         let error = first.await.unwrap_err();
@@ -2082,7 +2082,7 @@ fn who_waits_for_a_row_returns_its_memory() {
         };
         e.sleep(Duration::from_millis(5)).await;
         assert_eq!(db.version_counts().used, used);
-        gets(&db, &e, MIN_VERSIONS - used).await.unwrap();
+        gets(&db, &e, MIN_VERSIONS - used - BASE).await.unwrap();
         holder.commit().await.unwrap();
         waits.await.unwrap();
     });
@@ -2170,7 +2170,7 @@ fn closing_ends_a_wait_for_memory() {
         let db = Database::open(e.clone(), c).await.unwrap();
         let (mut a, mut b) = (db.begin(RC), db.begin(RC));
         let mut granted = a.call().unwrap();
-        assert!(granted.has_memory(limit));
+        assert!(granted.has_memory(limit - BASE));
         let waits = e.spawn(async move {
             let mut call = b.call().unwrap();
             call.wait_for_memory(10).await
