@@ -103,6 +103,18 @@ impl SqlState {
     pub const UNDEFINED_TABLE: Self = Self::new(b"42P01");
     /// Undefined object.
     pub const UNDEFINED_OBJECT: Self = Self::new(b"42704");
+    /// Invalid name.
+    pub const INVALID_NAME: Self = Self::new(b"42602");
+    /// Duplicate column.
+    pub const DUPLICATE_COLUMN: Self = Self::new(b"42701");
+    /// Duplicate table.
+    pub const DUPLICATE_TABLE: Self = Self::new(b"42P07");
+    /// Wrong object type.
+    pub const WRONG_OBJECT_TYPE: Self = Self::new(b"42809");
+    /// Invalid table definition.
+    pub const INVALID_TABLE_DEFINITION: Self = Self::new(b"42P16");
+    /// Dependent objects still exist.
+    pub const DEPENDENT_OBJECTS_STILL_EXIST: Self = Self::new(b"2BP01");
     /// Disk full.
     pub const DISK_FULL: Self = Self::new(b"53100");
     /// Out of memory (query exceeded its memory budget).
@@ -212,6 +224,12 @@ mod tests {
             SqlState::UNDEFINED_COLUMN,
             SqlState::UNDEFINED_TABLE,
             SqlState::UNDEFINED_OBJECT,
+            SqlState::INVALID_NAME,
+            SqlState::DUPLICATE_COLUMN,
+            SqlState::DUPLICATE_TABLE,
+            SqlState::WRONG_OBJECT_TYPE,
+            SqlState::INVALID_TABLE_DEFINITION,
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
             SqlState::DISK_FULL,
             SqlState::OUT_OF_MEMORY,
             SqlState::PROGRAM_LIMIT_EXCEEDED,

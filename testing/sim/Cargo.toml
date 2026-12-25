@@ -15,6 +15,7 @@ workspace = true
 columnite-base = { workspace = true }
 columnite-btree = { workspace = true }
 columnite-buffer = { workspace = true }
+columnite-catalog = { workspace = true }
 columnite-hot = { workspace = true }
 columnite-types = { workspace = true }
 columnite-storage = { workspace = true }

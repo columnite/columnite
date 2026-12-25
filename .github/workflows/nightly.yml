@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86-64, aarch64]
-        scenario: [crash-durability, wal, manifest, pages, tree, lists, determinism]
+        scenario: [crash-durability, wal, manifest, pages, tree, lists, catalog, determinism]
         include:
           - { scenario: crash-durability, seeds: "--seeds 1000000" }
           - { scenario: wal, seeds: "--seeds 1000000" }
@@ -37,6 +37,7 @@ jobs:
           - { scenario: pages, seeds: "--seeds 1000000" }
           - { scenario: tree, seeds: "--seeds 500000" }
           - { scenario: lists, seeds: "--seeds 500000" }
+          - { scenario: catalog, seeds: "--seeds 400000" }
           - { scenario: determinism, seeds: "--seeds 1000000 --cross-process 1000" }
           - { arch: x86-64, scenario: table, part: " 1", seeds: "--seeds 250000" }
           - { arch: x86-64, scenario: table, part: " 2", seeds: "--from 250000 --seeds 250000" }

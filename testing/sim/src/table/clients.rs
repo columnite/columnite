@@ -77,7 +77,7 @@ fn apply(rows: &mut Rows, writes: &[(RowId, Option<Row>)]) {
 }
 
 /// Polls a future so many times at most, and drops it then.
-pub(super) async fn cut<T>(polls: u64, future: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn cut<T>(polls: u64, future: impl Future<Output = T>) -> Option<T> {
     let mut future = pin!(future);
     let mut left = polls;
     poll_fn(|cx| match future.as_mut().poll(cx) {

@@ -1490,9 +1490,11 @@ and a statement does not find what a later one of its transaction has created.
 
 1. looks the name up with a new statement; for `DROP INDEX` the index, which leads to its table;
 2. locks the head. If somebody else has changed it since, READ COMMITTED begins again at 1, and REPEATABLE READ gets `40001`;
-3. reads the definition again with a new statement, also the name of an index to be created. Nobody else can change it now;
-4. changes storage, which waits for users of the table (P2-A6). If it is *gone*, the statement says why, as above;
-5. changes the rows, and raises `version` of the head.
+3. reads the definition again with a new statement, also the name of an index to be created. Nobody else can change it now. The definition is
+   as at 1, or the lock would have told; but another table or index can have taken the name while this one waited;
+4. changes storage, which waits for users of the table (P2-A6). No statement is open meanwhile: its snapshot would keep versions for as long as an
+   index is filled, and be too old at the end. If the table is *gone*, a new statement says why, as above;
+5. changes the rows with a new statement, and raises `version` of the head.
 
 - Without 2 and 5 a DROP TABLE in REPEATABLE READ would not see the row of an index that somebody has created since its snapshot, and
   leave it behind for ever.
@@ -1553,8 +1555,8 @@ all queues of a database share one limit of 1 MiB, reserved from the budget in a
 - Tests: a crash in the first opening; two creators of a name, with commit and rollback of the first, also a table and an index;
   two droppers; `IF EXISTS` after a restart; a drop in REPEATABLE READ after an index of somebody else; a drop of a table whose name was
   created again since; a DDL dropped at every wait, then a commit; rollback to a savepoint; an old snapshot that finds a dropped table,
-  protected and not; an eviction and a rollback to a savepoint between the lookup and the opening of the table; a change that finds its table
-  dropped, before and after it has locked something elsewhere; damaged rows; column IDs that do not rise; in storage, two queues of which one is stuck and the other is not.
+  protected and not; a rollback to a savepoint between the lookup and the opening of the table, and in storage an eviction; a DDL that takes long
+  while others need the memory for versions; damaged rows; column IDs that do not rise; in storage, two queues of which one is stuck and the other is not.
 - Defects to be built in: no lock of the head; `version` not raised; the definition not read again after the lock; a failed DDL that does not
   fail the transaction; `42P01` in place of `72000`; `XX001` for a table that others have dropped; a limit for each queue; one *stuck* for all.
 
@@ -1567,3 +1569,10 @@ catalog. Not taken: leaving out `schema`, which costs nothing and is part of a u
 log while an index is filled. Second round (`egm-design`), no blocker: the order of the answers for a table that is gone, and that a change may
 find it so; the serial number; the exact check of the trees; the shared cell. Not taken: a new version of the manifest for databases without a
 catalog, since there are none.
+
+**Review of the code.** `egm-design` and `egm-codebase-details`, no blocker. Fixed: a DDL in READ COMMITTED kept its snapshot while it filled an
+index or waited, and could fail with `72000` at the end; `Catalog::check` accepted two names of one index, and nothing compared the schema of
+an index with that of its table; the scenario did not compare the columns of indexes and accepted some refusals without the right reason. Left: a
+damaged `storage` that names another open table with the same columns is found only by `Catalog::check`; a savepoint set inside
+`several` has to be released there. The choice between a new lookup and `40001`, when a change finds its table dropped, is the session's, so its
+test belongs to 2B.

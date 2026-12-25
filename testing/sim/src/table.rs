@@ -63,6 +63,8 @@ use columnite_wal::writer::Wal;
 mod clients;
 mod tables;
 
+pub(crate) use clients::cut;
+
 use crate::Failure;
 use crate::oracle::{FileClass, StateCheck, expect, file_class};
 

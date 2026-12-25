@@ -16,7 +16,7 @@ formats are a critical decision, see CLAUDE.md rule 1). Licensed under Apache-2.
 | [Hot rows](hot.md) | Version 2 (provisional), implemented in `columnite_hot::page` | 2 |
 | [System root](system.md) | Version 2 (provisional), implemented in `columnite_storage::system` | 1, 2 |
 | Cold column blocks | Not yet specified | 2 |
-| Catalog | Not yet specified | 2 |
+| [Catalog](catalog.md) | Version 1 (provisional), implemented in `columnite_catalog` | 2 |
 | Simulation regression list (`testing/sim/regressions.txt`) | `<scenario> seed=<u64> ops=<n> rng=<RNG_VERSION>` | 0 |
 
 The simulation's random generator is versioned (`columnite_sys::rng::RNG_VERSION`); recorded seeds

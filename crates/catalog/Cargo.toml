@@ -15,4 +15,11 @@ layer = "L1"
 workspace = true
 
 [dependencies]
+columnite-base = { workspace = true }
+columnite-hot = { workspace = true }
 columnite-storage = { workspace = true }
+columnite-sys = { workspace = true }
+columnite-types = { workspace = true }
+
+[dev-dependencies]
+columnite-wal = { workspace = true }

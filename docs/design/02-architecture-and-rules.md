@@ -79,7 +79,7 @@ The highlighted bottom layer carries the project's testability: everything that 
 | `columnite-cold` | L1 | Immutable column blocks, zone map, delete bitmap | sys, encoding, types |
 | `columnite-txn` | L1 | Timestamps, version chains, visibility, commit, GC, lock waiting | wal, types |
 | `columnite-storage` | L1 | Table interface: row ID tree, hot and cold stores, indexes, freezer, recovery and checkpoint management | btree, hot, cold, txn, types |
-| `columnite-catalog` | L1 | Schema objects, system tables, transactional DDL | storage |
+| `columnite-catalog` | L1 | Schema objects, system tables, transactional DDL | storage, hot, types |
 | `columnite-parser` | L2 | sqlparser-rs wrapper and dialect filter | base |
 | `columnite-plan` | L2 | Logical plan, physical plan and expression intermediate representation | types |
 | `columnite-binder` | L2 | Name resolution, type checking | parser, plan, catalog |

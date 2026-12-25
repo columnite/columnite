@@ -40,7 +40,7 @@ index may lack entries of rows.
 
 | `kind` | Body | Change |
 | --- | --- | --- |
-| 1 | empty | an empty system root, when a database is opened for the first time |
+| 1 | empty | an empty system root, when a database is opened for the first time; records of kind 2 for the tables of the [catalog](catalog.md) follow in the same group, and belong to no transaction |
 | 2 | the trees of a table as above, none *dropped*, with the next IDs | they are added at the end |
 | 2 | one index as above, *dropped*, with the next ID, of a table that is there and not *dropped* | it is added at the end |
 | 3 | the first 8 bytes of a tree, without *dropped* | the tree is *dropped*, and was not before |
