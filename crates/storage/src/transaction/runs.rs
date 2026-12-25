@@ -7,6 +7,7 @@ use std::future::Future;
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_buffer::change::IMAGE;
 use columnite_hot::page::Column;
+use columnite_sys::rng::Rng;
 use columnite_sys::sim::{DiskFaults, SimConfig, SimEnv};
 use columnite_types::DataType;
 use columnite_wal::segment::Geometry;
@@ -466,4 +467,432 @@ fn many_locks_end_a_run() {
         }
         db.close().await.unwrap();
     });
+}
+
+/// Review 2A, lens A2: a log that is really full (not only reserved) of one
+/// transaction with long runs, and 25 openings, for which the reserve is
+/// made, that die at varying places, so that runs are cut in the middle.
+#[test]
+#[allow(clippy::too_many_lines)] // one scenario, step by step
+fn review_cut_runs_on_a_full_disk() {
+    let (mut cuts, mut full) = (0, Vec::new());
+    // Operations of an opening before it dies.
+    let (from, range) = (80, 60);
+    let openings = 25;
+    // One that fails without the space for images; debug builds are slow.
+    let seeds = if cfg!(debug_assertions) { 4..5 } else { 0..8 };
+    let at_least = 6 * (seeds.end - seeds.start);
+    for seed in seeds {
+        let env = SimEnv::new(seed, SimConfig::default());
+        let e = env.clone();
+        let (capacity, paid) = env
+            .block_on(async move {
+                let c = config();
+                create(e.clone(), c.geometry, &c.budget).await.unwrap();
+                let db = Database::open(e.clone(), c).await.unwrap();
+                let table = db.create_table(schema(1, 0)).await.unwrap();
+                let mut load = db.begin(RC);
+                insert(&mut load, &table, ROWS, 100).await;
+                load.commit().await.unwrap();
+                db.checkpoint().await.unwrap();
+                db.checkpoint().await.unwrap();
+                let capacity = e.sim_disk().used() + (3 << 20);
+                e.sim_disk().set_faults(DiskFaults {
+                    capacity: Some(capacity),
+                    ..DiskFaults::default()
+                });
+                let probe = db.store().wal().undo_space(None);
+                let mut t = db.begin(RC);
+                let mut imaged = false;
+                // Each page is one run. After the checkpoint each needs an
+                // image again, for its undo.
+                'full: loop {
+                    for id in 1..=u64::try_from(ROWS).unwrap() {
+                        if !imaged && probe.credit(500, 400_000).await.is_err() {
+                            db.store().checkpoint().await.unwrap();
+                            imaged = true;
+                        }
+                        // A change that is refused would roll it back.
+                        if probe.credit(500, 30_000).await.is_err() {
+                            break 'full;
+                        }
+                        let s = t.statement().unwrap();
+                        let new = [(0, Datum::Int4(-1))];
+                        table
+                            .update_in(&mut t, &s, RowId::new(id), &new)
+                            .await
+                            .unwrap();
+                    }
+                }
+                // They take what ordinary requests may still have.
+                for _ in 0..60 {
+                    let _ = db.store().checkpoint().await;
+                }
+                let paid = runs(&t).len() as u64;
+                let wal = db.store().wal().clone();
+                wal.wait_durable(wal.insert_position()).await.unwrap();
+                std::mem::forget((t, probe, db));
+                (capacity, paid)
+            })
+            .unwrap();
+        let mut left = Vec::new();
+        for opening in 0..=openings {
+            if (opening + seed) % 3 == 0 {
+                env.kill();
+            } else {
+                env.crash();
+            }
+            let e = env.clone();
+            let last = opening == openings;
+            let crash = (!last).then(|| e.sim_disk().io_count() + from + e.next_u64() % range);
+            e.sim_disk().set_faults(DiskFaults {
+                capacity: Some(capacity),
+                crash_after_io: crash,
+                ..DiskFaults::default()
+            });
+            let done = env
+                .block_on(async move {
+                    let db = match Database::open(e.clone(), config()).await {
+                        Ok(db) => db,
+                        Err(error) => return Err((error.is_disk_full(), error.to_string())),
+                    };
+                    let runs = db.store().undone_runs();
+                    if last {
+                        let table = db.table(1.into(), &schema(1, 0), &[]).await.unwrap();
+                        let (mut from, mut n) = (Some(FIRST_ROW), 0);
+                        while let Some(first) = from {
+                            let part = table.scan(first).await.unwrap();
+                            for (_, found) in &part.peek().rows {
+                                assert_eq!(*found, row(n, 1, 100));
+                                n += 1;
+                            }
+                            from = part.peek().next;
+                        }
+                        assert_eq!(n, ROWS);
+                        db.close().await.unwrap();
+                    } else {
+                        std::mem::forget(db);
+                    }
+                    Ok(runs)
+                })
+                .unwrap();
+            match done {
+                Ok(runs) => left.push((opening, runs)),
+                Err((true, error)) => full.push((seed, opening, error)),
+                Err((false, error)) => {
+                    assert!(!last, "seed {seed}: {error}");
+                    cuts += 1;
+                }
+            }
+        }
+        println!("seed {seed}: {paid} runs paid, undone by {left:?}");
+    }
+    println!("{cuts} cut, full {full:?}");
+    assert!(full.is_empty(), "{full:?}");
+    assert!(cuts > at_least, "{cuts}");
+}
+
+/// Of the table: more than the log has room for.
+const ROWS: i32 = 15_000;
+
+type Model = std::collections::BTreeMap<u32, ReviewTable>;
+
+/// A table as the model has it: its rows, and its indexes by their IDs, each
+/// with its column.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ReviewTable {
+    rows: std::collections::BTreeMap<u64, Vec<Datum<'static>>>,
+    indexes: std::collections::BTreeMap<u32, usize>,
+}
+
+fn review_index(column: usize) -> IndexSchema {
+    IndexSchema {
+        columns: vec![(column, false)],
+        unique: false,
+    }
+}
+
+/// Compares a table with the model, by its rows and by each index.
+async fn review_same(db: &Db, id: u32, model: &ReviewTable, what: &str) {
+    let ids: Vec<IndexId> = model.indexes.keys().map(|&id| id.into()).collect();
+    let schema = Schema {
+        indexes: model.indexes.values().map(|&c| review_index(c)).collect(),
+        ..schema(1, 0)
+    };
+    let table = db.table(id.into(), &schema, &ids).await.unwrap();
+    let mut t = db.begin(RC);
+    let s = t.statement().unwrap();
+    let (mut found, mut from) = (std::collections::BTreeMap::new(), Some(FIRST_ROW));
+    while let Some(first) = from {
+        let part = table.scan_in(&s, first).await.unwrap();
+        found.extend(part.rows.into_iter().map(|(id, row)| (id.get(), row)));
+        from = part.next;
+    }
+    assert_eq!(found, model.rows, "{what}: table {id}");
+    for index in ids {
+        let (mut by_index, mut from) = (std::collections::BTreeMap::new(), Some(Vec::new()));
+        while let Some(first) = from {
+            let part = table.scan_index_in(&s, index, &first, None).await.unwrap();
+            by_index.extend(part.rows.into_iter().map(|(id, row)| (id.get(), row)));
+            from = part.next;
+        }
+        assert_eq!(by_index, model.rows, "{what}: index {index} of {id}");
+    }
+    drop(s);
+    t.rollback().await.unwrap();
+}
+
+/// Review 2A, lens A2: one client does everything in one transaction: rows
+/// that change and move several times, indexes and tables that come and go,
+/// savepoints. Another one stays open. At any I/O the machine dies, and up to
+/// four openings too. Then everything is compared with the last commit, and
+/// each page of the file has one owner or is free.
+#[test]
+fn review_all_forms_of_undo() {
+    let (mut undone, mut cut, mut reused, mut backs) = (0, 0, 0, 0);
+    let seeds = if cfg!(debug_assertions) { 10 } else { 60 };
+    for seed in 0..seeds {
+        let env = SimEnv::new(seed, SimConfig::default());
+        let state = Rc::new(RefCell::new((Model::new(), None::<Model>)));
+        let counts = Rc::new(Cell::new((0, 0)));
+        let (e, s, c) = (env.clone(), Rc::clone(&state), Rc::clone(&counts));
+        let ran = env.block_on(async move {
+            let db = start(&e).await;
+            let after = 50 + e.next_u64() % 1500;
+            e.sim_disk().set_faults(DiskFaults {
+                crash_after_io: Some(e.sim_disk().io_count() + after),
+                ..DiskFaults::default()
+            });
+            let _ = review_work(&e, &db, &s, &c).await;
+            std::mem::forget(db);
+        });
+        ran.unwrap();
+        backs += counts.get().0;
+        reused += counts.get().1;
+        let rounds = seed % 5;
+        for round in 0..=rounds {
+            if (seed / 5 + round) % 2 == 0 {
+                env.crash();
+            } else {
+                env.kill();
+            }
+            let e = env.clone();
+            let last = round == rounds;
+            let crash = (!last).then(|| e.sim_disk().io_count() + 10 + e.next_u64() % 80);
+            e.sim_disk().set_faults(DiskFaults {
+                crash_after_io: crash,
+                ..DiskFaults::default()
+            });
+            let state = Rc::clone(&state);
+            let runs = env.block_on(async move {
+                let db = match Database::open(e.clone(), config()).await {
+                    Ok(db) => db,
+                    Err(error) => {
+                        assert!(!last, "seed {seed}: {error}");
+                        return None;
+                    }
+                };
+                let runs = db.store().undone_runs();
+                if !last {
+                    // Trees are given back until the next death.
+                    e.sleep(Duration::from_millis(e.next_u64() % 20)).await;
+                    std::mem::forget(db);
+                    return Some(runs);
+                }
+                let (before, committing) = state.borrow().clone();
+                let there = db.tables().await.unwrap();
+                let there: Vec<_> = there
+                    .iter()
+                    .map(|r| {
+                        let indexes = r.indexes.iter().filter(|i| !i.dropped);
+                        (r.table.get(), indexes.map(|i| i.id.get()).collect())
+                    })
+                    .collect();
+                let names = |model: &Model| -> Vec<(u32, Vec<u32>)> {
+                    let ids = |t: &ReviewTable| t.indexes.keys().copied().collect();
+                    model.iter().map(|(&id, t)| (id, ids(t))).collect()
+                };
+                // A commit under way may be there or not, as a whole. The
+                // mark in table 1 tells it.
+                let mut model = before;
+                if let Some(new) = committing {
+                    let mark = db.table(1.into(), &schema(1, 0), &[]).await.unwrap();
+                    let row = mark.get(FIRST_ROW).await.unwrap().peek().clone();
+                    if row.as_ref() == new[&1].rows.get(&1) {
+                        model = new;
+                    }
+                }
+                assert_eq!(there, names(&model), "seed {seed}");
+                for (&id, table) in &model {
+                    review_same(&db, id, table, &format!("seed {seed}")).await;
+                }
+                db.quiet().await;
+                db.check_versions().unwrap();
+                let space = db.space().await.unwrap();
+                assert_eq!((space.dead_trees, space.damaged_trees), (0, 0));
+                db.checkpoint().await.unwrap();
+                let id = db.store().log().cluster_id;
+                db.close().await.unwrap();
+                let end = columnite_base::id::Lsn::new(u64::MAX);
+                let report = crate::verify::verify(&e, id, end).await;
+                let report = report.unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+                let rows: usize = model.values().map(|t| t.rows.len()).sum();
+                assert_eq!(report.tables.rows, rows as u64, "seed {seed}");
+                Some(runs)
+            });
+            match runs.unwrap() {
+                Some(runs) => undone += runs,
+                None => cut += 1,
+            }
+        }
+    }
+    println!("{undone} runs undone, {cut} cut, {reused} pages reused, {backs} back");
+    assert!(undone > seeds && cut > 0 && reused > 0 && backs > 0);
+}
+
+/// Works until the machine dies or there is nothing left to do.
+#[allow(clippy::too_many_lines)] // one scenario, step by step
+async fn review_work(
+    e: &SimEnv,
+    db: &Db,
+    state: &RefCell<(Model, Option<Model>)>,
+    counts: &Cell<(u64, u64)>,
+) -> Result<(), TableError> {
+    let mark = db.create_table(schema(1, 0)).await?;
+    let other = db.create_table(schema(1, 0)).await?;
+    let first = mark.insert(&row(0, 1, 1)).await?;
+    let first = mark.confirm(first).await?;
+    let mut model = Model::new();
+    model.entry(1).or_default().rows.insert(1, row(0, 1, 1));
+    model.entry(2).or_default();
+    state.borrow_mut().0 = model.clone();
+    // It pins the log, and its undo comes besides.
+    let mut open = db.begin(RC);
+    other.insert_in(&mut open, &row(7, 1, 7)).await?;
+    let mut tables = std::collections::BTreeMap::new();
+    let mut commits = 0;
+    let pick = |n: usize| usize::try_from(e.next_u64()).unwrap() % n;
+    loop {
+        let before = (model.clone(), tables.clone());
+        let mut t = db.begin(RC);
+        let mut points = Vec::new();
+        for _ in 0..5 + pick(60) {
+            let ids: Vec<u32> = model.keys().copied().filter(|&id| id > 2).collect();
+            let what = pick(100);
+            if ids.is_empty() || what < 4 && ids.len() < 5 {
+                let table = db.create_table_in(&mut t, schema(1, 0)).await?;
+                model.insert(table.id().get(), ReviewTable::default());
+                tables.insert(table.id().get(), table);
+                continue;
+            }
+            let id = ids[pick(ids.len())];
+            let table: T = Clone::clone(&tables[&id]);
+            let now = model.get_mut(&id).unwrap();
+            let rows: Vec<u64> = now.rows.keys().copied().collect();
+            match what {
+                4..=6 => {
+                    db.drop_table_in(&mut t, &table).await?;
+                    model.remove(&id);
+                }
+                7..=12 if now.indexes.len() < 3 => {
+                    let column = pick(2);
+                    let new = db.create_index_in(&mut t, &table, review_index(column));
+                    now.indexes.insert(new.await?.get(), column);
+                }
+                13..=16 if !now.indexes.is_empty() => {
+                    let at = pick(now.indexes.len());
+                    let index = *now.indexes.keys().nth(at).unwrap();
+                    db.drop_index_in(&mut t, &table, index.into()).await?;
+                    now.indexes.remove(&index);
+                }
+                17..=24 => points.push((t.savepoint()?, model.clone(), tables.clone())),
+                25..=32 if !points.is_empty() => {
+                    points.truncate(1 + pick(points.len()));
+                    let (point, old, handles) = points.last().unwrap().clone();
+                    t.rollback_to(point).await?;
+                    (model, tables) = (old, handles);
+                    counts.set((counts.get().0 + 1, counts.get().1));
+                }
+                33..=34 => {
+                    db.checkpoint().await?;
+                }
+                35 => {
+                    other.insert_in(&mut open, &row(8, 1, 8)).await?;
+                }
+                36..=60 if !rows.is_empty() => {
+                    let old = rows[pick(rows.len())];
+                    let new = row(i32::try_from(pick(9)).unwrap(), 1, pick(1500));
+                    let s = t.statement()?;
+                    let values = all(new.clone());
+                    let done = table.update_in(&mut t, &s, RowId::new(old), &values);
+                    let crate::table::within::Outcome::Done(moved) = done.await? else {
+                        panic!("the row is there");
+                    };
+                    now.rows.remove(&old);
+                    now.rows.insert(moved.get(), new);
+                }
+                61..=70 if !rows.is_empty() => {
+                    let old = rows[pick(rows.len())];
+                    let s = t.statement()?;
+                    table.delete_in(&mut t, &s, RowId::new(old)).await?;
+                    now.rows.remove(&old);
+                }
+                _ => {
+                    for _ in 0..=pick(12) {
+                        let new = row(i32::try_from(pick(9)).unwrap(), 1, pick(700));
+                        let id = table.insert_in(&mut t, &new).await?;
+                        now.rows.insert(id.get(), new);
+                    }
+                }
+            }
+        }
+        if pick(3) > 0 {
+            commits += 1;
+            let s = t.statement()?;
+            let new = [(0, Datum::Int4(commits))];
+            mark.update_in(&mut t, &s, first, &new).await?;
+            drop(s);
+            model
+                .get_mut(&1)
+                .unwrap()
+                .rows
+                .insert(1, row(commits, 1, 1));
+            state.borrow_mut().1 = Some(model.clone());
+            let end = t.commit().await?.end;
+            let durable = db.store().wal().wait_durable(end).await;
+            durable.map_err(PoolError::Log)?;
+            *state.borrow_mut() = (model.clone(), None);
+        } else {
+            t.rollback().await?;
+            (model, tables) = before;
+        }
+        // What nobody sees any more is given back sometimes, before the next
+        // tables come.
+        if pick(2) == 0 {
+            let free = db.space().await?.free;
+            db.quiet().await;
+            if free > db.space().await?.free || free > 0 {
+                counts.set((counts.get().0, counts.get().1 + 1));
+            }
+        }
+        for (&id, table) in &model {
+            // Also while it runs, on the pages that are in memory.
+            if pick(4) == 0 {
+                let mut t = db.begin(RC);
+                let s = t.statement()?;
+                let handle = tables.get(&id).cloned();
+                let Some(handle) = handle else { continue };
+                let (mut n, mut from) = (0, Some(FIRST_ROW));
+                while let Some(first) = from {
+                    let part = handle.scan_in(&s, first).await?;
+                    for (id, found) in &part.rows {
+                        assert_eq!(table.rows.get(&id.get()), Some(found));
+                        n += 1;
+                    }
+                    from = part.next;
+                }
+                assert_eq!(n, table.rows.len());
+            }
+        }
+    }
 }

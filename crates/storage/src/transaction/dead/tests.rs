@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin as Pinned;
 use std::task::{Context, Waker};
 
-use columnite_base::id::{IndexId, Lsn, PageId, Slot};
+use columnite_base::id::{IndexId, Lsn, PageId, RowId, Slot};
 use columnite_base::memory::{Limit, MemoryBudget};
 use columnite_buffer::page::{PAGE_SIZE, PageCodec};
 use columnite_hot::page::Column;
@@ -688,5 +688,51 @@ fn five_thousand_tables() {
             }
         }
         close(&e, db).await;
+    });
+}
+
+/// Review 2A, lens A2: an intact page of the list of free pages that names a
+/// page in use, as a lost write of the space page or of a list page leaves
+/// it (`storage` seed 5111) or somebody has made it. The next creation has to
+/// be refused as damage, like any other page that contradicts the system
+/// root, and must not stop the server.
+#[test]
+fn review_a_free_page_that_is_a_root() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let table = db.create_table(schema()).await.unwrap();
+        fill(&db, &table, 20).await;
+        let other = db.create_table(schema()).await.unwrap();
+        fill(&db, &other, 60).await;
+        db.drop_table(&other).await.unwrap();
+        db.quiet().await;
+        let root = db.tables().await.unwrap()[0].rows;
+        let list = {
+            let permit = db.store().pool().permit(2).await.unwrap();
+            permit.free_pages().await.unwrap()[0]
+        };
+        let id = db.store().log().cluster_id;
+        drop((table, other));
+        db.close().await.unwrap();
+        damage(&e, list, |slot, page| {
+            // The last one goes first.
+            let count = usize::from(u16::from_le_bytes([page[28], page[29]]));
+            let at = 48 + 8 * (count - 1);
+            assert_ne!(page[at..at + 8], [0; 8]);
+            page[at..at + 8].copy_from_slice(&root.get().to_le_bytes());
+            PageCodec::new(id).seal(slot, page);
+        })
+        .await;
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let damaged = Err(TableError::Damaged(SYSTEM_ROOT));
+        let created = db.create_table(schema()).await;
+        assert_eq!(created.map(|_| ()), damaged);
+        let ids = db.tables().await.unwrap()[0].index_ids();
+        let table = db.table(1.into(), &schema(), &ids).await.unwrap();
+        let index = schema().indexes[0].clone();
+        assert_eq!(db.create_index(&table, index).await.map(|_| ()), damaged);
+        // All that was there can still be read.
+        let row = table.get(RowId::new(20)).await.unwrap();
+        assert!(row.peek().is_some());
     });
 }

@@ -763,6 +763,15 @@ impl World {
         ))
     }
 
+    /// Checks that an error waits for what it has seen: the client is told
+    /// when the log is durable up to `depends`. In the step of the error.
+    fn rests_on_commits(&self, depends: Lsn) -> Result<(), Trouble> {
+        if self.since.borrow().last().is_some_and(|c| c.end > depends) {
+            return wrong("a refusal does not wait for what it has seen");
+        }
+        Ok(())
+    }
+
     /// One operation: most change the table.
     async fn operate(&self, db: &Database<SimEnv>, table: &Table<SimEnv>) -> Result<(), Trouble> {
         let (env, wal) = (&self.env, db.store().wal());

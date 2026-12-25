@@ -1253,3 +1253,236 @@ fn a_dropped_index_refuses_nothing() {
         assert_eq!(see(&table, &mut old).await, (vec![1, 2, 3, 4, 5], vec![1]));
     });
 }
+
+/// Review 2A (Q3, Q7): a unique key while its owner deletes the row, moves the
+/// key away or only goes back, with old readers and stale entries around.
+#[test]
+fn review_a_unique_key_across_savepoints_and_cleaning() {
+    for moves in [false, true] {
+        for commits in [false, true] {
+            run(move |e, db, table| async move {
+                db.create_index(&table, on(0, true)).await.unwrap();
+                fill_with(&db, &table, 5, 10).await;
+                let mut old = db.begin(RR);
+                assert_eq!(see(&table, &mut old).await.0, [1, 2, 3, 4, 5]);
+                let give = async |a: &mut Transaction<SimEnv>| {
+                    let statement = a.statement().unwrap();
+                    let done = if moves {
+                        let change = key(9);
+                        table.update_in(a, &statement, 1.into(), &change).await
+                    } else {
+                        table.delete_in(a, &statement, 1.into()).await
+                    };
+                    done.unwrap();
+                };
+                let mut a = db.begin(RC);
+                // An own change before the savepoint keeps `a` a writer.
+                table.insert_in(&mut a, &row(50, None, 1)).await.unwrap();
+                let point = a.savepoint().unwrap();
+                give(&mut a).await;
+                let wanted = row(1, Some(77), 1);
+                {
+                    // The key may come back, so nobody may have it, and nobody
+                    // may be refused.
+                    let mut b = db.begin(RC);
+                    let mut insert = pin!(table.insert_in(&mut b, &wanted));
+                    waits(&e, insert.as_mut()).await;
+                    a.rollback_to(point).await.unwrap();
+                    // `a` stays open: its undo alone has to end the wait.
+                    e.sleep(Duration::from_millis(50)).await;
+                    let Poll::Ready(done) = once(insert.as_mut()).await else {
+                        panic!("the wait goes on after the rollback to the savepoint");
+                    };
+                    assert_eq!(done, Err(TableError::Unique { index: 1.into() }));
+                }
+                give(&mut a).await;
+                let mut b = db.begin(RC);
+                {
+                    let mut insert = pin!(table.insert_in(&mut b, &wanted));
+                    waits(&e, insert.as_mut()).await;
+                    if commits {
+                        a.commit().await.unwrap();
+                        insert.await.unwrap();
+                    } else {
+                        a.rollback().await.unwrap();
+                        let done = insert.await;
+                        assert_eq!(done, Err(TableError::Unique { index: 1.into() }));
+                    }
+                }
+                // The reader still finds the first row by its stale entry.
+                assert_eq!(see(&table, &mut old).await, (vec![1, 2, 3, 4, 5], vec![1]));
+                b.rollback().await.unwrap();
+                if commits {
+                    // The undone row has left no key, the old version neither.
+                    let _ = table.insert(&wanted).await.unwrap();
+                }
+                let again = table.insert(&wanted).await.map(|_| ());
+                assert_eq!(again, Err(TableError::Unique { index: 1.into() }));
+                assert_eq!(see(&table, &mut old).await, (vec![1, 2, 3, 4, 5], vec![1]));
+            });
+        }
+    }
+}
+
+/// Review 2A (Q3): a circle through the locks of two rows and that of the whole
+/// table. Only the youngest goes, whoever closes it.
+#[test]
+fn review_a_circle_through_rows_and_the_table() {
+    run(|e, db, table| async move {
+        db.create_index(&table, on(0, true)).await.unwrap();
+        db.create_index(&table, on(1, false)).await.unwrap();
+        fill_with(&db, &table, 3, 10).await;
+        let (mut a, mut b, mut c) = (db.begin(RC), db.begin(RC), db.begin(RC));
+        let of_a = a.statement().unwrap();
+        let eleven = [(1, Datum::Int4(11))];
+        table
+            .update_in(&mut a, &of_a, 1.into(), &eleven)
+            .await
+            .unwrap();
+        let of_c = c.statement().unwrap();
+        table.lock_in(&mut c, &of_c, 2.into()).await.unwrap();
+        let of_b = b.statement().unwrap();
+        let ten = [(1, Datum::Int4(10))];
+        table
+            .update_in(&mut b, &of_b, 3.into(), &ten)
+            .await
+            .unwrap();
+        {
+            // c waits for a, which is a user, b for c's row, and a for b's.
+            let mut drops = Box::pin(db.drop_index_in(&mut c, &table, 2.into()));
+            waits(&e, drops.as_mut()).await;
+            let mut second = Box::pin(table.update_in(&mut b, &of_b, 2.into(), &ten));
+            let mut first = pin!(table.update_in(&mut a, &of_a, 3.into(), &eleven));
+            assert!(once(second.as_mut()).await.is_pending(), "b must wait");
+            assert!(once(first.as_mut()).await.is_pending(), "a must wait");
+            let Poll::Ready(done) = once(drops.as_mut()).await else {
+                panic!("the youngest does not go");
+            };
+            let error = done.unwrap_err();
+            assert_eq!(error.sqlstate(), SqlState::DEADLOCK_DETECTED);
+            drop(drops);
+            assert!(c.has_failed());
+            // It has given its locks up, so the others go on by themselves.
+            e.sleep(Duration::from_millis(50)).await;
+            let Poll::Ready(done) = once(second.as_mut()).await else {
+                panic!("b waits for one that has failed");
+            };
+            done.unwrap();
+            drop(second);
+            assert!(once(first.as_mut()).await.is_pending(), "b has the row");
+            b.commit().await.unwrap();
+            let done = first.await.unwrap();
+            assert!(
+                matches!(done, crate::table::Outcome::Changed { .. }),
+                "{done:?}"
+            );
+        }
+        c.rollback().await.unwrap();
+        a.commit().await.unwrap();
+    });
+}
+
+/// Review 2A (Q7, Q8): the index on which an insert waits is dropped, or
+/// stays, while the insert waits for the owner of its key.
+#[test]
+fn review_an_index_goes_while_its_key_is_waited_for() {
+    for commits in [false, true] {
+        for drop_first in [false, true] {
+            run(move |e, db, table| async move {
+                db.create_index(&table, on(0, true)).await.unwrap();
+                let mut a = db.begin(RC);
+                table.insert_in(&mut a, &row(1, None, 1)).await.unwrap();
+                let (mut b, mut c) = (db.begin(RC), db.begin(RC));
+                let wanted = row(1, Some(2), 1);
+                let inserts = async {
+                    let done = table.insert_in(&mut b, &wanted).await;
+                    if done.is_ok() {
+                        b.commit().await.unwrap();
+                    } else {
+                        b.rollback().await.unwrap();
+                    }
+                    done.map(|_| ())
+                };
+                let drops = async {
+                    db.drop_index_in(&mut c, &table, 1.into()).await.unwrap();
+                    c.commit().await.unwrap();
+                };
+                let (mut inserts, mut drops) = (pin!(inserts), pin!(drops));
+                if drop_first {
+                    waits(&e, drops.as_mut()).await;
+                    waits(&e, inserts.as_mut()).await;
+                } else {
+                    waits(&e, inserts.as_mut()).await;
+                    waits(&e, drops.as_mut()).await;
+                }
+                if commits {
+                    a.commit().await.unwrap();
+                } else {
+                    a.rollback().await.unwrap();
+                }
+                let (mut inserted, mut dropped) = (None, false);
+                for _ in 0..200 {
+                    if inserted.is_none()
+                        && let Poll::Ready(done) = once(inserts.as_mut()).await
+                    {
+                        inserted = Some((done, dropped));
+                    }
+                    if !dropped && once(drops.as_mut()).await.is_ready() {
+                        dropped = true;
+                    }
+                    e.sleep(Duration::from_micros(200)).await;
+                }
+                assert!(dropped, "the drop never ends");
+                let (done, after) = inserted.expect("the insert never ends");
+                println!("commits {commits}, drop first {drop_first}: {done:?}, after {after}");
+                if after || !commits {
+                    assert_eq!(done, Ok(()));
+                }
+                let rows = usize::from(commits) + usize::from(done.is_ok());
+                let (keys, usable) = see(&table, &mut db.begin(RC)).await;
+                assert_eq!((keys.len(), usable), (rows, vec![]));
+                // The rows decide whether a new one can be unique.
+                let new = db.create_index(&table, on(0, true)).await.map(|_| ());
+                assert_eq!(new.is_ok(), rows == 1, "{new:?}");
+            });
+        }
+    }
+}
+
+/// Review 2A (Q7, Q15): a key comes back while its old entry is being removed.
+/// Both wait for the leaf, the change first, so it comes between the first
+/// look of the removal at the row and its last step.
+#[test]
+fn review_a_key_comes_back_during_the_removal() {
+    run(|e, db, table| async move {
+        db.create_index(&table, on(1, false)).await.unwrap();
+        fill_with(&db, &table, 3000, 10).await;
+        // Read to push the leaves of the index out.
+        let other = db.create_table(schema()).await.unwrap();
+        for _ in 0..4 {
+            fill_with(&db, &other, 900, 1000).await;
+        }
+        let set = |n: i32| [(1, Datum::Int4(n))];
+        for delay in 0..200 {
+            let id = RowId::new(1 + delay);
+            let there = 1000 + i32::try_from(delay).unwrap();
+            let _ = table.update(id, &set(there)).await.unwrap();
+            // The entry is needed as long as this one can read the version.
+            let mut old = db.begin(RR);
+            drop(old.statement().unwrap());
+            let _ = table.update(id, &set(-there)).await.unwrap();
+            db.quiet().await;
+            let mut from = Some(FIRST_ROW);
+            while let Some(first) = from {
+                from = other.scan(first).await.unwrap().peek().next;
+            }
+            let back = table.clone();
+            let back = e.spawn(async move {
+                let _ = back.update(id, &set(there)).await.unwrap();
+            });
+            e.sleep(Duration::from_micros(delay)).await;
+            drop(old);
+            back.await;
+        }
+    });
+}

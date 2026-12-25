@@ -251,3 +251,24 @@ gate of Phase 1 closes while a row here is pending.
 | A | 2, opening and checking (questions 4–7) | done | `55edbfc` | reject; fixed, two items deferred | [report](2026-12-14-gemini-phase-1-broad-lens-a-part-2.md) |
 | B | 1, security and errors (questions 8–10) | done | `55edbfc` | reject; fixed, two limits documented | [report](2026-12-14-gemini-phase-1-broad-lens-b-part-1.md) |
 | B | 2, performance, resources and measurement (questions 11–13) | done | `55edbfc` | approve with findings; three fixed, three documented | [report](2026-12-14-gemini-phase-1-broad-lens-b-part-2.md) |
+
+## Phase 2: broad reviews of milestone 2A (ADR 0021, item 1)
+
+Two lenses over transactions end to end, each in two parts, one fresh session per part, with the
+[prompt](../s4-review-prompt.md) and the [brief](../phase-2/milestone-2a.md). The code is that of the commit that adds the
+brief, `0e9ec20`; what followed before the reviews changes documents only. Lens A by Claude Opus 5.6, of the
+author's model family, as agents that the authoring session started with the prompt and one lens only. Lens B by
+Codex, another model family (ADR 0015, item 4). Milestone 2A does not close while a row here is pending.
+
+| Lens | Part | Status | Reviewed commit | Verdict | Report |
+| --- | --- | --- | --- | --- | --- |
+| A | 1, the running engine (questions 1–3, 7, 8, 10, 15) | done | `0e9ec20` | approve with findings; see below | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-part-1.md) |
+| A | 2, undo, recovery and reuse (questions 4–6, 9, 15) | **review pending** | | | |
+| B | 1, security and errors (questions 11–13) | **review pending** | | | |
+| B | 2, performance and resources (question 14) | **review pending** | | | |
+
+**A1.** No defect in the engine; three gaps in the evidence. F1 (nothing tested the second look of the index cleaner): closed by
+the reviewer's test. F3 (the simulator checked only for unique keys that an error waits for the commits it has
+seen): it does now for `40001` and for changes of tables and indexes that are gone. The two calls that the reviewer thinks are redundant
+stay, since that is not proven. F2 (the simulator accepts any deadlock and does not notice a lost wake): open; directed tests cover
+the three defects that the reviewer tried.

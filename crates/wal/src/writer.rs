@@ -940,11 +940,17 @@ impl<E: Env> UndoSpace<E> {
     /// Those of [`Wal::credit`].
     ///
     /// # Panics
-    /// If that is more than the changes have reserved.
+    /// If that is more than the changes have reserved, or less than a group
+    /// of `max_bytes` takes.
     pub async fn step(&self, max_bytes: usize, reserved: u64) -> Result<WalCredit<E>, WalError> {
         assert!(
             self.0.recovered || reserved <= self.0.held.get() + self.0.taken.get(),
             "undo asks for more than was reserved"
+        );
+        // Or it could be refused on a full disk.
+        assert!(
+            self.0.recovered || charge(max_bytes) <= reserved,
+            "undo needs more than its changes have reserved"
         );
         self.ask(max_bytes, reserved).await
     }

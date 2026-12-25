@@ -416,10 +416,7 @@ impl Client<'_> {
             }
             Some(_) => {
                 // The client is told when the log is durable up to here.
-                let depends = self.t.txn().depends_on();
-                if world.since.borrow().last().is_some_and(|c| c.end > depends) {
-                    return wrong("a refusal does not wait for what it has seen");
-                }
+                world.rests_on_commits(self.t.txn().depends_on())?;
                 world.count(|c| c.refused += 1);
                 Ok(())
             }
@@ -546,6 +543,7 @@ impl Client<'_> {
                     return Ok(());
                 }
                 Err(TableError::Serialization) if !mine && unseen && !committed => {
+                    world.rests_on_commits(self.t.txn().depends_on())?;
                     world.count(|c| c.serialization += 1);
                     return Ok(());
                 }

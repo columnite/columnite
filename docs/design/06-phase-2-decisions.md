@@ -1777,6 +1777,8 @@ looked at again anyway: the rows not taken out of the table object, the last pag
 notice that permits are not waited for; only directed tests do. Not tested: an eviction of all pages after each group, and an eviction at each wait of a filling
 (only its future is dropped at each wait).
 
+**After broad review A2.** The list can be damaged and name a page in use. If that is the root of a tree, creating a table or an index is refused with `XX001` before anything is logged; it stopped the server before. Other pages in use are not noticed.
+
 ### P2-A11. A bound on the log space reserved for undo
 
 Status: **accepted** after two EGM rounds. Replaces "The cost" of P2-A3, "Log space".

@@ -386,7 +386,29 @@ pub fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
 }
 
 fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
-    let system = System::read(page.as_page())?;
+    let (trees, next_table, next_index) = added(body, page.as_page())?;
+    let (at, count) = (page.as_page().free(), page.as_page().count());
+    page.put(at.into(), body);
+    page.put_u32(NEXT_TABLE, next_table);
+    page.put_u32(NEXT_INDEX, next_index);
+    page.set_count(count + trees);
+    page.set_free(at + u16::try_from(body.len()).ok()?);
+    Some(())
+}
+
+/// `true` if [`ADD`] fits to the page. Ask before it is logged: the root of a
+/// tree comes from the list of free pages, which can be damaged, and a record
+/// that does not fit would stop the server.
+pub(crate) fn can_add(body: &[u8], page: Page<'_>) -> bool {
+    added(body, page).is_some()
+}
+
+/// What [`ADD`] would do.
+///
+/// # Returns
+/// The number of new trees, and the next IDs of a table and of an index then.
+fn added(body: &[u8], page: Page<'_>) -> Option<(u16, u32, u32)> {
+    let system = System::read(page)?;
     let new = Entry::decode_all(body)?;
     let (first, more) = new.split_first()?;
     let table = first.id.table;
@@ -408,7 +430,7 @@ fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
     let fits = given.all(|(next, tree)| {
         tree.id.table == table && tree.id.index.map(IndexId::get) == Some(next)
     });
-    if !fits || !has_room(page.as_page(), new.len()) {
+    if !fits || !has_room(page, new.len()) {
         return None;
     }
     let old = system.tables.iter().flat_map(|roots| {
@@ -419,14 +441,9 @@ fn add(body: &[u8], page: &mut PageMut<'_>) -> Option<()> {
     if !new.iter().all(|tree| roots.insert(tree.root)) {
         return None;
     }
-    let (at, count) = (page.as_page().free(), page.as_page().count());
-    page.put(at.into(), body);
-    page.put_u32(NEXT_TABLE, system.next_table.max(table.get() + 1));
     let next = system.next_index + u32::try_from(indexes.len()).ok()?;
-    page.put_u32(NEXT_INDEX, next);
-    page.set_count(count + u16::try_from(new.len()).ok()?);
-    page.set_free(at + u16::try_from(body.len()).ok()?);
-    Some(())
+    let table = system.next_table.max(table.get() + 1);
+    Some((u16::try_from(new.len()).ok()?, table, next))
 }
 
 /// Where a tree is on the page.

@@ -465,12 +465,14 @@ impl Client<'_> {
             Err(TableError::NoIndex(_))
                 if !there(&newest) && !self.t.has_failed() && (!keeps || self.writes(id)) =>
             {
+                self.world.rests_on_commits(self.t.txn().depends_on())?;
                 self.world.count(|c| c.no_index += 1);
                 Ok(())
             }
             Err(TableError::Serialization)
                 if !there(&newest) && self.t.has_failed() && may_keep =>
             {
+                self.world.rests_on_commits(self.t.txn().depends_on())?;
                 self.world.count(|c| c.no_index += 1);
                 Ok(())
             }
@@ -510,10 +512,12 @@ impl Client<'_> {
             }
             Ok(step) => wrong(format!("{step:?} in table {id}, which is not there")),
             Err(TableError::NoTable(_)) if !there && !self.t.has_failed() && !keeps => {
+                self.world.rests_on_commits(self.t.txn().depends_on())?;
                 self.world.count(|c| c.no_table += 1);
                 Ok(())
             }
             Err(TableError::Serialization) if !there && self.t.has_failed() && may_keep => {
+                self.world.rests_on_commits(self.t.txn().depends_on())?;
                 self.world.count(|c| c.table_changed += 1);
                 Ok(())
             }

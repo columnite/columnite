@@ -519,6 +519,9 @@ impl<E: Env + Clone + 'static> Database<E> {
         call.check()?;
         let fields = call.txn().forward()?;
         let done = pool.with_new_in(&[&pin], new, credit, |w| {
+            if !system::can_add(&body, w.page(0)) {
+                return Err(TableError::Damaged(SYSTEM_ROOT));
+            }
             for (index, &owner) in owners.iter().enumerate() {
                 init_root(w, 1 + index, owner);
             }
@@ -527,7 +530,7 @@ impl<E: Env + Clone + 'static> Database<E> {
                 kind: system::ADD,
                 body: &body,
             };
-            Ok::<_, TableError>(w.change_in(0, change, fields))
+            Ok(w.change_in(0, change, fields))
         })?;
         let (record, placed) = done?;
         let wal = self.store.wal().clone();
@@ -695,10 +698,7 @@ impl<E: Env + Clone + 'static> Database<E> {
         // From here on in one step.
         call.check()?;
         let done = pool.with_new(&[&pin], new, credit, |w| {
-            // A record that does not fit would stop the server.
-            let system = System::read(w.page(0));
-            let roots = system.as_ref().and_then(|system| system.table(table));
-            if roots.is_none_or(|roots| roots.dropped) {
+            if !system::can_add(&body, w.page(0)) {
                 return Err(TableError::Damaged(SYSTEM_ROOT));
             }
             init_root(w, 1, owner);
