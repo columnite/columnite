@@ -289,7 +289,8 @@ security part in full; ADR 0015, item 4, is met by B2.
 
 The session of Claude had the same prompt and commit. F1 (a listed page that the same operation uses stops the server) and F2 (the highest ID on the
 system root does too): fixed, `XX001`. F3 (undo without end after a crafted compensation): the count of P2-A13 had closed it
-already; undo now also refuses a `prev` that does not go back. F4 (savepoints): fixed before, with P2-A13. F5 (a listed page with rows of
+already; undo now also refuses a `prev` that does not go back. No test can tell this second check
+from the count, which refuses the same log first. F4 (savepoints): fixed before, with P2-A13. F5 (a listed page with rows of
 another table is given out, and the rows are lost): accepted as a limit in P2-A10, its test shows that the check of the files finds it.
 F6: the unchecked record of `CREATE TABLE` was fixed after A2; the search in redo that is quadratic in one group stays.
 
@@ -304,9 +305,15 @@ a whole page. Left to 2C: the listing of the catalog. The follow-up review has t
 
 | Lens | Part | Status | Reviewed diff | Verdict | Report |
 | --- | --- | --- | --- | --- | --- |
-| A | 1 and 2 | **review pending** | | | |
+| A | 1 and 2 | done, by Claude Opus 5.6 | `0e9ec20..2966195` | approve with findings; the simulator extended | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-follow-up.md) |
 | B | 1 | **review pending** | | | |
 | B | 2 | **review pending**: cut off, see below | `0e9ec20..2ca72a7` | | |
+
+**A.** No defect in the engine. F1 (no scenario filled an index from a page with more than one portion of rows) and F2 (none released a
+savepoint): the scenario `table` does both now, also with older savepoints, and a defect built into each of the two is
+seen by it. The scenario `catalog` still fills no such index. In 4,000 seeds the longer scenario then failed twice, for a
+rule of the model: a dropped tree that cannot be read because of an injected I/O error stays until the next opening, as designed. F3 (a threshold that was lowered): raised from 10 to 15, but the case still
+comes by chance. F4 (the handle of a released savepoint can work again): 2B must not rely on `NoSavepoint` for names of savepoints.
 
 **B2.** The provider's filter stopped Codex again before a report was written. It left two tests that failed on `2ca72a7`, both confirmed by the
 author and fixed: cancelled rollbacks to a savepoint left wakers behind without a bound, and a queue that had become shorter took more
