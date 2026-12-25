@@ -311,7 +311,7 @@ a whole page. Left to 2C: the listing of the catalog. The follow-up review has t
 | B | 1, P2-A14, slots | done, by Claude Opus 5.6 | `f8a9977..ba06f89` | **reject**; fixed; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-slots.md) |
 | B | 1, P2-A14, one slot twice | done, by Claude Opus 5.6 | `ba06f89..7c95310` | **reject**; fixed with the amendment of P2-A14; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-one-slot-twice.md) |
 | B | 1, amendment of P2-A14 | done, by Claude Opus 5.6 | `7c95310..7932b82` | approve with findings | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-proof.md) |
-| B | 2 | **review pending**: cut off, see below | `0e9ec20..2ca72a7` | | |
+| B | 2 | cut off, see below; then done by Claude Opus 5.6 | `0e9ec20..6a80ee2` | approve with findings; F1 and F2 left to the start of 2B | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-2-follow-up.md) |
 
 **A.** No defect in the engine. F1 (no scenario filled an index from a page with more than one portion of rows) and F2 (none released a
 savepoint): the scenario `table` does both now, also with older savepoints, and a defect built into each of the two is
@@ -340,3 +340,6 @@ sign-off. F2 (after a silent fault the scenarios accept any suspicion) and F3 (`
 **B2.** The provider's filter stopped Codex again before a report was written. It left two tests that failed on `2ca72a7`, both confirmed by the
 author and fixed: cancelled rollbacks to a savepoint left wakers behind without a bound, and a queue that had become shorter took more
 memory than was charged.
+The maintainer then approved a fresh session of Claude for this follow-up; the first review of this lens was by Codex, so the rule of another model family is met. F1 (a
+list that is partly freed is not charged; bounded, for a short time) and F2 (each rollback to a savepoint resizes the undo list): open, for the start of 2B (P2-A13). F3 (a damaged free page
+costs a read for each allocation): written down in P2-A14, and its test was taken over. The tests of F1 and F2 fail until they are fixed; they are in the report.

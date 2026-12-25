@@ -2023,6 +2023,14 @@ the log of the last round.
 three quarters empty took more than was charged. Who waits for an undo and gives up leaves nothing behind: before, each `ROLLBACK TO` that
 a client had cancelled left a waker until the next undo ended.
 
+**After the follow-up of B2.** Two things are left for the start of 2B, with the limits of the sessions:
+
+- *The list of a transaction that has committed* keeps its whole buffer until its last item is freed, but each item returns all of its charge at once. So the statement above, that the charges pay for the
+  lists, does not hold while such a list is freed: by the reviewer's estimate up to about 30% of `versions` can be in use without a charge, for a short time. Either the rest moves to a new list
+  when less than half is left, or the list keeps its share of the charge until it goes. `check_room` has to count it too.
+- *Each rollback to a savepoint* cuts the undo list to its exact length, and the next change makes it grow again: two reallocations in each round, of a list that can be long. It is needed only at the end of a
+  transaction now.
+
 ### P2-A14. A listed page whose owner lives is not taken
 
 Status: **accepted** after one EGM round (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`), before the
@@ -2133,7 +2141,8 @@ and a crash that tears it leaves the record in the log, so redo restores it. The
 
 **Cost.** Nothing more is read. A free page with damaged bytes is not repaired by writing over it any more:
 
-- At the end of the list it keeps the pages before it from being used, also after an opening. Pages that are given back later are used. The file grows meanwhile. `distrusted` counts it. `check` finds
+- At the end of the list it keeps the pages before it from being used, also after an opening. Pages that are given back later are used. The file grows meanwhile. Each allocation that
+  meets it reads it again, one read while it holds the turn. `distrusted` counts it. `check` finds
   a slot of two pages, but it does not read free pages, so it does not find one with damaged bytes. A repair (Phase 3, with the protection from lost writes) can drop it from the list.
 - If it would become a list page, the freeing of that tree ends until the next opening (P2-A10). An I/O error does the same: to try again for ever would keep the other trees from going.
 
