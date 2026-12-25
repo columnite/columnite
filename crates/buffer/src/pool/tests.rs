@@ -4521,3 +4521,132 @@ fn a_free_page_in_memory_from_another_slot_is_left_alone() {
         });
     }
 }
+
+/// Writes everything and empties the pool, as a long time would.
+async fn forget_all(pool: &Pool<SimEnv>) {
+    pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+    let ids: Vec<_> = pool.with(|state| state.table.keys().map(|id| id.get()).collect());
+    for id in ids {
+        forget(pool, id);
+    }
+}
+
+/// Overwrites the slot of a page in the file.
+async fn tear(e: &SimEnv, pool: &Pool<SimEnv>, id: u64) {
+    let permit = pool.permit(1).await.unwrap();
+    let slot = permit.mapped(PageId::new(id)).await.unwrap().unwrap();
+    drop(permit);
+    let file = e.disk().open(FILE).await.unwrap();
+    let buf = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
+    let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+    done.unwrap();
+}
+
+/// Fourth follow-up, B1 (Q11, Q12): free pages are pinned while the end of the
+/// file is mapped. The largest allocation with nothing in memory, a pool of
+/// just its pins, new mapping pages on two levels, and a torn page that is met
+/// first, in the middle, last, or never.
+#[test]
+fn review4_proof_keeps_to_the_pins_of_the_permit() {
+    use crate::mapping::FANOUT;
+    let first = FANOUT * FANOUT - 62;
+    for torn in [None, Some(1), Some(30), Some(59)] {
+        run(1, move |e| async move {
+            let frames = MAX_NEW + ALLOCATION_PINS;
+            let (pool, wal) = start_at(&e, frames, unlimited(), first).await;
+            assert_eq!(grow(&pool, 62).await, Ok(first));
+            let free: Vec<_> = (first..first + 60).collect();
+            give_back(&pool, &free).await;
+            forget_all(&pool).await;
+            if let Some(torn) = torn {
+                tear(&e, &pool, first + torn).await;
+                forget_all(&pool).await;
+            }
+            grow(&pool, MAX_NEW).await.unwrap();
+            assert_eq!(pool.distrusted(), u64::from(torn.is_some()));
+            let left = free_pages(&pool).await.len();
+            assert_eq!(left, if torn.is_some() { 60 } else { 0 });
+            for id in [first + 60, first + 61] {
+                assert_eq!(mapped(&pool, id).await, Ok(id));
+            }
+            close(pool, wal).await;
+        });
+    }
+}
+
+/// Fourth follow-up, B1 (Q12): a client goes away at any await of an allocation
+/// that proves pages, meets a torn one and falls back. Nothing stays behind.
+#[test]
+fn review4_a_dropped_proof_leaves_nothing() {
+    for torn in [false, true] {
+        let mut polls = 0;
+        let ended = std::rc::Rc::new(std::cell::Cell::new(false));
+        while !ended.get() {
+            let over = ended.clone();
+            run(1, move |e| async move {
+                let (pool, wal) = start(&e, 16, unlimited()).await;
+                grow(&pool, 8).await.unwrap();
+                give_back(&pool, &[2, 3, 4, 5]).await;
+                forget_all(&pool).await;
+                if torn {
+                    tear(&e, &pool, 3).await;
+                    forget_all(&pool).await;
+                }
+                let permit = pool.permit(6 + ALLOCATION_PINS).await.unwrap();
+                {
+                    let mut new = Box::pin(permit.allocate(6));
+                    for _ in 0..polls {
+                        if poll_fn(|cx| Poll::Ready(new.as_mut().poll(cx).is_ready())).await {
+                            over.set(true);
+                            break;
+                        }
+                        e.sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                drop(permit);
+                let all = pool.permit(16).await.unwrap();
+                pool.with(|state| {
+                    assert!(!state.allocating, "{polls}: the turn is lost");
+                    let frames = || state.table.values().map(|&at| &state.frames[at]);
+                    assert!(frames().all(|f| f.contents != Contents::Fresh), "{polls}");
+                });
+                drop(all);
+                assert_eq!(free_pages(&pool).await, [2, 3, 4, 5], "{polls}");
+                grow(&pool, 6).await.unwrap();
+                let left: &[u64] = if torn { &[2, 3, 4, 5] } else { &[] };
+                assert_eq!(free_pages(&pool).await, left, "{polls}");
+                for id in 6..9 {
+                    assert_eq!(mapped(&pool, id).await, Ok(id), "{polls}");
+                }
+                close(pool, wal).await;
+            });
+            polls += 1;
+        }
+        assert!(polls > 5, "{polls} polls reach no read");
+    }
+}
+
+/// Fourth follow-up, B1 (Q11): an entry changes while the page is being read.
+/// This was an assertion, which ends the server.
+#[test]
+fn review4_a_page_wanted_from_two_slots_is_an_error() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        grow(&pool, 4).await.unwrap();
+        let permit = pool.permit(2).await.unwrap();
+        let slot = permit.mapped(PageId::new(3)).await.unwrap().unwrap();
+        let other = permit.mapped(PageId::new(4)).await.unwrap().unwrap();
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        forget(&pool, 3);
+        let mut read = Box::pin(permit.load(PageId::new(3), slot));
+        assert!(poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await);
+        let refused = permit.load(PageId::new(3), other).await.err();
+        assert_eq!(refused, Some(PoolError::Mapping(PageId::new(3))));
+        let state = refused.unwrap().sqlstate();
+        assert_eq!(state, SqlState::DATA_CORRUPTED);
+        drop(read.await.unwrap());
+        drop(permit);
+        assert_eq!(mapped(&pool, 3).await, Ok(3));
+        close(pool, wal).await;
+    });
+}
