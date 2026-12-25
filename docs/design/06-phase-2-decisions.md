@@ -2144,6 +2144,9 @@ itself, which has no innocent reason. It never overwrites a page in use, except:
 - (b) a page of a tree that was handed over and is not freed yet (above);
 - (c) a page whose slot the counters of the space page give out again. `extend` compares them with the last page only (`05-phase-1-decisions.md`, "A new slot is not in use"). So an entry of an earlier
   page that names a slot past the counter is not noticed, nor are two counters that are damaged in agreement: the last ID is not mapped then, and there is no slot to compare.
+  The fourth follow-up showed it with a free page: its entry names the next slot, and the file holds an intact copy of it there. The first allocation refuses it, but gives that slot to a new page; the
+  second one finds the free page "intact" and overwrites the new one. This takes two crafted places that agree. `check` finds the entry before that happens. To close (c), each new page would read its slot
+  first, as redo does; for Phase 3 to consider.
 
 Everything else is a defect.
 

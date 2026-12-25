@@ -310,7 +310,7 @@ a whole page. Left to 2C: the listing of the catalog. The follow-up review has t
 | B | 1, P2-A14 | done, by Claude Opus 5.6 | `08f207e..f8a9977` | **reject**; fixed; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-p2-a14.md) |
 | B | 1, P2-A14, slots | done, by Claude Opus 5.6 | `f8a9977..ba06f89` | **reject**; fixed; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-slots.md) |
 | B | 1, P2-A14, one slot twice | done, by Claude Opus 5.6 | `ba06f89..7c95310` | **reject**; fixed with the amendment of P2-A14; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-one-slot-twice.md) |
-| B | 1, amendment of P2-A14 | **review pending** | | | |
+| B | 1, amendment of P2-A14 | done, by Claude Opus 5.6 | `7c95310..7932b82` | approve with findings | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-proof.md) |
 | B | 2 | **review pending**: cut off, see below | `0e9ec20..2ca72a7` | | |
 
 **A.** No defect in the engine. F1 (no scenario filled an index from a page with more than one portion of rows) and F2 (none released a
@@ -333,6 +333,9 @@ suspicion any more.
 **B1, one slot twice.** F1 (the other page is written and leaves memory while the slot is read): fixed with a new rule, a listed page is taken only on
 proof that the slot is its own. One of the reviewer's two tests was not taken over: the simulated disk forbids the overlap of read and write that it makes. F2 (what
 `distrusted` counts): text corrected. The fixes of the two rows above had been committed without the EGM review that the project asks for; the round for this one covered them.
+
+**B1, amendment.** F1 is exception (c) of P2-A14, now with this example. The reviewer approves only if (c) is accepted as a limit, so the maintainer decides that with the
+sign-off. F2 (after a silent fault the scenarios accept any suspicion) and F3 (`check` does not report a damaged free page): open, low. Three of the four tests were taken over; the fourth shows (c).
 
 **B2.** The provider's filter stopped Codex again before a report was written. It left two tests that failed on `2ca72a7`, both confirmed by the
 author and fixed: cancelled rollbacks to a savepoint left wakers behind without a bound, and a queue that had become shorter took more
