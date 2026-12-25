@@ -2161,3 +2161,36 @@ Everything else is a defect.
 
 **After a last look by `egm-design`** at the code, before the commit. It found that the proof did not last: a page in memory was let go after the look and could be created again in another slot, if its entry was
 damaged since. It is pinned now, and its slot compared. A page ahead of the log had been taken without a look at its owner; it is left alone now, which costs space only.
+
+### P2-A15. The simulator judges waits and deadlocks
+
+Status: **accepted** after one EGM round (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`), and built. Answers F2 of broad review A1.
+
+**Problem.** The scenarios accepted every `40P01`, and nobody noticed a waiter that was not woken. Three built-in defects passed 3,000 seeds of each scenario, and only directed tests caught them:
+
+1. No wake after a rollback to a savepoint: waiters stay until the owner ends. Owners in the scenarios end soon, so this only looked like a longer wait.
+2. The oldest in a circle goes, not the youngest.
+3. Whoever waits for somebody who also waits gets a deadlock, though there is no circle.
+
+**Rule.** The scenario `lists` judges both, from what its clients do; the engine tells it nothing. That works there because a transaction wants one key at a time, and nothing else makes it wait.
+
+- *Deadlocks.* The scenario notes who wants a key and who holds it. At a `40P01` it follows these from the victim. They have to lead back to it, and the victim has to be the last of the circle to have begun.
+  The others in the circle cannot have moved: each waits for the next one, and the locks of the victim are still there.
+- *Wakes.* A transaction takes a key that nobody else knows, lets another one wait for it, goes back to a savepoint, and stays open until the other one has gone on. If that is not woken, nothing can
+  move, and the simulator says so. There is no time limit to choose.
+
+**Not covered**
+
+- Waits for a table lock or for a key of another row in an index, and waits in `table` and `catalog`: a `40P01` there is still accepted. The search for circles is the same code, and a property test in
+  `columnite-txn` compares it with a graph of its own (`nobody_waits_for_ever`).
+- Whether a wait was needed. One that is not is only slower.
+
+**Alternatives.**
+
+- *An observer in the transaction manager* that tells a model when waits begin and end (the first draft): covers every kind of wait, but needs a hook in the engine for ever. `egm-design` found
+  three ways in which its events gave false alarms or hid the defect. To be looked at again if `lock_timeout` (P2-D4) or DDL gets its own way to wait.
+- *Owners that stay open, with a time limit* (the reviewer's proposal): the wake above, but a limit that is too short gives false alarms.
+
+**Built.** The three defects and one more (the state is set, but the waker is not called) fail in the first 200 seeds: 200, 106, 200 and 200 of them. If circles are not looked for at all, some seeds stop with
+"Deadlock" at once, and others run for minutes, because timers of the engine keep going; a run that does not end is the sign then. 6,000 seeds without a defect pass. 300 seeds have 220 deadlocks,
+17 of them of more than two, and 5,844 waiters that had to be woken; the test asks for some of each.
