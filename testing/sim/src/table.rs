@@ -877,6 +877,9 @@ impl World {
         if db.version_counts().used > 0 {
             return wrong("versions are left that nobody needs");
         }
+        if let Some(difference) = db.check_owners().await? {
+            return wrong(difference);
+        }
         let indexes = 0..self.schema.indexes.len();
         if reads {
             for index in indexes.clone() {
@@ -1440,6 +1443,10 @@ async fn round(world: Rc<World>, p: Params, faults: Option<DiskFaults>) -> Resul
                 };
                 // Others have transactions open.
                 db.check_versions()?;
+                if db.store().pool().distrusted() > 0 {
+                    let e = "a free page seems to be in use".to_owned();
+                    return world.explain(Trouble::Wrong(e), may_fail);
+                }
                 if let Err(e) = done {
                     return world.explain(e, may_fail);
                 }
@@ -1494,6 +1501,11 @@ async fn verified(world: &World, db: Rc<Database<SimEnv>>) -> Result<(), String>
     world.follow(Some(db.store().wal().clone()));
     // The opening gives back what a crash or the closing has left.
     db.quiet().await;
+    match db.check_owners().await {
+        Ok(None) => {}
+        Ok(Some(difference)) => return explain(Trouble::Wrong(difference)),
+        Err(e) => return explain(e.into()).map_err(|e| format!("the owners: {e}")),
+    }
     let done = db.checkpoint().await;
     let id = db.store().log().cluster_id;
     let end = db.store().wal().insert_position();

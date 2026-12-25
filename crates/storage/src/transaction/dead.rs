@@ -20,7 +20,6 @@ use columnite_base::error::{SqlError, SqlState};
 use columnite_base::id::TableId;
 use columnite_btree::tree::{CUT_LOG, Target, Tree};
 use columnite_buffer::change::change_len;
-use columnite_buffer::page::Owner;
 use columnite_buffer::pool::RELEASE_PINS;
 use columnite_sys::Env;
 
@@ -136,7 +135,13 @@ impl<E: Env + Clone + 'static> Transactions<E> {
             None => tables.borrow_mut().remove(&tree.table),
             Some(_) => tables.borrow().get(&tree.table).cloned(),
         };
+        // Its pages come on the list of free pages from now on (P2-A14).
+        self.0.pool.end_owners(tree.owner());
         if let Some(table) = table {
+            if tree.index.is_none() {
+                // Also of one that is being filled.
+                self.0.pool.end_owners(table.index_owners());
+            }
             table.give_up(tree.index);
         }
         dead.trees.borrow_mut().insert(tree);
@@ -160,6 +165,20 @@ impl<E: Env + Clone + 'static> Transactions<E> {
     pub(crate) fn dead_trees(&self) -> (usize, usize) {
         let dead = &self.0.dead;
         (dead.trees.borrow().len(), dead.damaged.borrow().len())
+    }
+
+    /// Whether a tree was handed over, itself or with its table. Asked only
+    /// for those that are still on the system root.
+    pub(crate) fn is_handed_over(&self, tree: TreeId) -> bool {
+        let dead = &self.0.dead;
+        let (trees, damaged) = (dead.trees.borrow(), dead.damaged.borrow());
+        let table = TreeId {
+            index: None,
+            ..tree
+        };
+        [tree, table]
+            .iter()
+            .any(|id| trees.contains(id) || damaged.contains(id))
     }
 
     /// Entries that have left the system root since the opening.
@@ -331,8 +350,7 @@ impl<E: Env + Clone + 'static> Transactions<E> {
         if !system.can_remove(tree) {
             return Err(TableError::Damaged(root));
         }
-        let owner = tree.index.map_or(Owner::table(tree.table), Owner::index);
-        let owner = owner.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let owner = tree.owner().ok_or(TableError::Damaged(SYSTEM_ROOT))?;
         let nodes = Tree::new(pool.clone(), root, owner);
         let target: Target = |key, value| Some(decode_target(key, value)?.1);
         let target = tree.index.is_none().then_some(target);

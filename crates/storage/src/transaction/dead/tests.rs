@@ -693,9 +693,8 @@ fn five_thousand_tables() {
 
 /// Review 2A, lens A2: an intact page of the list of free pages that names a
 /// page in use, as a lost write of the space page or of a list page leaves
-/// it (`storage` seed 5111) or somebody has made it. The next creation has to
-/// be refused as damage, like any other page that contradicts the system
-/// root, and must not stop the server.
+/// it (`storage` seed 5111) or somebody has made it. That must not stop the
+/// server; since P2-A14 the next creation does without the list.
 #[test]
 fn review_a_free_page_that_is_a_root() {
     run(|e| async move {
@@ -724,15 +723,94 @@ fn review_a_free_page_that_is_a_root() {
         })
         .await;
         let db = Database::open(e.clone(), config()).await.unwrap();
-        let damaged = Err(TableError::Damaged(SYSTEM_ROOT));
         let created = db.create_table(schema()).await;
-        assert_eq!(created.map(|_| ()), damaged);
+        assert!(created.is_ok());
         let ids = db.tables().await.unwrap()[0].index_ids();
         let table = db.table(1.into(), &schema(), &ids).await.unwrap();
         let index = schema().indexes[0].clone();
-        assert_eq!(db.create_index(&table, index).await.map(|_| ()), damaged);
+        assert!(db.create_index(&table, index).await.is_ok());
+        assert_eq!(space(&db).await.distrusted, 2);
         // All that was there can still be read.
         let row = table.get(RowId::new(20)).await.unwrap();
         assert!(row.peek().is_some());
+    });
+}
+
+/// P2-A14: a table with indexes is dropped, and the database closes before the
+/// pages are given back. The indexes have no mark of their own, but nobody
+/// uses them after the opening.
+#[test]
+fn pages_of_a_table_dropped_before_the_opening_are_used_again() {
+    run(|e| async move {
+        let off = Config {
+            free_trees: false,
+            ..config()
+        };
+        create(e.clone(), off.geometry, &off.budget).await.unwrap();
+        let db = Database::open(e.clone(), off).await.unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        fill(&db, &table, 60).await;
+        db.drop_table(&table).await.unwrap();
+        assert_eq!(db.check_owners().await, Ok(None));
+        drop(table);
+        db.close().await.unwrap();
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        assert_eq!(db.check_owners().await, Ok(None));
+        db.quiet().await;
+        let before = space(&db).await;
+        assert!(before.free > 10);
+        let table = db.create_table(schema()).await.unwrap();
+        fill(&db, &table, 60).await;
+        let after = space(&db).await;
+        assert_eq!((after.distrusted, after.pages), (0, before.pages));
+        drop(table);
+        close(&e, db).await;
+    });
+}
+
+/// P2-A14: a transaction creates a table and fills an index on it when it is
+/// rolled back for others, and its client does not go on. The index goes with
+/// the table, though no version knows it yet.
+#[test]
+fn an_index_being_filled_goes_with_its_table() {
+    run(|e| async move {
+        let db = start(&e).await;
+        let mut reached = 0;
+        for polls in 0..40 {
+            let mut t = db.begin(RC);
+            let own = db.create_table_in(&mut t, schema()).await.unwrap();
+            for n in 0..200 {
+                let row = [Datum::Int4(n), Datum::Text(format!("{n}").into())];
+                own.insert_in(&mut t, &row).await.unwrap();
+            }
+            let evict = t.evictor();
+            let mut call = Box::pin(db.create_index_in(&mut t, &own, on(0)));
+            let mut waits = true;
+            for _ in 0..polls {
+                let mut context = Context::from_waker(Waker::noop());
+                waits &= call.as_mut().poll(&mut context).is_pending();
+                if !waits {
+                    break;
+                }
+                e.sleep(Duration::from_micros(30)).await;
+            }
+            if !waits {
+                break;
+            }
+            evict();
+            // Nobody asks for the call any more, but it is still there.
+            e.sleep(Duration::from_secs(3)).await;
+            assert_eq!(db.check_owners().await, Ok(None), "{polls}");
+            let other = db.create_table(schema()).await.unwrap();
+            fill(&db, &other, 30).await;
+            assert_eq!(space(&db).await.distrusted, 0, "{polls}");
+            drop(call);
+            db.drop_table(&other).await.unwrap();
+            db.quiet().await;
+            assert_eq!(db.check_owners().await, Ok(None), "{polls}");
+            reached += 1;
+        }
+        assert!(reached > 5, "{reached}");
+        close(&e, db).await;
     });
 }

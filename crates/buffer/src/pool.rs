@@ -35,7 +35,7 @@ use crate::change::{Apply, Base, Change, Check, IMAGE, decode, encode, header, r
 use crate::mapping::{
     END, FANOUT, FreeList, LIST_IDS, RM_MAPPING, ROOT_LEVEL, SET, SPACE, counters, node, parse_node,
 };
-use crate::page::{PAGE_SIZE, PageCodec, PageError, PageHeader, PageType, slot_offset};
+use crate::page::{Owner, PAGE_SIZE, PageCodec, PageError, PageHeader, PageType, slot_offset};
 
 mod error;
 mod mapping;
@@ -247,6 +247,10 @@ struct State<E: Env> {
     /// Somebody allocates pages.
     allocating: bool,
     turns: Queue,
+    /// Raw owners whose pages are in use (P2-A14).
+    owners: BTreeSet<u32>,
+    /// Allocations that did not trust the list of free pages.
+    distrusted: u64,
     /// The most IDs on a list page: [`LIST_IDS`] but for tests.
     list_ids: usize,
     growth: Growth,
@@ -671,6 +675,35 @@ impl<E: Env> Pool<E> {
             used: Cell::new(0),
             allocating: Cell::new(false),
         })))
+    }
+
+    /// Notes that pages with these owners are in use from now on, so that no
+    /// allocation takes one from the list of free pages (P2-A14).
+    pub fn begin_owners(&self, owners: impl IntoIterator<Item = Owner>) {
+        self.with(|state| state.owners.extend(owners.into_iter().map(Owner::raw)));
+    }
+
+    /// Notes that pages with these owners can be given back. An owner that is
+    /// not in use is left out.
+    pub fn end_owners(&self, owners: impl IntoIterator<Item = Owner>) {
+        self.with(|state| {
+            for owner in owners {
+                state.owners.remove(&owner.raw());
+            }
+        });
+    }
+
+    /// The raw values of the owners in use, for checks.
+    #[must_use]
+    pub fn owners(&self) -> BTreeSet<u32> {
+        self.with(|state| state.owners.clone())
+    }
+
+    /// Allocations since the opening that found a page in use on the list of
+    /// free pages, and took theirs from the end of the file.
+    #[must_use]
+    pub fn distrusted(&self) -> u64 {
+        self.with(|state| state.distrusted)
     }
 
     /// Number of the newest permit that was granted. Requests that still wait
@@ -1379,6 +1412,8 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 syncing: false,
                 allocating: false,
                 turns: Queue::default(),
+                owners: BTreeSet::new(),
+                distrusted: 0,
                 list_ids: LIST_IDS,
                 growth: Growth::default(),
                 reads: 0,

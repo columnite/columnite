@@ -902,6 +902,9 @@ async fn round(world: Rc<World>, p: Params, may_fail: bool) -> Result<(), String
                         Err(e) => return world.explain(e, may_fail),
                     }
                     catalog.database().check_versions()?;
+                    if catalog.database().store().pool().distrusted() > 0 {
+                        return Err("a free page seems to be in use".into());
+                    }
                 }
                 Ok(())
             }));
@@ -919,7 +922,11 @@ async fn round(world: Rc<World>, p: Params, may_fail: bool) -> Result<(), String
                     // Its own snapshot has ended.
                     wrong("versions are left that nobody needs")
                 }
-                Ok(_) => Ok(()),
+                Ok(_) => match catalog.database().check_owners().await {
+                    Ok(None) => Ok(()),
+                    Ok(Some(difference)) => wrong(difference),
+                    Err(e) => Err(e.into()),
+                },
                 Err(e) => Err(e),
             };
         }

@@ -59,6 +59,14 @@ pub struct TreeId {
 }
 
 impl TreeId {
+    /// The owner of its pages.
+    ///
+    /// # Returns
+    /// `None` for an ID that no page can name.
+    pub(crate) fn owner(self) -> Option<Owner> {
+        self.index.map_or(Owner::table(self.table), Owner::index)
+    }
+
     /// The body of a [`DROP`] or [`RESTORE`] record, and the beginning of a
     /// tree on the page. Its length is that of a record, so redo gives it
     /// back as it is.
@@ -298,6 +306,28 @@ impl System {
             dead.extend(indexes.map(|index| id(Some(index.id))));
         }
         dead
+    }
+
+    /// All trees that are there, also dropped ones.
+    pub(crate) fn trees(&self) -> impl Iterator<Item = TreeId> {
+        self.tables.iter().flat_map(|roots| {
+            let table = roots.table;
+            let indexes = roots.indexes.iter().map(|index| Some(index.id));
+            let trees = std::iter::once(None).chain(indexes);
+            trees.map(move |index| TreeId { table, index })
+        })
+    }
+
+    /// The owners whose pages are in use after an opening (P2-A14). An index
+    /// of a dropped table is dead, but not marked.
+    pub(crate) fn live_owners(&self) -> Vec<Owner> {
+        let tables = self.tables.iter().filter(|roots| !roots.dropped);
+        let owners = tables.flat_map(|roots| {
+            let live = roots.indexes.iter().filter(|index| !roots.is_dead(index));
+            let live = live.map(|index| Owner::index(index.id));
+            std::iter::once(Owner::table(roots.table)).chain(live)
+        });
+        owners.flatten().collect()
     }
 
     /// The root of a tree that is there.

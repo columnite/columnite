@@ -3357,7 +3357,8 @@ async fn setup_with_a_used_page_on_the_list(
 }
 
 /// Question 11: the free list names the root of a table's tree of rows. The
-/// first row of that table needs a page while the same root is pinned.
+/// first row of that table needs a page while the same root is pinned. It
+/// gets one from the end of the file (P2-A14).
 #[test]
 fn review_b1_free_list_that_names_a_pinned_page_must_not_panic() {
     run(|e| async move {
@@ -3369,33 +3370,35 @@ fn review_b1_free_list_that_names_a_pinned_page_must_not_panic() {
             ..schema()
         };
         let table = db.reopen(TableId::new(1), &plain).await.unwrap();
-        let error = insert(&table, &row(1, "one", None)).await.unwrap_err();
-        assert_eq!(error.sqlstate(), SqlState::DATA_CORRUPTED, "{error}");
+        insert(&table, &row(1, "one", None)).await.unwrap();
+        assert_eq!(db.space().await.unwrap().distrusted, 1);
+        checked(&db).await.unwrap();
+        db.close().await.unwrap();
     });
 }
 
-/// Question 11: the free list names a page of rows of another table. A new
-/// table would take it, and the engine cannot know without reading all trees
-/// (P2-A10). The check of the files finds it.
+/// A page with rows of the first table.
+async fn page_of_rows(db: &Database<SimEnv>) -> PageId {
+    let owner = Owner::table(TableId::new(1)).unwrap().raw();
+    let permit = db.store().pool().permit(1).await.unwrap();
+    for id in (2..64).map(PageId::new) {
+        let pin = permit.page(id).await.unwrap();
+        let is_it = |p: columnite_buffer::access::Page<'_>| {
+            p.page_type() == Some(columnite_buffer::page::PageType::HotRow) && p.owner() == owner
+        };
+        if pin.read(is_it).unwrap() {
+            return id;
+        }
+    }
+    panic!("no page of rows");
+}
+
+/// Question 11: the free list names a page of rows of another table. The check
+/// of the files finds it.
 #[test]
 fn review_b1_a_free_page_with_rows_is_found_by_the_check() {
     run(|e| async move {
-        let page = async |db: &Database<SimEnv>| {
-            let owner = Owner::table(TableId::new(1)).unwrap().raw();
-            let permit = db.store().pool().permit(1).await.unwrap();
-            for id in (2..64).map(PageId::new) {
-                let pin = permit.page(id).await.unwrap();
-                let is_it = |p: columnite_buffer::access::Page<'_>| {
-                    p.page_type() == Some(columnite_buffer::page::PageType::HotRow)
-                        && p.owner() == owner
-                };
-                if pin.read(is_it).unwrap() {
-                    return id;
-                }
-            }
-            panic!("no page of rows");
-        };
-        setup_with_a_used_page_on_the_list(&e, true, page).await;
+        setup_with_a_used_page_on_the_list(&e, true, page_of_rows).await;
         let manifests = crate::manifests::Manifests::open(e.clone(), config().geometry)
             .await
             .unwrap();
@@ -3472,6 +3475,211 @@ fn review_b1_a_unique_violation_leaves_what_a_savepoint_had() {
         insert(&table, &row(2, "again", None)).await.unwrap();
         checked(&db).await.unwrap();
         drop(table);
+        db.close().await.unwrap();
+    });
+}
+
+/// Follow-up review B1F (Q11): the free list names a page of rows of the same
+/// table, which nobody has pinned. An open transaction has deleted its rows, so
+/// it still holds their bytes, when an insert gets the page as a new one.
+async fn insert_into_a_page_that_undo_needs(e: SimEnv, deleted: u64) {
+    let plain = || Schema {
+        indexes: vec![],
+        ..schema()
+    };
+    let long = "x".repeat(2000);
+    let db = start(&e).await;
+    let table = db.create_table(plain()).await.unwrap();
+    for n in 1..20 {
+        insert(&table, &row(n, &long, None)).await.unwrap();
+    }
+    let dropped = db.create_table(schema()).await.unwrap();
+    db.drop_table(&dropped).await.unwrap();
+    drop(dropped);
+    e.sleep(std::time::Duration::from_secs(5)).await;
+    let target = {
+        let owner = Owner::table(TableId::new(1)).unwrap().raw();
+        let permit = db.store().pool().permit(1).await.unwrap();
+        let mut found = None;
+        for id in (2..64).map(PageId::new) {
+            let Ok(pin) = permit.page(id).await else {
+                break;
+            };
+            let has_first = |page: columnite_buffer::access::Page<'_>| {
+                let first = |hot: hot::HotPage<'_>| hot.base() == FIRST_ROW;
+                page.owner() == owner && hot::HotPage::open(page).is_some_and(first)
+            };
+            if pin.read(has_first).unwrap() {
+                found = Some(id);
+            }
+        }
+        found.expect("no page of rows")
+    };
+    db.checkpoint().await.unwrap();
+    let cluster_id = db.store().log().cluster_id;
+    drop(table);
+    db.close().await.unwrap();
+    tamper_page_where(
+        &e,
+        cluster_id,
+        |_, b| b[4] == 8,
+        |b| {
+            // The last one on the first list page goes first.
+            let count = usize::from(u16::from_le_bytes([b[28], b[29]]));
+            let at = 48 + 8 * (count - 1);
+            b[at..at + 8].copy_from_slice(&target.get().to_le_bytes());
+        },
+    )
+    .await;
+    let db = Database::open(e.clone(), config()).await.unwrap();
+    let table = db.reopen(TableId::new(1), &plain()).await.unwrap();
+    let mut t = db.begin(Level::ReadCommitted);
+    let statement = t.statement().unwrap();
+    for id in 1..=deleted {
+        let done = table.delete_in(&mut t, &statement, id.into()).await;
+        done.unwrap();
+    }
+    for n in 100..120 {
+        let done = table.insert_in(&mut t, &row(n, &long, None)).await;
+        if let Err(error) = done {
+            assert_eq!(error.sqlstate(), SqlState::DATA_CORRUPTED, "{error}");
+            break;
+        }
+    }
+    // The server must go on for others, and the next opening too.
+    let wal = db.store().wal();
+    wal.wait_durable(wal.last_group_end()).await.unwrap();
+    let _ = t.rollback().await;
+    let other = db.create_table(plain()).await.map(|_| ());
+    drop((statement, table));
+    let _ = db.close().await;
+    let again = Database::open(e.clone(), config()).await.map(|_| ());
+    assert_eq!((other, again), (Ok(()), Ok(())));
+}
+
+#[test]
+fn review_b1f_a_free_page_that_undo_needs_must_not_panic() {
+    run(|e| insert_into_a_page_that_undo_needs(e, 8));
+}
+
+/// The same with a little less to hold, so that only the rollback notices.
+#[test]
+fn review_b1f_a_free_page_that_undo_needs_must_not_stop_all() {
+    run(|e| insert_into_a_page_that_undo_needs(e, 7));
+}
+
+/// Follow-up review B1F (Q11, Q13): all index IDs but one are given out. What
+/// needs more is refused, and nothing gets onto the system root that the next
+/// opening would refuse.
+#[test]
+fn review_b1f_the_last_index_id() {
+    run(|e| async move {
+        let db = start(&e).await;
+        db.checkpoint().await.unwrap();
+        let cluster_id = db.store().log().cluster_id;
+        db.close().await.unwrap();
+        let next = (1_u32 << 31) - 1;
+        tamper_page_where(
+            &e,
+            cluster_id,
+            |_, b| b[4] == 7,
+            |b| b[36..40].copy_from_slice(&next.to_le_bytes()),
+        )
+        .await;
+        let plain = Schema {
+            indexes: vec![],
+            ..schema()
+        };
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        let refused = db.create_table(schema()).await.map(|_| ());
+        assert_eq!(refused, Err(TableError::TooManyTables));
+        let table = db.create_table(plain.clone()).await.unwrap();
+        insert(&table, &row(1, "one", None)).await.unwrap();
+        let on = || index(&[(0, false)], true);
+        assert_eq!(db.create_index(&table, on()).await, Ok(IndexId::new(next)));
+        let refused = db.create_index(&table, on()).await;
+        assert_eq!(refused, Err(TableError::TooManyTables));
+        drop(table);
+        db.checkpoint().await.unwrap();
+        db.close().await.unwrap();
+        let db = Database::open(e.clone(), config()).await.unwrap();
+        // The next one is 2^31 now: all are given out, which is no damage.
+        assert_eq!(db.tables().await.unwrap().len(), 1);
+        db.create_table(plain).await.unwrap();
+        db.close().await.unwrap();
+    });
+}
+
+/// P2-A14: whoever allocates takes no page that is in use, whatever the list
+/// says, and it goes on, also after an opening.
+#[test]
+fn a_listed_page_in_use_is_not_taken() {
+    let plain = || Schema {
+        indexes: vec![],
+        ..schema()
+    };
+    run(move |e| async move {
+        setup_with_a_used_page_on_the_list(&e, true, page_of_rows).await;
+        let old = Some(row(1, "kept", None));
+        for round in 1..3 {
+            let db = Database::open(e.clone(), config()).await.unwrap();
+            let first = db.reopen(TableId::new(1), &plain()).await.unwrap();
+            // Somebody is about to drop that table, and does not in the end.
+            let mut t = db.begin(Level::ReadCommitted);
+            db.drop_table_in(&mut t, &first).await.unwrap();
+            // Roots, pages of rows and splits of two indexes.
+            let other = db.create_table(schema()).await.unwrap();
+            let before = db.space().await.unwrap().distrusted;
+            assert!(before > 0);
+            let long = "x".repeat(500);
+            for n in 0..200 {
+                let text = format!("{n:03}{long}");
+                insert(&other, &row(n, &text, None)).await.unwrap();
+            }
+            let now = db.space().await.unwrap();
+            assert!(now.distrusted > before + 10 && now.free > 0, "{now:?}");
+            t.rollback().await.unwrap();
+            let seen = first.get(FIRST_ROW).await.unwrap();
+            assert_eq!(seen.peek().clone(), old, "round {round}");
+            assert_eq!(db.check_owners().await, Ok(None));
+            assert_eq!(checked(&db).await.unwrap().rows, 1 + 200 * round);
+            drop((first, other));
+            db.close().await.unwrap();
+        }
+    });
+}
+
+/// P2-A14: the pool knows the owners of the first tables at once, and those
+/// of everything that comes and goes.
+#[test]
+fn owners_begin_and_end() {
+    run(|e| async move {
+        create(e.clone(), config().geometry, &config().budget)
+            .await
+            .unwrap();
+        let count = |db: &Database<SimEnv>| db.store().pool().owners().len();
+        for _ in 0..2 {
+            let db = Database::open_with(e.clone(), config(), &[2, 1]).await;
+            let db = db.unwrap();
+            assert_eq!(count(&db), 5);
+            assert_eq!(db.check_owners().await, Ok(None));
+            db.close().await.unwrap();
+        }
+        let db = Database::open_with(e, config(), &[2, 1]).await.unwrap();
+        let table = db.create_table(schema()).await.unwrap();
+        let trees = 1 + schema().indexes.len();
+        assert_eq!(count(&db), 5 + trees);
+        db.create_index(&table, index(&[(0, false)], false))
+            .await
+            .unwrap();
+        assert_eq!(count(&db), 6 + trees);
+        let mut t = db.begin(Level::ReadCommitted);
+        db.drop_table_in(&mut t, &table).await.unwrap();
+        assert_eq!(count(&db), 6 + trees, "it can come back");
+        t.commit().await.unwrap();
+        db.quiet().await;
+        assert_eq!(count(&db), 5);
+        assert_eq!(db.check_owners().await, Ok(None));
         db.close().await.unwrap();
     });
 }

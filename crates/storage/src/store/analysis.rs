@@ -221,7 +221,9 @@ impl Analysis {
             if seen.undo == Lsn::ZERO {
                 continue; // rolled back
             }
-            let (Some(id), Some(first)) = (TxnId::new(id), seen.first) else {
+            // A compensation may have gone back to before its first change.
+            let first = seen.first.filter(|&first| first <= seen.undo);
+            let (Some(id), Some(first)) = (TxnId::new(id), first) else {
                 return Err(PoolError::Redo(seen.undo, None).into());
             };
             unfinished.push(Unfinished {

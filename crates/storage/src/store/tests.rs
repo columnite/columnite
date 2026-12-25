@@ -2340,3 +2340,37 @@ fn review_b1_undo_must_go_backwards() {
         env.sim_disk().io_count()
     );
 }
+
+/// Follow-up review B1F (Q11): the second of two compensations goes back to
+/// before the first change of its transaction, not to 0. The number of changes
+/// fits then. The opening has to refuse that, not to panic.
+#[test]
+fn review_b1f_undo_before_the_first_change() {
+    let env = SimEnv::new(1, SimConfig::default());
+    let c = || Config {
+        checkpoints: Checkpoints::OFF,
+        ..transaction_config()
+    };
+    let e = env.clone();
+    env.block_on(async move {
+        create(e.clone(), c().geometry, &c().budget).await.unwrap();
+        let store = Store::open(e, c()).await.unwrap();
+        allocate(&store).await.unwrap();
+        let other = begin(&store);
+        let before = change_in(&store, &other, 1).await.unwrap();
+        commit(&store, other).await;
+        let txn = begin(&store);
+        change_in(&store, &txn, 2).await.unwrap();
+        let second = change_in(&store, &txn, 3).await.unwrap();
+        change_in(&store, &txn, 4).await.unwrap();
+        undo_cell(&store, &txn, second, 0, 3).await;
+        undo_cell(&store, &txn, before, 0, 2).await;
+        let end = store.wal().last_group_end();
+        store.wal().wait_durable(end).await.unwrap();
+    })
+    .unwrap();
+    env.crash();
+    let e = env.clone();
+    let error = env.block_on(async move { Store::open(e, c()).await.err().map(|e| e.sqlstate()) });
+    assert_eq!(error, Ok(Some(SqlState::DATA_CORRUPTED)));
+}

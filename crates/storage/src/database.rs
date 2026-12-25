@@ -2,6 +2,7 @@
 
 //! An open database with its tables.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use columnite_base::id::{IndexId, Lsn, PageId, TableId, Ts};
@@ -60,6 +61,9 @@ pub struct SpaceCounts {
     /// Dropped trees that are damaged or cannot be read. They stay until the next opening tries
     /// again.
     pub damaged_trees: usize,
+    /// Allocations since the opening that found a page in use on the list of
+    /// free pages, and took theirs from the end of the file (P2-A14).
+    pub distrusted: u64,
 }
 
 /// Applies the records of all resource managers above the pool.
@@ -177,10 +181,11 @@ impl<E: Env + Clone + 'static> Database<E> {
         let free_trees = config.free_trees;
         let store = Store::open(env.clone(), config).await?;
         match Self::prepare(&store, system).await {
-            Ok(dead) => {
+            Ok(system) => {
+                store.pool().begin_owners(system.live_owners());
                 let transactions = Transactions::new(env, &store, apply, memory);
                 let tables = Rc::default();
-                transactions.inherit(&tables, dead, free_trees);
+                transactions.inherit(&tables, system.dead(), free_trees);
                 Ok(Self {
                     store,
                     transactions,
@@ -200,8 +205,8 @@ impl<E: Env + Clone + 'static> Database<E> {
     /// it. In another one they have to be there.
     ///
     /// # Returns
-    /// The trees that are dropped.
-    async fn prepare(store: &Store<E>, system: &[usize]) -> Result<Vec<TreeId>, TableError> {
+    /// What the system root says.
+    async fn prepare(store: &Store<E>, system: &[usize]) -> Result<System, TableError> {
         let pool = store.pool();
         let first = first_tables(system);
         let trees: usize = first.iter().map(|roots| 1 + roots.indexes.len()).sum();
@@ -218,7 +223,6 @@ impl<E: Env + Clone + 'static> Database<E> {
                         })
                     })
                 });
-                let there = there.map(|there| there.dead());
                 return there.ok_or(TableError::Damaged(SYSTEM_ROOT));
             }
             Err(PoolError::Unmapped(_)) => {}
@@ -256,7 +260,8 @@ impl<E: Env + Clone + 'static> Database<E> {
         let ((), end) = done?;
         let durable = store.wal().wait_durable(end.unwrap_or_default()).await;
         durable.map_err(PoolError::Log)?;
-        Ok(Vec::new())
+        let there = permit.page(SYSTEM_ROOT).await?.read(System::read)?;
+        there.ok_or(TableError::Damaged(SYSTEM_ROOT))
     }
 
     /// What is below the tables.
@@ -311,7 +316,27 @@ impl<E: Env + Clone + 'static> Database<E> {
             free,
             dead_trees,
             damaged_trees,
+            distrusted: self.store.pool().distrusted(),
         })
+    }
+
+    /// Compares the owners whose pages the pool protects (P2-A14) with the
+    /// system root and the trees that were handed over, for checks.
+    ///
+    /// # Returns
+    /// The difference, if there is one.
+    ///
+    /// # Errors
+    /// Those of reading the system root.
+    pub async fn check_owners(&self) -> Result<Option<String>, TableError> {
+        let permit = self.store.pool().permit(1).await?;
+        let system = permit.page(SYSTEM_ROOT).await?.read(System::read)?;
+        let system = system.ok_or(TableError::Damaged(SYSTEM_ROOT))?;
+        let is_used = |tree| !self.transactions.is_handed_over(tree);
+        let wanted = system.trees().filter(|&tree| is_used(tree));
+        let wanted: BTreeSet<u32> = wanted.filter_map(TreeId::owner).map(Owner::raw).collect();
+        let found = self.store.pool().owners();
+        Ok((found != wanted).then(|| format!("owners in use are {found:?}, not {wanted:?}")))
     }
 
     /// All transactions.
@@ -535,6 +560,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             Ok(w.change_in(0, change, fields))
         })?;
         let (record, placed) = done?;
+        pool.begin_owners(owners);
         let wal = self.store.wal().clone();
         let ids = roots.index_ids();
         let table = Table::new(pool, wal, &self.transactions, &roots, schema, &ids);
@@ -708,6 +734,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             Ok(())
         })?;
         done?;
+        pool.begin_owners([owner]);
         let tree = TreeId {
             table,
             index: Some(id),

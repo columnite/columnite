@@ -1667,7 +1667,7 @@ names. The turn of those who allocate guards the list.
   nothing has changed if the allocation is dropped, or if the group ends without a change (a split that has to begin again). That matters for a list page, which is live data until
   the group is in the log.
 - Being read, for somebody who has given up: it waits for the end of the read. If the read fails, the page gets a new frame; the error does not matter.
-- Not in memory: a new frame, without reading.
+- Not in memory: a new frame, without reading. *P2-A14 reads it first, to see its owner.*
 
 *Not taken:* not writing the frames of free pages. It saves at most one pool of writes for each drop, and needs a new state of the frame, a wait for writers and an argument
 about checkpoints.
@@ -1781,7 +1781,7 @@ notice that permits are not waited for; only directed tests do. Not tested: an e
 
 **After broad review B1.** A page of the list that the same operation uses already is refused with `XX001` too; that stopped the
 server. (Not every page that is pinned: somebody may still hold a page that is free.) Any other page in use is given out again, and the rows on it are lost. The engine cannot
-know without reading all trees; the check of the files finds it ("it is free, but used"). Such a list needs a defect of ours, a write
+know without reading all trees; the check of the files finds it ("it is free, but used"). *P2-A14 replaces the last two sentences.* Such a list needs a defect of ours, a write
 that the device has lost, or somebody who can write the files. Lost writes are for Phase 3.
 
 ### P2-A11. A bound on the log space reserved for undo
@@ -2022,3 +2022,89 @@ the log of the last round.
 **After the follow-up of B2** (cut off). Lists now shrink as soon as less than half of them is used, since that is what the charges pay for; a queue that was
 three quarters empty took more than was charged. Who waits for an undo and gives up leaves nothing behind: before, each `ROLLBACK TO` that
 a client had cancelled left a waker until the next undo ended.
+
+### P2-A14. A listed page whose owner lives is not taken
+
+Status: **accepted** after one EGM round (`egm-design`, `egm-inventive-catalyst`, `egm-zoom-out`, `egm-codebase-details`), before the
+code. Answers F1 of the follow-up of broad review B1. Replaces in P2-A10 that a free page is never read, and that the engine cannot know whether it is in use.
+
+**Problem.** The list of free pages can be damaged, under right checksums, and name a page in use. P2-A10 refuses that only for the root of a new tree and for
+a page of the same operation. Any other page is started from empty. The review showed that more than its rows is lost:
+
+- An open transaction has changed rows on it, and the room that undo needs is not there any more: an assertion stops the server.
+- With a little less to hold, the rollback cannot put the rows back: the database stops, and the next opening is refused with `XX001`.
+
+**Rule.** A page gets on the list only from a tree that was handed over (P2-A10), and IDs of tables and indexes are not used again. So the owner in the header of
+a free page is no tree in use, whichever old version of the page is in the file or in memory: older versions have older owners, which were handed over
+before the page went to the next one. A page that was written has its log on the disk, so a crash does not change that.
+
+*One exception:* a disk that loses the durable end of the log (P2-A8, out of scope by P1-D12). A page can then be on the list again and name the tree that had taken it,
+and once the log has grown past its LSN, a read accepts it. So a page that looks used can be free, and the answer must not be to stop.
+
+**What happens then.** The allocation leaves the list as it is and takes all its pages from the end of the file. Nothing in use is overwritten, and a wrong
+suspicion costs some space, not the database. `Database::space` counts these cases, so they are not silent, and `check` finds the fault. On a full disk
+such an allocation gets `53100`. The list is still looked at each time; pages that are given back later lie before the bad one and are used.
+A list page that is damaged itself still refuses, as before.
+
+**Which owners.** The pool keeps the set of owners in use, at most 1,016. Storage says when one begins and ends:
+
+- *Begins:* in the step that logs *add* on the system root, for a table with its indexes and for a new index. In an opening, before anybody can allocate: every table that is not
+  dropped, and its indexes that are not; also the first tables of a new database. The bit of an index of a *dropped table* is clear, but it is dead.
+- *Ends:* in the step of the handing over (`Transactions::bury`). A table ends with all the trees that its object has, read before it forgets them. That includes an index that is
+  still being filled, which the versions do not know. Ending twice does nothing.
+
+The *dropped* bit is not enough: a table that an open transaction has dropped, or that a snapshot still sees, has it and can come back.
+The set repeats what the system root and the trees that were handed over say. `Database::check_owners` compares them; the simulator asks at its quiet ends.
+
+**Where.** `Permit::allocate`, before anything is logged and for every caller: new rows, splits, new trees. For each page from the list:
+
+- In memory, or being read for somebody else: its header is looked at.
+- Not in memory: it is read now.
+- If the page cannot be read (`Page`, `AheadOfLog`, `Io`), it is used, as before: a free page may be all of that. Other errors are those of a pool that has stopped, and end the allocation.
+- A list page on a list is not taken either, except the one that this allocation uses up.
+
+`give_back` looks in the same way at the page that it makes a list page of, one in 2,000. If that is in use, the tree that names it is damaged and stays.
+
+**Cost.** One read for each page that is used again and is not in memory, while the turn of those who allocate is held. Nothing for pages from the end of the file. If loading a table after a
+large drop takes more than 1.25 times as long as before, with a pool smaller than the table, the next pages of the list are read ahead.
+
+**What stays open,** and what it can do:
+
+- *A page in use that cannot be read* is overwritten; its rows could not be read before either. Rows are changed only on a page that was read and has the right owner. So
+  for a rollback that lacks its room, a page with open changes would have to leave memory and become unreadable while the server runs: two faults at once.
+- *A page of a tree that was handed over and is not freed yet.* It gets a new owner and is given back a second time by the old tree. No open transaction can have changes on it. The
+  look at the owner then keeps it from being used again.
+- *A page whose header was changed as well,* by somebody who writes the files.
+
+**Alternatives.**
+
+- *Look only at the versions of the table* (`in_use` in `add_page`): nothing for other tables, indexes and splits, and the rows are still lost.
+- *Refuse with `XX001`* (the first draft): one bad ID at the end of the list would block every allocation, also after a restart.
+- *The state of a page in its entry of the mapping:* no read, and it would see all cases, but it breaks "an entry never changes", needs a new format, and more
+  pins than an allocation has. For Phase 3 to consider.
+- *Mark each page when it is given back:* a record and a write for each page of a dropped table.
+- *Ask the system root each time:* no set, but a pin more, a page to decode, and it has to know what was handed over anyway.
+
+**Later.** The freezer of Phase 3 gives back pages of a table that lives, so the rule does not hold for them. Its design has to keep the rule or limit it, together with the protection from lost writes (P1-A7).
+
+**Done when**
+
+- The two tests of the review pass, and the same with a page of another table, of an index through a split, of a table that an open transaction has dropped, and of a table of a new
+  database that was never opened again. Other tables grow after the fault, also after an opening.
+- No false suspicion: a table with an index is dropped, and the server crashes before the freeing; a transaction that creates a table and fills an index on it is evicted, and its
+  client does not poll.
+- A free page that was never written, is torn, or cannot be read is used again. The check for a page twice in one group keeps a test of its own.
+- `table` and `catalog` compare the set and see no suspicion without a silent fault. (`pages` and `tree` have no owners.) The scenarios do not reach the fault itself; the directed tests do.
+- Built-in defects: a table ends without its indexes; it ends at the drop; no *begins* for a new index, in an opening, or for the first tables; indexes of a dropped table begin; no look at pages in memory, or at others.
+- The load after a large drop is measured.
+
+The other findings of that review: an unfinished transaction whose undo position lies before its first change is refused with `XX001` when the log has been read (F2), and
+the loop of undo is known to end by two checks, of which a test can only see one (F3).
+
+**EGM review.** Two reviewers found a blocker in the first draft, both changed above: indexes of a dropped table would have been taken for used after an opening, and it said that a page
+ahead of a lost log end is never accepted. `egm-design` proposed to go on at the end of the file instead of refusing; that also makes any other mistake in the set harmless. Not adopted: the
+owners asked from the system root each time (`egm-zoom-out`); `check_owners` compares them instead.
+
+**Built.** 12 defects were built in, and tests caught all of them (F2 only with debug assertions, as in the review). No false suspicion in 4,000 seeds of `table` and 2,000 of `catalog`. Filling an index of 3,000,000 rows on pages of a
+dropped one, with a pool of 16 MiB on `uring` in Docker, five runs each: 3.80 s before, 4.44 s now, 1.17 times as long, with 10,443 reads instead of 4,687. So nothing is read ahead. A
+disk with slower reads pays more; trigger for reading ahead: a load of the Phase 2 gate that shows it.

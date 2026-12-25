@@ -537,6 +537,13 @@ impl<E: Env + Clone + 'static> Table<E> {
         self.0.trees.borrow_mut().insert(id, tree);
     }
 
+    /// The owners of the pages of its indexes, also of those that are dropped
+    /// or being filled, until they are handed over.
+    pub(crate) fn index_owners(&self) -> Vec<Owner> {
+        let trees = self.0.trees.borrow();
+        trees.keys().filter_map(|&id| Owner::index(id)).collect()
+    }
+
     /// Forgets a tree that nobody can see any more, or all of them. Whoever
     /// got a permit before may still use it.
     ///

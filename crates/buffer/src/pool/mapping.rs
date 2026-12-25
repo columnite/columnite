@@ -19,7 +19,7 @@ use crate::mapping::{
     ROOT_LEVEL, SET, SPACE, TAKE, counters, counters_body, entry, first_list, node, numbers,
     root_slot, set_body, space_slot,
 };
-use crate::page::PAGE_SIZE;
+use crate::page::{PAGE_SIZE, PageType};
 
 /// The most pages that an operation can allocate.
 pub const MAX_NEW: usize = 64;
@@ -441,6 +441,31 @@ impl<E: Env + Clone + 'static> Permit<E> {
         }
     }
 
+    /// Whether a page that the list of free pages names, or a dropped tree,
+    /// can be what they say. It is not if its owner is in use, or if it is a
+    /// list page (P2-A14). One that cannot be read may be free.
+    ///
+    /// # Errors
+    /// Those of a pool that has stopped or has no memory;
+    /// [`PoolError::Mapping`] if somebody is creating the page.
+    async fn seems_free(&self, id: PageId, slot: Slot) -> Result<bool, PoolError> {
+        let pin = match self.pin_cached(id) {
+            Some(pin) => pin,
+            None => match self.load(id, slot).await {
+                Ok(pin) => pin,
+                Err(
+                    PoolError::Page { .. } | PoolError::AheadOfLog { .. } | PoolError::Io { .. },
+                ) => return Ok(true),
+                Err(PoolError::InUse(id)) => return Err(PoolError::Mapping(id)),
+                Err(e) => return Err(e),
+            },
+        };
+        let found = |page: Page<'_>| (page.owner(), page.page_type());
+        let (owner, kind) = pin.read(found)?;
+        let is_used = self.0.pool.with(|state| state.owners.contains(&owner));
+        Ok(!is_used && kind != Some(PageType::FreeList))
+    }
+
     /// Takes pages from the list of free pages.
     ///
     /// # Arguments
@@ -568,6 +593,10 @@ impl<E: Env + Clone + 'static> Permit<E> {
         }
         if let Some((&new, more)) = rest.split_first() {
             let slot = self.mapped(new).await?.ok_or(PoolError::Mapping(new))?;
+            // A damaged node can name a page in use.
+            if !self.seems_free(new, slot).await? {
+                return Err(PoolError::Mapping(new));
+            }
             mapped.pins.push(self.reuse(new, slot).await?);
             let page = mapped.pins.len() - 1;
             mapped.step(0, PUSH, body(&[new]));
@@ -580,7 +609,8 @@ impl<E: Env + Clone + 'static> Permit<E> {
     }
 
     /// Creates pages, for [`Pool::with_new`]: from the list of free pages, and
-    /// then from the end of the file.
+    /// then from the end of the file. If the list names a page in use, all of
+    /// them come from the end of the file (P2-A14).
     ///
     /// Waits until nobody else allocates. So an operation allocates once, for
     /// everything that it needs, before it takes credit. It may hold pins,
@@ -605,7 +635,20 @@ impl<E: Env + Clone + 'static> Permit<E> {
             pins: vec![self.space().await?],
             steps: Vec::new(),
         };
+        let first = mapped.pins[0].read(first_list)?.map(PageId::new);
         let mut found = self.take(&mut mapped, count).await?;
+        for n in 0..found.len() {
+            let (id, slot) = found[n];
+            // The first list page may be used up itself.
+            if Some(id) != first && !self.seems_free(id, slot).await? {
+                self.0.pool.with(|state| state.distrusted += 1);
+                found.clear();
+                // The list stays as it is.
+                mapped.steps.clear();
+                mapped.pins.truncate(1);
+                break;
+            }
+        }
         let new = count - found.len();
         if new > 0 {
             found.extend(self.extend(&mut mapped, new).await?);

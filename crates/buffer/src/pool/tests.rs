@@ -4138,3 +4138,134 @@ fn the_choice_of_a_writer() {
         close(pool, wal).await;
     });
 }
+
+/// Puts a number on a page in memory, past all checks.
+fn poke(pool: &Pool<SimEnv>, id: u64, at: usize, value: u64) {
+    pool.with(|state| {
+        let frame = state.table[&PageId::new(id)];
+        let buf = state.frames[frame].buf.as_mut().unwrap();
+        PageMut::new(buf).put_u64(at, value);
+    });
+}
+
+/// Puts a page out of memory, as if others had needed the frame.
+fn forget(pool: &Pool<SimEnv>, id: u64) {
+    pool.with(|state| {
+        let at = state.table.remove(&PageId::new(id)).unwrap();
+        state.evictable -= 1;
+        state.release(at);
+    });
+}
+
+/// P2-A14: a page on the list whose owner is in use, or that is a list page, is
+/// left alone, in memory or not. All pages come from the end then, and the
+/// list stays. One that cannot be read may be free.
+#[test]
+fn a_listed_page_in_use_is_left_alone() {
+    let used = Owner::table(columnite_base::id::TableId::new(7)).unwrap();
+    for in_memory in [true, false] {
+        run(1, move |e| async move {
+            let (pool, wal) = start(&e, 20, unlimited()).await;
+            pool.limit_list(3);
+            grow(&pool, 8).await.unwrap();
+            pool.with(|state| {
+                let frame = state.table[&PageId::new(4)];
+                let buf = state.frames[frame].buf.as_mut().unwrap();
+                PageMut::new(buf).set_kind(PageType::HotRow, used);
+            });
+            {
+                // So that the file has it.
+                let permit = pool.permit(1).await.unwrap();
+                let pin = permit.page(PageId::new(4)).await.unwrap();
+                let credit = pool.credit(change_len(8).unwrap(), 1).await.unwrap();
+                let done = pool.with_write(&[&pin], credit, |w| {
+                    w.change(0, 9, 2, &4_u64.to_le_bytes());
+                    Ok::<_, ()>(())
+                });
+                done.unwrap().unwrap();
+            }
+            give_back(&pool, &[2, 3, 4]).await;
+            pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+            pool.begin_owners([used]);
+            if !in_memory {
+                forget(&pool, 4);
+            }
+            assert_eq!(grow(&pool, 2).await, Ok(9));
+            assert_eq!(pool.distrusted(), 1);
+            assert_eq!(free_pages(&pool).await, [2, 3, 4]);
+            assert_eq!(mapped(&pool, 4).await, Ok(4));
+            // Pages that come later lie before it.
+            give_back(&pool, &[5]).await;
+            assert_eq!(grow(&pool, 1).await, Ok(5));
+            pool.end_owners([used, Owner::SYSTEM]);
+            assert!(pool.owners().is_empty());
+            assert_eq!(grow(&pool, 1).await, Ok(4));
+            assert_eq!(pool.distrusted(), 1);
+            // The list page itself, named by another one.
+            give_back(&pool, &[6, 7]).await;
+            give_back(&pool, &[8]).await;
+            let list = free_pages(&pool).await[0];
+            assert_eq!(list, 8);
+            give_back(&pool, &[9]).await;
+            poke(&pool, 8, 48, 2);
+            assert_eq!(grow(&pool, 1).await, Ok(11));
+            assert_eq!(pool.distrusted(), 2);
+            close(pool, wal).await;
+        });
+    }
+}
+
+/// P2-A14: a page that cannot be read does not block the list, and one in use
+/// does not become a list page.
+#[test]
+fn an_unreadable_page_is_used_again() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        grow(&pool, 4).await.unwrap();
+        give_back(&pool, &[2, 3]).await;
+        pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+        forget(&pool, 3);
+        pool.begin_owners([Owner::SYSTEM]);
+        e.sim_disk().set_faults(DiskFaults {
+            io_error_ppm: 1_000_000,
+            ..DiskFaults::default()
+        });
+        {
+            let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
+            assert_eq!(permit.allocate(1).await.unwrap().id(0), PageId::new(3));
+        }
+        e.sim_disk().set_faults(DiskFaults::default());
+        assert_eq!(pool.distrusted(), 0);
+        pool.end_owners([Owner::SYSTEM]);
+        assert_eq!(grow(&pool, 2).await, Ok(3));
+        assert_eq!(free_pages(&pool).await, [0; 0]);
+        // Now one that a dropped tree names, and that would be a list page.
+        pool.begin_owners([Owner::SYSTEM]);
+        let permit = pool.permit(RELEASE_PINS).await.unwrap();
+        let refused = permit.give_back(&[PageId::new(4)]).await.err();
+        assert_eq!(refused, Some(PoolError::Mapping(PageId::new(4))));
+        drop(permit);
+        close(pool, wal).await;
+    });
+}
+
+/// Broad review B1: a list that names a page of the same operation. The group
+/// itself refuses it, also if nobody has said whose pages are in use.
+#[test]
+fn a_page_is_not_twice_in_a_group() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        grow(&pool, 4).await.unwrap();
+        give_back(&pool, &[2, 3]).await;
+        poke(&pool, 2, 48, 4);
+        let permit = pool.permit(2 + ALLOCATION_PINS).await.unwrap();
+        let pin = permit.page(PageId::new(4)).await.unwrap();
+        let new = permit.allocate(1).await.unwrap();
+        assert_eq!(new.id(0), PageId::new(4));
+        let credit = pool.credit_new(100, 1, &new).await.unwrap();
+        let done = pool.with_new(&[&pin], new, credit, |_| Ok::<_, ()>(()));
+        assert_eq!(done.err(), Some(PoolError::Mapping(PageId::new(4))));
+        drop((pin, permit));
+        close(pool, wal).await;
+    });
+}
