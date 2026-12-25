@@ -299,3 +299,15 @@ transactions (F4). F2, F5 and F6 are findings from reading, without a test.
 Fixed with P2-A13: F1, F3, F4, F5, and the filling of an index in F6. Left to 2B, as known limits: the number of open transactions and held
 statements (F2, which the reviewer calls blocking), since the sessions that have to bound them come there, and scans that decode
 a whole page. Left to 2C: the listing of the catalog. The follow-up review has to accept that.
+
+### Follow-ups of milestone 2A
+
+| Lens | Part | Status | Reviewed diff | Verdict | Report |
+| --- | --- | --- | --- | --- | --- |
+| A | 1 and 2 | **review pending** | | | |
+| B | 1 | **review pending** | | | |
+| B | 2 | **review pending**: cut off, see below | `0e9ec20..2ca72a7` | | |
+
+**B2.** The provider's filter stopped Codex again before a report was written. It left two tests that failed on `2ca72a7`, both confirmed by the
+author and fixed: cancelled rollbacks to a savepoint left wakers behind without a bound, and a queue that had become shorter took more
+memory than was charged.
