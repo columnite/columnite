@@ -307,7 +307,8 @@ a whole page. Left to 2C: the listing of the catalog. The follow-up review has t
 | --- | --- | --- | --- | --- | --- |
 | A | 1 and 2 | done, by Claude Opus 5.6 | `0e9ec20..2966195` | approve with findings; the simulator extended | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-a-follow-up.md) |
 | B | 1 | done, by Claude Opus 5.6 | `0e9ec20..08f207e` | **reject**; fixed with P2-A14; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-follow-up.md) |
-| B | 1, P2-A14 | **review pending** | | | |
+| B | 1, P2-A14 | done, by Claude Opus 5.6 | `08f207e..f8a9977` | **reject**; fixed; follow-up due | [report](2026-12-25-claude-opus-5.6-phase-2a-lens-b-part-1-p2-a14.md) |
+| B | 1, P2-A14, slots | **review pending** | | | |
 | B | 2 | **review pending**: cut off, see below | `0e9ec20..2ca72a7` | | |
 
 **A.** No defect in the engine. F1 (no scenario filled an index from a page with more than one portion of rows) and F2 (none released a
@@ -319,6 +320,9 @@ comes by chance. F4 (the handle of a released savepoint can work again): 2B must
 **B1.** F1 (a listed page that an open transaction has changed stops the server or the next opening) shows that the limit accepted after B1 was
 worse than its text said: fixed with P2-A14. F2 (an undo position before the first change; a panic with debug assertions only): refused with
 `XX001`. F3 (no test sees that the check of `prev` is missing): stays, two checks end the same loop, and the note says so.
+
+**B1, P2-A14.** F1 (a damaged mapping gives a free page the slot of another page, which is overwritten) and F3 (an I/O error counts as free): fixed. F2 (an ID
+on the list that cannot be right still blocks allocations): stays, with the reason in P2-A14.
 
 **B2.** The provider's filter stopped Codex again before a report was written. It left two tests that failed on `2ca72a7`, both confirmed by the
 author and fixed: cancelled rollbacks to a savepoint left wakers behind without a bound, and a queue that had become shorter took more
