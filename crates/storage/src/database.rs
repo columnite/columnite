@@ -88,8 +88,8 @@ fn check(page: Page<'_>) -> Option<&'static str> {
         PageType::SystemRoot => System::read(page)
             .is_none()
             .then_some("the system root is damaged"),
-        // The mapping checks its pages at every use.
-        PageType::Mapping | PageType::Space => None,
+        // The buffer pool checks the pages of the mapping itself.
+        PageType::Mapping | PageType::Space | PageType::FreeList => None,
     }
 }
 
@@ -200,7 +200,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             Err(e) => return Err(e.into()),
         }
         let new = permit.allocate(1 + trees).await?;
-        if new.first() != SYSTEM_ROOT {
+        if new.id(0) != SYSTEM_ROOT {
             // There are other pages already: it was lost.
             return Err(TableError::Damaged(SYSTEM_ROOT));
         }
@@ -419,7 +419,7 @@ impl<E: Env + Clone + 'static> Database<E> {
             return Err(TableError::TooManyTables);
         };
         let new = permit.allocate(trees).await?;
-        let mut pages = (new.first().get()..).map(PageId::new);
+        let mut pages = new.ids().iter().copied();
         let roots = Roots {
             table: id,
             rows: pages.next().unwrap_or_default(),
@@ -615,7 +615,7 @@ impl<E: Env + Clone + 'static> Database<E> {
         let new = permit.allocate(1).await?;
         let index = IndexRoot {
             id,
-            root: new.first(),
+            root: new.id(0),
             dropped: true,
         };
         let body = index.encode(table);

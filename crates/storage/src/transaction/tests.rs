@@ -96,7 +96,7 @@ impl World {
         let pages = usize::try_from(count).unwrap();
         let permit = pool.permit(pages + ALLOCATION_PINS).await.unwrap();
         let new = permit.allocate(pages).await.unwrap();
-        let first = new.first();
+        let first = new.id(0);
         let bodies = (0..count).map(|n| {
             let base = RowId::new(1 + n * u64::from(CAPACITY));
             init_body(

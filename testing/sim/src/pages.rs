@@ -4,18 +4,19 @@
 //! crashes and recovery (P1-D12, P1-A19).
 //!
 //! The pages hold cells with numbers. Several tasks change a few pages at a
-//! time, or allocate some through the mapping, in a pool that holds only some of them. A checkpoint
-//! runs now and then. A round ends with a crash, a kill, an I/O error or a
+//! time, allocate some through the mapping, or give some back, in a pool that holds only some of
+//! them. A checkpoint runs now and then. A round ends with a crash, a kill, an I/O error or a
 //! clean end; then the database is opened again. The checker demands:
 //!
 //! 1. every read sees the pages as the last operations left them;
 //! 2. after an opening all pages are in the state after some prefix of the
 //!    operations, which includes every acknowledged one;
-//! 3. page IDs are given out without gaps, also after a crash;
+//! 3. every page ID that was given out is in use once or free, also after a
+//!    crash, and no new one is given out while a page is free;
 //! 4. an opening fails only because of an I/O error in this round.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -26,7 +27,9 @@ use columnite_buffer::access::{Page, PageMut};
 use columnite_buffer::change::{Change, change_len};
 use columnite_buffer::mapping::{FANOUT, initial};
 use columnite_buffer::page::{FileHeader, Owner, PAGE_SIZE, PageCodec, PageType};
-use columnite_buffer::pool::{ALLOCATION_PINS, Allocation, Pin, PoolError, Writer};
+use columnite_buffer::pool::{
+    ALLOCATION_PINS, Allocation, Permit, Pin, PoolError, RELEASE_PINS, Writer,
+};
 use columnite_storage::create::create;
 use columnite_storage::manifests::PAGE_FILE;
 use columnite_storage::store::{Config, Store, StoreError};
@@ -46,6 +49,8 @@ const CELLS: usize = 8;
 /// Pins of an operation: three pages, and three new ones.
 const OPERATION_PINS: usize = 6 + ALLOCATION_PINS;
 const MAX_PAGES: u64 = 40;
+/// IDs on a list page: as many as an operation allocates or gives back.
+const LIST_IDS: usize = 3;
 const RM: u8 = 9;
 const INIT: u8 = 1;
 const SET: u8 = 2;
@@ -93,6 +98,12 @@ pub struct Coverage {
     pub checkpoints: u32,
     /// Acknowledged operations that allocated pages.
     pub allocated: u32,
+    /// Pages that came from the list of free pages.
+    pub reused: u32,
+    /// Acknowledged operations that gave pages back.
+    pub freed: u32,
+    /// Openings after a crash that found free pages.
+    pub found_free: u32,
     /// Operations refused because the disk was full.
     pub full: u32,
     /// Operations that an opening did not find.
@@ -134,10 +145,25 @@ fn cells(page: Page<'_>) -> Cells {
     std::array::from_fn(|i| page.u64_at(cell(i)))
 }
 
-/// What an operation did: the pages that changed, with all their cells.
+/// The pages in use.
+type Pages = BTreeMap<u64, Cells>;
+
+/// What an operation did: the pages that changed, with all their cells, or
+/// `None` for one that was given back.
 struct Operation {
     end: Lsn,
-    pages: Vec<(u64, Cells)>,
+    pages: Vec<(u64, Option<Cells>)>,
+}
+
+impl Operation {
+    fn apply(&self, state: &mut Pages) {
+        for &(id, cells) in &self.pages {
+            match cells {
+                Some(cells) => state.insert(id, cells),
+                None => state.remove(&id),
+            };
+        }
+    }
 }
 
 struct World {
@@ -146,11 +172,13 @@ struct World {
     /// ID of the first page.
     first: u64,
     /// The pages after all operations so far.
-    now: RefCell<BTreeMap<u64, Cells>>,
+    now: RefCell<Pages>,
     /// The pages as the last opening found them.
-    base: RefCell<BTreeMap<u64, Cells>>,
+    base: RefCell<Pages>,
     /// Operations since then, in the order of the log.
     since: RefCell<Vec<Operation>>,
+    /// Free pages after all operations so far.
+    free: RefCell<BTreeSet<u64>>,
     /// End of the last acknowledged one.
     acked: Cell<Lsn>,
     values: Cell<u64>,
@@ -186,42 +214,64 @@ impl World {
         }
     }
 
-    async fn compare(&self, store: &Store_) -> Result<(), Trouble> {
-        // Candidates: the state after each prefix that has all that was
-        // acknowledged.
+    /// The states after each prefix of the operations.
+    ///
+    /// # Returns
+    /// Also the number of the first that has all that was acknowledged.
+    fn states(&self) -> (Vec<Pages>, usize) {
         let mut state = self.base.borrow().clone();
         let mut states = vec![state.clone()];
         let mut first = 0;
         for (n, operation) in self.since.borrow().iter().enumerate() {
-            state.extend(operation.pages.iter().copied());
+            operation.apply(&mut state);
             states.push(state.clone());
             if operation.end <= self.acked.get() {
                 first = n + 1;
             }
         }
-        let mut found = BTreeMap::new();
-        for &id in state.keys() {
-            let permit = store.pool().permit(1).await?;
-            match permit.page(PageId::new(id)).await {
-                Ok(pin) => {
-                    found.insert(id, pin.read(cells)?);
-                }
-                // Of an operation that was lost.
-                Err(PoolError::Unmapped(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
+        (states, first)
+    }
+
+    /// Reads all pages that are not free. One that is neither free nor in use
+    /// is found too, and then the state is that of no prefix.
+    ///
+    /// # Returns
+    /// Also the free ones.
+    async fn found(&self, store: &Store_) -> Result<(Pages, BTreeSet<u64>), PoolError> {
+        let permit = store.pool().permit(1).await?;
+        let (next_id, _) = permit.counters().await?;
+        let list = permit.free_pages().await?;
+        let free: BTreeSet<u64> = list.iter().map(|id| id.get()).collect();
+        let is_given_out = |id: &u64| (self.first..next_id).contains(id);
+        // Not an error of the engine, so nothing may count it as one.
+        assert!(
+            free.len() == list.len() && free.iter().all(is_given_out),
+            "free pages twice, or that were not given out: {list:?}"
+        );
+        let mut found = Pages::new();
+        for id in (self.first..next_id).filter(|id| !free.contains(id)) {
+            let pin = permit.page(PageId::new(id)).await?;
+            found.insert(id, pin.read(cells)?);
         }
-        // IDs are given out without gaps, and every slot that the log has
-        // given out, to pages and to the mapping, survives a crash (review
-        // 7A).
-        let (next_id, next_slot) = store.pool().permit(1).await?.counters().await?;
-        if next_id != self.first + found.len() as u64 {
-            return Err(Trouble::Wrong(format!(
-                "the next page ID is {next_id}, after {} pages from {}",
-                found.len(),
-                self.first
-            )));
-        }
+        Ok((found, free))
+    }
+
+    /// Goes on from what an opening has found.
+    fn settle(&self, found: Pages, free: BTreeSet<u64>) {
+        self.since.borrow_mut().clear();
+        self.base.borrow_mut().clone_from(&found);
+        *self.now.borrow_mut() = found;
+        *self.free.borrow_mut() = free;
+        self.acked.set(Lsn::ZERO);
+    }
+
+    async fn compare(&self, store: &Store_) -> Result<(), Trouble> {
+        store.pool().limit_list(LIST_IDS);
+        let (states, first) = self.states();
+        let (found, free) = self.found(store).await?;
+        // Every slot that the log has given out, to pages and to the mapping,
+        // survives a crash (review 7A).
+        let (_, next_slot) = store.pool().permit(1).await?.counters().await?;
         let disk = self.env.disk();
         let file = disk.open(PAGE_FILE).await?;
         let len = disk.len(file).await;
@@ -234,10 +284,8 @@ impl World {
             Some(n) if n >= first => {
                 let lost = u32::try_from(states.len() - 1 - n).unwrap_or(0);
                 self.count(|c| c.lost += lost);
-                self.since.borrow_mut().clear();
-                self.base.borrow_mut().clone_from(&found);
-                *self.now.borrow_mut() = found;
-                self.acked.set(Lsn::ZERO);
+                self.count(|c| c.found_free += u32::from(!free.is_empty()));
+                self.settle(found, free);
                 Ok(())
             }
             Some(n) => Err(Trouble::Wrong(format!(
@@ -250,75 +298,154 @@ impl World {
         }
     }
 
-    /// One operation: changes up to three pages, and may allocate some.
     /// Takes the pages of an operation into the model; the first `old` were
-    /// there before, and the others must be new (review 7B).
-    fn record(&self, pages: &[(u64, Cells)], old: usize) -> Result<(), Trouble> {
-        let mut now = self.now.borrow_mut();
+    /// there before, and the others must be new (review 7B). No page may be
+    /// new while another one is free.
+    fn record(&self, pages: &[(u64, Option<Cells>)], old: usize) -> Result<(), Trouble> {
+        let (mut now, mut free) = (self.now.borrow_mut(), self.free.borrow_mut());
         for (i, &(id, cells)) in pages.iter().enumerate() {
+            let Some(cells) = cells else {
+                now.remove(&id);
+                free.insert(id);
+                continue;
+            };
             if now.insert(id, cells).is_some() && i >= old {
                 return Err(Trouble::Wrong(format!("page {id} was given out twice")));
+            }
+            if i >= old && !free.is_empty() {
+                if !free.remove(&id) {
+                    return Err(Trouble::Wrong(format!("page {id} is new, but not free")));
+                }
+                self.count(|c| c.reused += 1);
             }
         }
         Ok(())
     }
 
+    /// Reads up to three pages, some of `used`, and compares them with the
+    /// model.
+    ///
+    /// # Returns
+    /// Their pins, IDs and positions in the log.
+    async fn pick(
+        &self,
+        permit: &Permit<SimEnv>,
+        used: &[u64],
+    ) -> Result<(Vec<Pin<SimEnv>>, Vec<u64>, Vec<Lsn>), Trouble> {
+        let env = &self.env;
+        let (mut pins, mut ids, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..=env.below(2) {
+            let Some(&id) = used.get(index_of(env.below(used.len().max(1) as u64))) else {
+                break;
+            };
+            if ids.contains(&id) {
+                continue;
+            }
+            let read = async {
+                let pin = permit.page(PageId::new(id)).await?;
+                // No wait in between: the model is in step with the page.
+                let read = pin.read(|page| (cells(page), page.page_lsn()))?;
+                Ok::<_, PoolError>((pin, read))
+            };
+            let read = read.await;
+            // Somebody gives it back or creates it again. Outside of this
+            // scenario nobody may ask for it any more then.
+            if matches!(read, Err(PoolError::InUse(_))) {
+                continue;
+            }
+            // It was given back since. What was read means nothing.
+            let Some(expected) = self.now.borrow().get(&id).copied() else {
+                read?;
+                continue;
+            };
+            let (pin, (found, lsn)) = read?;
+            if expected != found {
+                return Err(Trouble::Wrong(format!(
+                    "page {id} has {found:?} instead of {expected:?}"
+                )));
+            }
+            seen.push(lsn);
+            ids.push(id);
+            pins.push(pin);
+        }
+        Ok((pins, ids, seen))
+    }
+
+    /// One operation: changes up to three pages, and may allocate some or
+    /// give some of them back.
+    #[expect(clippy::too_many_lines, reason = "one operation, step by step")]
     async fn operate(&self, store: &Store_) -> Result<(), Trouble> {
         let env = &self.env;
         let pool = store.pool();
         loop {
-            let count = self.now.borrow().len() as u64;
+            let used: Vec<u64> = self.now.borrow().keys().copied().collect();
+            let count = used.len() as u64;
             let allocates = count == 0 || count < MAX_PAGES && env.below(4) == 0;
+            let frees = !allocates && env.below(4) == 0;
             let permit = pool
-                .permit(if allocates { OPERATION_PINS } else { 3 })
+                .permit(match (allocates, frees) {
+                    (true, _) => OPERATION_PINS,
+                    (_, true) => 3 + RELEASE_PINS,
+                    _ => 3,
+                })
                 .await?;
-            let mut pins: Vec<Pin<SimEnv>> = Vec::new();
-            let mut ids = Vec::new();
-            let mut seen = Vec::new();
-            for _ in 0..=env.below(2) {
-                let id = self.first + env.below(count.max(1));
-                if count == 0 || ids.contains(&id) {
-                    continue;
-                }
-                let pin = permit.page(PageId::new(id)).await?;
-                // No wait in between: the model is in step with the page.
-                let (found, lsn) = pin.read(|page| (cells(page), page.page_lsn()))?;
-                let expected = self.now.borrow().get(&id).copied();
-                if expected != Some(found) {
-                    return Err(Trouble::Wrong(format!(
-                        "page {id} has {found:?} instead of {expected:?}"
-                    )));
-                }
-                seen.push(lsn);
-                ids.push(id);
-                pins.push(pin);
+            let (mut pins, mut ids, seen) = self.pick(&permit, &used).await?;
+            // Those that go are not changed, and nobody holds them.
+            let kept = if frees {
+                index_of(env.below(ids.len() as u64))
+            } else {
+                ids.len()
+            };
+            let mut gone = ids.split_off(kept);
+            // The system root is never free.
+            gone.retain(|&id| id != 1);
+            pins.truncate(kept);
+            if frees && gone.is_empty() {
+                continue;
             }
             let old = pins.len();
             let new = if allocates {
-                let new = permit.allocate(index_of(env.below(3) + 1)).await?;
-                // Those before may have allocated meanwhile, but nobody can
-                // now.
-                let next = self.first + self.now.borrow().len() as u64;
-                if new.first().get() != next {
-                    let first = new.first();
-                    return Err(Trouble::Wrong(format!("{first:?} is new, not {next}")));
-                }
-                Some(new)
+                Some(permit.allocate(index_of(env.below(3) + 1)).await?)
             } else {
                 None
             };
+            let release = if frees {
+                let pages: Vec<_> = gone.iter().map(|&id| PageId::new(id)).collect();
+                match permit.give_back(&pages).await {
+                    // Another task was faster.
+                    Err(PoolError::Mapping(_))
+                        if gone.iter().any(|id| self.free.borrow().contains(id)) =>
+                    {
+                        self.count(|c| c.restarted += 1);
+                        continue;
+                    }
+                    release => Some(release?),
+                }
+            } else {
+                None
+            };
+            // Whoever frees a page has to wait for those who hold it. Here
+            // nobody does. With the turn to allocate, it is known which of
+            // them are free: one can be new now, or a list page.
+            let is_free = |id: &u64| !self.now.borrow().contains_key(id);
+            if (allocates || frees) && ids.iter().chain(&gone).any(is_free) {
+                self.count(|c| c.restarted += 1);
+                continue;
+            }
             let created = new.as_ref().map_or(0, Allocation::len);
-            ids.extend(
-                (0..created as u64).map(|i| new.as_ref().map_or(0, |n| n.first().get()) + i),
-            );
+            ids.extend(new.iter().flat_map(Allocation::ids).map(|id| id.get()));
             let bytes = change_len(16).unwrap_or(0) * 3 * ids.len();
-            let credit = match &new {
-                Some(new) => pool.credit_new(bytes, old, new).await?,
-                None => pool.credit(bytes, old).await?,
+            let credit = match (&new, &release) {
+                (Some(new), _) => pool.credit_new(bytes, old, new).await?,
+                (_, Some(release)) => pool.credit_release(bytes, old, release).await?,
+                _ => pool.credit(bytes, old).await?,
             };
             let refs: Vec<_> = pins.iter().collect();
             let change = |w: &mut Writer<SimEnv>| {
-                if (0..old).any(|i| w.page(i).page_lsn() != seen[i]) {
+                let is_used = |id: &u64| self.now.borrow().contains_key(id);
+                if (0..old).any(|i| w.page(i).page_lsn() != seen[i])
+                    || !ids[..old].iter().chain(&gone).all(is_used)
+                {
                     return Err(());
                 }
                 let mut pages = Vec::new();
@@ -333,13 +460,15 @@ impl World {
                         body[8..].copy_from_slice(&self.values.get().to_le_bytes());
                         w.change(i, RM, SET, &body);
                     }
-                    pages.push((id, cells(w.page(i))));
+                    pages.push((id, Some(cells(w.page(i)))));
                 }
+                pages.extend(gone.iter().map(|&id| (id, None)));
                 Ok(pages)
             };
-            let done = match new {
-                Some(new) => pool.with_new(&refs, new, credit, change)?,
-                None => pool.with_write(&refs, credit, change)?,
+            let done = match (new, release) {
+                (Some(new), _) => pool.with_new(&refs, new, credit, change)?,
+                (_, Some(release)) => pool.with_release(&refs, release, credit, change)?,
+                _ => pool.with_write(&refs, credit, change)?,
             };
             drop(pins);
             let Ok((pages, Some(end))) = done else {
@@ -358,6 +487,7 @@ impl World {
             self.count(|c| {
                 c.acked += 1;
                 c.allocated += u32::from(created > 0);
+                c.freed += u32::from(frees);
             });
             return Ok(());
         }
@@ -523,6 +653,7 @@ pub fn run_counted(p: &Params) -> Result<Coverage, Failure> {
         now: RefCell::default(),
         base: RefCell::default(),
         since: RefCell::default(),
+        free: RefCell::default(),
         acked: Cell::new(Lsn::ZERO),
         values: Cell::new(0),
         coverage: Cell::default(),
@@ -574,12 +705,19 @@ mod tests {
             sum.lost += c.lost;
             sum.allocated += c.allocated;
             sum.full += c.full;
+            sum.reused += c.reused;
+            sum.freed += c.freed;
+            sum.found_free += c.found_free;
         }
         println!("{sum:?}");
         assert!(sum.opened > 900 && sum.acked > 5000, "{sum:?}");
         assert!(sum.not_opened > 20 && sum.restarted > 100, "{sum:?}");
         assert!(sum.checkpoints > 200 && sum.lost > 50, "{sum:?}");
         assert!(sum.allocated > 1000 && sum.full > 50, "{sum:?}");
+        assert!(
+            sum.reused > 1000 && sum.freed > 500 && sum.found_free > 500,
+            "{sum:?}"
+        );
     }
 
     /// Brief idea #3 (Q1, Q2, Q5, Q9): bit rot and misdirected writes on `pages/main.db`
@@ -615,6 +753,7 @@ mod tests {
                 now: RefCell::default(),
                 base: RefCell::default(),
                 since: RefCell::default(),
+                free: RefCell::default(),
                 acked: Cell::new(Lsn::ZERO),
                 values: Cell::new(0),
                 coverage: Cell::default(),
@@ -643,52 +782,26 @@ mod tests {
 
                         // Compare with model: every readable state must match an allowed prefix,
                         // and any page error must be `XX001`.
-                        let mut state = w.base.borrow().clone();
-                        let mut states = vec![state.clone()];
-                        let mut first = 0;
-                        for (n, op) in w.since.borrow().iter().enumerate() {
-                            state.extend(op.pages.iter().copied());
-                            states.push(state.clone());
-                            if op.end <= w.acked.get() {
-                                first = n + 1;
+                        store.pool().limit_list(LIST_IDS);
+                        let (states, first) = w.states();
+                        let (found, free) = match w.found(&store).await {
+                            Ok(found) => found,
+                            Err(e) => {
+                                assert_eq!(
+                                    e.sqlstate(),
+                                    SqlState::DATA_CORRUPTED,
+                                    "seed {seed} round {r}: {e}"
+                                );
+                                let _ = store.close().await;
+                                return false;
                             }
-                        }
-                        let mut found = BTreeMap::new();
-                        for &id in state.keys() {
-                            let permit = store.pool().permit(1).await.unwrap();
-                            match permit.page(PageId::new(id)).await {
-                                Ok(pin) => {
-                                    let c = match pin.read(cells) {
-                                        Ok(c) => c,
-                                        Err(e) => {
-                                            assert_eq!(e.sqlstate(), SqlState::DATA_CORRUPTED);
-                                            let _ = store.close().await;
-                                            return false;
-                                        }
-                                    };
-                                    found.insert(id, c);
-                                }
-                                Err(PoolError::Unmapped(_)) => {}
-                                Err(e) => {
-                                    assert_eq!(
-                                        e.sqlstate(),
-                                        SqlState::DATA_CORRUPTED,
-                                        "seed {seed} round {r}: {e}"
-                                    );
-                                    let _ = store.close().await;
-                                    return false;
-                                }
-                            }
-                        }
+                        };
                         let matched = states.iter().rposition(|s| *s == found);
                         assert!(
                             matched.is_some_and(|n| n >= first),
                             "seed {seed} round {r}: silent corruption {found:?}, first={first}"
                         );
-                        w.since.borrow_mut().clear();
-                        w.base.borrow_mut().clone_from(&found);
-                        *w.now.borrow_mut() = found;
-                        w.acked.set(Lsn::ZERO);
+                        w.settle(found, free);
 
                         for _ in 0..8 {
                             if let Err(t) = w.operate(&store).await {
@@ -776,35 +889,19 @@ mod tests {
                                 return false;
                             }
                         };
-                        let mut state = w.base.borrow().clone();
-                        let mut states = vec![state.clone()];
-                        let mut first = 0;
-                        for (n, op) in w.since.borrow().iter().enumerate() {
-                            state.extend(op.pages.iter().copied());
-                            states.push(state.clone());
-                            if op.end <= w.acked.get() {
-                                first = n + 1;
+                        let (states, first) = w.states();
+                        let (found, _) = match w.found(&store).await {
+                            Ok(found) => found,
+                            Err(e) => {
+                                assert_eq!(
+                                    e.sqlstate(),
+                                    SqlState::DATA_CORRUPTED,
+                                    "seed {seed}: {e}"
+                                );
+                                let _ = store.close().await;
+                                return false;
                             }
-                        }
-                        let mut found = BTreeMap::new();
-                        for &id in state.keys() {
-                            let permit = store.pool().permit(1).await.unwrap();
-                            match permit.page(PageId::new(id)).await {
-                                Ok(pin) => {
-                                    found.insert(id, pin.read(cells).unwrap());
-                                }
-                                Err(PoolError::Unmapped(_)) => {}
-                                Err(e) => {
-                                    assert_eq!(
-                                        e.sqlstate(),
-                                        SqlState::DATA_CORRUPTED,
-                                        "seed {seed}: {e}"
-                                    );
-                                    let _ = store.close().await;
-                                    return false;
-                                }
-                            }
-                        }
+                        };
                         let matched = states.iter().rposition(|s| *s == found);
                         assert!(
                             matched.is_some_and(|n| n >= first),
@@ -831,7 +928,6 @@ mod tests {
     /// `pages/main.db` across crashes and checkpoints, every recovery opening
     /// and page comparison must either match the model or refuse with `XX001`.
     #[test]
-    #[expect(clippy::too_many_lines, reason = "the reviewer's test, kept whole")]
     fn bit_rot_on_page_file_either_matches_model_or_refuses_xx001() {
         let mut matched = 0u32;
         let mut refused_xx001 = 0u32;
@@ -856,6 +952,7 @@ mod tests {
                 now: RefCell::default(),
                 base: RefCell::default(),
                 since: RefCell::default(),
+                free: RefCell::default(),
                 acked: Cell::new(Lsn::ZERO),
                 values: Cell::new(0),
                 coverage: Cell::default(),
@@ -887,45 +984,15 @@ mod tests {
                             // Check every candidate page directly so `PoolError`
                             // preserves its `SqlState` (`XX001` on bit rot) while
                             // silent data mismatches panic immediately.
-                            let mut state = w.base.borrow().clone();
-                            let mut states = vec![state.clone()];
-                            let mut first = 0;
-                            for (n, op) in w.since.borrow().iter().enumerate() {
-                                state.extend(op.pages.iter().copied());
-                                states.push(state.clone());
-                                if op.end <= w.acked.get() {
-                                    first = n + 1;
-                                }
-                            }
-                            let mut found = BTreeMap::new();
-                            let mut read_err = None;
-                            for &id in state.keys() {
-                                let permit =
-                                    store.pool().permit(1).await.map_err(|e| e.sqlstate())?;
-                                match permit.page(PageId::new(id)).await {
-                                    Ok(pin) => {
-                                        found
-                                            .insert(id, pin.read(cells).map_err(|e| e.sqlstate())?);
-                                    }
-                                    Err(PoolError::Unmapped(_)) => {}
-                                    Err(e) => {
-                                        read_err = Some(e.sqlstate());
-                                        break;
-                                    }
-                                }
-                            }
+                            let (states, first) = w.states();
+                            let read = w.found(&store).await.map_err(|e| e.sqlstate());
                             let closed = store.close().await;
-                            if let Some(code) = read_err {
-                                return Err(code);
-                            }
+                            let (found, free) = read?;
                             closed.map_err(|e| e.sqlstate())?;
                             let matching = states.iter().rposition(|s| *s == found);
                             match matching {
                                 Some(n) if n >= first => {
-                                    w.since.borrow_mut().clear();
-                                    w.base.borrow_mut().clone_from(&found);
-                                    *w.now.borrow_mut() = found;
-                                    w.acked.set(Lsn::ZERO);
+                                    w.settle(found, free);
                                     Ok(())
                                 }
                                 other => panic!(
@@ -999,6 +1066,7 @@ mod tests {
             now: RefCell::default(),
             base: RefCell::default(),
             since: RefCell::default(),
+            free: RefCell::default(),
             acked: Cell::new(Lsn::ZERO),
             values: Cell::new(0),
             coverage: Cell::default(),
@@ -1075,14 +1143,18 @@ mod tests {
             now: RefCell::default(),
             base: RefCell::default(),
             since: RefCell::default(),
+            free: RefCell::default(),
             acked: Cell::new(Lsn::ZERO),
             values: Cell::new(0),
             coverage: Cell::default(),
         };
-        let cells = [0; CELLS];
+        let cells = Some([0; CELLS]);
         assert!(world.record(&[(1, cells), (2, cells)], 0).is_ok());
         assert!(world.record(&[(1, cells)], 1).is_ok());
         let again = world.record(&[(1, cells), (2, cells)], 1);
         assert!(matches!(again, Err(Trouble::Wrong(text)) if text.contains("page 2")));
+        assert!(world.record(&[(1, None)], 1).is_ok());
+        let new = world.record(&[(3, cells)], 0);
+        assert!(matches!(new, Err(Trouble::Wrong(text)) if text.contains("not free")));
     }
 }

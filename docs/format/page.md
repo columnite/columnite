@@ -1,4 +1,4 @@
-# Page file format, version 1
+# Page file format, version 2
 
 Status: implemented in `columnite_buffer::page`. Decided in
 [Phase 1 decisions](../design/05-phase-1-decisions.md), P1-D1 and P1-D2. Every integer is
@@ -31,7 +31,7 @@ records hold slot numbers.
 | Offset | Size | Field | Value |
 | --- | --- | --- | --- |
 | 0 | 8 | magic | ASCII `CLMNPAGE` |
-| 8 | 4 | format | 1 |
+| 8 | 4 | format | 2 |
 | 12 | 4 | page size | 16384 |
 | 16 | 16 | cluster ID | random at creation; equal in the manifest and every WAL segment |
 | 32 | 4 | checksum | CRC32C of bytes 0..32 |
@@ -62,7 +62,7 @@ valid by itself.
 | 0 | 4 | checksum | see [Checksum](#checksum) |
 | 4 | 1 | type | see below |
 | 5 | 1 | flags | type-specific |
-| 6 | 2 | format | format version of this page type: 2 for hot rows and the system root, 1 for every other type |
+| 6 | 2 | format | format version of this page type: 2 for the space page, hot rows and the system root, 1 for every other type |
 | 8 | 8 | `page_lsn` | **end** LSN of the last WAL record applied to the page |
 | 16 | 8 | `page_id` | logical page ID |
 | 24 | 4 | owner | 0: system; bit 31 clear: table ID; bit 31 set: index ID in bits 0..30 (index ID 0, the value `0x8000_0000`, is invalid) |
@@ -81,7 +81,8 @@ Bytes 32..16320 (16,288 bytes) belong to the page type; the rest is [reserved](#
 | 5 | hot row page |
 | 6 | reserved (overflow) |
 | 7 | system root (logical page 1) |
-| 8–255 | invalid |
+| 8 | page of the list of free pages |
+| 9–255 | invalid |
 
 A release that writes a new page type (a reserved or invalid value above) also raises the file
 format. An older release then refuses the file when it opens it, instead of reporting intact
@@ -90,9 +91,10 @@ and the common 32-byte header belong to the file format and are the same for eve
 
 A release that raises the format of an existing file makes the new slot 0 durable before it
 writes the first page that needs it, and must be able to finish or undo a torn rewrite of
-slot 0. How it does so is specified with the first such format.
+slot 0. How it does so is specified with the first such format after a release; format 2 came before one, so files of
+format 1 are refused.
 
-The layouts of types 1 to 5 and 7 are specified with the steps that implement them.
+The layouts of types 1 to 5, 7 and 8 are specified with the steps that implement them.
 
 ## Reserved bytes
 
@@ -104,7 +106,7 @@ can be encrypted in place.
   use them. A release that gives them a meaning raises the file format, so that older releases
   refuse the file.
 - A writer never writes a page in which one of them is set. A reader refuses such a page as
-  corrupt: in a file of format 1 it comes from a defect in the writer, or from damage that escaped
+  corrupt: in a file of this format it comes from a defect in the writer, or from damage that escaped
   the checksum. A full page image in the WAL leaves them out (it ends at byte 16320), and restoring
   one zeroes them.
 
@@ -163,9 +165,9 @@ A page read for logical page *p* is accepted only if, in this order:
    slot it was read from (a mismatch means damage, or a page of another database or
    another slot);
 2. its [reserved bytes](#reserved-bytes) are zero;
-3. its type is one of 1 to 5 and 7;
+3. its type is one of 1 to 5, 7 and 8;
 4. its owner is not the invalid value `0x8000_0000`;
-5. its format is the one of its type that this release reads (2 for hot rows and the system root, 1 for the others);
+5. its format is the one of its type that this release reads (2 for the space page, hot rows and the system root, 1 for the others);
 6. its `page_id` is *p* (a different ID means the mapping points at the wrong page).
 
 Checks 2 to 4 are rules of the file format, so they hold for pages of every type format and come
@@ -178,11 +180,11 @@ type (broad review A2).
 
 A failure of check 5 with a format other than 0 means the page is intact but written by another
 release, newer or older: SQLSTATE `0A000`, with the advice to use a release that supports the
-format. The same holds for a file format above 1 in slot 0. The page size is versioned only through the file
-format: format 1 has 16384-byte pages, and a release that changes the size raises the format, so
+format. The same holds for a file format in slot 0 that is neither 0 nor 2. The page size is versioned only through the file
+format: formats 1 and 2 have 16384-byte pages, and a release that changes the size raises the format, so
 that the frozen bytes tell older releases (a slot 0 of another length included). Any other
 failure is corruption, SQLSTATE `XX001`; that includes format 0, of a page type or of the file,
-which was never issued, and a format 1 header with another page size.
+which was never issued, and a header of this format with another page size.
 
 The decoder names the check; the reader that called it adds the file, the slot and the page ID.
 During recovery, pages that redo re-initialises or restores from a full image are not read first.
@@ -201,8 +203,8 @@ a slot's header fields and verification status without modifying the file. `HEX`
 digits, the 16 bytes of the cluster ID in file order (bytes 16..32 of slot 0), without `0x` or
 hyphens. It checks the checksum with the cluster ID from the file's own header, or the one given. It reports the
 checksum as not checked when slot 0 is unusable and no ID is given, and always when slot 0 is
-intact but has a format above 1: the fields are then read as if the file
-had format 1, which may be wrong. With a damaged slot 0 (format 0 included) a given ID is used, and
+intact but has another format: the fields are then read as if the file
+had this format, which may be wrong. With a damaged slot 0 (format 0 included) a given ID is used, and
 the status is that of the requested slot only. An all-zero slot is reported as never written in
 every case, and so is a slot that ends short of 16384 bytes, with a note if slot 0 is unusable.
 For slot 0 itself, a given ID is compared with the header's. The command exits 0 whatever the
@@ -214,3 +216,4 @@ that exits 3 for a damaged database.
 | Version | Change |
 | --- | --- |
 | 1 | Initial version (Phase 1). The checksum is seeded with the cluster ID and the slot, and slots are bounded below 2^32 (S4 reviews, EGM-reviewed); no data in an earlier form exists. Bytes 16320..16384 of every page are reserved (ADR 0020), also before any data existed. Another page size in format 1 is damage, not a newer file (P1-A28). |
+| 2 | Pages of type 8, the list of free pages, and format 2 of the space page (P2-A10). Format 1 was never released and is refused. |

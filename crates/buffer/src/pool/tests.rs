@@ -198,7 +198,7 @@ fn a_transaction_with_new_pages() {
             let pin = permit.page(PageId::new(old)).await.unwrap();
             let new = permit.allocate(2).await.unwrap();
             // The pages of those that ended before are free again.
-            assert_eq!(new.first().get(), old + 1, "{ends}");
+            assert_eq!(new.id(0).get(), old + 1, "{ends}");
             let bytes = 2 * change_len(0).unwrap() + len + TXN_LEN;
             let credit = pool.credit_new_in(&space, bytes, 1, &new, undo_len(len));
             let credit = credit.await.unwrap();
@@ -466,13 +466,14 @@ fn a_flush_that_is_given_up() {
 async fn grow(pool: &Pool<SimEnv>, count: usize) -> Result<u64, PoolError> {
     let permit = pool.permit(count + ALLOCATION_PINS).await?;
     let new = permit.allocate(count).await?;
-    let first = new.first().get();
+    let first = new.id(0).get();
+    let ids = new.ids().to_vec();
     let bytes = count * 2 * change_len(8).unwrap();
     let credit = pool.credit_new(bytes, 0, &new).await?;
     let done = pool.with_new(&[], new, credit, |w| {
-        for i in 0..count {
+        for (i, id) in ids.iter().enumerate() {
             w.init(i, 9, 1, &[]);
-            w.change(i, 9, 2, &(first + i as u64).to_le_bytes());
+            w.change(i, 9, 2, &id.get().to_le_bytes());
         }
         Ok::<_, ()>(())
     })?;
@@ -787,7 +788,7 @@ fn texts_states_and_hints() {
         ),
         (
             PoolError::Mapping(crate::mapping::node(1, 2)),
-            "mapping page 0x8100000000000002",
+            "damaged at page 0x8100000000000002",
             SqlState::DATA_CORRUPTED,
             false,
             true,
@@ -1186,7 +1187,7 @@ fn redo_normalizes_page_lsn_at_segment_end() {
 
         let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
         let new = permit.allocate(1).await.unwrap();
-        let id = new.first();
+        let id = new.id(0);
         let credit = pool
             .credit_new(change_len(0).unwrap(), 0, &new)
             .await
@@ -1910,7 +1911,7 @@ fn mapping_boundaries_max_new_pins_and_credit() {
             let new = permit.allocate(MAX_NEW).await.unwrap();
             if first == FANOUT * FANOUT - 1 {
                 // Worst case: space + root + 2 level-2 nodes + 2 leaves = 6 mapping pins.
-                assert_eq!(1 + new.nodes.len(), ALLOCATION_PINS);
+                assert_eq!(new.mapped.pins.len(), ALLOCATION_PINS);
             }
             // Force images on every existing page (space + root).
             let _ = pool.begin_checkpoint();
@@ -1986,7 +1987,7 @@ fn mapping_turn_drop_order_and_aborted_with_new() {
         // 1. Prime durable file growth and cached SPACE + root, then drop Allocation
         // while a second `allocate(2)` polls synchronously inside `_turn`'s wake.
         let alloc1 = permit1.allocate(2).await.unwrap();
-        let mut fut2 = Box::pin(async move { permit2.allocate(2).await.map(|a| a.first().get()) });
+        let mut fut2 = Box::pin(async move { permit2.allocate(2).await.map(|a| a.id(0).get()) });
         let waker = Waker::from(Arc::new(InlineWaker));
         assert!(
             fut2.as_mut()
@@ -2775,7 +2776,7 @@ fn mapping_boundaries_max_new_pins_and_credit_b() {
                 let _ = pool.begin_checkpoint();
                 let permit = pool.permit(max_pins).await.unwrap();
                 let new = permit.allocate(MAX_NEW).await.unwrap();
-                assert_eq!((new.first().get(), new.len()), (first, MAX_NEW));
+                assert_eq!((new.id(0).get(), new.len()), (first, MAX_NEW));
                 let user_bytes = MAX_NEW * 2 * change_len(8).unwrap();
                 let credit = pool.credit_new(user_bytes, 0, &new).await.unwrap();
                 let done = pool
@@ -2835,7 +2836,7 @@ fn allocations_that_drop_or_abort_at_every_step() {
                     e.sleep(Duration::from_micros(5)).await;
                 }
                 if let Some(alloc) = done {
-                    assert_eq!(alloc.first().get(), first);
+                    assert_eq!(alloc.id(0).get(), first);
                 }
             }
             drop(permit);
@@ -2854,7 +2855,7 @@ fn allocations_that_drop_or_abort_at_every_step() {
         for abort in [false, true] {
             let permit = pool.permit(2 + ALLOCATION_PINS).await.unwrap();
             let new = permit.allocate(2).await.unwrap();
-            assert_eq!(new.first().get(), first);
+            assert_eq!(new.id(0).get(), first);
             let credit = pool.credit_new(200, 0, &new).await.unwrap();
             let res = pool
                 .with_new(&[], new, credit, |_| {
@@ -3169,7 +3170,7 @@ fn an_allocation_that_changes_nothing_leaves_the_mapping() {
         let before = permit.counters().await.unwrap();
         let position = wal.insert_position();
         let new = permit.allocate(1).await.unwrap();
-        let first = new.first();
+        let first = new.id(0);
         let credit = pool
             .credit_new(change_len(0).unwrap(), 0, &new)
             .await
@@ -3179,7 +3180,7 @@ fn an_allocation_that_changes_nothing_leaves_the_mapping() {
         assert_eq!(permit.counters().await.unwrap(), before);
         assert_eq!(wal.insert_position(), position);
         let again = permit.allocate(1).await.unwrap();
-        assert_eq!(again.first(), first);
+        assert_eq!(again.id(0), first);
         drop((again, permit));
         close(pool, wal).await;
     });
@@ -3272,6 +3273,15 @@ fn replay_forged(
     forge: impl FnOnce(Made) -> Vec<Forged> + 'static,
     check: Check,
 ) -> Vec<Result<(), SqlState>> {
+    replay_forged_after(forge, check, |_| {})
+}
+
+/// [`replay_forged`], with something done to each pool before the record.
+fn replay_forged_after(
+    forge: impl FnOnce(Made) -> Vec<Forged> + 'static,
+    check: Check,
+    prepare: fn(&Pool<SimEnv>),
+) -> Vec<Result<(), SqlState>> {
     use columnite_wal::record::{Record, Seed, stamp};
     let found = Rc::new(RefCell::new(Vec::new()));
     let out = Rc::clone(&found);
@@ -3325,11 +3335,14 @@ fn replay_forged(
             };
             let end = Lsn::new(redo.get() + (1 << 20));
             let pool = Pool::start(&e, config, redo, end, Geometry::new(128 << 10).unwrap());
+            prepare(&pool);
             let permit = pool.permit(1).await.unwrap();
             let base = image.as_deref().map_or(Base::Empty, Base::Image);
             let body = encode(id, at, base, &body);
             let mut bytes = Vec::new();
-            header(rm, kind, true).append_to(&body, &mut bytes).unwrap();
+            header(rm, kind, image.is_some())
+                .append_to(&body, &mut bytes)
+                .unwrap();
             stamp(seed, &mut bytes, redo, 0, redo);
             let record = Record::decode(seed, &bytes, redo).unwrap();
             let done = match pool.redo(&permit, &record).await {
@@ -3401,7 +3414,14 @@ fn redo_keeps_pages_in_their_domain() {
                     vec![],
                 ),
                 // The mapping's records on a page of rows.
-                (one, slot, Some(image.clone()), RM_MAPPING, INIT, vec![]),
+                (
+                    one,
+                    slot,
+                    Some(image.clone()),
+                    RM_MAPPING,
+                    crate::mapping::INIT,
+                    vec![],
+                ),
                 // The mapping's type on a page of rows.
                 (one, slot, Some(mapping_type), 9, 3, vec![]),
                 // ID 0, and an ID beyond the mapping.
@@ -3537,5 +3557,385 @@ fn close_gives_the_memory_back_once_no_permit_is_left() {
         drop(permit);
         assert_eq!(budget.used(), 0);
         let _ = wal.close().await;
+    });
+}
+
+/// Gives pages back.
+async fn give_back(pool: &Pool<SimEnv>, ids: &[u64]) {
+    let ids: Vec<_> = ids.iter().map(|&id| PageId::new(id)).collect();
+    let permit = pool.permit(RELEASE_PINS).await.unwrap();
+    let release = permit.give_back(&ids).await.unwrap();
+    let credit = pool.credit_release(0, 0, &release).await.unwrap();
+    let done = pool.with_release(&[], release, credit, |_| Ok::<_, ()>(()));
+    assert!(done.unwrap().unwrap().1.is_some(), "nothing was logged");
+}
+
+async fn free_pages(pool: &Pool<SimEnv>) -> Vec<u64> {
+    let permit = pool.permit(1).await.unwrap();
+    let ids = permit.free_pages().await.unwrap();
+    ids.iter().map(|id| id.get()).collect()
+}
+
+/// Pages come from the end of the list, over two list pages, and those that
+/// it lacks from the end of the file. The credit is exact, with images.
+#[test]
+fn free_pages_are_used_first() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        pool.limit_list(4);
+        assert_eq!(grow(&pool, 10).await, Ok(1));
+        give_back(&pool, &[2]).await;
+        assert_eq!(free_pages(&pool).await, [2]);
+        // Fills the first list page and begins another one.
+        give_back(&pool, &[3, 4, 5]).await;
+        give_back(&pool, &[6, 7, 8]).await;
+        assert_eq!(free_pages(&pool).await, [7, 8, 2, 3, 4, 5, 6]);
+        let before = pool.permit(1).await.unwrap().counters().await.unwrap();
+
+        pool.begin_checkpoint();
+        for (count, ids) in [(1, vec![8]), (3, vec![7, 5, 6]), (4, vec![3, 4, 2, 11])] {
+            let permit = pool.permit(count + ALLOCATION_PINS).await.unwrap();
+            let new = permit.allocate(count).await.unwrap();
+            let got: Vec<_> = new.ids().iter().map(|id| id.get()).collect();
+            assert_eq!(got, ids);
+            let bytes = count * 2 * change_len(8).unwrap();
+            let credit = pool.credit_new(bytes, 0, &new).await.unwrap();
+            let done = pool.with_new(&[], new, credit, |w| {
+                for (i, id) in ids.iter().enumerate() {
+                    w.init(i, 9, 1, &[]);
+                    // Nothing is left of what the page was.
+                    assert!(w.page(i).bytes()[32..].iter().all(|&b| b == 0));
+                    w.change(i, 9, 2, &id.to_le_bytes());
+                }
+                Ok::<_, ()>(())
+            });
+            done.unwrap().unwrap();
+        }
+        assert_eq!(free_pages(&pool).await, [0; 0]);
+        let after = pool.permit(1).await.unwrap().counters().await.unwrap();
+        assert_eq!(after, (before.0 + 1, before.1 + 1));
+        for id in 1..=11 {
+            assert_eq!(mapped(&pool, id).await, Ok(id));
+        }
+        close(pool, wal).await;
+    });
+}
+
+/// An allocation that uses up the first list page, and a release that begins
+/// one, leave everything as it is if they are dropped or their group changes
+/// nothing.
+#[test]
+fn the_list_stays_if_nothing_happens() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        pool.limit_list(4);
+        grow(&pool, 12).await.unwrap();
+        give_back(&pool, &[2, 3, 4, 5]).await;
+        give_back(&pool, &[6, 7, 8]).await;
+        let free = free_pages(&pool).await;
+        let start = wal.insert_position();
+        for refused in [false, true] {
+            let permit = pool.permit(3 + ALLOCATION_PINS).await.unwrap();
+            let new = permit.allocate(3).await.unwrap();
+            assert_eq!(new.id(1).get(), free[0], "the list page itself");
+            if refused {
+                let credit = pool.credit_new(0, 0, &new).await.unwrap();
+                let done = pool.with_new(&[], new, credit, |_| Err::<(), _>("again"));
+                assert_eq!(done.unwrap(), Err("again"));
+            } else {
+                drop(new);
+            }
+            drop(permit);
+            assert_eq!(free_pages(&pool).await, free);
+
+            let permit = pool.permit(RELEASE_PINS).await.unwrap();
+            let ids = [9, 10, 11, 12].map(PageId::new);
+            let release = permit.give_back(&ids).await.unwrap();
+            if refused {
+                let credit = pool.credit_release(0, 0, &release).await.unwrap();
+                let done = pool.with_release(&[], release, credit, |_| Err::<(), _>("again"));
+                assert_eq!(done.unwrap(), Err("again"));
+            } else {
+                drop(release);
+            }
+            drop(permit);
+            assert_eq!(free_pages(&pool).await, free);
+            assert_eq!(mapped(&pool, 10).await, Ok(10));
+        }
+        assert_eq!(wal.insert_position(), start);
+        close(pool, wal).await;
+    });
+}
+
+/// On a full disk, also right after an opening, when the pool does not know
+/// yet how long the file is.
+#[test]
+fn free_pages_need_no_space() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        grow(&pool, 5).await.unwrap();
+        give_back(&pool, &[2, 3, 4]).await;
+        pool.with(|state| state.growth.durable = 0);
+        e.sim_disk().set_faults(DiskFaults {
+            capacity: Some(0),
+            ..DiskFaults::default()
+        });
+        let permit = pool.permit(6 + ALLOCATION_PINS).await.unwrap();
+        assert_eq!(permit.allocate(3).await.unwrap().len(), 3);
+        assert_eq!(pool.with(|state| state.growth.durable), 0, "nobody asked");
+        // Three more do not fit into the file as it is.
+        assert!(matches!(permit.allocate(6).await, Err(PoolError::Full)));
+        e.sim_disk().set_faults(DiskFaults::default());
+        drop(permit);
+        assert_eq!(free_pages(&pool).await.len(), 3);
+        close(pool, wal).await;
+    });
+}
+
+/// A page is freed and used again while somebody who has given up had asked
+/// for it. The read ends in its frame, well or not.
+#[test]
+fn a_free_page_that_is_still_being_read() {
+    for damaged in [false, true] {
+        run(1, move |e| async move {
+            let (pool, wal) = start(&e, 9, unlimited()).await;
+            grow(&pool, 3).await.unwrap();
+            pool.flush_before(pool.begin_checkpoint()).await.unwrap();
+            give_back(&pool, &[2, 3]).await;
+            let slot = {
+                let permit = pool.permit(1).await.unwrap();
+                permit.mapped(PageId::new(3)).await.unwrap().unwrap()
+            };
+            // Out of memory, as if others had needed the frame.
+            pool.with(|state| {
+                let at = state.table.remove(&PageId::new(3)).unwrap();
+                state.evictable -= 1;
+                state.release(at);
+            });
+            if damaged {
+                let file = e.disk().open(FILE).await.unwrap();
+                let buf = AlignedBuf::from_slice(&vec![7; PAGE_SIZE]);
+                let (done, _) = e.disk().write_at(file, slot_offset(slot), buf).await;
+                done.unwrap();
+            }
+            let permit = pool.permit(1).await.unwrap();
+            let mut read = Box::pin(permit.load(PageId::new(3), slot));
+            let waits = poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending()));
+            assert!(waits.await);
+            drop(read);
+            drop(permit);
+            assert!(pool.with(|state| state.reads == 1), "it is still read");
+            let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
+            let new = permit.allocate(1).await.unwrap();
+            assert_eq!(new.id(0), PageId::new(3));
+            drop((new, permit));
+            assert_eq!(grow(&pool, 1).await, Ok(3));
+            assert_eq!(mapped(&pool, 3).await, Ok(3));
+            close(pool, wal).await;
+        });
+    }
+}
+
+/// Neither the system root nor a page that does not exist is given back, and
+/// a list that names pages in a wrong way is not used.
+#[test]
+fn a_wrong_list_is_refused() {
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 20, unlimited()).await;
+        pool.limit_list(3);
+        grow(&pool, 9).await.unwrap();
+        for id in [0, 1, 10, SPACE.get()].map(PageId::new) {
+            let permit = pool.permit(RELEASE_PINS).await.unwrap();
+            let refused = permit.give_back(&[id]).await;
+            assert!(matches!(refused, Err(PoolError::Unmapped(found)) if found == id));
+        }
+        give_back(&pool, &[2, 3, 4]).await;
+        // Free already: the list page itself, and one on it.
+        for id in [2, 3].map(PageId::new) {
+            let permit = pool.permit(RELEASE_PINS).await.unwrap();
+            let refused = permit.give_back(&[id]).await;
+            assert!(matches!(refused, Err(PoolError::Mapping(found)) if found.get() == 2));
+        }
+        give_back(&pool, &[5, 6, 7]).await;
+        // Page 6 is the first list page, with 7 on it; 2 is the second one.
+        assert_eq!(free_pages(&pool).await, [6, 7, 2, 3, 4, 5]);
+        let set = |id: u64, at: usize, value: u64| {
+            pool.with(|state| {
+                let frame = state.table[&PageId::new(id)];
+                let buf = state.frames[frame].buf.as_mut().unwrap();
+                let old = Page::new(buf).u64_at(at);
+                PageMut::new(buf).put_u64(at, value);
+                old
+            })
+        };
+        for (id, at, value, damaged) in [
+            // An ID that was not given out, the root, the list page itself.
+            (6, 48, 10, 6),
+            (6, 48, 1, 6),
+            (6, 48, 6, 6),
+            // The next one has another type, or none.
+            (6, 32, 8, 8),
+            (6, 32, 0, 6),
+            // The same ID on both.
+            (2, 64, 7, 2),
+        ] {
+            let old = set(id, at, value);
+            let permit = pool.permit(3 + ALLOCATION_PINS).await.unwrap();
+            let refused = permit.allocate(3).await.err();
+            assert_eq!(
+                refused,
+                Some(PoolError::Mapping(PageId::new(damaged))),
+                "{id} {at}"
+            );
+            set(id, at, old);
+        }
+        let permit = pool.permit(3 + ALLOCATION_PINS).await.unwrap();
+        assert!(permit.allocate(3).await.is_ok());
+        drop(permit);
+        close(pool, wal).await;
+    });
+}
+
+/// In redo a page that exists starts from empty only if its group has taken
+/// it from the list or made it a list page, and only at its own slot
+/// (P2-A10).
+#[test]
+fn redo_starts_pages_again_only_if_they_were_free() {
+    use crate::mapping::{LIST, numbers};
+    let forge = |Made { two, slot, .. }: Made| {
+        let own = Slot::new(slot.get() + 1).unwrap();
+        let list = |slot, body: [u64; 2]| (two, slot, None, RM_MAPPING, LIST, numbers(body));
+        vec![
+            list(own, [0, 0]),
+            (two, own, None, 9, 1, vec![]),
+            // The slot of another page.
+            list(slot, [0, 0]),
+            (two, slot, None, 9, 1, vec![]),
+            // Its next one, but nothing behind it.
+            list(own, [5, 0]),
+        ]
+    };
+    let refused = Err(SqlState::DATA_CORRUPTED);
+    assert_eq!(replay_forged(forge, |_| None), vec![refused; 5]);
+    let found = replay_forged_after(
+        forge,
+        |_| None,
+        |pool| {
+            pool.with(|state| state.released.push(PageId::new(2)));
+        },
+    );
+    assert_eq!(found[..2], [Ok(()), Ok(())]);
+    assert_eq!(found[2..], [refused; 3]);
+}
+
+/// What lets a page start from empty holds once, for its group, and for the
+/// page's own slot; redo itself says so, not only its end.
+#[test]
+fn redo_lets_a_free_page_start_again_once() {
+    use crate::mapping::{LIST, PUSH, numbers, space_slot};
+    use columnite_wal::record::{Record, Seed, stamp};
+    run(1, |e| async move {
+        let (pool, wal) = start(&e, 8, unlimited()).await;
+        grow(&pool, 2).await.unwrap();
+        let (own, other, space) = {
+            let permit = pool.permit(1).await.unwrap();
+            let own = permit.mapped(PageId::new(2)).await.unwrap().unwrap();
+            let other = permit.mapped(PageId::new(1)).await.unwrap().unwrap();
+            let pin = permit.pin_cached(SPACE).unwrap();
+            let space = pin.read(|page| page.bytes()[..IMAGE].to_vec()).unwrap();
+            (own, other, space)
+        };
+        let redo = pool.begin_checkpoint();
+        pool.flush_before(redo).await.unwrap();
+        close(pool, wal).await;
+        let geometry = Geometry::new(128 << 10).unwrap();
+        let log = LogId {
+            cluster_id: [3; 16],
+            timeline: 1,
+            geometry,
+        };
+        let seed = Seed::new(&log);
+        let list = |slot| (PageId::new(2), slot, LIST, numbers([0, 0]));
+        // Whether the group ends with the first record, the records after it,
+        // and how many of them redo accepts.
+        for (ends, records, accepted) in [
+            (false, vec![list(own)], 1),
+            (false, vec![list(own), list(own)], 1),
+            (false, vec![list(other)], 0),
+            (true, vec![list(own)], 0),
+        ] {
+            let file = e.disk().open(FILE).await.unwrap();
+            let config = Config {
+                file,
+                codec: PageCodec::new([3; 16]),
+                budget: unlimited(),
+                max_frames: 8,
+                grow_by: 4 * PAGE_SIZE as u64,
+                apply,
+                check: |_| None,
+            };
+            let end = Lsn::new(redo.get() + (1 << 20));
+            let pool = Pool::start(&e, config, redo, end, geometry);
+            let permit = pool.permit(1).await.unwrap();
+            let push = (SPACE, space_slot(), PUSH, numbers([2]));
+            let (mut at, mut done) = (redo, 0);
+            let total = records.len();
+            for (n, (id, slot, kind, body)) in std::iter::once(push).chain(records).enumerate() {
+                let base = if n == 0 {
+                    Base::Image(&space)
+                } else {
+                    Base::Empty
+                };
+                let body = encode(id, slot, base, &body);
+                let mut bytes = Vec::new();
+                let mut header = header(RM_MAPPING, kind, n == 0);
+                header.group_end = n == total || n == 0 && ends;
+                header.append_to(&body, &mut bytes).unwrap();
+                stamp(seed, &mut bytes, at, 0, redo);
+                let record = Record::decode(seed, &bytes, at).unwrap();
+                match pool.redo(&permit, &record).await {
+                    Ok(()) => done += 1,
+                    Err(e) => {
+                        assert!(matches!(e, PoolError::Redo(..)), "{e}");
+                        break;
+                    }
+                }
+                at = record.end();
+            }
+            assert_eq!(done, 1 + accepted, "{ends} {total}");
+            drop(permit);
+            let _ = pool.close().await;
+            e.disk().close(file).await.unwrap();
+        }
+    });
+}
+
+/// The real limits: as many pages as a list page holds, over a full one, and
+/// the most that an allocation takes, over two list pages, with no pin and no
+/// byte of the log to spare.
+#[test]
+fn the_most_pages_at_once() {
+    use crate::mapping::LIST_IDS;
+    run(1, |e| async move {
+        let pins = MAX_NEW + ALLOCATION_PINS;
+        let (pool, wal) = start(&e, pins, unlimited()).await;
+        while pool.permit(1).await.unwrap().counters().await.unwrap().0 < 4100 {
+            grow(&pool, MAX_NEW).await.unwrap();
+        }
+        let ids = |from: u64, count: usize| (from..).take(count).collect::<Vec<_>>();
+        give_back(&pool, &ids(2, 1980)).await;
+        pool.begin_checkpoint();
+        give_back(&pool, &ids(2000, LIST_IDS)).await;
+        assert_eq!(free_pages(&pool).await.len(), 1980 + LIST_IDS);
+        // Of the second list page, 1,979 IDs are left; then the first is full.
+        for _ in 0..(1979 / MAX_NEW) {
+            grow(&pool, MAX_NEW).await.unwrap();
+        }
+        let before = free_pages(&pool).await.len();
+        pool.begin_checkpoint();
+        grow(&pool, MAX_NEW).await.unwrap();
+        assert_eq!(free_pages(&pool).await.len(), before - MAX_NEW);
+        assert_eq!(pool.with(|state| state.frames.len()), pins);
+        close(pool, wal).await;
     });
 }

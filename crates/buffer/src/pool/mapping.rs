@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Finding and allocating pages through the mapping (P1-A20).
+//! Finding and allocating pages through the mapping (P1-A20), and giving them
+//! back (P2-A10).
 
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -11,9 +12,11 @@ use columnite_sys::Env;
 use columnite_wal::writer::{UndoSpace, WalCredit};
 
 use super::{Permit, Permitted, Pin, Pool, PoolError, Waiter};
+use crate::access::Page;
 use crate::change::change_len;
 use crate::mapping::{
-    self, END, END_SLOT, FANOUT, ROOT_LEVEL, SPACE, counters, counters_body, entry, node,
+    self, COUNTERS, END, END_SLOT, FANOUT, FreeList, GIVE, INIT, LIST, LIST_IDS, POP, PUSH,
+    ROOT_LEVEL, SET, SPACE, TAKE, counters, counters_body, entry, first_list, node, numbers,
     root_slot, set_body, space_slot,
 };
 use crate::page::PAGE_SIZE;
@@ -21,8 +24,12 @@ use crate::page::PAGE_SIZE;
 /// The most pages that an operation can allocate.
 pub const MAX_NEW: usize = 64;
 /// Pins that [`Permit::allocate`] needs in addition to those of the new
-/// pages: the space page, and on each level of the mapping up to two.
+/// pages: the space page, and on each level of the mapping up to two. An
+/// allocation from the list of free pages needs fewer.
 pub const ALLOCATION_PINS: usize = 6;
+/// Pins that [`Permit::give_back`] needs: the space page, the first list page
+/// and a new one.
+pub const RELEASE_PINS: usize = 3;
 
 /// The right to allocate, for one at a time.
 struct Turn<E: Env>(Pool<E>, Rc<Permitted<E>>);
@@ -38,31 +45,83 @@ impl<E: Env> Drop for Turn<E> {
 }
 
 /// A mapping page that an allocation changes.
-pub(super) struct Node<E: Env> {
+struct Node<E: Env> {
     id: PageId,
-    pub(super) pin: Pin<E>,
-    pub(super) fresh: bool,
+    pin: Pin<E>,
+    fresh: bool,
     /// Bodies of its records.
-    pub(super) runs: Vec<[u8; 8]>,
+    runs: Vec<[u8; 8]>,
+}
+
+/// A record of the mapping.
+pub(super) struct Step {
+    /// Its page, in [`Mapped::pins`].
+    pub(super) page: usize,
+    pub(super) kind: u8,
+    pub(super) body: Vec<u8>,
+    /// The page starts from empty.
+    pub(super) init: bool,
+}
+
+/// What an operation changes in the mapping and the list of free pages.
+pub(super) struct Mapped<E: Env> {
+    /// The space page is the first one.
+    pub(super) pins: Vec<Pin<E>>,
+    /// In the order of the log.
+    pub(super) steps: Vec<Step>,
+    /// Ends last, when the new pages have vanished from the pool.
+    _turn: Turn<E>,
+}
+
+impl<E: Env> Mapped<E> {
+    /// Whether a page becomes one of the mapping or the list by this.
+    pub(super) fn is_new(&self, page: usize) -> bool {
+        self.steps.iter().any(|step| step.page == page && step.init)
+    }
+
+    fn step(&mut self, page: usize, kind: u8, body: Vec<u8>) {
+        let init = matches!(kind, INIT | LIST);
+        let step = Step {
+            page,
+            kind,
+            body,
+            init,
+        };
+        self.steps.push(step);
+    }
+
+    /// Bytes of the records, and the number of existing pages they change.
+    fn cost(&self) -> (usize, usize) {
+        let lens = self.steps.iter().map(|step| change_len(step.body.len()));
+        let old =
+            |&page: &usize| self.steps.iter().any(|step| step.page == page) && !self.is_new(page);
+        let old = (0..self.pins.len()).filter(old).count();
+        (lens.map(|len| len.unwrap_or(0)).sum(), old)
+    }
 }
 
 /// New pages for one operation ([`Permit::allocate`]). Nothing has happened
 /// to the database until [`Pool::with_new`]. Dropping it frees the IDs.
 pub struct Allocation<E: Env> {
-    first: u64,
+    ids: Vec<PageId>,
     pub(super) pages: Vec<Pin<E>>,
-    pub(super) space: Pin<E>,
-    pub(super) counters: [u8; 16],
-    pub(super) nodes: Vec<Node<E>>,
-    /// Ends last, when the new pages have vanished from the pool.
-    _turn: Turn<E>,
+    pub(super) mapped: Mapped<E>,
 }
 
 impl<E: Env> Allocation<E> {
-    /// The IDs of the new pages are this one and those that follow.
+    /// The ID of a new page. They are in no order.
+    ///
+    /// # Panics
+    /// If there are not so many.
     #[must_use]
-    pub const fn first(&self) -> PageId {
-        PageId::new(self.first)
+    pub fn id(&self, index: usize) -> PageId {
+        self.ids[index]
+    }
+
+    /// The IDs of all new pages.
+    #[must_use]
+    pub fn ids(&self) -> &[PageId] {
+        &self.ids
     }
 
     /// How many new pages there are.
@@ -71,17 +130,12 @@ impl<E: Env> Allocation<E> {
     pub const fn len(&self) -> usize {
         self.pages.len()
     }
+}
 
-    /// Bytes of its records, and the number of existing pages they change.
-    fn cost(&self) -> (usize, usize) {
-        let len = |body| change_len(body).unwrap_or(0);
-        let nodes = self.nodes.iter().map(|node| {
-            let init = if node.fresh { len(0) } else { 0 };
-            init + node.runs.len() * len(8)
-        });
-        let old = self.nodes.iter().filter(|node| !node.fresh).count();
-        (len(16) + nodes.sum::<usize>(), 1 + old)
-    }
+/// Pages that an operation gives back ([`Permit::give_back`]). Nothing has
+/// happened to the database until [`Pool::with_release`].
+pub struct Release<E: Env> {
+    pub(super) mapped: Mapped<E>,
 }
 
 impl<E: Env> Pool<E> {
@@ -95,7 +149,7 @@ impl<E: Env> Pool<E> {
         pages: usize,
         new: &Allocation<E>,
     ) -> Result<WalCredit<E>, PoolError> {
-        let (more, old) = new.cost();
+        let (more, old) = new.mapped.cost();
         self.credit(bytes + more, pages + old).await
     }
 
@@ -112,8 +166,31 @@ impl<E: Env> Pool<E> {
         new: &Allocation<E>,
         undo: u64,
     ) -> Result<WalCredit<E>, PoolError> {
-        let (more, old) = new.cost();
+        let (more, old) = new.mapped.cost();
         self.credit_in(space, bytes + more, pages + old, undo).await
+    }
+
+    /// Like [`Pool::credit`], for an operation that also gives pages back.
+    ///
+    /// # Errors
+    /// Those of [`Pool::credit`].
+    pub async fn credit_release(
+        &self,
+        bytes: usize,
+        pages: usize,
+        release: &Release<E>,
+    ) -> Result<WalCredit<E>, PoolError> {
+        let (more, old) = release.mapped.cost();
+        self.credit(bytes + more, pages + old).await
+    }
+
+    /// Puts fewer IDs on each list page, so that a test reaches a second one.
+    ///
+    /// # Arguments
+    /// * `ids` - at least as many as an operation allocates, at most
+    ///   [`LIST_IDS`]. The same for the whole life of the database, or more.
+    pub fn limit_list(&self, ids: usize) {
+        self.with(|state| state.list_ids = ids.clamp(1, LIST_IDS));
     }
 
     /// Makes sure that the file has durable space for this many bytes. Only
@@ -242,32 +319,60 @@ impl<E: Env + Clone + 'static> Permit<E> {
     /// # Panics
     /// If the permit has no pin left.
     pub async fn counters(&self) -> Result<(u64, u64), PoolError> {
-        let space = match self.pin_cached(SPACE) {
-            Some(pin) => pin,
-            None => self.load(SPACE, space_slot()).await?,
-        };
+        let space = self.space().await?;
         space.read(counters)?.ok_or(PoolError::Mapping(SPACE))
     }
 
-    /// Creates pages with consecutive IDs, for [`Pool::with_new`].
-    ///
-    /// Waits until nobody else allocates. So an operation allocates once, for
-    /// everything that it needs, before it takes credit. It may hold pins,
-    /// but must look again whether those pages have changed.
-    ///
-    /// # Arguments
-    /// * `count` - 1 to [`MAX_NEW`]. The permit needs as many pins and
-    ///   [`ALLOCATION_PINS`] more.
+    async fn space(&self) -> Result<Pin<E>, PoolError> {
+        match self.pin_cached(SPACE) {
+            Some(pin) => Ok(pin),
+            None => self.load(SPACE, space_slot()).await,
+        }
+    }
+
+    /// The IDs of all free pages, for tests and tools. Nobody may allocate or
+    /// give back meanwhile. Holds one pin at a time.
     ///
     /// # Errors
-    /// [`PoolError::Full`] if the disk is full, [`PoolError::NoMorePages`] if
-    /// the IDs or slots are used up; otherwise those
-    /// of [`Permit::page`].
+    /// [`PoolError::Mapping`] if the list is damaged; those of reading.
     ///
-    /// # Panics
-    /// If `count` is out of range or the permit has too few pins left.
-    pub async fn allocate(&self, count: usize) -> Result<Allocation<E>, PoolError> {
-        assert!((1..=MAX_NEW).contains(&count), "{count} new pages");
+    /// # Complexity
+    /// O(free pages), and one page read for each 2,000 of them.
+    pub async fn free_pages(&self) -> Result<Vec<PageId>, PoolError> {
+        let space = self.space().await?;
+        let mut next = space.read(first_list)?;
+        drop(space);
+        let (mut ids, mut left) = (Vec::new(), None);
+        while let Some(id) = next {
+            let id = PageId::new(id);
+            let list = self.list_page(id).await?;
+            let behind;
+            (next, behind) = list.read(|page| {
+                let list = FreeList::open(page);
+                ids.push(id);
+                ids.extend(list.iter().flat_map(|l| l.ids(0)).map(PageId::new));
+                list.map_or((None, 0), |l| (l.next(), ids.len() as u64 + l.behind()))
+            })?;
+            // Also ends a list that is a ring.
+            if *left.get_or_insert(behind) != behind {
+                return Err(PoolError::Mapping(id));
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Pins an intact page of the list of free pages.
+    async fn list_page(&self, id: PageId) -> Result<Pin<E>, PoolError> {
+        let pin = match self.page(id).await {
+            Err(PoolError::Unmapped(_)) => return Err(PoolError::Mapping(id)),
+            found => found?,
+        };
+        let is_list = pin.read(|page| FreeList::open(page).is_some())?;
+        is_list.then_some(pin).ok_or(PoolError::Mapping(id))
+    }
+
+    /// Waits until nobody else allocates or gives back.
+    async fn turn(&self) -> Result<Turn<E>, PoolError> {
         // It would wait for itself for ever (review 7B).
         assert!(
             !self.0.allocating.get(),
@@ -283,12 +388,224 @@ impl<E: Env + Clone + 'static> Permit<E> {
         .await?;
         let turn = Turn(pool.clone(), Rc::clone(&self.0));
         self.0.allocating.set(true);
+        Ok(turn)
+    }
 
-        let space = match self.pin_cached(SPACE) {
-            Some(pin) => pin,
-            None => self.load(SPACE, space_slot()).await?,
+    /// Pins a free page, whatever is in it, so that it can start from empty.
+    /// It stays as it is until the group.
+    async fn reuse(&self, id: PageId, slot: Slot) -> Result<Pin<E>, PoolError> {
+        loop {
+            if let Some(pin) = self.pin_cached(id) {
+                return Ok(pin);
+            }
+            match self.create(id, slot).await {
+                // Somebody who has given up had asked for it, and it is still
+                // being read. Whether that succeeds does not matter.
+                Err(PoolError::InUse(_)) => {
+                    if let Err(PoolError::InUse(id)) = self.load(id, slot).await {
+                        return Err(PoolError::Mapping(id));
+                    }
+                }
+                created => return created,
+            }
+        }
+    }
+
+    /// Takes pages from the list of free pages.
+    ///
+    /// # Arguments
+    /// * `count` - how many are wanted.
+    ///
+    /// # Returns
+    /// Their IDs and slots: fewer than wanted only if the list is empty then.
+    async fn take(
+        &self,
+        mapped: &mut Mapped<E>,
+        count: usize,
+    ) -> Result<Vec<(PageId, Slot)>, PoolError> {
+        let mut ids = Vec::new();
+        let space = |page: Page<'_>| (counters(page), first_list(page));
+        let (counters, mut next) = mapped.pins[0].read(space)?;
+        let (end, _) = counters.ok_or(PoolError::Mapping(SPACE))?;
+        while let Some(first) = next.filter(|_| ids.len() < count) {
+            let first = PageId::new(first);
+            // The second one has enough: all but the first are full.
+            let damaged = PoolError::Mapping(first);
+            let list = self.list_page(first).await?;
+            let wanted = count - ids.len();
+            let (found, behind) = list
+                .read(|page| {
+                    let list = FreeList::open(page)?;
+                    let from = list.count().saturating_sub(wanted);
+                    Some((list.ids(from).collect::<Vec<_>>(), list.next()))
+                })?
+                .ok_or_else(|| damaged.clone())?;
+            // Nothing twice, or one frame would be two pages.
+            let is_free = |id: u64| (2..end).contains(&id) && !ids.contains(&PageId::new(id));
+            let mut all = found.clone();
+            all.push(first.get());
+            all.sort_unstable();
+            let uses_all = found.len() < wanted;
+            if !all.iter().all(|&id| is_free(id))
+                || all.windows(2).any(|pair| pair[0] == pair[1])
+                || uses_all && !ids.is_empty()
+            {
+                return Err(damaged);
+            }
+            ids.extend(found.iter().map(|&id| PageId::new(id)));
+            if uses_all {
+                ids.push(first);
+                let body = numbers([behind.unwrap_or(0)].into_iter().chain(found));
+                mapped.step(0, POP, body);
+                next = behind;
+            } else {
+                mapped.pins.push(list);
+                mapped.step(mapped.pins.len() - 1, TAKE, numbers(found));
+            }
+        }
+        let mut pages = Vec::with_capacity(ids.len());
+        for id in ids {
+            let slot = self.mapped(id).await?;
+            pages.push((id, slot.ok_or(PoolError::Mapping(id))?));
+        }
+        Ok(pages)
+    }
+
+    /// Prepares to give pages back, for [`Pool::with_release`]. They can be
+    /// allocated again afterwards.
+    ///
+    /// Waits for its turn like [`Permit::allocate`], so all that is said
+    /// there about the order holds here too.
+    ///
+    /// # Arguments
+    /// * `ids` - 1 to [`LIST_IDS`] pages that are in use. Nobody may use
+    ///   them any more, or hold a pin of one. One that is free already is
+    ///   noticed only if the first list page names it.
+    ///
+    /// The permit needs [`RELEASE_PINS`] pins.
+    ///
+    /// # Errors
+    /// [`PoolError::Mapping`] if the mapping or the list is damaged, or a page
+    /// is free already;
+    /// [`PoolError::Unmapped`] for an ID that is not given out or not an
+    /// ordinary one; otherwise those of [`Permit::page`].
+    ///
+    /// # Panics
+    /// If there are too many or too few IDs, or one twice, or the permit has
+    /// too few pins left or an allocation or release that lives.
+    pub async fn give_back(&self, ids: &[PageId]) -> Result<Release<E>, PoolError> {
+        let mut sorted = ids.to_vec();
+        sorted.sort_unstable_by_key(|id| id.get());
+        assert!(
+            sorted.windows(2).all(|pair| pair[0] != pair[1]),
+            "a page is given back twice"
+        );
+        let turn = self.turn().await?;
+        let limit = self.0.pool.with(|state| state.list_ids);
+        assert!(
+            (1..=limit).contains(&ids.len()),
+            "{} pages are given back",
+            ids.len()
+        );
+        let mut mapped = Mapped {
+            pins: vec![self.space().await?],
+            steps: Vec::new(),
+            _turn: turn,
         };
-        let found = space.read(counters)?;
+        let space = |page: Page<'_>| (counters(page), first_list(page));
+        let (counters, first) = mapped.pins[0].read(space)?;
+        let (end, _) = counters.ok_or(PoolError::Mapping(SPACE))?;
+        if let Some(&id) = ids.iter().find(|id| !(2..end).contains(&id.get())) {
+            return Err(PoolError::Unmapped(id));
+        }
+        let body = |ids: &[PageId]| numbers(ids.iter().map(|id| id.get()));
+        let (mut rest, mut behind) = (ids, 0);
+        if let Some(first) = first {
+            let list = self.list_page(PageId::new(first)).await?;
+            let new: Vec<u64> = ids.iter().map(|id| id.get()).collect();
+            let found = list.read(|page| {
+                let list = FreeList::open(page).filter(|list| list.can_add(&new))?;
+                Some((list.count(), list.behind()))
+            })?;
+            let (count, others) = found.ok_or(PoolError::Mapping(PageId::new(first)))?;
+            let old;
+            (old, rest) = ids.split_at(limit.saturating_sub(count).min(ids.len()));
+            behind = others + (count + old.len() + 1) as u64;
+            if !old.is_empty() {
+                mapped.pins.push(list);
+                mapped.step(1, GIVE, body(old));
+            }
+        }
+        if let Some((&new, more)) = rest.split_first() {
+            let slot = self.mapped(new).await?.ok_or(PoolError::Mapping(new))?;
+            mapped.pins.push(self.reuse(new, slot).await?);
+            let page = mapped.pins.len() - 1;
+            mapped.step(0, PUSH, body(&[new]));
+            mapped.step(page, LIST, numbers([first.unwrap_or(0), behind]));
+            if !more.is_empty() {
+                mapped.step(page, GIVE, body(more));
+            }
+        }
+        Ok(Release { mapped })
+    }
+
+    /// Creates pages, for [`Pool::with_new`]: from the list of free pages, and
+    /// then from the end of the file.
+    ///
+    /// Waits until nobody else allocates. So an operation allocates once, for
+    /// everything that it needs, before it takes credit. It may hold pins,
+    /// but must look again whether those pages have changed.
+    ///
+    /// # Arguments
+    /// * `count` - 1 to [`MAX_NEW`]. The permit needs as many pins and
+    ///   [`ALLOCATION_PINS`] more.
+    ///
+    /// # Errors
+    /// [`PoolError::Full`] if the disk is full, [`PoolError::NoMorePages`] if
+    /// the IDs or slots are used up; otherwise those
+    /// of [`Permit::page`].
+    ///
+    /// # Panics
+    /// If `count` is out of range, or the permit has too few pins left or an
+    /// allocation or release that lives.
+    pub async fn allocate(&self, count: usize) -> Result<Allocation<E>, PoolError> {
+        assert!((1..=MAX_NEW).contains(&count), "{count} new pages");
+        let mut mapped = Mapped {
+            _turn: self.turn().await?,
+            pins: vec![self.space().await?],
+            steps: Vec::new(),
+        };
+        let mut found = self.take(&mut mapped, count).await?;
+        let new = count - found.len();
+        if new > 0 {
+            found.extend(self.extend(&mut mapped, new).await?);
+        }
+        let mut pages = Vec::with_capacity(count);
+        for (n, &(id, slot)) in found.iter().enumerate() {
+            pages.push(if n < count - new {
+                self.reuse(id, slot).await?
+            } else {
+                self.fresh(id, slot.get()).await?
+            });
+        }
+        Ok(Allocation {
+            ids: found.into_iter().map(|(id, _)| id).collect(),
+            pages,
+            mapped,
+        })
+    }
+
+    /// Maps new page IDs to the slots at the end of the file.
+    ///
+    /// # Returns
+    /// These IDs and slots.
+    async fn extend(
+        &self,
+        mapped: &mut Mapped<E>,
+        count: usize,
+    ) -> Result<Vec<(PageId, Slot)>, PoolError> {
+        let pool = &self.0.pool;
+        let found = mapped.pins[0].read(counters)?;
         let (first, first_slot) = found.ok_or(PoolError::Mapping(SPACE))?;
         // A space page that passes its checksum may still give out a slot in
         // use, which a new page would overwrite (broad review B1).
@@ -314,18 +631,19 @@ impl<E: Env + Clone + 'static> Permit<E> {
             return Err(PoolError::NoMorePages);
         }
         pool.reserve(slot * PAGE_SIZE as u64).await?;
-        let mut pages = Vec::with_capacity(count);
-        for n in 0..count as u64 {
-            pages.push(self.fresh(PageId::new(first + n), first_slot + n).await?);
+        mapped.step(0, COUNTERS, counters_body(end, slot).to_vec());
+        for node in nodes {
+            mapped.pins.push(node.pin);
+            let page = mapped.pins.len() - 1;
+            if node.fresh {
+                mapped.step(page, INIT, Vec::new());
+            }
+            for run in node.runs {
+                mapped.step(page, SET, run.to_vec());
+            }
         }
-        Ok(Allocation {
-            first,
-            pages,
-            space,
-            counters: counters_body(end, slot),
-            nodes,
-            _turn: turn,
-        })
+        let slots = (first_slot..).map_while(Slot::new);
+        Ok((first..end).map(PageId::new).zip(slots).collect())
     }
 
     /// The highest slot in use, given the last page that was allocated.

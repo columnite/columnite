@@ -339,7 +339,7 @@ pub fn dump_page(slot: Option<Slot>, bytes: &[u8], codec: &Result<PageCodec, Str
     // With a codec, the status line says it if the checksum holds.
     let reserved = check_reserved(bytes);
     if let (Err(_), Err(e)) = (codec, &reserved) {
-        let _ = writeln!(out, "note: {e}; page file format 1 requires zeros");
+        let _ = writeln!(out, "note: {e}; format {FILE_FORMAT} requires zeros");
     }
     // `ok` only for what the engine would accept, apart from the page ID,
     // which only the mapping knows.
@@ -864,11 +864,11 @@ mod dump_tests {
         assert!(out.contains("truncated: 10 of 16384 bytes"), "{out}");
         // A newer format with smaller pages, in a file shorter than a slot.
         let mut newer = f[..12_288].to_vec();
-        newer[8..12].copy_from_slice(&2u32.to_le_bytes());
+        newer[8..12].copy_from_slice(&3u32.to_le_bytes());
         let crc = columnite_base::crc32c::crc32c(&newer[..32]);
         newer[32..36].copy_from_slice(&crc.to_le_bytes());
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "0"], &newer);
-        assert!(out.contains("status: unknown page file format 2"), "{out}");
+        assert!(out.contains("status: unknown page file format 3"), "{out}");
         // The last slot is valid; the next one is not a slot.
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "4294967295"], &f);
         assert!(out.ends_with("status: past the end of the file\n"), "{out}");
@@ -1165,14 +1165,14 @@ mod dump_tests {
     #[test]
     fn newer_file_with_cluster_id_is_not_interpreted_silently() {
         let mut f = file();
-        f[8] = 2;
+        f[8] = 3;
         let crc = columnite_base::crc32c::crc32c(&f[..32]);
         f[32..36].copy_from_slice(&crc.to_le_bytes());
-        f[PAGE_SIZE + 4] = 6; // an overflow page, say, introduced by format 2
+        f[PAGE_SIZE + 4] = 6; // an overflow page, say, introduced by format 3
         seal(&mut f[PAGE_SIZE..]);
         let id = "ab".repeat(16);
         let (out, _, _) = exec_bytes(&["dump-page", "main.db", "1", "--cluster-id", &id], &f);
-        assert!(out.contains("file format 2"), "{out}");
+        assert!(out.contains("file format 3"), "{out}");
     }
 
     /// `+a` is not two hexadecimal digits.
@@ -1205,7 +1205,7 @@ mod dump_tests {
         let mut damaged = good.clone();
         damaged[PAGE_SIZE + 100] ^= 1;
         let mut newer = good.clone();
-        newer[8] = 2;
+        newer[8] = 3;
         let crc = columnite_base::crc32c::crc32c(&newer[..32]);
         newer[32..36].copy_from_slice(&crc.to_le_bytes());
         for (f, status) in [
@@ -1233,12 +1233,12 @@ mod dump_tests {
 
     /// Any file whose slot 0 is intact but not readable by this release: no
     /// page verdict, with or without an ID, for pages valid and invalid by the
-    /// rules of format 1. A damaged slot 0 still honours the given ID.
+    /// rules of this format. A damaged slot 0 still honours the given ID.
     #[test]
     fn unsupported_header_never_yields_a_page_verdict() {
         let id = "ab".repeat(16);
         let with = ["dump-page", "f", "1", "--cluster-id", &id];
-        for (at, v) in [(8, 2u32), (8, u32::MAX)] {
+        for (at, v) in [(8, 3u32), (8, u32::MAX)] {
             for t in [4u8, 6] {
                 let mut f = file();
                 f[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -1255,7 +1255,7 @@ mod dump_tests {
                 assert_eq!(out.ends_with("status: ok\n"), t == 4, "{out}");
             }
         }
-        // Another page size in format 1 is damage too (review 2B).
+        // Another page size in the same format is damage too (review 2B).
         let mut f = file();
         f[12..16].copy_from_slice(&8192u32.to_le_bytes());
         let crc = columnite_base::crc32c::crc32c(&f[..32]);
@@ -1270,12 +1270,12 @@ mod dump_tests {
     #[test]
     fn empty_slot_of_a_newer_file_names_the_format() {
         let mut f = file();
-        f[8] = 2;
+        f[8] = 3;
         let crc = columnite_base::crc32c::crc32c(&f[..32]);
         f[32..36].copy_from_slice(&crc.to_le_bytes());
         f[PAGE_SIZE..].fill(0);
         let (out, _, _) = exec_bytes(&["dump-page", "f", "1"], &f);
-        assert!(out.contains("file format 2"), "{out}");
+        assert!(out.contains("file format 3"), "{out}");
         assert!(out.contains("never written"), "{out}");
     }
 
@@ -1393,11 +1393,11 @@ mod dump_tests {
             );
         }
 
-        // 3. Future Format 2 file (using 16320..16384 for AEAD nonce/tag/key_id)
+        // 3. File of a future format (using 16320..16384 for AEAD nonce/tag/key_id)
         //    inspected WITH `--cluster-id`: never `ok` and never misreported as
-        //    Format 1 reserved-bytes corruption.
+        //    reserved-bytes corruption.
         let mut v2 = file();
-        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        v2[8..12].copy_from_slice(&3u32.to_le_bytes());
         let fh_crc = columnite_base::crc32c::crc32c(&v2[..32]);
         v2[32..36].copy_from_slice(&fh_crc.to_le_bytes());
         v2[PAGE_SIZE + 16_320..2 * PAGE_SIZE].fill(0xEE);
@@ -1405,8 +1405,8 @@ mod dump_tests {
         let (out_v2, _, _) = exec_bytes(&["dump-page", "f", "1", "--cluster-id", &hex_id], &v2);
         assert!(
             out_v2.contains(
-                "status: checksum not checked: unknown page file format 2; \
-                 fields shown as in page file format 1\n"
+                "status: checksum not checked: unknown page file format 3; \
+                 fields shown as in page file format 2\n"
             ),
             "{out_v2}"
         );
@@ -1711,7 +1711,7 @@ mod dump_tests {
         );
 
         let mut v2_type = p1;
-        v2_type[6..8].copy_from_slice(&2u16.to_le_bytes());
+        v2_type[6..8].copy_from_slice(&3u16.to_le_bytes());
         codec.seal(Slot::MIN, &mut v2_type);
         let out_v2 = dump_page(Some(Slot::MIN), &v2_type, &Ok(codec));
         assert!(!out_v2.ends_with("status: ok\n") && out_v2.contains("page_lsn: 8192\n"));
@@ -1726,7 +1726,7 @@ mod dump_tests {
     fn a_short_slot_of_a_newer_file_names_the_format() {
         let mut v2_4k = vec![0xCCu8; 5 * 4_096]; // 5 intact 4 KiB pages = 20,480 bytes
         v2_4k[..8].copy_from_slice(b"CLMNPAGE");
-        v2_4k[8..12].copy_from_slice(&2u32.to_le_bytes());
+        v2_4k[8..12].copy_from_slice(&3u32.to_le_bytes());
         v2_4k[12..16].copy_from_slice(&4_096u32.to_le_bytes());
         v2_4k[16..32].copy_from_slice(&ID);
         let crc = columnite_base::crc32c::crc32c(&v2_4k[..32]);
@@ -1741,8 +1741,8 @@ mod dump_tests {
             assert_eq!(code, ExitCode::SUCCESS);
             assert!(err.is_empty());
             assert!(
-                out.contains("unknown page file format 2"),
-                "slot 0 Format 2 diagnosis dropped for {args:?}:\n{out}"
+                out.contains("unknown page file format 3"),
+                "slot 0 format diagnosis dropped for {args:?}:\n{out}"
             );
         }
     }

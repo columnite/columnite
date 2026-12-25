@@ -35,14 +35,15 @@ use crate::change::{
     Apply, Base, Change, Check, IMAGE, decode, encode, header, step_len, undo_len,
 };
 use crate::mapping::{
-    COUNTERS, END, FANOUT, INIT, RM_MAPPING, ROOT_LEVEL, SET, SPACE, counters, node, parse_node,
+    END, FANOUT, FreeList, LIST_IDS, RM_MAPPING, ROOT_LEVEL, SET, SPACE, counters, node, parse_node,
 };
 use crate::page::{PAGE_SIZE, PageCodec, PageError, PageHeader, PageType, slot_offset};
 
 mod error;
 mod mapping;
 pub use error::PoolError;
-pub use mapping::{ALLOCATION_PINS, Allocation, MAX_NEW};
+use mapping::Mapped;
+pub use mapping::{ALLOCATION_PINS, Allocation, MAX_NEW, RELEASE_PINS, Release};
 
 /// Frames that the pool grows by.
 pub const CHUNK: usize = 128;
@@ -228,6 +229,8 @@ struct State<E: Env> {
     /// Somebody allocates pages.
     allocating: bool,
     turns: Queue,
+    /// The most IDs on a list page: [`LIST_IDS`] but for tests.
+    list_ids: usize,
     growth: Growth,
     /// Reads under way.
     reads: usize,
@@ -239,6 +242,9 @@ struct State<E: Env> {
     redone: HashMap<PageId, Slot, BuildHasherDefault<PageHasher>>,
     /// In redo, the slots that the current group's allocation gives out.
     window: Option<Window>,
+    /// In redo, the pages that the current group may start from empty again
+    /// (P2-A10).
+    released: Vec<PageId>,
     /// In redo, the page that each slot belongs to, as far as redo has seen:
     /// no slot is given to two pages (broad review B1). Bounded by the pages
     /// changed since the redo LSN; dropped when the log is attached. With
@@ -771,28 +777,50 @@ impl<E: Env> Pool<E> {
         credit: WalCredit<E>,
         f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
     ) -> Result<Result<(T, Option<Placed>), X>, PoolError> {
-        let done = self.write_group(pins, Some(&new), credit, f);
+        let done = self.write_group(pins, Some((&new.mapped, &new.pages)), credit, f);
         // Now others may allocate.
         drop(new);
         done
     }
 
+    /// Like [`Pool::with_write`], for an operation that also gives pages back.
+    /// They are free if the closure returns no error, also if it changes
+    /// nothing.
+    ///
+    /// # Arguments
+    /// * `credit` - of [`Pool::credit_release`].
+    ///
+    /// # Errors
+    /// Those of [`Pool::with_write`].
+    ///
+    /// # Panics
+    /// As [`Pool::with_write`].
+    pub fn with_release<T, X>(
+        &self,
+        pins: &[&Pin<E>],
+        release: Release<E>,
+        credit: WalCredit<E>,
+        f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
+    ) -> Result<Result<(T, Option<Lsn>), X>, PoolError> {
+        let done = self.write_group(pins, Some((&release.mapped, &[])), credit, f);
+        drop(release);
+        Ok(done?.map(|(result, placed)| (result, placed.map(|placed| placed.end()))))
+    }
+
     fn write_group<T, X>(
         &self,
         pins: &[&Pin<E>],
-        new: Option<&Allocation<E>>,
+        new: Option<(&Mapped<E>, &[Pin<E>])>,
         credit: WalCredit<E>,
         f: impl FnOnce(&mut Writer<E>) -> Result<T, X>,
     ) -> Result<Result<(T, Option<Placed>), X>, PoolError> {
         let wal = self.wal();
         let mut pins = pins.to_vec();
-        pins.extend(new.iter().flat_map(|new| &new.pages));
+        let old = pins.len();
+        pins.extend(new.iter().flat_map(|(_, pages)| *pages));
         // The closure does not see those of the mapping.
         let visible = pins.len();
-        if let Some(new) = new {
-            pins.push(&new.space);
-            pins.extend(new.nodes.iter().map(|node| &node.pin));
-        }
+        pins.extend(new.iter().flat_map(|(mapped, _)| &mapped.pins));
         for pin in &pins {
             assert!(
                 Rc::ptr_eq(&pin.share.0.pool.0, &self.0),
@@ -803,10 +831,14 @@ impl<E: Env> Pool<E> {
             state.check()?;
             let group = wal.begin(credit).map_err(PoolError::Log)?;
             let mut pages = Vec::with_capacity(pins.len());
-            for pin in &pins {
+            for (index, pin) in pins.iter().enumerate() {
                 let lsn = state.page(pin.frame).page_lsn();
                 let frame = &mut state.frames[pin.frame];
-                let fresh = frame.contents == Contents::Fresh;
+                // A free page can be in memory with its old contents.
+                let fresh = frame.contents == Contents::Fresh
+                    || (old..visible).contains(&index)
+                    || index >= visible
+                        && new.is_some_and(|(mapped, _)| mapped.is_new(index - visible));
                 pages.push(Changing {
                     id: frame.id,
                     slot: frame.slot,
@@ -833,12 +865,14 @@ impl<E: Env> Pool<E> {
                 group,
                 apply: self.0.config.apply,
             };
-            if let Some(new) = new {
-                writer.map(new, visible);
+            if let Some((mapped, _)) = new {
+                writer.map(mapped, visible);
             }
             let result = f(&mut writer);
             let changed = writer.pages[..visible].iter().any(|p| p.last.is_some());
             assert!(result.is_ok() || !changed, "an error after a change");
+            let releases = new.is_some_and(|(_, pages)| pages.is_empty());
+            let changed = changed || releases && result.is_ok();
             if new.is_some() && changed {
                 let fresh = writer.pages[..visible].iter().any(|page| page.fresh);
                 assert!(!fresh, "a new page was not initialised");
@@ -1226,12 +1260,14 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 syncing: false,
                 allocating: false,
                 turns: Queue::default(),
+                list_ids: LIST_IDS,
                 growth: Growth::default(),
                 reads: 0,
                 misses: 0,
                 #[cfg(debug_assertions)]
                 redone: HashMap::default(),
                 window: None,
+                released: Vec::new(),
                 claims: HashMap::default(),
                 error: None,
                 closing: false,
@@ -1297,7 +1333,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
         let (pin, loaded) = match permit.pin_cached(id) {
             // A page starts from empty once only, when it is created
             // (review 7A).
-            Some(_) if base == Base::Empty => return Err(corrupt()),
+            Some(_) if base == Base::Empty && !self.is_released(id) => return Err(corrupt()),
             Some(pin) => (pin, false),
             // What is in the file may be torn. It is not needed. But the
             // slot must be the page's: the mapping's records of a group come
@@ -1311,7 +1347,8 @@ impl<E: Env + Clone + 'static> Pool<E> {
                 });
                 // A slot of another page is refused by the claim below.
                 let fits = match (base, claimed) {
-                    (Base::Empty, _) => given,
+                    (Base::Empty, _) if given => true,
+                    (Base::Empty, _) if !self.is_released(id) => false,
                     // Seen in this redo: maybe not in the file yet.
                     (_, Some(_)) => true,
                     (_, None) => self.free_for(id, slot).await?,
@@ -1339,6 +1376,12 @@ impl<E: Env + Clone + 'static> Pool<E> {
             }
             redone
         })
+    }
+
+    /// Whether the group in redo has taken a page from the list of free
+    /// pages, or made it the first of that list (P2-A10).
+    fn is_released(&self, id: PageId) -> bool {
+        self.with(|state| state.released.contains(&id))
     }
 
     /// Records in redo that a slot belongs to a page; `false` if it belongs
@@ -1480,7 +1523,11 @@ impl<E: Env + Clone + 'static> Pool<E> {
             let mut page = PageMut::new(buf);
             match base {
                 Base::Page => {}
-                Base::Empty => page.clear(id),
+                Base::Empty => {
+                    page.clear(id);
+                    // Once only.
+                    state.released.retain(|&released| released != id);
+                }
                 Base::Image(image) => page.restore(image),
             }
             let found = page.as_page();
@@ -1516,17 +1563,27 @@ impl<E: Env + Clone + 'static> Pool<E> {
             {
                 return Err(corrupt());
             }
+            let released = match h.rm {
+                RM_MAPPING => crate::mapping::released(change, page.as_page()),
+                _ => Vec::new(),
+            };
             let typed = page.as_page().page_type();
             if !apply(config.apply, change, &mut page) {
                 return Err(corrupt());
             }
-            if let (Some((_, from)), Some((_, to))) = (before, counters(page.as_page())) {
+            if let (Some((_, from)), Some((_, to))) = (before, counters(page.as_page()))
+                && from < to
+            {
                 let given = Vec::new();
-                state.window = (from < to).then_some(Window {
+                state.window = Some(Window {
                     slots: from..to,
                     given,
                 });
             }
+            if released.iter().any(|id| state.released.contains(id)) {
+                return Err(corrupt());
+            }
+            state.released.extend(released);
             // A record that gives a page its type, from empty or from an
             // image without one, is checked as a read is: once per page
             // (broad review A2).
@@ -1539,6 +1596,7 @@ impl<E: Env + Clone + 'static> Pool<E> {
             state.changed(pin.frame, record.start());
             if h.group_end {
                 state.window = None;
+                state.released.clear();
             }
             Ok(())
         }
@@ -1549,8 +1607,9 @@ impl<E: Env + Clone + 'static> Pool<E> {
 type Claims = HashMap<u64, (PageId, Lsn), BuildHasherDefault<PageHasher>>;
 
 /// Whether a page record may name `id` at `slot`: the space page and the
-/// mapping's pages belong to the mapping's records, each at its own slots,
-/// and every other page to the other resource managers (broad review A2).
+/// mapping's pages belong to the mapping's records, each at its own slots
+/// (broad review A2). Another page may be one of the list of free pages; then
+/// the mapping's records ask for its type (P2-A10).
 fn in_domain(id: PageId, slot: Slot, rm: u8) -> bool {
     let reserved = id == SPACE || parse_node(id).is_some();
     let place = match slot.get() {
@@ -1558,17 +1617,22 @@ fn in_domain(id: PageId, slot: Slot, rm: u8) -> bool {
         2 => id == node(ROOT_LEVEL, 0),
         _ => id != SPACE && id != node(ROOT_LEVEL, 0),
     };
-    place && reserved == (rm == RM_MAPPING) && (reserved || (1..END).contains(&id.get()))
+    place && (!reserved || rm == RM_MAPPING) && (reserved || (1..END).contains(&id.get()))
 }
 
 /// Whether a page's type belongs to its ID: the space page's and the
-/// mapping's types to their IDs, the others to the rest.
+/// mapping's types to their IDs, the others to the rest. A page of the list
+/// of free pages is checked whole.
 fn typed_for_id(page: Page<'_>) -> Option<&'static str> {
     let id = page.page_id();
     let fits = match page.page_type() {
         None => true,
         Some(PageType::Space) => id == SPACE,
         Some(PageType::Mapping) => parse_node(id).is_some(),
+        Some(PageType::FreeList) => {
+            let is_whole = FreeList::open(page).is_some_and(|list| list.is_whole());
+            return (!is_whole).then_some("not a page of the list of free pages");
+        }
         Some(_) => id != SPACE && parse_node(id).is_none(),
     };
     (!fits).then_some("its type does not belong to its page ID")
@@ -1884,7 +1948,8 @@ pub struct Writer<E: Env> {
 }
 
 impl<E: Env> Writer<E> {
-    /// Looks at a page, with the changes made so far. Their records have no
+    /// Looks at a page, with the changes made so far. A new page can hold
+    /// anything until [`Writer::init`]. Their records have no
     /// position yet, so its `page_lsn` is still the old one.
     #[must_use]
     pub fn page(&self, index: usize) -> Page<'_> {
@@ -1903,7 +1968,10 @@ impl<E: Env> Writer<E> {
 
     /// [`Writer::init`], also of the mapping.
     fn init_any(&mut self, index: usize, rm: u8, kind: u8, body: &[u8]) {
-        assert!(self.pages[index].fresh, "a page is initialised twice");
+        let page = &mut self.pages[index];
+        assert!(page.fresh, "a page is initialised twice");
+        // What a free page had before goes only now, with the first record.
+        PageMut::new(&mut page.buf).clear(page.id);
         self.record(index, Change { rm, kind, body }, None);
         self.pages[index].fresh = false;
         let page_type = Page::new(&self.pages[index].buf).page_type();
@@ -1956,16 +2024,15 @@ impl<E: Env> Writer<E> {
         self.record(index, Change { rm, kind, body }, None);
     }
 
-    /// Logs what an allocation changes in the mapping, whose pages are those
+    /// Logs what an allocation or a release changes in the mapping, whose pages are those
     /// from `at` on.
-    fn map(&mut self, new: &Allocation<E>, at: usize) {
-        self.change_any(at, RM_MAPPING, COUNTERS, &new.counters);
-        for (index, node) in (at + 1..).zip(&new.nodes) {
-            if node.fresh {
-                self.init_any(index, RM_MAPPING, INIT, &[]);
-            }
-            for run in &node.runs {
-                self.change_any(index, RM_MAPPING, SET, run);
+    fn map(&mut self, mapped: &Mapped<E>, at: usize) {
+        for step in &mapped.steps {
+            let index = at + step.page;
+            if step.init {
+                self.init_any(index, RM_MAPPING, step.kind, &step.body);
+            } else {
+                self.change_any(index, RM_MAPPING, step.kind, &step.body);
             }
         }
     }

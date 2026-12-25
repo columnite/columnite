@@ -48,7 +48,8 @@ pub enum PoolError {
     TooManyPins(usize),
     /// There is no page with this ID: what points to it is wrong.
     Unmapped(PageId),
-    /// This page of the mapping contradicts itself or others.
+    /// This page of the mapping or of the list of free pages contradicts
+    /// itself or others, or is on that list by mistake.
     Mapping(PageId),
     /// The disk is full.
     Full,
@@ -88,7 +89,11 @@ impl fmt::Display for PoolError {
                 write!(f, "an operation needs {n} pages at once, more than fit")
             }
             Self::Unmapped(id) => write!(f, "page {} does not exist", id.get()),
-            Self::Mapping(id) => write!(f, "mapping page {:#x} is damaged", id.get()),
+            Self::Mapping(id) => write!(
+                f,
+                "the page mapping or the list of free pages is damaged at page {:#x}",
+                id.get()
+            ),
             Self::Full => f.write_str("no space for new pages in pages/main.db"),
             Self::NoMorePages => f.write_str("pages/main.db has the most pages that it can have"),
             Self::InUse(id) => write!(f, "page {} is being created", id.get()),

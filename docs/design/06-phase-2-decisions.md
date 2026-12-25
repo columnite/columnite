@@ -1699,7 +1699,7 @@ handle: it is closed: it no longer counts as one that can make room (P2-A9), tak
 **Checks.** The list is walked and its pages are checked. Of the pages that they name only the ID and the slot are looked at, never the contents. Each ID that was given out is used
 once or free, each slot belongs to a page; so `verify` stays as strict as it is. A tree that is *dropped* may lack its right end: its last node on each level may
 have a sibling and a high fence, and rows may be missing. That holds also for the indexes of a dropped table. Faults of the list: an ID twice, not given out, or used too; a wrong number; a page
-other than the first that is not full.
+other than the first with fewer than 64 IDs, which an allocation relies on (tests put fewer than 2,000 on a page).
 
 **Formats.** List pages are page type 8, so the page file gets format 2. Format 2 of the space page, format 3 of the system root (*remove*, with the ID of a tree;
 it is never undone, and refused for a tree that is not *dropped* and for rows while the table has an index; the next IDs stay).
@@ -1757,3 +1757,8 @@ free pages, tree IDs in a set, errors and figures of the task. Not adopted: read
 `egm-design` and `egm-implementation-readiness` read the second version. One blocker: rows freed while a damaged index of the table stays would have left an entry without its
 table, and so an unreadable system root. Also changed: *take* and *pop* name the IDs, so a used up list page has no second record in its group; permission to start from empty apart
 from the counters; layouts, limits and interfaces; the wait of a create ends.
+
+**Review of the code, change 1** (the list, the pool, `verify`, `pages`). `egm-codebase-details` found no blocker. Changed: a page that is given back twice
+was only noticed when an allocation used one frame for two pages, which stops the server; now *give* and the allocation refuse it, as far as the first list page tells.
+A page that a later list page names is found by `verify` only. The documents still had format 1 in places. Of the 14 defects that were built in, the three about a log that no
+server writes (a permission used twice, in the next group, or for another slot) needed a test of their own. `pages` ran 100,000 seeds before the review.

@@ -764,3 +764,109 @@ fn stale_entries_are_counted() {
         });
     }
 }
+
+/// Free pages are neither read nor missed; a list that is wrong is named.
+#[test]
+fn free_pages() {
+    use columnite_btree::tree::{INIT_LOG, init_root};
+    use columnite_buffer::pool::{ALLOCATION_PINS, RELEASE_PINS};
+    run(|e| async move {
+        let (id, _) = closed(&e).await;
+        let budget = MemoryBudget::root("test", Limit::Unlimited);
+        let config = Config {
+            geometry: Geometry::new(1 << 20).unwrap(),
+            log_buffer: MIN_LOG_BUFFER,
+            versions: MIN_VERSIONS,
+            budget,
+            max_frames: MAX_PINS,
+            grow_by: 1 << 18,
+            apply: |_, _| false,
+            check: |_| None,
+            undo: |_| None,
+            checkpoints: crate::store::Checkpoints::DEFAULT,
+        };
+        let db = Database::open(e.clone(), config).await.unwrap();
+        let pool = db.store().pool();
+        let ids = {
+            let permit = pool.permit(4 + ALLOCATION_PINS).await.unwrap();
+            let new = permit.allocate(4).await.unwrap();
+            let ids = new.ids().to_vec();
+            let credit = pool.credit_new(4 * INIT_LOG, 0, &new).await.unwrap();
+            let done = pool.with_new(&[], new, credit, |w| {
+                (0..4).for_each(|n| init_root(w, n, Owner::SYSTEM));
+                Ok::<_, ()>(())
+            });
+            done.unwrap().unwrap();
+            let permit = pool.permit(RELEASE_PINS).await.unwrap();
+            let release = permit.give_back(&ids).await.unwrap();
+            let credit = pool.credit_release(0, 0, &release).await.unwrap();
+            let done = pool.with_release(&[], release, credit, |_| Ok::<_, ()>(()));
+            done.unwrap().unwrap();
+            ids
+        };
+        let next_slot = pool.permit(1).await.unwrap().counters().await.unwrap().1;
+        let slots = [next_slot - 4, next_slot - 3];
+        db.checkpoint().await.unwrap();
+        let end = db.store().wal().insert_position();
+        db.close().await.unwrap();
+        let report = verify(&e, id, end).await.unwrap();
+        assert_eq!((report.free, report.tables.rows), (4, 3000));
+
+        // As if it had never been written, or torn.
+        for byte in [0, 7] {
+            write(&e, slots[1], &vec![byte; PAGE_SIZE]).await;
+            assert_eq!(verify(&e, id, end).await.unwrap(), report);
+        }
+
+        let codec = PageCodec::new(id);
+        let intact = read(&e, slots[0]).await;
+        let next = ids[3].get() + 1;
+        for (at, value, problem) in [
+            (48, next, "is free, but not given out"),
+            (48, 1, "not a page of the list of free pages"),
+            (48, 2, "it is free, but used"),
+            (48, ids[2].get(), "not a page of the list of free pages"),
+        ] {
+            let mut page = intact.clone();
+            page[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            codec.seal(Slot::new(slots[0]).unwrap(), &mut page);
+            write(&e, slots[0], &page).await;
+            let error = verify(&e, id, end).await.unwrap_err();
+            assert!(
+                error.to_string().contains(problem),
+                "{error}, not {problem}"
+            );
+        }
+        // One ID is missing.
+        let mut page = intact.clone();
+        page[28] = 2;
+        page[64..72].fill(0);
+        codec.seal(Slot::new(slots[0]).unwrap(), &mut page);
+        write(&e, slots[0], &page).await;
+        let error = verify(&e, id, end).await.unwrap_err();
+        assert_eq!(error, fault(ids[3], "nothing refers to it"));
+        // A second list page, with too little on it.
+        let mut page = intact.clone();
+        page[28] = 1;
+        page[32..40].copy_from_slice(&ids[1].get().to_le_bytes());
+        page[40] = 2;
+        page[48..56].copy_from_slice(&ids[2].get().to_le_bytes());
+        page[56..72].fill(0);
+        codec.seal(Slot::new(slots[0]).unwrap(), &mut page);
+        write(&e, slots[0], &page).await;
+        let mut second = vec![0; PAGE_SIZE];
+        PageHeader::new(PageType::FreeList, ids[1], Owner::SYSTEM).write_to(&mut second);
+        second[28] = 1;
+        second[48..56].copy_from_slice(&ids[3].get().to_le_bytes());
+        codec.seal(Slot::new(slots[1]).unwrap(), &mut second);
+        write(&e, slots[1], &second).await;
+        let error = verify(&e, id, end).await.unwrap_err();
+        assert_eq!(error, fault(ids[1], "too few free pages are on it"));
+        let mut page = page.clone();
+        page[40] = 3;
+        codec.seal(Slot::new(slots[0]).unwrap(), &mut page);
+        write(&e, slots[0], &page).await;
+        let error = verify(&e, id, end).await.unwrap_err();
+        assert_eq!(error, fault(ids[1], "the number of free pages is wrong"));
+    });
+}

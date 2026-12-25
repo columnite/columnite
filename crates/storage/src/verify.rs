@@ -15,9 +15,10 @@ use columnite_base::id::{Lsn, PageId, Slot};
 use columnite_btree::check::Stopped;
 use columnite_buffer::access::Page;
 use columnite_buffer::mapping::{
-    FANOUT, ROOT_LEVEL, SPACE, counters, entry, node, root_slot, space_slot,
+    FANOUT, FreeList, ROOT_LEVEL, SPACE, counters, entry, first_list, node, root_slot, space_slot,
 };
 use columnite_buffer::page::{FileHeader, PAGE_SIZE, PageCodec, PageError, slot_offset};
+use columnite_buffer::pool::MAX_NEW;
 use columnite_sys::buf::AlignedBuf;
 use columnite_sys::io::read_all;
 use columnite_sys::{Disk, Env, FileId, SysError};
@@ -32,6 +33,8 @@ pub struct Report {
     pub tables: Summary,
     /// Pages of the mapping, with the space page.
     pub mapping: u64,
+    /// Free pages.
+    pub free: u64,
 }
 
 /// Why the check ended.
@@ -171,7 +174,8 @@ impl<D: Disk> Reader<'_, D> {
 
 /// Checks the page file: header, mapping, and everything that
 /// [`crate::check::check`] finds. Every page ID and every slot that was given
-/// out must be used, and only once.
+/// out must be used or free, and only once. What a free page holds means
+/// nothing, so it is not read.
 ///
 /// # Arguments
 /// * `env` - with the data directory. The database must be closed.
@@ -246,7 +250,13 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
             .read(id, slot.ok_or_else(|| fault(id, "it does not exist"))?)
             .await
     };
+    let first = Page::from_bytes(&space).and_then(first_list);
+    let free = free_pages(&read, first, next_id).await?;
+    let both = Cell::new(None);
     let tables = check(read, |id| {
+        if free.contains(id.get()) {
+            both.set(Some(id));
+        }
         let (seen, twice) = &mut *pages.borrow_mut();
         if !seen.insert(id.get()) {
             *twice = Some(id);
@@ -260,17 +270,66 @@ async fn walk<D: Disk>(reader: &Reader<'_, D>) -> Result<Report, VerifyError> {
         Stopped::Read(e) => e,
     })?;
     let (seen, twice) = pages.into_inner();
+    if let Some(id) = both.get() {
+        return Err(fault(id, "it is free, but used"));
+    }
     if let Some(id) = twice {
         return Err(fault(id, "it is used twice"));
     }
-    if let Some(id) = (1..next_id).find(|&id| !seen.contains(id)) {
+    if let Some(id) = (1..next_id).find(|&id| !seen.contains(id) && !free.contains(id)) {
         return Err(fault(PageId::new(id), "nothing refers to it"));
     }
     let used = reader.slots.borrow();
     if let Some(slot) = (1..next_slot).find(|&slot| !used.contains(slot)) {
         return Err(file_fault(format!("slot {slot} belongs to no page")));
     }
-    Ok(Report { tables, mapping })
+    Ok(Report {
+        tables,
+        mapping,
+        free: free.len,
+    })
+}
+
+/// Walks the list of free pages (P2-A10).
+///
+/// # Arguments
+/// * `first` - the first list page.
+async fn free_pages(
+    read: impl AsyncFn(PageId) -> Result<Vec<u8>, VerifyError>,
+    first: Option<u64>,
+    next_id: u64,
+) -> Result<Bits, VerifyError> {
+    let (mut free, mut next, mut total) = (Bits::default(), first, None);
+    let mut insert = |list: PageId, id: u64| {
+        if !(2..next_id).contains(&id) {
+            return Err(fault(list, format!("page {id} is free, but not given out")));
+        }
+        if !free.insert(id) {
+            return Err(fault(PageId::new(id), "it is free twice"));
+        }
+        Ok(free.len)
+    };
+    while let Some(first_id) = next {
+        let id = PageId::new(first_id);
+        let mut len = insert(id, first_id)?;
+        let bytes = read(id).await?;
+        let list = Page::from_bytes(&bytes).and_then(FreeList::open);
+        let list = list
+            .filter(FreeList::is_whole)
+            .ok_or_else(|| fault(id, "not a page of the list of free pages"))?;
+        for free in list.ids(0) {
+            len = insert(id, free)?;
+        }
+        if *total.get_or_insert(len + list.behind()) != len + list.behind() {
+            return Err(fault(id, "the number of free pages is wrong"));
+        }
+        // An allocation takes from two list pages at most.
+        if Some(first_id) != first && list.count() < MAX_NEW {
+            return Err(fault(id, "too few free pages are on it"));
+        }
+        next = list.next();
+    }
+    Ok(free)
 }
 
 /// Reads the mapping.

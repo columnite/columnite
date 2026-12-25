@@ -91,7 +91,7 @@ async fn start_with(
 async fn create(pool: &Pool<SimEnv>) -> PageId {
     let permit = pool.permit(1 + ALLOCATION_PINS).await.unwrap();
     let new = permit.allocate(1).await.unwrap();
-    let root = new.first();
+    let root = new.id(0);
     let credit = pool.credit_new(INIT_LOG, 0, &new).await.unwrap();
     let made = pool.with_new(&[], new, credit, |w| {
         init_root(w, 0, OWNER);

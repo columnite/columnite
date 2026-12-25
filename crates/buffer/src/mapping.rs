@@ -4,7 +4,8 @@
 //! (`docs/format/mapping.md`, P1-A20).
 //!
 //! A tree of three fixed levels holds the slot of every page. The space page
-//! holds the first unused ID and slot. Both are ordinary pages of the pool;
+//! holds the first unused ID and slot, and the start of the list of free
+//! pages (P2-A10). All are ordinary pages of the pool;
 //! [`crate::pool::Permit::page`] and [`crate::pool::Permit::allocate`] use
 //! them.
 
@@ -12,7 +13,7 @@ use columnite_base::id::{PageId, Slot};
 
 use crate::access::{Page, PageMut};
 use crate::change::Change;
-use crate::page::{Owner, PAGE_SIZE, PageCodec, PageHeader, PageType};
+use crate::page::{BODY, Owner, PAGE_SIZE, PageCodec, PageHeader, PageType};
 
 /// The resource manager of the mapping's records.
 pub const RM_MAPPING: u8 = 1;
@@ -22,6 +23,16 @@ pub(crate) const COUNTERS: u8 = 1;
 pub(crate) const INIT: u8 = 2;
 /// Record: consecutive entries get consecutive slots.
 pub(crate) const SET: u8 = 3;
+/// Record: the last IDs of a list page go.
+pub(crate) const TAKE: u8 = 4;
+/// Record of the space page: the first list page and all IDs on it go.
+pub(crate) const POP: u8 = 5;
+/// Record of the space page: another first list page.
+pub(crate) const PUSH: u8 = 6;
+/// Record: a free page becomes a list page without IDs.
+pub(crate) const LIST: u8 = 7;
+/// Record: IDs are added to a list page.
+pub(crate) const GIVE: u8 = 8;
 
 /// Entries of a mapping page.
 pub const FANOUT: u64 = 1018;
@@ -42,6 +53,15 @@ const LEVEL_SHIFT: u32 = 56;
 const ENTRIES: usize = 32;
 const ENTRY: usize = 16;
 const ALLOCATED: u16 = 1;
+/// In the space page: ID of the first list page.
+const FIRST_LIST: usize = 48;
+/// In a list page: ID of the next one.
+const NEXT: usize = 32;
+/// In a list page: free pages behind it.
+const BEHIND: usize = 40;
+const IDS: usize = 48;
+/// The most IDs on a list page.
+pub const LIST_IDS: usize = 2000;
 
 /// Where the space page is.
 #[must_use]
@@ -96,10 +116,186 @@ pub fn counters(page: Page<'_>) -> Option<(u64, u64)> {
         && plain(page)
         && (1..=END).contains(&id)
         && (FIRST_SLOT..=END_SLOT).contains(&slot)
-        && page.bytes()[48..crate::page::BODY.end]
-            .iter()
-            .all(|&b| b == 0);
+        && first_list(page).is_none_or(|list| is_ordinary(list) && list < id)
+        && page.bytes()[56..BODY.end].iter().all(|&b| b == 0);
     valid.then_some((id, slot))
+}
+
+/// The first page of the list of free pages, from an intact space page.
+#[must_use]
+pub fn first_list(page: Page<'_>) -> Option<u64> {
+    Some(page.u64_at(FIRST_LIST)).filter(|&id| id != 0)
+}
+
+/// Whether a page with this ID can be free: neither one of the mapping nor
+/// the system root.
+const fn is_ordinary(id: u64) -> bool {
+    1 < id && id < END
+}
+
+/// A page of the list of free pages (`docs/format/mapping.md`).
+#[derive(Clone, Copy)]
+pub struct FreeList<'a>(Page<'a>);
+
+impl<'a> FreeList<'a> {
+    /// Looks at the header and the fields, not at each ID.
+    ///
+    /// # Returns
+    /// `None` if it is not an intact list page.
+    #[must_use]
+    pub fn open(page: Page<'a>) -> Option<Self> {
+        let list = Self(page);
+        let next = list.next();
+        let valid = page.page_type() == Some(PageType::FreeList)
+            && is_ordinary(page.page_id().get())
+            && page.owner() == 0
+            && page.flags() == 0
+            && page.free() == 0
+            && list.count() <= LIST_IDS
+            && next.is_none_or(|next| is_ordinary(next) && next != page.page_id().get())
+            && next.is_some() == (list.behind() > 0)
+            && list.behind() < END;
+        valid.then_some(list)
+    }
+
+    /// The next list page.
+    #[must_use]
+    pub fn next(&self) -> Option<u64> {
+        Some(self.0.u64_at(NEXT)).filter(|&id| id != 0)
+    }
+
+    /// How many free pages the list has behind this one, list pages included.
+    #[must_use]
+    pub const fn behind(&self) -> u64 {
+        self.0.u64_at(BEHIND)
+    }
+
+    /// How many IDs are on it.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.0.count().into()
+    }
+
+    /// The IDs from the one at `from` on.
+    pub fn ids(&self, from: usize) -> impl Iterator<Item = u64> + 'a {
+        let page = self.0;
+        (from..self.count()).map(move |n| page.u64_at(IDS + 8 * n))
+    }
+
+    /// Whether these IDs and all that it has are IDs of pages that can be
+    /// free, and different ones.
+    ///
+    /// # Complexity
+    /// O(n log n) for n IDs.
+    pub(crate) fn can_add(&self, more: &[u64]) -> bool {
+        let mut ids: Vec<u64> = self.ids(0).chain(more.iter().copied()).collect();
+        ids.push(self.0.page_id().get());
+        ids.extend(self.next());
+        ids.sort_unstable();
+        ids.iter().all(|&id| is_ordinary(id)) && ids.windows(2).all(|pair| pair[0] != pair[1])
+    }
+
+    /// Checks everything that concerns this page alone.
+    ///
+    /// # Complexity
+    /// O(n log n) for n IDs.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.can_add(&[])
+            && self.0.bytes()[IDS + 8 * self.count()..BODY.end]
+                .iter()
+                .all(|&b| b == 0)
+    }
+}
+
+/// Body of a record that is a row of numbers.
+pub(crate) fn numbers(numbers: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    numbers.into_iter().flat_map(u64::to_le_bytes).collect()
+}
+
+fn parse_numbers(body: &[u8]) -> Option<Vec<u64>> {
+    let (numbers, rest) = body.as_chunks::<8>();
+    let numbers = numbers.iter().map(|&n| u64::from_le_bytes(n)).collect();
+    rest.is_empty().then_some(numbers)
+}
+
+/// The pages that a record lets start from empty again, once and in its
+/// group (P2-A10).
+///
+/// # Arguments
+/// * `page` - before the change.
+pub(crate) fn released(change: Change<'_>, page: Page<'_>) -> Vec<PageId> {
+    let mut ids = parse_numbers(change.body).unwrap_or_default();
+    match change.kind {
+        TAKE | PUSH => {}
+        // The first number is the next list page, which stays.
+        POP if !ids.is_empty() => ids[0] = first_list(page).unwrap_or(0),
+        _ => ids.clear(),
+    }
+    ids.into_iter().map(PageId::new).collect()
+}
+
+/// Applies the records of the list of free pages. Refuses what neither an
+/// allocation nor a [`crate::pool::Release`] can produce.
+fn apply_list(change: Change<'_>, page: &mut PageMut<'_>) -> Option<()> {
+    let numbers = parse_numbers(change.body)?;
+    match change.kind {
+        POP | PUSH => {
+            let (next_id, _) = counters(page.as_page())?;
+            let first = first_list(page.as_page());
+            let (&new, ids) = numbers.split_first()?;
+            let given_out = |id: u64| is_ordinary(id) && id < next_id;
+            let valid = if change.kind == PUSH {
+                ids.is_empty() && given_out(new)
+            } else {
+                first.is_some()
+                    && (new == 0 || given_out(new))
+                    && ids.iter().all(|&id| given_out(id))
+            };
+            (valid && first != Some(new) && !ids.contains(&new))
+                .then(|| page.put_u64(FIRST_LIST, new))
+        }
+        LIST => {
+            let &[next, behind] = &numbers[..] else {
+                return None;
+            };
+            let found = page.as_page();
+            let id = found.page_id().get();
+            let empty = found.page_type().is_none() && found.bytes()[32..].iter().all(|&b| b == 0);
+            let valid = is_ordinary(id)
+                && empty
+                && (next == 0) == (behind == 0)
+                && (next == 0 || is_ordinary(next) && next != id)
+                && behind < END;
+            valid.then(|| {
+                page.set_kind(PageType::FreeList, Owner::SYSTEM);
+                page.put_u64(NEXT, next);
+                page.put_u64(BEHIND, behind);
+            })
+        }
+        GIVE => {
+            let list = FreeList::open(page.as_page())?;
+            let count = list.count();
+            let all = count + numbers.len();
+            if numbers.is_empty() || all > LIST_IDS || !list.can_add(&numbers) {
+                return None;
+            }
+            page.put(IDS + 8 * count, change.body);
+            page.set_count(u16::try_from(all).ok()?);
+            Some(())
+        }
+        TAKE => {
+            let list = FreeList::open(page.as_page())?;
+            let left = list.count().checked_sub(numbers.len())?;
+            if numbers.is_empty() || !list.ids(left).eq(numbers.iter().copied()) {
+                return None;
+            }
+            page.fill(IDS + 8 * left..IDS + 8 * (left + numbers.len()), 0);
+            page.set_count(u16::try_from(left).ok()?);
+            Some(())
+        }
+        _ => None,
+    }
 }
 
 /// An entry of a mapping page.
@@ -232,7 +428,7 @@ pub(crate) fn apply(change: Change<'_>, page: &mut PageMut<'_>) -> bool {
             }
             valid
         }
-        _ => false,
+        _ => apply_list(change, page).is_some(),
     }
 }
 
@@ -569,7 +765,8 @@ mod tests {
         let (space, root) = pages.split_at(PAGE_SIZE);
         let mut accepted = Vec::new();
 
-        // `docs/format/mapping.md`: space page bytes 48..16320 (16,272 bytes) are zero.
+        // `docs/format/mapping.md`: space page bytes 56..16320 are zero, and
+        // the first list page is one that was given out.
         for at in [48, 4096, crate::page::BODY.end - 1] {
             let mut bad = space.to_vec();
             bad[at] = 1;
@@ -625,5 +822,128 @@ mod tests {
         let mut leaf = root.to_vec();
         leaf[16..24].copy_from_slice(&node(1, 7).get().to_le_bytes());
         assert_eq!(entry(Page::new(&leaf), 0), Ok(None));
+    }
+
+    /// The records of the list of free pages, as `docs/format/mapping.md` has
+    /// them: what they do, what they refuse, and that a refusal changes
+    /// nothing.
+    #[test]
+    fn records_of_the_list() {
+        let codec = PageCodec::new([1; 16]);
+        let mut pages = initial(&codec, 1);
+        let space = &mut pages[..PAGE_SIZE];
+        let mut list = vec![0; PAGE_SIZE];
+        PageMut::new(&mut list).clear(PageId::new(5));
+        assert!(!change(PUSH, &numbers([5]), space), "not given out yet");
+        assert!(change(COUNTERS, &counters_body(5000, 5005), space));
+
+        let refused = |kind: u8, body: &[u64], page: &[u8]| {
+            let mut copy = page.to_vec();
+            assert!(
+                !change(kind, &numbers(body.iter().copied()), &mut copy),
+                "{kind} {body:?}"
+            );
+            assert_eq!(copy, page, "{kind} {body:?}");
+        };
+        // There is no first list page yet.
+        refused(POP, &[0], space);
+        for body in [&[][..], &[0], &[1], &[5000], &[5, 6]] {
+            refused(PUSH, body, space);
+        }
+        assert!(change(PUSH, &numbers([5]), space));
+        assert_eq!(first_list(Page::new(space)), Some(5));
+        assert_eq!(space[48..56], [5, 0, 0, 0, 0, 0, 0, 0]);
+        refused(PUSH, &[5], space);
+
+        for body in [&[][..], &[0], &[9, 0], &[0, 4], &[5, 4], &[1, 4], &[9, END]] {
+            refused(LIST, body, &list);
+        }
+        refused(GIVE, &[6], &list);
+        assert!(change(LIST, &numbers([9, 2001]), &mut list));
+        refused(LIST, &[9, 2001], &list);
+        assert_eq!(list[4], 8);
+        assert_eq!(list[32..34], [9, 0]);
+        assert_eq!(list[40..42], [0xD1, 7]);
+        for body in [&[][..], &[0], &[1], &[7, END]] {
+            refused(GIVE, body, &list);
+        }
+        assert!(change(GIVE, &numbers([6, 7]), &mut list));
+        assert!(change(GIVE, &numbers(100..2098), &mut list));
+        refused(GIVE, &[8], &list);
+        for body in [&[5][..], &[6], &[9], &[8, 8]] {
+            let mut short = list.clone();
+            assert!(change(TAKE, &numbers(2090..2098), &mut short));
+            refused(GIVE, body, &short);
+        }
+        assert_eq!(list[28..30], [0xD0, 7]);
+        assert_eq!(list[48..58], [6, 0, 0, 0, 0, 0, 0, 0, 7, 0]);
+
+        for body in [&[][..], &[2096], &[2097, 2096], &[2098]] {
+            refused(TAKE, body, &list);
+        }
+        assert!(change(TAKE, &numbers([2096, 2097]), &mut list));
+        let open = FreeList::open(Page::new(&list)).unwrap();
+        assert_eq!(
+            (open.next(), open.behind(), open.count()),
+            (Some(9), 2001, 1998)
+        );
+        assert_eq!(open.ids(1997).collect::<Vec<_>>(), [2095]);
+        assert!(open.is_whole(), "what was taken is zero");
+
+        for body in [&[][..], &[5], &[1], &[9, 1], &[9, 5000], &[9, 9]] {
+            refused(POP, body, space);
+        }
+        let ids = |kind, body: &[u8], page: &[u8]| {
+            let rm = RM_MAPPING;
+            let ids = released(Change { rm, kind, body }, Page::new(page));
+            ids.iter().map(|id| id.get()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(POP, &numbers([9, 6, 7]), space), [5, 6, 7]);
+        assert_eq!(ids(PUSH, &numbers([9]), space), [9]);
+        assert_eq!(ids(TAKE, &numbers([7]), &list), [7]);
+        assert_eq!(ids(GIVE, &numbers([7]), &list), [0; 0]);
+        assert!(change(POP, &numbers([9, 6, 7]), space));
+        assert_eq!(first_list(Page::new(space)), Some(9));
+        assert!(change(POP, &numbers([0]), space));
+        assert_eq!(first_list(Page::new(space)), None);
+        assert_eq!(counters(Page::new(space)), Some((5000, 5005)));
+    }
+
+    #[test]
+    fn a_list_page_is_checked() {
+        let mut page = vec![0; PAGE_SIZE];
+        PageMut::new(&mut page).clear(PageId::new(5));
+        assert!(change(LIST, &numbers([9, 30]), &mut page));
+        assert!(change(GIVE, &numbers([6, 7]), &mut page));
+        let whole = |page: &[u8]| FreeList::open(Page::new(page)).is_some_and(|l| l.is_whole());
+        assert!(whole(&page));
+        for (at, byte) in [
+            // Type, flags, ID, owner, count, free.
+            (4, 5),
+            (5, 1),
+            (16, 1),
+            (24, 1),
+            (28, 1),
+            (28, 3),
+            (29, 8),
+            (30, 1),
+            // Next, behind, IDs, and what follows them.
+            (32, 0),
+            (32, 5),
+            (39, 1),
+            (40, 0),
+            (47, 1),
+            (48, 0),
+            (48, 1),
+            (48, 5),
+            (48, 7),
+            (48, 9),
+            (64, 1),
+            (BODY.end - 1, 1),
+        ] {
+            let mut bad = page.clone();
+            bad[at] = byte;
+            assert!(!whole(&bad), "{at} {byte}");
+        }
     }
 }

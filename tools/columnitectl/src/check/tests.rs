@@ -183,6 +183,7 @@ fn good_databases() {
             "indexes: 1\n",
             "rows: 4000\n",
             "stale_index_entries: 0\n",
+            "free_pages: 0\n",
             "status: ok\n",
         ] {
             assert!(out.contains(line), "{out}");

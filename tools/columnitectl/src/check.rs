@@ -207,11 +207,15 @@ async fn open_and_verify(env: OverlayEnv, config: Config) -> Result<Found, (SqlS
 
 fn render(manifest: &Manifest, notes: &[String], found: &Found) -> String {
     let mut out = String::new();
-    let Report { tables, mapping } = found.report;
+    let Report {
+        tables,
+        mapping,
+        free,
+    } = found.report;
     let _ = write!(
         out,
         "cluster_id: {}\nredo_lsn: {}\nlog_end: {}\ntables: {}\nindexes: {}\nrows: {}\n\
-         stale_index_entries: {}\npages: {}\n",
+         stale_index_entries: {}\npages: {}\nfree_pages: {free}\n",
         crate::hex(&manifest.log.cluster_id),
         manifest.anchor.redo,
         found.end,
@@ -219,7 +223,7 @@ fn render(manifest: &Manifest, notes: &[String], found: &Found) -> String {
         tables.indexes,
         tables.rows,
         tables.stale,
-        tables.pages + mapping,
+        tables.pages + mapping + free,
     );
     for note in notes {
         let _ = writeln!(

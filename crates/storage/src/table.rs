@@ -967,7 +967,7 @@ impl<E: Env + Clone + 'static> Table<E> {
         let key = base.to_be_bytes();
         let leaf = t.rows.leaf_with_room(permit, &key, TARGET).await?;
         let new = permit.allocate(1).await?;
-        let page = new.first();
+        let page = new.id(0);
         let target = [HOT.to_le_bytes(), page.get().to_le_bytes()].concat();
         let bytes = bytes + write_log(key.len(), TARGET);
         let credit = t.pool.credit_new(bytes, 1, &new).await?;

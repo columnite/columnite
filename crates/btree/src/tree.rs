@@ -463,7 +463,7 @@ impl<E: Env + Clone + 'static> Tree<E> {
         }
         let pins: Vec<_> = std::iter::once(&left).chain(&parent).collect();
         let credit = self.pool.credit_new(bytes, pins.len(), &new).await?;
-        let first = new.first().get();
+        let ids = new.ids().to_vec();
         let done = self.pool.with_new(&pins, new, credit, |w| {
             // Others may have split it meanwhile, so all is decided now.
             let node = self.node(w.page(0)).map_err(Blocked::Damaged)?;
@@ -489,10 +489,10 @@ impl<E: Env + Clone + 'static> Tree<E> {
                 let Some(kept) = entries(&node, 0..half.count) else {
                     return Err(damaged);
                 };
-                self.grow(w, level, &half, kept, first);
+                self.grow(w, level, &half, kept, (ids[0], ids[1]));
                 Ok(())
             } else {
-                self.split_below(w, level, &half, first)
+                self.split_below(w, level, &half, ids[0].get())
             }
         })?;
         match done {
@@ -504,8 +504,14 @@ impl<E: Env + Clone + 'static> Tree<E> {
 
     /// Moves the halves of the root into two new pages, and makes it their
     /// parent.
-    fn grow(&self, w: &mut Writer<E>, level: u16, half: &Half, kept: Vec<Vec<u8>>, first: u64) {
-        let (left, right) = (PageId::new(first), PageId::new(first + 1));
+    fn grow(
+        &self,
+        w: &mut Writer<E>,
+        level: u16,
+        half: &Half,
+        kept: Vec<Vec<u8>>,
+        (left, right): (PageId, PageId),
+    ) {
         let left_node = Contents {
             owner: self.owner,
             level,
